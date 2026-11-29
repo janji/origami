@@ -50,6 +50,11 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
     // Only the producer removes these; completion callbacks just signal ready.
     private var completed: Set<Int> = []
     private var next = 0, floor = 0
+    /// Routed-only: nothing is scanned; only the experts a layer's tiles have routed so far (`hint`) are read, in
+    /// the order they were routed, so the reads run beside the layer's remaining tiles and none is wasted.
+    private var routedOnly: Bool
+    private var hints: [Int] = []
+    private var hinted: Set<Int> = []
     private var stopped = false, closed = false
     private var failure: Error?
     private var submitted = 0, joined = 0, consumed = 0, skipped = 0
@@ -62,7 +67,7 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
     package init(
         loader: SourceExpertLoader, generation: IOScheduler.Generation,
         configuration: ExpertExecutionConfiguration, layers: Int, cacheSlots: (@Sendable (_ sizeClass: Int) -> Int)? = nil,
-        layerClasses: [Int] = Array(repeating: 0, count: 48)
+        layerClasses: [Int] = Array(repeating: 0, count: 48), routedOnly: Bool = false
     ) throws {
         // The cache may run below its configured size when the memory budget is lowered.
         let classes = (layerClasses.max() ?? 0) + 1
@@ -73,6 +78,7 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
                     + "the cache has \(slots) slots, the window is \(configuration.demandWindow) (layers \(layers))")
         }
         self.loader = loader
+        self.routedOnly = routedOnly
         self.generation = generation
         self.configuration = configuration
         self.cacheSlots = cacheSlots
@@ -120,9 +126,15 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
         do {
             while true {
                 condition.lock()
-                while !stopped && pending.isEmpty && demanded.isEmpty && (next >= count || full(next)) {
+                while !stopped && pending.isEmpty && demanded.isEmpty
+                    && (routedOnly ? hints.first.map { full($0) } ?? true : next >= count || full(next))
+                {
                     // Only close() can end a finished scope; a held one polls, as the cache may grow back meanwhile.
-                    if next >= count { condition.wait() } else { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)) }
+                    if routedOnly ? hints.isEmpty : next >= count {
+                        condition.wait()
+                    } else {
+                        _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+                    }
                 }
                 let stop = stopped
                 condition.unlock()
@@ -131,10 +143,10 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
                     condition.lock()
                     while next < count && next % 512 >= routed { next += 1 }
                     let urgent = demanded.min()
-                    let index = urgent ?? next
+                    let index = urgent ?? (routedOnly ? hints.first ?? count : next)
                     let canSubmit = !stopped && index < count && !full(index, extra: urgent == nil ? 0 : configuration.demandWindow)
                     if canSubmit {
-                        if let urgent { demanded.remove(urgent) } else { next += 1 }
+                        if let urgent { demanded.remove(urgent) } else if routedOnly { hints.removeFirst() } else { next += 1 }
                     }
                     let alreadyRequested = canSubmit ? !issued.insert(index).inserted : false
                     if canSubmit && urgent != nil && !alreadyRequested { demandBypasses += 1 }
@@ -266,11 +278,32 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
         demanded = demanded.filter { $0 >= floor }
         let unused = requests.keys.filter { $0 < floor }
         for key in unused { drop(key) }
-        skipped += unused.count + (next < floor ? (next..<floor).filter { !issued.contains($0) }.count : 0)
+        skipped += unused.count + (!routedOnly && next < floor ? (next..<floor).filter { !issued.contains($0) }.count : 0)
+        hints.removeAll { $0 < floor }
         next = max(next, floor)
     }
     /// Idempotent; all reads join before the final producer handoff pins drop.
     /// Caller must have joined synchronous GPU consumers before entering here.
+    /// The experts a tile of `layer` has just routed: read them now if the scope reads routed experts only.
+    package func hint(layer: Int, experts: [Int]) {
+        condition.lock()
+        defer {
+            condition.broadcast()
+            condition.unlock()
+        }
+        guard routedOnly, !stopped else { return }
+        for expert in experts {
+            let index = layer * 512 + expert
+            if index >= floor && index < count && !issued.contains(index) && hinted.insert(index).inserted { hints.append(index) }
+        }
+    }
+    /// A sparse layer ends the whole-layer scan; the scope goes on reading what its tiles route.
+    package func readRoutedOnly() {
+        condition.lock()
+        routedOnly = true
+        condition.broadcast()
+        condition.unlock()
+    }
     package func close() {
         condition.lock()
         if closed {

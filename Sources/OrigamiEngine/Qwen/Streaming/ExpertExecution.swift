@@ -312,15 +312,20 @@ public final class ExpertExecution {
         configuration: ExpertExecutionConfiguration, earlyDemand: Bool = false, prerouting: Bool = false,
         readHygiene: Bool = false, fastSkipReserve: Int = 0
     ) throws {
+        // With no pack, a prompt policy that places each read (`earliestCompletion`: the plan sets it only when the hot
+        // copy is off the model's drive) has the model's own file as the second source beside the hot copy.
+        let besideHot = configuration.prefillSourcePolicy == .earliestCompletion
         try self.init(
             device: device, ledger: ledger, configuration: configuration, earlyDemand: earlyDemand, prerouting: prerouting,
             readHygiene: readHygiene, fastSkipReserve: fastSkipReserve, packedAvailable: { store.packedAvailable },
-            hotInternal: { store.hasHotExpert($0) }, storeSnapshot: { store.status() }
+            hotInternal: { store.hasHotExpert($0) }, originalBesideHot: { besideHot && !store.packedAvailable },
+            storeSnapshot: { store.status() }
         ) { key, source, destination in
             if source == .internalSSD {
                 try store.readInternalExpert(key, into: destination)
             } else {
-                try store.readExpert(layer: key.layer, expert: key.expert, into: destination, source: .packed)
+                try store.readExpert(
+                    layer: key.layer, expert: key.expert, into: destination, source: store.packedAvailable ? .packed : .original)
             }
         }
     }
@@ -335,6 +340,7 @@ public final class ExpertExecution {
         prerouting: Bool = false, readHygiene: Bool = false, fastSkipReserve: Int = 0,
         packedAvailable: @escaping @Sendable () -> Bool = { true },
         hotInternal: @escaping @Sendable (ExpertKey) -> Bool = { _ in false },
+        originalBesideHot: @escaping @Sendable () -> Bool = { false },
         storeSnapshot: @escaping @Sendable () -> PackStore.Status? = { nil },
         reader: @escaping SourceExpertLoader.Reader
     ) throws {
@@ -399,7 +405,7 @@ public final class ExpertExecution {
             loader = SourceExpertLoader(
                 cache: cache, scheduler: scheduler, replicaArena: arena, estimator: estimator,
                 packedAvailable: packedAvailable,
-                hotInternal: hotInternal
+                hotInternal: hotInternal, originalBesideHot: originalBesideHot
             ) { [metadata, reader] key, source, destination in
                 // A completed scheduler closure may outlive join by its final
                 // ARC cleanup. Keep lookup/request metadata charged with it.
@@ -600,6 +606,7 @@ public final class ExpertExecution {
         guard let generation, phase == .prefill, activeWindow == nil, readAhead == nil, !adaptivePrefillScope else {
             throw EngineError("Read-ahead requires an idle prefill scope")
         }
+        var routedOnly = false
         if let rows {
             guard !adaptivePrefillScope, (1...8192).contains(rows), (1...48).contains(layers) else {
                 throw EngineError("Invalid adaptive prefill scope")
@@ -615,18 +622,27 @@ public final class ExpertExecution {
             let small =
                 observedBroad && !live
                 && min(configuration.effectivePrefillCacheSlots, cache.slotLimit) < 512 + configuration.demandWindow
-            if !observedBroad || live || small {
+            // A large scope without dense routing behind it reads only what its tiles route, as they route it
+            // (`hintPrefillExperts`): the same reads as a selective scope, started a layer's attention earlier.
+            let unobserved = rows >= PrefillReadPolicy.minimumBroadRows && !observedBroad
+            let pressed = unobserved && !ledger.optionalReadsAllowed
+            let tight =
+                unobserved && min(configuration.effectivePrefillCacheSlots, cache.slotLimit) < 512 + configuration.demandWindow
+            if (!observedBroad && !unobserved) || live || small || pressed || tight {
                 if live || small && ledger.usableBytes < ledger.maximumUsableBytes { ledger.noteOptionalRefusal(live: live) }
                 prefillScheduling.selectiveScopes += 1
                 return
             }
-            prefillScheduling.broadScopes += 1
+            if observedBroad { prefillScheduling.broadScopes += 1 } else { prefillScheduling.selectiveScopes += 1 }
+            routedOnly = !observedBroad
         }
         readAhead = try PrefillExpertReadAhead(
             loader: loader, generation: generation,
             configuration: configuration, layers: layers, cacheSlots: { [cache] in cache.slotLimit(sizeClass: $0) },
-            layerClasses: cache.sizes.layerClasses)
+            layerClasses: cache.sizes.layerClasses, routedOnly: routedOnly)
     }
+    /// The experts a tile of `layer` has just routed, before the layer's window: a routed-only scope reads them now.
+    package func hintPrefillExperts(layer: Int, experts: [Int]) { readAhead?.hint(layer: layer, experts: experts) }
     package func finishPrefillReadAheadLayer(_ layer: Int) throws {
         if let readAhead, layer < readAhead.layers { try readAhead.finishLayer(layer) }
         if adaptivePrefillScope && layer + 1 == adaptivePrefillLayers { prefillScopeCompleted = true }
@@ -848,8 +864,12 @@ public final class ExpertExecution {
             if readAhead != nil
                 && (live || Double(keys.count) / Double(ModelLayout.routedExperts) < PrefillReadPolicy.minimumCoverage)
             {
-                if live { ledger.noteOptionalRefusal(live: true) }
-                retirePrefillReadAhead()
+                if live {
+                    ledger.noteOptionalRefusal(live: true)
+                    retirePrefillReadAhead()
+                } else {
+                    readAhead?.readRoutedOnly()
+                }
                 prefillScheduling.broadDemotions += 1
             }
         }

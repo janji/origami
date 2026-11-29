@@ -9,6 +9,8 @@ or where the macOS firewall keeps this binary from being reached there, those pa
 import json, os, pathlib, socket, subprocess, sys, tempfile, threading, time
 
 binary = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else '.build/debug/origami').resolve())
+# The servers' update check asks a closed port, never GitHub (Tests/update-check-checks.py checks it).
+NO_UPDATES = {'ORIGAMI_TEST_UPDATE_FEED': 'http://127.0.0.1:1/'}
 KEY = 'k' * 20
 checks = 0
 
@@ -93,7 +95,7 @@ def start(root, name, settings):
     config.write_text(json.dumps({'data_dir': str(data), 'model': str(root / 'no-model'), 'stopped': True,
                                   'models_dirs': '[]', 'port': port, **settings}))
     config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     log = open(data / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
     for _ in range(200):

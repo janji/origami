@@ -83,6 +83,8 @@ struct Settings {
     var contextOnDisk: Bool?
     /// Streamed replies carry status lines as reasoning while they wait or read a long prompt.
     var statusMessages = false
+    /// Look on GitHub for a newer release (`UpdateCheck`), at most once a day.
+    var updateCheck = true
     /// Qwen: the GPU keep-alive spin while a reply is made, on (true), off (false), or as the plan decides (nil, `auto`).
     var gpuKeepAlive: Bool?
     /// Opt-in MTP speculation: the safetensors file with the model's `language_model.mtp.*` head, or nil for off.
@@ -133,6 +135,7 @@ struct Settings {
     /// starts (`appliesAtRestart`), every other key when the model next loads. `model` is told apart by the front itself.
     static let appliesNow: Set<String> = [
         "memory_auto_measure", "lan_key", "models_dirs", "hot_copy_keep", "stopped", "start_on_request", "idle_unload_minutes",
+        "update_check",
     ]
     static let appliesAtRestart: Set<String> = ["port", "listen", "data_dir", "trusted_proxy"]
     static var needsReload: [String] {
@@ -262,6 +265,10 @@ struct Settings {
         ),
         ("status_messages", "show progress of long prompts as thinking lines in streamed replies: true or false (default false)"),
         (
+            "update_check",
+            "look on GitHub at most once a day for a newer Origami release and say so in the dashboard, `origami status` and `origami doctor` (nothing installs by itself; the request carries only Origami's version): true or false (default true)"
+        ),
+        (
             "gpu_keepalive",
             "keep the GPU busy with a tiny spin command while a reply is made, so its clock does not drop between Origami's short commands or while experts are read: true, false or auto (the default: on, except GLM and DeepSeek in Low Power Mode). Replies are the same either way; if replies are unusually slow on this Mac, try false (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max)"
         ),
@@ -349,6 +356,7 @@ struct Settings {
         case "stopped": return "\(stopped)"
         case "context_on_disk": return contextOnDisk.map { "\($0)" } ?? "auto"
         case "status_messages": return "\(statusMessages)"
+        case "update_check": return "\(updateCheck)"
         case "gpu_keepalive": return gpuKeepAlive.map { "\($0)" } ?? "auto"
         case "speculation": return mtpWeights?.path ?? "off"
         case "request_log": return requestLog?.path ?? "(off)"
@@ -581,6 +589,10 @@ struct Settings {
         if let text = value("status_messages") {
             guard let flag = parseBool(text) else { throw CLIError("status_messages \"\(text)\" is not true or false") }
             settings.statusMessages = flag
+        }
+        if let text = value("update_check") {
+            guard let flag = parseBool(text) else { throw CLIError("update_check \"\(text)\" is not true or false") }
+            settings.updateCheck = flag
         }
         // A retired `expert_bits` wherever it is still set (a named model's entry included): told, never applied.
         if let text = value("expert_bits") ?? (profile["expert_bits"].flatMap { $0 is NSNull ? nil : "\($0)" }) {

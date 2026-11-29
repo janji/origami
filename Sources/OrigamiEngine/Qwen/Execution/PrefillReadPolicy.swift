@@ -1,7 +1,8 @@
 import Foundation
 
-/// Broad reads are useful only after routing has demonstrated that a large scope
-/// uses nearly the whole model. Small suffixes always read their actual unions.
+/// Broad reads are useful only while routing shows that a large scope uses nearly the whole model: the first large
+/// scope after a load assumes so, and a sparse layer ends it (the scope demotes itself at that layer, so a wrong
+/// assumption costs one layer's reads). Small suffixes always read their actual unions.
 /// This policy selects I/O only; row geometry and arithmetic never change.
 package struct PrefillReadPolicy {
     /// `PromptReadRows.minimum` for this model's top-k and experts per layer (351 rows for 10 of 512; a pruned GGUF's
@@ -10,7 +11,7 @@ package struct PrefillReadPolicy {
         PromptReadRows.minimum(expertsPerToken: ModelContract.geometry["num_experts_per_tok"]!, experts: ModelLayout.routedExperts)
     }
     package static let minimumCoverage = 0.75
-    private var learnedCoverage: Double?
+    private var learnedCoverage: Double? = 1
     private var rows = 0, layers = 0, experts = 0
     package private(set) var usesBroadScan = false
     package init() {}

@@ -74,6 +74,7 @@ public enum DashboardPage {
               <div class="picker" id="picker"><label class="label" for="model">Model</label>
                 <span class="select" id="model-select"><select id="model"></select><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4.5 6 8.5 10 4.5"/></svg></span></div>
               <div class="first" id="first" hidden></div>
+              <div class="first wizard" id="wizard" hidden aria-label="Set up this Mac"></div>
               <button type="button" class="primary start" id="use-model" hidden>Load model</button><p class="note" id="use-model-why" role="status"></p>
               <p class="note" id="model-note" role="status"></p>
             </div>
@@ -110,6 +111,10 @@ public enum DashboardPage {
             <div class="flows"><div class="flow" id="flow-time"></div><div class="flow" id="flow-reads"></div><div class="flow" id="flow-mem"></div></div>
           </section>
           <section class="block wrap" id="health-block" hidden><h2>Health</h2><div id="health"></div><p class="note" id="health-note" role="status"></p><p class="note" id="health-why" role="status"></p><button type="button" class="small" id="health-reload" hidden>Reload to apply</button></section>
+          <section class="block wrap update" id="update" hidden aria-label="Update"><p><strong id="update-title"></strong> <a id="update-link" href="https://github.com/janji/origami/releases" target="_blank" rel="noopener noreferrer">Release notes</a></p>
+            <p class="note" id="update-summary"></p><p class="note" id="update-replies"></p>
+            <details><summary>How to update</summary><pre class="pv-text" id="update-commands" tabindex="0" aria-label="Commands that update Origami"></pre><button type="button" class="small" data-copy="update-commands" aria-label="Copy the update commands">Copy</button>
+              <p class="note" id="update-restart"></p><p class="note" id="update-note" role="status"></p></details></section>
           <section class="block wrap running-only"><h2>Requests</h2><div id="recent"></div></section>
           <details class="block wrap running-only" id="prompts-block"><summary><h2>Saved prompts</h2><span class="sum-hint" id="prompts-count"></span></summary><div id="prompts"></div><p class="note" id="prompt-note" role="status"></p></details>
         </div>

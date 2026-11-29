@@ -84,6 +84,35 @@ two quantizations' errors are independent. The conversion adds about 10% to ever
 costs most where the GGUF is most precise: a Q6_K tensor goes from about 2% to 11%, a Q4_K one from 8% to 13%, an
 IQ3_S one from 16% to 19%. How that shows in answers is not measured.
 
+## The builds `origami setup` offers
+
+`origami setup` offers, for each model, the builds below (`Sources/origami/VettedBuilds.swift`, the one list a release
+updates). Only builds Origami has loaded and scored are listed. Speeds are not: they depend on the Mac and its drive
+(the README's [What to expect](../README.md#what-to-expect) has measured ones). "Pinned" means setup checks each file
+against the SHA-256 recorded when it was first downloaded; the others are checked against the Hub's own SHA-256.
+
+| Model | Build | Download | Score (Origami version) | Recommended |
+|---|---|---|---|---|
+| Qwen | MLX 4-bit (carloslfu), native | 105.3 GB | 12 of 14 checkable tasks (3.1 development build, exact) | yes, on every Mac: its replies are the model's own at 4 bits |
+| | IQ3_XXS experts (ISTA-DASLab) on the MLX 4-bit build, pinned, replies differ | 47.0 GB, plus the 4-bit build | B2: 9 of 12 (3.2.0), 8 of 12 (3.1.8.3); 12 of 14 checkable tasks, 94.9% of the 4-bit build's next tokens | |
+| | Q2_0 experts (ISTA-DASLab) on the MLX 4-bit build, replies differ | 37.6 GB, plus the 4-bit build | 12 of 14 checkable tasks, 91% of the 4-bit build's next tokens | |
+| GLM | UD-IQ3_XXS (Unsloth), native, pinned | 120.4 GB | B2: 12 of 12 (3.1.8.3, exact, high effort) | yes, from 32 GB; offered, not downloaded by default |
+| | UD-Q4_K_XL (Unsloth), native | 199.7 GB | 10 of 14 checkable tasks (3.1 development build, exact) | |
+| DeepSeek | GSQ-RCO IQ2_XXS (ISTA-DASLab), native, pinned | 248.8 GB | B2: 10 of 12 (3.1.8.3, at the dynamic level) | yes, from 32 GB; offered, not downloaded by default |
+
+B2 is the 12-task set of `Tools/bench/quality_tasks.py`; the 14 checkable tasks are the earlier set of 2026-11-14.
+None of these builds was scored beside a higher-precision build of the same model (ROADMAP D1), so the
+recommendation rests on these scores alone: Qwen's exact 4-bit build by default, as Origami keeps exact by default;
+for GLM and DeepSeek the build with the best score recorded. "From 32 GB": none has run on a smaller Mac. Memory:
+Qwen's 4-bit build keeps about 11 GB in memory (a 16 GB Mac fits an 8K context only); DeepSeek's IQ2_XXS 6.2 GB; the
+others are not measured. Sizes of the GGUF builds are the Hub survey's (2026-11-25); a Qwen experts build downloads
+only its first part (the second, the PLE table, is not used).
+
+**Another build**, a Hugging Face repo or a file or folder, is judged from its headers by the same check as
+`origami model add` ([What each published format becomes](#what-each-published-format-becomes)) before anything is
+downloaded: native, quantized once, lossy (agreed to first) or refused. A repo of several GGUF builds lists them; on a terminal
+you pick one by number, in a script you give it as `owner/name/<folder>/<name>` as the list names it. It is marked "not vetted" from then on.
+
 ## Qwen3.8-Flash-Next
 
 ### Builds it runs directly

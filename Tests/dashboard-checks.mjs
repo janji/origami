@@ -1094,6 +1094,29 @@ run('models = []; found = { models: [{ name: "qwen", path: "/m/qwen", bytes: 1e1
 check(run("noticeKind") === "missing" && element("notice").hidden && !element("first").hidden && element("picker").hidden
   && /data-madd="\/m\/qwen"[^>]*>Add qwen · 100 GB/.test(element("first").innerHTML) && /Download Qwen…/.test(element("first").innerHTML) && /Choose a file or folder…/.test(element("first").innerHTML),
   "a first run offers what Origami found, the download and your own file");
+// The setup steps, as `origami setup` asks them (`GET v1/setup`): each step's choices with the default chosen, the
+// custom build, starting at login left to Terminal; Set up sends the choices as one setup job.
+check(/data-first="wizard"[^>]*>Set up this Mac…/.test(element("first").innerHTML), "a first run offers the setup steps");
+{
+  routes["v1/setup"] = { steps: [{ id: "mac", title: "This Mac", lines: ["Apple M-test, 32 GB of memory."], choices: [{ id: "ok", label: "Continue" }], default: "ok" },
+    { id: "qwen", title: "Qwen3.8-Flash-Next", lines: [], choices: [{ id: "qwen-mlx-4bit", label: "MLX 4-bit (carloslfu)", detail: "104.0 GB download; solved 12 of 14 checkable tasks", recommended: true },
+      { id: "custom", label: "Another build" }, { id: "skip", label: "Not now" }], default: "qwen-mlx-4bit", custom: true },
+    { id: "glm", title: "GLM-5.3-Flash", lines: [], choices: [{ id: "skip", label: "Not now" }], default: "skip", now: "glm (custom, not vetted)", custom: true },
+    { id: "service", title: "Start Origami at login", lines: [], choices: [{ id: "yes", label: "Yes" }], default: "yes", terminal_only: true }] };
+  const jobs = routes["v1/jobs"];
+  routes["v1/jobs"] = (path, options) => answer(options.method === "POST" ? { job: { kind: "setup", title: "Setting up this Mac", state: "running", stage: "Starting", lines: [], seconds: 0, started: 2000 } } : {}, options.method === "POST" ? 202 : 200);
+  await run("openWizard()"); await settle();
+  const w = element("wizard").innerHTML;
+  check(!element("wizard").hidden && /value="qwen-mlx-4bit" checked/.test(w) && /recommended/.test(w) && /solved 12 of 14/.test(w) && /data-custom="qwen"/.test(w),
+    "the setup steps show each choice, the default chosen and the custom build");
+  check(/Now: glm \(custom, not vetted\)/.test(w), "a custom build shows as not vetted");
+  check(/In Terminal, <code>origami setup<\/code> asks this/.test(w) && !/name="w-service"/.test(w), "starting at login is left to Terminal");
+  sent.length = 0;
+  await run('startJob({ kind: "setup", answers: wizardAnswers() }, $("wizard-go-test"), $("wizard-note"))'); await settle();
+  const job = sent.find((r) => r.path === "v1/jobs" && r.method === "POST"), body = job ? JSON.parse(job.body) : {};
+  check(body.kind === "setup" && JSON.stringify(body.answers) === '{"qwen":"qwen-mlx-4bit","glm":"skip"}', "Set up sends each step's choice as one setup job");
+  routes["v1/jobs"] = jobs; element("wizard").hidden = true;
+}
 run('notice({ status: "stopped", freed_bytes: 16e9 })');
 check(/data-first="start"/.test(element("first").innerHTML) && /16\.0 GB of memory is back/.test(element("first").innerHTML), "stopped, the next action is Start");
 
@@ -1371,6 +1394,22 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   run("conflict = true; gate()");
   check(element("preset-save").disabled && /Settings changed elsewhere/.test(element("preset-save").title), "saving a preset waits while settings changed elsewhere");
   run("conflict = false; gate()");
+}
+
+// The update line: hidden without a newer release; its text set as text, never as markup; links only to the releases page.
+{
+  run("showUpdate(null)");
+  check(element("update").hidden, "no newer release: no update line");
+  const update = { version: "3.2.10", installed: "3.2.2", summary: "<img src=x onerror=alert(1)> Faster replies.", replies: "Replies: unchanged.",
+    url: "https://evil.example/", commands: ["cd /src/origami", "git fetch --tags origin", "git checkout v3.2.10", "swift build -c release"], restart: "Then restart Origami." };
+  run(`showUpdate(${JSON.stringify(update)})`);
+  check(!element("update").hidden && element("update-title").textContent === "3.2.10 is available"
+    && element("update-summary").textContent === update.summary && element("update-summary").innerHTML === ""
+    && element("update-replies").textContent === "Replies: unchanged.", "a newer release shows its line and its own words as plain text");
+  check(element("update-link").href === "https://github.com/janji/origami/releases", "a link from elsewhere is replaced by the releases page");
+  check(element("update-commands").textContent === update.commands.join("\n"), "the commands to copy, one per line");
+  run(`showUpdate(${JSON.stringify({ ...update, url: "https://github.com/janji/origami/releases/tag/v3.2.10" })})`);
+  check(element("update-link").href === "https://github.com/janji/origami/releases/tag/v3.2.10", "the release's own page is kept");
 }
 
 process.exit(failures ? 1 : 0);

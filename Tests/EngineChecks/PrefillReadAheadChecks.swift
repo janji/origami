@@ -403,9 +403,10 @@ func prefillReadAheadAfterCut() throws {
         try engine.beginSequence()
         defer { try? engine.finishSequence() }
         let rows = PrefillReadPolicy.minimumBroadRows
-        // One completed dense scope teaches the coverage gate (400 of 512 experts).
-        try engine.beginPrefillReadAhead(layers: 1, rows: rows)
-        try aheadRequire(engine.usesSelectivePrefill, "An untaught scope read broad")
+        // A scope one row under the broad minimum reads selectively and fills the cache (400 of 512 experts); no
+        // teaching is needed, since the first large scope after a load already reads broad (`PrefillReadPolicy`).
+        try engine.beginPrefillReadAhead(layers: 1, rows: rows - 1)
+        try aheadRequire(engine.usesSelectivePrefill, "A scope under the broad minimum read broad")
         try engine.makeWindow(layer: 0, experts: Array(0..<400)).consumePrefillReady { _, _ in }
         try engine.finishPrefillReadAheadLayer(0)
         engine.finishPrefillReadAhead()
@@ -464,6 +465,62 @@ func prefillReadAheadAfterCut() throws {
         try aheadRequire(
             recovered && slots() > ConversationPhaseBudget.minimumSlots && ledger.reservedBytes <= ledger.usableBytes,
             "Recovered read-ahead did not widen into the regrown budget, or passed it")
+        try engine.beginDecodePhase()
+    }
+    try aheadRetired(ledger)
+}
+
+/// A large scope without dense routing behind it reads only the experts its tiles report (`hintPrefillExperts`), as they
+/// report them and before the layer's window; nothing else of the layer is read.
+func prefillReadAheadRoutedOnly() throws {
+    final class Seen: @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys: [Int: Set<Int>] = [:]
+        func add(_ key: ExpertKey) { lock.withLock { _ = keys[key.layer, default: []].insert(key.expert) } }
+        func layer(_ layer: Int) -> Set<Int> { lock.withLock { keys[layer] ?? [] } }
+    }
+    let seen = Seen()
+    let ledger = try MemoryLedger(ceiling: 1_900_000_000, transientMargin: 1_000_000)
+    try autoreleasepool {
+        let engine = try ExpertExecution(
+            device: aheadDevice(), ledger: ledger,
+            configuration: ExpertExecutionConfiguration(
+                mode: .slabPackedPreferred, cacheSlots: 600, slotsPerSlab: 8, demandWindow: 16, readConcurrency: 4,
+                prefillReadAhead: true, prefillLayerCommand: true),
+            packedAvailable: { false }
+        ) {
+            key, _, destination in
+            seen.add(key)
+            destination.initializeMemory(as: UInt8.self, repeating: aheadSentinel(key))
+        }
+        try engine.beginSequence()
+        defer { try? engine.finishSequence() }
+        let rows = PrefillReadPolicy.minimumBroadRows
+        // The first large scope scans its layer; routing 100 of 512 experts ends the scan and teaches sparse coverage.
+        try engine.beginPrefillReadAhead(layers: 1, rows: rows)
+        _ = try engine.makeWindow(layer: 0, experts: Array(0..<100)).consumeLayer { _ in }
+        try engine.finishPrefillReadAheadLayer(0)
+        engine.finishPrefillReadAhead()
+        // The next large scope reads routed experts only: nothing until a tile reports.
+        try engine.beginPrefillReadAhead(layers: 3, rows: rows)
+        try aheadRequire(!engine.usesSelectivePrefill, "A large scope after sparse routing did not keep a read-ahead")
+        Thread.sleep(forTimeInterval: 0.05)
+        try aheadRequire(seen.layer(1).isEmpty && seen.layer(2).isEmpty, "A routed-only scope read before any tile was routed")
+        engine.hintPrefillExperts(layer: 1, experts: [3, 7, 500])
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while seen.layer(1) != [3, 7, 500] && Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
+        try aheadRequire(seen.layer(1) == [3, 7, 500], "Reported experts were not read ahead of their layer's window")
+        _ = try engine.makeWindow(layer: 0, experts: Array(0..<10)).consumeLayer { _ in }
+        try engine.finishPrefillReadAheadLayer(0)
+        // An expert no tile reported is still read, on demand.
+        _ = try engine.makeWindow(layer: 1, experts: [3, 7, 9, 500]).consumeLayer { _ in }
+        try engine.finishPrefillReadAheadLayer(1)
+        _ = try engine.makeWindow(layer: 2, experts: [1]).consumeLayer { _ in }
+        try engine.finishPrefillReadAheadLayer(2)
+        engine.finishPrefillReadAhead()
+        try aheadRequire(
+            seen.layer(1) == [3, 7, 9, 500] && seen.layer(2) == [1],
+            "A routed-only scope read experts its layers did not route (\(seen.layer(1).count), \(seen.layer(2).count))")
         try engine.beginDecodePhase()
     }
     try aheadRetired(ledger)

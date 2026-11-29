@@ -101,6 +101,12 @@ enum DashboardStyles {
         .first { margin-top: 16px; max-width: 620px; }
         .first p { margin: 0 0 10px; color: var(--ink-2); font-size: 13px; }
         .first .actions { margin-top: 12px; flex-wrap: wrap; }
+        /* The setup steps, as `origami setup` asks them */
+        .wizard fieldset { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
+        .wizard legend { padding: 0; font-weight: 600; font-size: 14px; }
+        .wizard label { display: block; margin: 8px 0 0; font-size: 13px; }
+        .wizard label .note, .wizard legend .note { display: block; margin: 2px 0 0 22px; font-weight: 400; }
+        .wizard input[type="text"] { margin: 8px 0 0 22px; width: calc(100% - 22px); }
 
         /* Notices: what keeps Origami from working, and how to fix it */
         .notice { padding-bottom: 22px; }

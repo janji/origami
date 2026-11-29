@@ -9,6 +9,8 @@ tmp=$(mktemp -d)
 mine="\"arithmetic\": \"$(sed -n 's/.*name: "qwen", value: "\([0-9a-f]*\)".*/\1/p' "$(dirname "$0")/../Sources/OrigamiEngine/Core/ArithmeticDigest.swift")\", \"builds\": [\"$(shasum -a 256 "$bin" | cut -d' ' -f1) Version $(sw_vers -productVersion) (Build $(sw_vers -buildVersion))\"]"
 trap 'hdiutil detach -quiet "$tmp/data/vol" 2>/dev/null; hdiutil detach -quiet "$tmp/fat" 2>/dev/null; hdiutil detach -quiet "$tmp/tiny" 2>/dev/null; rm -rf "$tmp"' EXIT
 export ORIGAMI_CONFIG="$tmp/data/config.json" ORIGAMI_DATA_DIR="$tmp/data" ORIGAMI_MODEL="$tmp/no-model" ORIGAMI_PORT=1
+# The update check asks a closed port, never GitHub (Tests/update-check-checks.py drives it with a stub feed).
+export ORIGAMI_TEST_UPDATE_FEED=http://127.0.0.1:1/
 failures=0
 # Ports free now, so two runs on one Mac at the same time do not meet.
 read -r port_a port_b port_c port_d port_e port_f port_g port_h <<EOF
@@ -60,7 +62,7 @@ with open(d + "/model.safetensors", "wb") as f:
     f.write(struct.pack("<Q", len(blob)) + blob); f.truncate(8 + len(blob) + offset)
 PY
 }
-for command in setup serve stop start status store model move relink service config verify refresh uninstall cache dashboard doctor inspect bench report tune help version; do
+for command in setup serve stop start status store model move relink service config verify refresh update uninstall cache dashboard doctor inspect bench report tune help version; do
     check 0 "Usage: origami $command" "$bin" "$command" --help
     check 0 "Usage: origami $command" "$bin" "$command" -h
 done
@@ -69,6 +71,12 @@ check 0 "Usage: origami <command>" "$bin" --help
 # every setting.
 check 0 "1. origami setup" "$bin"
 check 0 "tune                  Find this Mac's fastest memory limit" "$bin" --help
+# setup is the first-time wizard: its steps take answers (`Tests/setup-wizard-checks.py` walks them on synthetic Macs);
+# a bad answer is a usage error, and without a terminal, --yes or --answer it is the classic setup of one model.
+check 0 "--answer <step>=<choice>" "$bin" setup --help
+check 0 "steps: mac, qwen, glm, deepseek, drive, hot_copy, prompts, request_log, context, memory, quality, updates, service, test" "$bin" setup --help
+check 2 "--answer takes step=choice" "$bin" setup --answer nothing=1
+check 0 '"id" : "qwen-mlx-4bit"' env ORIGAMI_TEST_HOST='{"memory_gb": 32, "drives": [{"id": "internal", "path": "/", "free_gb": 500}]}' "$bin" setup --json
 check 0 "--memory                    what tune does without --tradeoffs" "$bin" tune --help
 check 0 "origami model add <experts.gguf> --base <model> [--name <name>] [--yes]" "$bin" model --help
 check 0 "and every other setting as --<key> <value>" "$bin" status --help
@@ -89,6 +97,10 @@ check 0 "Usage: origami serve" "$bin" help serve
 check 0 "--single-model" "$bin" help serve
 check 0 "(Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast)" "$bin" help serve
 [ -e "$tmp/data" ] && { echo "FAIL  --help created $tmp/data"; failures=$((failures + 1)); }
+# The update command: what is installed, a check that fails quietly offline, and the off switch.
+check 0 "Could not read the newest release from GitHub" "$bin" update --check
+check 0 "The update check is off (update_check false)" env ORIGAMI_UPDATE_CHECK=false "$bin" update
+check 2 "update does not take --deep" "$bin" update --deep
 check 0 "origami " "$bin" --version
 check 0 "origami " "$bin" serve --version
 check 2 "Unknown option --verbos" "$bin" serve --verbos

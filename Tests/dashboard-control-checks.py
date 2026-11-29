@@ -2,6 +2,8 @@
 """Isolated, model-free dashboard API checks. Never connects to an existing server."""
 import base64, hashlib, json, os, pathlib, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid
 binary = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else '.build/debug/origami').resolve())
+# The servers' update check asks a closed port, never GitHub (Tests/update-check-checks.py checks it).
+NO_UPDATES = {'ORIGAMI_TEST_UPDATE_FEED': 'http://127.0.0.1:1/'}
 checks = 0
 
 def check(condition, message):
@@ -51,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'sampling': 'custom', 'temperature': 1.1, 'stopped': True, 'models_dirs': '[]', 'port': port}))
     config.chmod(0o600)
-    env = {k:v for k,v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k:v for k,v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_MOVE_PAUSE'] = str(root / 'move-pause')  # pauses a copying move only while that file exists
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -471,7 +473,7 @@ with tempfile.TemporaryDirectory(prefix='origami-pending-') as temporary:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -542,7 +544,7 @@ with tempfile.TemporaryDirectory(prefix='origami-restart-') as temporary:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker); env['FLAKY_MARKER'] = str(root / 'failed-once')
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -581,7 +583,7 @@ with tempfile.TemporaryDirectory(prefix='origami-mount-') as temporary:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -635,7 +637,7 @@ with tempfile.TemporaryDirectory(prefix='origami-history-') as temporary:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -703,7 +705,7 @@ with tempfile.TemporaryDirectory(prefix='origami-front-') as temporary:
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port, 'list_models': True}))
     config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -887,7 +889,7 @@ with tempfile.TemporaryDirectory(prefix='origami-memory-') as temporary:
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port, 'memory_auto_measure': True}))
     config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker); env['ORIGAMI_AUTO_MEASURE_IDLE'] = '1'
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -990,7 +992,7 @@ with tempfile.TemporaryDirectory(prefix='origami-drive-') as temporary:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
         config = root / 'config.json'
         config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-        env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+        env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
         env['ORIGAMI_TEST_WORKER'] = str(worker)
         log = open(root / 'server.log', 'w+')
         process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -1049,7 +1051,7 @@ with tempfile.TemporaryDirectory(prefix='origami-slowed-') as temporary:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -1125,7 +1127,7 @@ with tempfile.TemporaryDirectory(prefix='origami-prune-') as temporary:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'context_dir': str(context), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')}
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
     env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)

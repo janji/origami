@@ -207,9 +207,60 @@ Checks: the full suite on `next-t2` at 7fc1595, which holds everything above: 81
 
 **The waiting for late experts (2026-11-29, `late-experts`, on `main`): one exact rule, +4% on Qwen replies.** Pre-routing looks one layer ahead, so its reads start beside the layer's own late reads and both share the internal SSD (a read 1.7 ms under that load, ~0.75 ms alone); ~28 late layers a token stall the GPU ~1.2 ms each. Rule: no prediction read starts on a drive while a needed read runs there (`IOScheduler`, counter `demand_first_deferrals`; check `demand_first_reads_defer_predictions`). Live off/on/off/on on Qwen IQ3_XXS, the same prompt from nothing each leg, 219/219 tokens identical in all legs: 10.10 / 10.27 → 10.59 / 10.62 tok/s, a token 97.6 / 95.9 → 93.0 / 92.8 ms, stall 34.1 / 32.8 → 30.1 / 30.5, a read 1.76 / 1.68 → 1.53 / 1.56 ms. The prediction gate off on top: no gain (10.65 tok/s) and twice the wrong reads (15 → 30 a token): the gate stays. Simulated on the route dump and not built: two layers ahead (≤2 ms), more reads at once (0), prefetching what the previous token used (0: 0.03% of misses were used one token earlier). The drive's bandwidth is the floor (15–24 ms would stay with every miss predicted, by the timing model). **GLM and DeepSeek: tried and taken out.** Exact mode, before/after ×2 each, tokens identical: DeepSeek 3.89 / 4.22 → 3.94 / 4.16 tok/s with the first word 4–8% later; GLM's repeats differ more than the builds. Their scheduler is as before.
 
-**Waiting for the owner:** a release and deployment of `main`; earlier questions, answered 2026-11-29: which of these go to `main` for the next release (all are exact; B6's profile switch is temporary and must be deleted or made permanent within one release); `mul_mm` for small prompt-read groups as the meaning of "exact" for GGUF Qwen; whether replies should be read again as prompt so a continued turn equals a whole read. **Next exact lever on Qwen:** a re-tiled IQ expert kernel. Still blocked: D1, D2, E7, C6's same-drive copy; D4 is the owner's rework.
+**3.2.2 is in production and on GitHub since 2026-11-29** (`engines/origami-3.2.2`, main 9280631, binary e8c80f16…; public e8affdd, tag and release `v3.2.2`): everything in this section. Release build with warnings as errors; the full suite (811, 0 failures, 4 skipped) and every CI check script pass. Live against 3.2.1 on Qwen IQ3_XXS, the same two prompts (replies differ, as the exactness fix changes small prompt-read groups): 9.84 → 10.88 and 9.79 → 9.91 tok/s; kernels 58.8 / 58.1 → 52.9 / 53.1 ms a token; model drive per 24K prompt read 12.97 / 12.70 → 3.55 / 3.55 GB; no budget cut on either. Roll back to 3.2.1: `local.inference.origami.plist.before-3.2.2-20261129`.
+
+**Answered (kept for the record):** a release and deployment of `main`; earlier questions, answered 2026-11-29: which of these go to `main` for the next release (all are exact; B6's profile switch is temporary and must be deleted or made permanent within one release); `mul_mm` for small prompt-read groups as the meaning of "exact" for GGUF Qwen; whether replies should be read again as prompt so a continued turn equals a whole read. **Next exact lever on Qwen:** a re-tiled IQ expert kernel. Still blocked: D1, D2, E7, C6's same-drive copy; D4 is the owner's rework.
+
+## 0.145 First in line: Qwen's prompt speed, to Splash's level (owner, 2026-11-29)
+
+Splash for M1/M2 1.7.3-m1.1 reads prompts 1.4–2 times faster than 3.2.2 on this Mac with the same IQ3_XXS file (table below) and writes 13.8–16.6 tok/s against 13.3–13.5. The owner wants Origami at least level. Work in this order, on branch `prefill-speed` (worktree `origami-3.0-speed`); every step keeps the output's bits and is judged on the prompt-length series below (`~/origami-h2-test/shootout-20261129/scale.py`) and the kernel profile, not on single wall times.
+
+| # | Step | Why | State |
+|---|---|---|---|
+| P1 | Read a prompt layer's experts as its tiles are routed, not after the whole layer is routed; then on both drives at once (hot copy and originals) | Reads sit in the critical path: wall time is 7–10 s over GPU time at every prompt length, and the internal drive is at its ceiling with 4 lanes | **Shipped in 3.3.0.** Cold, s to the first token against 3.2.2: 15.7/20.1 at 1.1K tokens, 16.6/21.4 at 1.8K, 26.8/30.9 at 3.5K, 45.4/49.3 at 6.7K (Splash: 9.7, 11.2, 16.8, 38.0). Wall time is now 3–4 s over GPU time. Left: the layer command joins every record before any expert runs (the selective path's ready groups are not used with the read-ahead), and a 1.1K-token prompt still waits 1.3 s for reads |
+| P2 | The expert kernel's fixed cost: about 0.15 ms for each expert a prompt uses (3 s a prompt) | Paid whatever the rows per expert; it doubles the GPU cost per token on prompts under 2K tokens | open |
+| P3 | The per-token kernels: 5.0–5.9 ms of GPU a token against Splash's 4.1 | The rest of the gap above 4K tokens. Candidates from Splash's source (same precision class as ours): gate and up in one expert pass, attention's three steps in one kernel, GDN operands staged per 16 tokens. Each needs its own kernel profile; the first trial (below) went the wrong way | open |
+| P4 | Writing: several verified rows a step | Splash's lead in writing is its drafter (2.4–2.8 tokens a cycle, not exact). Needs a second row far cheaper than today's 0.7 of a step | open, after P1–P3 |
+
+Splash 1.7.3-m1.1 read a fresh 7.7K-token prompt in 36 s where 3.2.2 took 54 s, and wrote 13.8–16.6 tok/s against 13.3–13.5 (same IQ3_XXS file, this Mac). Its code suggested four prompt-read changes and drafting. Tested on the real model:
+
+| Idea from Splash | Result |
+|---|---|
+| Read ahead on the first long prompt after a load | **On branch `prefill-speed`** (`PrefillReadPolicy` starts open). Three valid pairs, prompt tok/s: 146 against 136, 147 against 134, 134 against 136; in one load the first prompt costs 7.5 ms a new token and later ones 6.9. (A fourth pair was void: another agent's 35B load cut Origami's budget to 14.4 GB mid-run, and the scope rightly stayed selective.) Gain 0–10%. |
+| All of a layer's experts in fewer dispatches | Closed: `expert_layer_waves` 2 against 8 gives 56.8 against 57.2 s. The time is in the kernels, not in the wave structure. |
+| A wider read engine | Closed for prompts: `io_queue_depth` 16 against 4 gives 57.6 against 57.2 s. |
+| Whole-prompt commands instead of 256-row tiles | Not built (the 256-row tile is fixed in many places). Bounded by wall time less GPU time, which is about nil once read-ahead runs. |
+| GPU keep-alive off during prompts | No effect (56.2 against 57.2 s). |
+| Dense 4-bit kernel: activations loaded straight from the rows (Splash's operand path) instead of the threadgroup copy | Closed: bit for bit equal, but 25–40% slower per kernel on this GPU (2560x10240: 0.73–0.84 against 0.59 ms a token). Reverted. |
+| Drafting with several verified rows | Not built. Splash's cycle of several rows costs about two of Origami's steps; Origami's measured second row costs 0.7 of a step (section 8), so it needs cheaper rows first. |
+
+**Prompt time against prompt length, same prompts, each from a fresh start** (2026-11-29 evening; seconds to the first token):
+
+| Prompt tokens | Splash | 3.2.2 | Branch `prefill-speed` (first scope open, coverage bar 0.5) |
+|---|---|---|---|
+| 1,132 | 9.7 | 20.1 | 19.7 |
+| 1,783 | 11.2 | 21.4 | 16.5 |
+| 3,522 | 16.8 | 30.9 | 26.7 |
+| 6,707 | 38.0 (32–35 on a second prompt) | 49.3 | 45.5 |
+| 14,172 | 66.1 | 100.1 | not run |
+
+What the two engines' own counters say:
+- **A fixed cost per prompt: every expert is read once.** A 1.1K-token prompt already routes nearly all 24,576 experts. 3.2.2 reads 33–41 GB for any of these prompts and its wall time is 7–10 s more than its GPU time at every length: the reads wait for the layer's routing and the GPU waits for them. Splash reads the same bytes at about 3 GB/s from the Thunderbolt drive while its GPU works (59% of its reads at 1.1K tokens were made ahead, from the next layer's router run on this layer's input).
+- **`io_queue_depth` 8 and 16 change nothing at 1.1K tokens** (19.7 and 20.1 against 19.7 s): the internal drive is at its ceiling with 4 lanes. More bytes a second need the second drive (the originals on the external drive beside the hot copy), not more lanes.
+- **The coverage bar of 0.75 ends read-ahead on prompts under about 5K tokens** (their layers route 70–85% of the experts). At 0.5 the scope stays open: −23% at 1.8K, −14% at 3.5K, −8% at 6.7K; at 1.1K tokens it reads 52 GB instead of 41 and gains nothing. With whole-layer read-ahead a prompt cannot be faster than 41.8 GB at the drive's speed (about 14 s).
+- **Per token**, Splash's GPU work is about 4.1 ms from 1.8K to 14K tokens (no gain from longer prompts, so its 8,192-row commands are not where its speed is); Origami's is 5.0–5.9 ms plus about 3 s a prompt of expert dequantization (0.15 ms for each expert used, whatever the rows).
+
+So the gap at 7K tokens (about 15 s) is half fixed cost and half kernels; under 4K tokens it is mostly fixed cost. The queue above follows from this.
+
+**Where the prompt time is** (`ORIGAMI_KERNEL_PROFILE`, 8K prompt, GPU ms a prompt token): attention, router, shared expert and GDN command 4.0–4.3 (the 4-bit dense matrix kernel 2.3 of it, attention values 0.6, GDN 0.4), routed experts 1.5–1.7, mixing 0.1. The prompt read is GPU-bound: Origami spends about 6 ms of GPU a token where Splash's whole wall time is 4.7. Beating Splash on prompts needs about a third off the kernels, first the dense matrix kernel and the expert `mul_mm`; no scheduling change gets there.
+
+**What Splash's kernels do differently** (read in its source; the same precision class as ours on M1/M2: half weights, BF16 activations, FP32 sums): fewer passes and less memory traffic. Candidates left, none measured: routed experts with gate and up in one pass and no separate widen, SwiGLU and scatter passes (the GGUF expert path is not bit-pinned to a reference, but tokens must stay equal); attention's query-key, softmax and values in one kernel; 512–2,048 rows a command; GDN operands staged per 16 tokens. Estimated 0.85–1.8 ms a token together against the 2.2 needed; the first exact trial above went the wrong way, so each needs its own kernel profile before it is believed.
 
 ## 0.15 Next: a first-time setup wizard (owner, 2026-11-29)
+
+**On `main` since 2026-11-29 (owner's word), not released.** The owner's choices: no measured speeds in the list, the exact 4-bit Qwen recommended everywhere, builds without a score left out (six builds listed). **First real run on the M1 Air (16 GB, macOS 27, internal SSD + exFAT USB T7, a network share), scratch settings:** built there in 8 min; survey, plan, the run, the test request ("it answered in 15 s"), a real Hub download stopped at 2.4 GB and resumed, and `origami update --check` against the real GitHub API ("3.2.2 is the newest release") all worked. It found five faults, fixed on `wizard-fixes` (1926714, f513a87) and confirmed there in a second run: setup copied all experts (93 GB) onto the internal drive after the step had said "20-40 GB" (now only the hot copy; a full copy is its own named choice with its size); the Qwen download already on the T7 was not noticed (now "already on Samsung T7: use it", the default); a network share was offered as a drive (now named, never offered); the hot copy was proposed on the model's own drive (now never); progress lines repeated without a terminal. **Still not verified:** start at login from the wizard (answered no on the owner's laptop), the pick-by-number prompt, the dashboard pages in a browser, a download to its end, the update notice with a newer release really out. What follows describes the first build of the same day:
+
+**Built 2026-11-29, offline, on branch `features` (238b27c = main + `setup-wizard` + `update-check`); not on `main`, not released.** Terminal wizard and the dashboard's "Set up this Mac…" from one step list; eight builds listed (`Sources/origami/VettedBuilds.swift`; two "not yet scored"); custom builds checked from their headers; the update-check question. Checks: `Tests/setup-wizard-checks.py` (synthetic Macs, a stub Hub), the CLI contract (704), the full suite on the merged tree (811, 0 failures, 4 skipped), no arithmetic digest changed. **Not verified:** a real first run on a clean Mac, a real download, the real drive survey, `service install` from the wizard, the number prompt for a repo of several builds, the dashboard page in a browser. For the owner: the list carries speeds measured on named Macs (labelled), the pinned SHA-256s come from the download folders of November, and the exact 4-bit Qwen is the recommended one everywhere.
 
 One guided first run that does everything a new Mac needs, with good defaults so that pressing Return all the way gives a working server. Today `origami setup` finds or downloads Qwen only, and the dashboard's first-run view lists found models; the rest is separate commands and docs.
 
@@ -220,6 +271,8 @@ One guided first run that does everything a new Mac needs, with good defaults so
 - **Open:** which build is the recommended one per memory size, and the quality figures for the list (need D1/D2 and one scored load per listed build; a build without a score is not listed as vetted); whether it downloads GLM and DeepSeek by default or only offers them.
 
 ## 0.16 Next: an update check (owner, 2026-11-29)
+
+**Built 2026-11-29, offline, on branch `features` (with 0.15).** The check (latest release, at start and once a day, cached, silent on failure, drafts and pre-releases ignored), the line in `status`, `doctor` and on the Now tab, `update_check`, and `origami update` (`--check` asks now), which prints the source-checkout commands: nothing installs by itself until the ready-made binary is decided. Checks: `Tests/update-check-checks.py` (39, a stub feed). **Not verified:** a request to the real GitHub API; the page in a browser.
 
 Origami looks on GitHub for a newer release, shows it on the dashboard and gives the command that updates.
 

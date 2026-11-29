@@ -78,11 +78,18 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_TEST_WORKER` | A program `origami serve` starts in place of the model process, with the same arguments. `Tests/dashboard-control-checks.py` sets it to a stub that answers as a loaded model, to check what the dashboard says about a running model without one. |
 | `ORIGAMI_TEST_MOVE_PAUSE` | A file name: while that file exists, a move that copies stops after its copy (before the originals are compared) and creates `<file>.copied`, for at most 30 s. `Tests/dashboard-control-checks.py` sets it to write a source file during a move. |
 | `ORIGAMI_TEST_CANARY_AT_LOAD` | `1`: the saved prompts' canary probe runs at every load, also for a new or empty folder (whose canary is otherwise written while idle once something is saved), and a folder without a canary takes this build's at once. For the real-model check that two loads give the same canary; never for serving. |
+| `ORIGAMI_TEST_HOST` | A synthetic Mac for `origami setup`: a JSON object of `memory_gb`, `gpu` and `drives` (each `id`, `name`, `path`, `kind` internal, thunderbolt, usb or other, `free_gb`, `total_gb`, `ownership`) in place of this Mac's. With it, setup never installs a login service. `Tests/setup-wizard-checks.py` and `Tests/cli-checks.sh` set it. |
+| `ORIGAMI_TEST_BUILDS` | A file in the shape of `Sources/origami/VettedBuilds.swift`'s list that `origami setup` offers instead, so `Tests/setup-wizard-checks.py` can download small files from its stub of the Hub. |
+| `ORIGAMI_TEST_UPDATE_FEED` | A stub release feed on `http://127.0.0.1:<port>/` (any other address is ignored) that the update check asks in place of GitHub's releases API. `Tests/update-check-checks.py` serves one; `Tests/cli-checks.sh`, `Tests/dashboard-control-checks.py` and `Tests/front-ingress-checks.py` point it at a closed port so no check talks to GitHub. |
 | `ORIGAMI_TEST_VOLUMES` | Folders that stand in for the mounted drives, as `folder=uuid,…`, for `origami relink`, `doctor`, `model list` and the storage map. `Tests/cli-checks.sh` sets it to check a renamed drive without one. |
 | `ORIGAMI_JOB` | Set by the server for the commands it runs as a dashboard job. `origami tune` started by hand asks the server whether tuning may start (the dashboard's rule and words); one the server started as a job has passed that check already. |
 | `ORIGAMI_UNKNOWN_CREDENTIAL` | A dummy variable set by a check to prove unknown variables are never recorded. |
 
 Checks that need one of these report "skipped" with the reason when it is not set.
+
+Not an `ORIGAMI_` variable, but read the same way: `HF_ENDPOINT` (as Hugging Face's own tools read it) points
+downloads and header checks at a mirror of the Hub instead of huggingface.co; a token (`HF_TOKEN`) is only ever sent
+to huggingface.co. `Tests/setup-wizard-checks.py` points it at its stub.
 
 ## Names that look like variables but are not
 

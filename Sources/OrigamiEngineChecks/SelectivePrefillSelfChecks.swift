@@ -13,7 +13,10 @@ package enum SelectivePrefillSelfChecks {
     }
     package static func policy() throws {
         var policy = PrefillReadPolicy()
-        try require(!policy.begin(rows: 8192), "Unobserved coverage enabled broad prefill")
+        // The first large scope after a load reads ahead; a small one never does.
+        try require(policy.begin(rows: 8192), "The first large scope did not start broad")
+        var small = PrefillReadPolicy()
+        try require(!small.begin(rows: 64), "A small first scope started broad")
         for _ in 0..<47 { policy.observe(experts: 500, domain: 512) }
         policy.end(completed: true, domain: 512)
         try require(policy.begin(rows: 8192), "Dense observed coverage did not admit broad prefill")

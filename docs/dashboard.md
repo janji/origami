@@ -18,6 +18,13 @@ Under it, the crane, the model's name and what it runs as: its context, and whet
 waits for it, and a banner says so; the same banner says when conversation saves are paused for lack of disk. A job
 (adding, converting, tuning, moving) shows its progress and **Cancel** on every tab, then its outcome until dismissed.
 
+With no model yet, the page offers what Origami found on this Mac, **Set up this Mac…**, the download Origami is made
+for and your own file. **Set up this Mac…** shows the steps `origami setup` asks, from the same description
+(`GET v1/setup`), each with this Mac's default chosen: the vetted builds of each model with their one-line trade-off
+and **Another build**, the drives, the hot copy, saved prompts and request records, context, memory and quality.
+**Set up** runs them as a job. Starting at login and the test request are left to `origami setup` in Terminal, since
+the dashboard's server already runs.
+
 ## Tabs
 
 - **Now.** What is happening, and the one next action when something is needed.
@@ -56,6 +63,10 @@ waits for it, and a banner says so; the same banner says when conversation saves
     limit…**. Then each model drive, what was read from it since its files were last written, with a warning and the
     `origami refresh` command when it reads far below its own speed; the hot copy (size, share of expert uses it
     holds, build progress); tuning; who can reach Origami.
+  - **Update**, a quiet line when GitHub has a newer release ("3.2.3 is available", checked at the server's start and
+    then at most once a day; `update_check false` turns it off): the release's first lines, its **Replies** paragraph
+    (whether saved prompts are read again), a link to its release page and, under **How to update**, the commands to
+    copy (`origami update` prints the same). Nothing installs by itself.
   - **Requests**: the last ten, each with its time bar. **Saved prompts**: open, rename, keep, edit or delete.
 - **Setup.** Context, quality (only the levels this model offers), thinking and memory limit as dials,
   with this Mac's memory answering each move; a dial set to something that changes replies turns copper.

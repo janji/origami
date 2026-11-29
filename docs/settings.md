@@ -18,13 +18,13 @@ origami config unset context          # back to the default
 The dashboard's **Setup** tab changes the same settings, and **Connect** the access ones ([dashboard.md](dashboard.md)).
 
 `config set` says when a change applies to a running server: at once (`memory_auto_measure`, `lan_key`,
-`models_dirs`, `hot_copy_keep`), when `origami serve` starts again (`port`, `listen`, `data_dir`, `trusted_proxy`), or,
+`models_dirs`, `hot_copy_keep`, `update_check`), when `origami serve` starts again (`port`, `listen`, `data_dir`, `trusted_proxy`), or,
 for every other setting, when the model next loads (the dashboard's Reload, or `origami stop` then `origami start`;
 the dashboard says "reload required" for each of them). It also says when the value was saved for one model, and
 when an option or variable, here or the one the running server was started with, overrides it.
 
 Most settings can also be given as a flag (not `api_key`, `lan_key`, `trusted_proxy`, the sampling settings,
-`memory_auto_measure`, `start_on_request`, `idle_unload_minutes`, `hot_copy_keep` or `stopped`), and every one as an environment variable:
+`memory_auto_measure`, `start_on_request`, `idle_unload_minutes`, `hot_copy_keep`, `update_check` or `stopped`), and every one as an environment variable:
 
 - as a flag: `--context 32k`, `--context-dir …` (underscores become dashes);
 - as an environment variable: `ORIGAMI_` plus the name in capitals, such as `ORIGAMI_CONTEXT=32k`. Stores are
@@ -108,6 +108,7 @@ is no repetition penalty, so `repetition_penalty` in a model's files is not read
 | `status_messages` | `false` | show progress of long prompts as thinking lines in streamed replies |
 | `request_log` | off | a folder for one JSON line per request (see [integration.md](integration.md#request-records)) |
 | `stopped` | `false` | set by `origami stop` and `origami start`: while true, the server keeps the dashboard up but loads no model |
+| `update_check` | `true` | look on GitHub for a newer release when the server starts and then at most once a day, and say so on the dashboard and in `origami status` and `origami doctor` ([guide.md](guide.md#updating)). The request goes to GitHub's public releases API with no account and carries only Origami's version (as its User-Agent); a failed or offline check says nothing. Nothing installs by itself. `false` turns it off |
 
 `HF_TOKEN` is used for gated Hugging Face downloads.
 
@@ -292,6 +293,7 @@ experts. It should help more on a Mac whose internal SSD is slower or fuller.
 | Downloads and conversions | `<data_dir>/models` (`origami model add … --to <folder>` writes elsewhere) |
 | Saved prompts, and a context kept on disk | `<data_dir>/prompt-cache`, or `~/Library/Application Support/Origami/prompt-cache` when `data_dir` is on an exFAT or FAT drive (`context_dir` moves it) |
 | Expert copies | `<data_dir>/store`, your stores, and `hot_copy_dir` |
+| The last update check | `<data_dir>/update-check.json` |
 | Logs | wherever the launcher sends the output of `origami serve`; the last 50 lines are in `/v1/status` |
 
 Saved prompts need a folder only you can write. On an exFAT or FAT drive every user of the Mac can read and write

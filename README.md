@@ -17,7 +17,7 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.2.2 ([what changed](CHANGELOG.md)).
+The current release is 3.3.0 ([what changed](CHANGELOG.md)).
 
 ![The dashboard's Now tab: the model, its speed, where the last request's time went, where experts were read from, memory and health](docs/images/dashboard-now.png)
 
@@ -109,14 +109,30 @@ it.
 If the build stops with `Could not initialize build system` (reported with the Command Line Tools 27.2), build with
 `swift build -c release --build-system native` instead.
 
+**Updating.** Origami looks on GitHub once a day for a newer release and says so on the dashboard and in
+`origami status`; `origami update` prints the commands that update this checkout (fetch the release's tag, check it
+out, build, restart the server). It installs nothing by itself; `origami config set update_check false` turns the check
+off ([docs/guide.md](docs/guide.md#updating)).
+
 ## Run
 
 ```sh
-origami setup            # finds Qwen3.8-Flash-Next or offers to download it (104 GB, resumable)
+origami setup            # sets up this Mac step by step; Return at each step takes its default
+```
+
+`origami setup` looks at this Mac's memory and drives, then asks one thing at a time: which build of each model
+(a short list of vetted builds with their size, memory and score, one recommended for this Mac, or
+your own), the drive for the downloads (resumable; the room is checked first), where the hot copy, saved prompts and
+request records go, context, memory and quality, whether to start Origami at login, and it ends with a test request.
+Qwen is downloaded by default; GLM and DeepSeek are offered. It finds a model you already have (Hugging Face cache,
+LM Studio, SlotStream), and run again it keeps what is set up. `origami setup --yes` takes every default,
+`--answer qwen=qwen-mlx-4bit` gives one step's choice, `--json` lists the steps. The guide walks through it:
+[docs/guide.md](docs/guide.md#first-run). Without starting at login, run the server yourself:
+
+```sh
 origami serve            # http://127.0.0.1:11439/v1
 ```
 
-`origami setup` finds the model if you already have it (Hugging Face cache, LM Studio, SlotStream) or downloads it.
 While it serves, Origami copies the experts it misses most next to the model (about 18 GB to start, more
 while it pays), so they are read in one piece. Use your own folder with `origami setup --model <folder>`. Add a second drive with `origami setup --store /Volumes/MySSD/Origami`.
 To keep the download on another drive, put the data folder there before the first setup

@@ -1786,7 +1786,8 @@ enum DashboardScript {
           else if (none) html = "<p>" + (list.length ? "No model added yet. Origami found " + (list.length === 1 ? "one" : list.length) + " on this Mac." : found && found.searching ? "No model yet. Looking on this Mac…"
             : "No model yet. Download the one Origami is made for, or choose your own.") + '</p><div class="actions">' +
             list.slice(0, 3).map((f, i) => button('data-key="add:' + esc(f.path) + '" data-madd="' + esc(f.path) + '"', "Add " + esc(f.name) + " · " + Math.round(f.bytes / 1e9) + " GB", !i)).join("") +
-            (s.download ? button('data-key="download" data-first="download"', "Download " + esc(s.download.split("/").pop()) + "…", !list.length) : "") + button('data-key="own" data-first="own"', "Choose a file or folder…") + "</div>";
+            button('data-key="wizard" data-first="wizard"', "Set up this Mac…", !list.length) +
+            (s.download ? button('data-key="download" data-first="download"', "Download " + esc(s.download.split("/").pop()) + "…") : "") + button('data-key="own" data-first="own"', "Choose a file or folder…") + "</div>";
           $("first").hidden = !html; swap("first", html);
         }
         $("first").addEventListener("click", (event) => {
@@ -1795,8 +1796,45 @@ enum DashboardScript {
           if (b.dataset.first === "start") return power("power");
           if (b.dataset.first === "download") return openAdd((status && status.download) || "");
           if (b.dataset.first === "own") return openAdd("");
+          if (b.dataset.first === "wizard") return openWizard();
           if (b.dataset.madd) return addFound(b.dataset.madd, b);
           if (b.dataset.mload) loadChosen(b.dataset.mload);
+        });
+        // The first-time setup: the steps `origami setup` asks, from the same description (`GET v1/setup`), each with this
+        // Mac's default chosen; Set up runs the choices as a job (`origami setup --answer …`). Starting at login and the test
+        // request are Terminal's: the dashboard's own server already runs.
+        let wizardPlan = null;
+        async function openWizard() {
+          const box = $("wizard"); box.hidden = false; swap("wizard", "<p>Looking at this Mac…</p>");
+          let plan = null;
+          try { const r = await api("v1/setup"); if (r.ok) plan = await r.json(); } catch (error) {}
+          if (!plan || !plan.steps) { swap("wizard", "<p>Could not read the setup steps.</p>"); return; }
+          wizardPlan = plan;
+          const note = (t) => '<span class="note">' + esc(t) + "</span>";
+          swap("wizard", plan.steps.map((s, n) => '<fieldset data-step="' + esc(s.id) + '"><legend>' + (n + 1) + ". " + esc(s.title) + (s.now ? note("Now: " + s.now) : "") + "</legend>" +
+            s.lines.map((l) => "<p>" + esc(l) + "</p>").join("") +
+            (s.terminal_only ? "<p>In Terminal, <code>origami setup</code> asks this.</p>" : s.id === "mac" ? "" :
+              s.choices.map((c) => '<label><input type="radio" name="w-' + esc(s.id) + '" value="' + esc(c.id) + '"' + (c.id === s.default ? " checked" : "") + "> " + esc(c.label) +
+                (c.recommended ? " · recommended" : "") + (c.detail ? note(c.detail) : "") + "</label>").join("") +
+              (s.custom ? '<input type="text" data-custom="' + esc(s.id) + '" placeholder="owner/name, a .gguf file or a model folder" aria-label="Another build of ' + esc(s.title) + '">' : "")) +
+            "</fieldset>").join("") + '<div class="actions"><button type="button" class="primary" data-wizard="go">Set up</button><button type="button" data-wizard="close">Close</button></div><p class="note" id="wizard-note" role="status"></p>');
+        }
+        // The choice of each step the page asks (its default where none is picked); a custom build as `custom:<source>`.
+        function wizardAnswers() {
+          const answers = {}, box = $("wizard");
+          for (const s of (wizardPlan && wizardPlan.steps) || []) {
+            if (s.terminal_only || s.id === "mac") continue;
+            const picked = box.querySelector('input[name="w-' + s.id + '"]:checked'), custom = box.querySelector('input[data-custom="' + s.id + '"]');
+            answers[s.id] = picked ? picked.value : s.default;
+            if (answers[s.id] === "custom") answers[s.id] = custom && custom.value.trim() ? "custom:" + custom.value.trim() : "skip";
+          }
+          return answers;
+        }
+        $("wizard").addEventListener("click", (event) => {
+          const b = event.target.closest && event.target.closest("button");
+          if (!b || b.disabled) return;
+          if (b.dataset.wizard === "close") { $("wizard").hidden = true; return; }
+          if (b.dataset.wizard === "go") startJob({ kind: "setup", answers: wizardAnswers() }, b, $("wizard-note"));
         });
         // A .gguf can be a model of its own or, read beside an exact model already added, that model's low-bit experts
         // (`origami model add <experts.gguf> --base <model>`): the choice shows for a .gguf once there is a model to base it on.
@@ -2737,7 +2775,21 @@ enum DashboardScript {
           showWiredMemory();
           $("restore").hidden = !next.can_restore;
           showPresets();
+          showUpdate(next.update);
         }
+        // A newer release (the server's update check): its line, its own words as plain text, and the commands to copy.
+        function showUpdate(u) {
+          $("update").hidden = !u;
+          if (!u) return;
+          $("update-title").textContent = u.version + " is available";
+          $("update-summary").textContent = u.summary || ""; $("update-replies").textContent = u.replies || "";
+          $("update-link").href = /^https:\/\/github\.com\/janji\/origami\/releases(\/|$)/.test(u.url || "") ? u.url : "https://github.com/janji/origami/releases";
+          $("update-commands").textContent = (u.commands || []).join("\n"); $("update-restart").textContent = u.restart || "";
+        }
+        $("update").addEventListener("click", (event) => {
+          const button = event.target.closest && event.target.closest("[data-copy]");
+          if (button) copy($(button.dataset.copy), $("update-note"));
+        });
         function syncSaved() {
           if (!dashboard || dashboard.revision !== revision || !initial || conflict || syncedRevision === revision || dirty()) return;
           const saved = dashboard.saved_settings || {}, value = k => saved[k] && saved[k].value;

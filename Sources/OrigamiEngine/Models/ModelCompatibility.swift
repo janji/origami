@@ -37,6 +37,17 @@ package struct HubRepo: Sendable {
         self.revision = revision
     }
 
+    /// Where the Hub is: `HF_ENDPOINT` (as Hugging Face's own tools read it, for a mirror or the checks' stub server),
+    /// else huggingface.co.
+    package static var endpoint: String {
+        let given = ProcessInfo.processInfo.environment["HF_ENDPOINT"] ?? ""
+        return given.isEmpty ? "https://huggingface.co" : String(given.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+    }
+    /// Whether `url` is huggingface.co's, the only host a token is sent to.
+    package static func takesToken(_ url: URL) -> Bool {
+        url.host.map { $0 == "huggingface.co" || $0.hasSuffix(".huggingface.co") } ?? false
+    }
+
     package static var token: String? {
         if let token = ProcessInfo.processInfo.environment["HF_TOKEN"], !token.isEmpty { return token }
         let saved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/token")
@@ -47,7 +58,7 @@ package struct HubRepo: Sendable {
     static func fetch(_ url: URL, range: ClosedRange<UInt64>? = nil) throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url, timeoutInterval: 60)
         if let range { request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range") }
-        if let host = url.host, host == "huggingface.co" || host.hasSuffix(".huggingface.co"), let token {
+        if takesToken(url), let token {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         final class Box: @unchecked Sendable { var result: Result<(Data, HTTPURLResponse), Error> = .failure(EngineError("no response")) }
@@ -82,7 +93,7 @@ package struct HubRepo: Sendable {
 
     /// Every file in the repo with its size (LFS size for weights), following the tree API's pages.
     package func files() throws -> [File] {
-        var next: URL? = URL(string: "https://huggingface.co/api/models/\(repo)/tree/\(revision)?recursive=true&expand=false")
+        var next: URL? = URL(string: "\(Self.endpoint)/api/models/\(repo)/tree/\(revision)?recursive=true&expand=false")
         var files: [File] = []
         while let url = next {
             let (data, response) = try Self.fetch(url)
@@ -107,7 +118,7 @@ package struct HubRepo: Sendable {
 
     package func url(_ path: String) -> URL {
         URL(
-            string: "https://huggingface.co/\(repo)/resolve/\(revision)/"
+            string: "\(Self.endpoint)/\(repo)/resolve/\(revision)/"
                 + path.split(separator: "/").map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(
                     separator: "/"))!
     }

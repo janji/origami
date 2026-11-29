@@ -1,7 +1,7 @@
 import Foundation
 import OrigamiEngine
 
-let version = "3.2.2"
+let version = "3.3.0"
 
 /// Options that set a setting; every command that reads settings accepts them. Help lists them in this order: the
 /// ones people change most first, the quality knobs last.
@@ -16,7 +16,7 @@ let commonSettingOptions = ["model", "context", "port", "memory-limit", "data-di
 /// Options without a value.
 let switchOptions: Set<String> = [
     "yes", "deep", "no-pack", "full-pack", "json", "help", "version", "all", "family", "single-model", "memory",
-    "copy", "lossy",
+    "copy", "lossy", "check",
 ]
 let optionLines: [String: String] = [
     "model":
@@ -73,7 +73,9 @@ let optionLines: [String: String] = [
     "size": "--size <size>               most space Origami may use in that folder, e.g. 200GB",
     "label": "--label <label>             the service's launchd label (default com.origami.serve)",
     "yes": "-y, --yes                   answer yes to questions (downloads, deletions)",
+    "answer": "--answer <step>=<choice>    one step's choice, e.g. qwen=qwen-mlx-4bit, glm=custom:<owner/name or file>, service=no",
     "lossy": "--lossy                     convert even when the conversion quantizes weights a second time (it is named first)",
+    "check": "--check                     ask GitHub for the newest release now, even if it was asked today",
     "deep": "--deep                      also compare every record with the model's weights",
     "copy": "--copy                      rewrite the model's hot copy instead of its files",
     "json": "--json                      machine-readable output",
@@ -96,7 +98,7 @@ let help = """
     reading their experts from the SSD.
 
     Start here:
-      1. origami setup          find the model on this Mac, or download it (104 GB)
+      1. origami setup          set up this Mac step by step: the models (Qwen: 104 GB), drives, start at login
       2. origami serve          start the server at http://127.0.0.1:11439/v1 and leave it running
       3. origami dashboard      open the dashboard (in another terminal)
       A GLM or DeepSeek GGUF instead: origami serve --model /path/to/model.gguf
@@ -133,6 +135,7 @@ let help = """
       doctor                Check everything without loading the model, and say what to fix
       report                Print this Mac's details and a benchmark, to paste into a GitHub issue
       content               Check model files against known checksums (`origami content --help`)
+      update [--check]      Say whether a newer release is out, and the commands that update to it
       uninstall             Delete Origami's copies, caches and settings (never your models)
 
     Common options: --model <name|folder|file.gguf>, --context 32k, --port <n>, --memory-limit 24GB, -y
@@ -164,10 +167,10 @@ struct CommandSpec {
 }
 let commands: [String: CommandSpec] = [
     "setup": .init(
-        usage: "setup [options]",
+        usage: "setup [--yes] [--answer <step>=<choice>]... [--json] [options]",
         summary:
-            "Find the model on this Mac or download it, measure the drives and copy the experts to a faster drive if there is one.\nRun it again after adding a drive",
-        options: ["yes", "no-pack", "full-pack"]),
+            "Set up this Mac, one step at a time: it looks at the memory and drives, offers the vetted builds of each model\n(Qwen is downloaded by default; GLM and DeepSeek are offered) or your own, where each kind of file goes, context,\nmemory and quality, starting at login, and a first test request. Return takes each default, --yes takes them all,\n--answer gives one (steps: \(Wizard.order.joined(separator: ", "))), --json shows the steps and changes nothing.\nRun again, it keeps what is set up. With --model or --store, or in a script without --yes or --answer, it sets up that\none model as before: finds or downloads it, measures the drives and copies the experts to a faster drive",
+        options: ["yes", "answer", "json", "lossy", "no-pack", "full-pack"]),
     "serve": .init(
         usage: "serve [options]",
         summary:
@@ -235,6 +238,11 @@ let commands: [String: CommandSpec] = [
         summary:
             "Rewrite the model's files in place, byte for byte and checked, when its drive reads them far below its own speed\n(`origami doctor` says when). Quit `origami serve` first. It takes about as long as reading the model three times,\nis safe to stop and run again, and moves the hot copy and usage counts over to the rewritten files.\n--copy rewrites the model's hot copy the same way instead, when its drive reads the copy slowly",
         options: ["yes", "copy"]),
+    "update": .init(
+        usage: "update [--check] [options]",
+        summary:
+            "Print the installed version, the newest release on GitHub (asked at most once a day, or now with --check) and the\ncommands that update a build from source to it. Nothing installs by itself; `update_check false` stops the daily check",
+        options: ["check"]),
     "uninstall": .init(
         usage: "uninstall [--yes] [options]",
         summary: "Delete Origami's expert copies, caches and settings. Your models are never deleted", options: ["yes"]),
@@ -359,6 +367,7 @@ do {
     case "tune":
         try await Tuning.run(flags: flags, memory: switches.contains("memory"))
     case "refresh": try Refresh.run(flags: flags, yes: switches.contains("yes"), copy: switches.contains("copy"))
+    case "update": try await UpdateCheck.run(flags: flags, check: switches.contains("check"))
     case "uninstall": try Commands.uninstall(flags: flags, yes: switches.contains("yes"))
     case "version": print("origami \(version)")
     default:

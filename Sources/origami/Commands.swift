@@ -65,7 +65,15 @@ enum Commands {
 
     // MARK: setup
 
+    /// `origami setup`: the first-time wizard (`Wizard`) for a person, `--yes` or `--answer`; the classic setup of one
+    /// model (`prepare`) for `--model`, `--store` and the dashboard's copy jobs.
     static func setup(flags: [String: [String]], switches: Set<String>) async throws {
+        if Wizard.applies(flags: flags, switches: switches) { return try await Wizard.run(flags: flags, switches: switches) }
+        try await prepare(flags: flags, switches: switches)
+    }
+
+    /// Finds or downloads the model, measures the drives and builds the copies. `quiet`: the wizard has shown this Mac.
+    static func prepare(flags: [String: [String]], switches: Set<String>, quiet: Bool = false) async throws {
         var settings = try Settings.load(flags: flags)
         if let added = flags["store"] {
             // Merged into the stores this config file lists (a --store flag alone would replace them), and tried first
@@ -91,13 +99,15 @@ enum Commands {
         let yes = switches.contains("yes")
         // The Mac first: one too small learns it before any download (README: 24 GB or more; 16 GB fits only an 8K context).
         let host = try OrigamiHost.current()
-        print("Mac     \(host.gpuName), \(ram(host.physicalMemory)) memory")
-        for note in host.notes { print("        \(note)") }
+        if !quiet {
+            print("Mac     \(host.gpuName), \(ram(host.physicalMemory)) memory")
+            for note in host.notes { print("        \(note)") }
+        }
         guard host.physicalMemory >= 16 << 30 else {
             throw CLIError(
                 "This Mac has \(ram(host.physicalMemory)) of memory; Origami needs 24 GB or more (16 GB runs only an 8K context).")
         }
-        if host.physicalMemory < 24 << 30 {
+        if host.physicalMemory < 24 << 30, !quiet {
             print("        Not recommended: 24 GB or more is needed for more than an 8K context.")
         }
         var url = Models.locate(settings.model, settings: settings)
@@ -1350,6 +1360,9 @@ enum Commands {
         // A retired `expert_bits` still set, and the smaller experts an earlier Origami made, which nothing reads now.
         if let note = settings.expertBitsNote { lines.append("Settings  " + note) }
         report["expert_bits_retired"] = settings.expertBitsNote ?? NSNull()
+        let update = UpdateCheck.available(settings)
+        if let update { lines.append("Update    " + UpdateCheck.line(update)) }
+        report["update"] = UpdateCheck.notice(settings) ?? NSNull()
         let retired = Stores.retiredExperts(settings)
         for item in retired {
             lines.append(

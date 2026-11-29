@@ -2563,11 +2563,15 @@ extension SerialExecutor {
                                     routing = replay.routing
                                     if rows == tileRows { schedule.replay() } else { schedule.recordMixedTail(rows: rows) }
                                 }
+                                var fresh: [Int] = []
                                 for (row, selected) in routing!.ids.enumerated() {
                                     for (rank, expert) in selected.enumerated() {
+                                        if selectedRows[expert] == nil { fresh.append(expert) }
                                         selectedRows[expert, default: []].append((start + row, rank))
                                     }
                                 }
+                                // Reads only: the tile's newly routed experts start loading beside the layer's later tiles.
+                                if skipping == nil { execution.hintPrefillExperts(layer: layerIndex, experts: fresh) }
                             }
                             if let capture { try capture.retain(layer: layerIndex, offset: state.tokenCount + start + rows, state: state) }
                         }
@@ -2766,9 +2770,14 @@ extension SerialExecutor {
             }
         }
         func adopt(_ routing: WholeLayerExecution.Routing, start: Int) throws {
+            var fresh: [Int] = []
             for (row, selected) in routing.ids.enumerated() {
-                for (rank, expert) in selected.enumerated() { selectedRows[expert, default: []].append((start + row, rank)) }
+                for (rank, expert) in selected.enumerated() {
+                    if selectedRows[expert] == nil { fresh.append(expert) }
+                    selectedRows[expert, default: []].append((start + row, rank))
+                }
             }
+            execution.hintPrefillExperts(layer: layerIndex, experts: fresh)
         }
         func retain(start: Int) throws {
             if let capture { try capture.retain(layer: layerIndex, offset: state.tokenCount + start + tileRows, state: state) }

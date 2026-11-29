@@ -58,14 +58,33 @@ sudo mkdir -p /usr/local/bin && sudo ln -sf "$PWD/.build/release/origami" /usr/l
 The link puts `origami` on your `PATH`; a rebuild updates it. Keep the binary where it is built (it needs the
 `swift-transformers_Hub.bundle` beside it).
 
+## Updating
+
+A running server looks on GitHub for a newer release when it starts and then at most once a day (GitHub's public
+releases API, no account; the request carries only Origami's version). When there is one, the dashboard's Now tab
+shows a quiet line, "3.2.3 is available", with the release's first lines, its **Replies** paragraph (whether replies
+changed and whether saved prompts are read again once) and the commands to copy; `origami status` and
+`origami doctor` give the same line. Nothing installs by itself, and a failed or offline check says nothing.
+
+```sh
+origami update              # what is installed, what is available, and the commands that update
+origami update --check      # ask GitHub now, even if it was asked today
+```
+
+The commands are those of a build from source: in the folder you cloned (`origami update` names it when the binary
+was built there) `git fetch --tags origin`, `git checkout v<version>` and `swift build -c release`, then restart the
+server (Ctrl-C and `origami serve` again, or `launchctl kickstart -k gui/$(id -u)/com.origami.serve` for the
+service). Origami does not install updates itself yet. `origami config set update_check false` turns the check off.
+
 ## Get a model
 
 - **Qwen3.8-Flash-Next** (the main, most-tested model; text and images): `origami setup` finds it on this Mac (the
-  Hugging Face cache, LM Studio, SlotStream) or offers to download it (104 GB, resumable). Other Qwen builds and
-  checkpoints: `origami model add <folder, file.gguf or owner/repo>` ([models.md](models.md#qwen38-flash-next)).
-- **GLM-5.3-Flash** and **DeepSeek-V4.1-Flash** (text only, slow on 32 GB): download a GGUF with the Hugging Face
-  CLI, then `origami model add <first .gguf file> --name glm`. The exact commands and sizes are in
-  [Get the files](models.md#get-the-files).
+  Hugging Face cache, LM Studio, SlotStream) or downloads the build it recommends (the MLX 4-bit build, 104 GB,
+  resumable). Other Qwen builds and checkpoints: `origami model add <folder, file.gguf or owner/repo>`
+  ([models.md](models.md#qwen38-flash-next)).
+- **GLM-5.3-Flash** and **DeepSeek-V4.1-Flash** (text only, slow on 32 GB): `origami setup` offers their vetted
+  builds and downloads the one you pick. By hand: download a GGUF with the Hugging Face CLI, then
+  `origami model add <first .gguf file> --name glm` ([Get the files](models.md#get-the-files)).
 
 To keep a download on another drive, use `origami model add <owner/repo> --to /Volumes/MySSD/models`.
 
@@ -77,9 +96,46 @@ whether Origami runs a model.
 ## First run
 
 ```sh
-origami setup        # check this Mac, find or download Qwen, measure the drives
-origami serve        # the server at http://127.0.0.1:11439/v1; leave it running
-origami dashboard    # open the dashboard (in another terminal)
+origami setup        # set up this Mac, one step at a time
+origami dashboard    # open the dashboard
+```
+
+`origami setup` asks one thing at a time. Return takes the default shown, which is meant to give a working server;
+`s` skips a step, `q` stops. Run it again any time: on a Mac that is set up, every default keeps what is there.
+
+1. **This Mac**: its memory, and each drive with its free space and kind (this Mac's own SSD, a Thunderbolt or USB
+   drive). An external drive must stay connected, macOS asks once for permission to read it, and an exFAT drive
+   cannot keep saved prompts private.
+2. **Qwen**, **GLM**, **DeepSeek**: for each, the vetted builds, one line each: the download, the memory it needs,
+   its score and the Origami version that scored it, and whether it runs as published or is converted. One is marked
+   recommended for this Mac. Only builds Origami has scored are listed. **Another build** takes a Hugging Face repo, or a file or
+   folder on this Mac (a repo that holds several builds lists them to pick from): Origami reads its headers first and says whether it runs as published, converts once, converts
+   with a loss (asked before it converts) or is refused, and it stays marked "not vetted". Qwen's recommended build is
+   the default; GLM and DeepSeek are only downloaded if you pick one.
+3. **Where the models go**: a listed build already on a drive (where an earlier setup put it, or found in the usual
+   download places) is used from there, not downloaded again; for the rest, the fastest drive with room for the downloads (the room is checked before they start;
+   they resume if stopped).
+4. **The hot copy**, **saved prompts** and **request records**: where each goes (the hot copy best on a second drive;
+   request records are off unless you turn them on). The hot copy is the most-used experts, 20-40 GB to start, built
+   while serving, proposed on the fastest drive the models are not on (none when there is no such drive); a size such as `30GB` fixes it. Nothing else is copied unless you choose **All experts, <size>, on
+   <drive>**, offered once a Qwen MLX model is here and a drive keeps 20 GB free after it.
+   A network share is listed under This Mac but never used for Origami's files.
+5. **Context, memory and quality**: the context this Mac keeps in memory (8K on 16 GB), automatic memory, exact.
+   Then whether to check GitHub for new releases once a day (`update_check`; yes by default, kept as it is on a Mac
+   already set up).
+6. **Start at login**: `origami service install`. If Origami's files are on an external drive, macOS then asks to
+   allow Removable Volumes: click Allow.
+7. **A first test request**, once the server answers.
+
+In a script: `origami setup --yes` takes every default, `--answer <step>=<choice>` gives one (for example
+`--answer glm=glm-ud-iq3xxs --answer service=no`, or `--answer qwen=custom:/path/to/model`), `--lossy` agrees to a
+lossy conversion, and `--json` prints the steps with this Mac's defaults and changes nothing. Without a terminal and
+without `--yes` or `--answer`, `origami setup` is the setup of one model, as before (`--model`, `--store`).
+
+Without starting at login, start the server yourself and leave it running:
+
+```sh
+origami serve        # the server at http://127.0.0.1:11439/v1
 ```
 
 For GLM or DeepSeek: `origami serve --model glm` (a name from `model list`, or the path of the `.gguf`).

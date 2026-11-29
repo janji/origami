@@ -2025,12 +2025,16 @@ union is computed in one command in waves of `expert_layer_waves` tiles.
 at least `minimumBroadRows` rows (`PromptReadRows.minimum`, shared with GLM's and DeepSeek's read-ahead), the fewest
 whose layer union under uniform top-k routing leaves at most 0.1% of a layer's experts unread
 ((1 − k/E)^rows ≤ 0.001: 351 rows for 10 of 512; a pruned GGUF's fewer experts lower it), and
-only when the last complete scope of that size used on average at least 75% of each layer's
-experts and no layer since has used fewer (a short follow-up's sparse layers reset it). Otherwise (the first long
-scope, shorter scopes, while memory pressure is live, or a cache too small for one layer plus the demand window) each
-layer reads just its own union by demand. After a memory cut a broad scope still runs, holding no more records than the
-smaller cache has (it allocates nothing). A broad read-ahead also stops mid-scope as soon as a layer's union falls below
-75% or pressure turns live; what it already read stays as cache hits. The policy picks reads only: rows and arithmetic do not change.
+only while routing is dense: the first such scope after a load assumes it, later ones need the last complete scope of
+that size to have used on average at least 75% of each layer's experts, and no layer since to have used fewer (a short
+follow-up's sparse layers reset it). A scope of that size without dense routing behind it reads **routed experts
+only**: each 256-row tile's newly routed experts are handed to the same producer as soon as the tile is joined
+(`hintPrefillExperts`), so they load beside the layer's later tiles instead of after the layer is routed, and nothing
+unrouted is read. A broad read-ahead whose layer's union falls below 75% changes to routed-only at that layer; what it
+already read stays as cache hits. Shorter scopes, live memory pressure, or a cache too small for one layer plus the
+demand window leave each layer reading its own union by demand. After a memory cut a broad scope still runs, holding
+no more records than the smaller cache has (it allocates nothing). The policy picks reads only: rows and arithmetic do
+not change.
 
 **Decode early demand** (`DecodeEarlyDemand`, `decode_early_demand`). The attention-and-router command signals an
 `MTLSharedEvent` right after the router and its validity writes, before the shared expert. A serial
@@ -2063,7 +2067,9 @@ completion and consumption.
 **Placement.** A key the hot copy holds (`PackStore.hasHotExpert`) goes to the internal queue. With `packedPreferred` (one drive), the pack queue while a
 complete pack is open, else internal. With `earliestCompletion` (two drives), `IOScheduler.submitEarliest` picks the
 drive whose calibrated curve finishes first for its current outstanding bytes and jobs (ties to the pack); the choice
-and its admission charge are made atomically under the scheduler lock.
+and its admission charge are made atomically under the scheduler lock. GGUF experts have no pack, and their hot copy
+exists only off the file's drive: there a prompt's reads use `earliestCompletion` between the copy (internal queue) and
+the model's own file (the pack queue), with the online calibration learning both drives; replies keep to the copy.
 
 **Scheduling.** `IOScheduler` has two queues: `internalSSD` (the model's drive) and `externalSSD` (every pack drive
 together, with concurrency `lanes × expert_pack_drives`). Each queue has limits on concurrent reads, admitted jobs and
@@ -2646,7 +2652,7 @@ above the budget; it never fails a request.
 6. **Execution switches.** `baseObject` starts from `releaseExecution` (every optimisation on), adds the fused compact
    prefill attention on every in-memory tier from 32K up, turns off what the file tier cannot run, applies the drive rules (one drive:
    `packedPreferred`, no replicas, no PLE race, no online calibration; two drives: `earliestCompletion` with the measured
-   or default calibration; several pack drives: `expert_pack_drives` and a spread calibration), turns off the bfloat
+   or default calibration; GGUF experts with a hot copy: `earliestCompletion` for prompt reads only; several pack drives: `expert_pack_drives` and a spread calibration), turns off the bfloat
    MMA kernels without bfloat matrices, then applies `ORIGAMI_EXECUTION` overrides. Group-32 models scale
    `resident_tensor_bytes` by 10/9.
 7. **Sizing.** The configuration is loaded once with the minimum cache (528 slots: one layer plus the read window) to

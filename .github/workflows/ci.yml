@@ -100,6 +100,8 @@ jobs:
         run: |
           python3 -B Tests/tune-memory-checks.py .build/release/origami
           python3 -B Tests/front-ingress-checks.py .build/release/origami
+          python3 -B Tests/update-check-checks.py .build/release/origami
+          python3 -B Tests/setup-wizard-checks.py .build/release/origami
       - name: Standalone Swift checks
         if: ${{ !cancelled() }}
         run: |

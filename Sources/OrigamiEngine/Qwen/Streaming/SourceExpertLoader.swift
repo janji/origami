@@ -139,6 +139,8 @@ public final class SourceExpertLoader: @unchecked Sendable {
     private let reader: Reader
     private let packedAvailable: @Sendable () -> Bool
     private let hotInternal: @Sendable (ExpertKey) -> Bool
+    /// True while a record the hot copy holds can also be read from the model's own file on another drive.
+    private var originalBesideHot: @Sendable () -> Bool = { false }
     private let lock = NSLock()
     private var inFlight: [ExpertKey: ExpertLoadEntry] = [:]
     private let replicaArena: ExpertReplicaArena?
@@ -168,8 +170,10 @@ public final class SourceExpertLoader: @unchecked Sendable {
         cache: ExpertCache, scheduler: IOScheduler, replicaArena: ExpertReplicaArena?,
         estimator: ExpertSourceOnlineEstimator? = nil,
         packedAvailable: @escaping @Sendable () -> Bool,
-        hotInternal: @escaping @Sendable (ExpertKey) -> Bool = { _ in false }, reader: @escaping Reader
+        hotInternal: @escaping @Sendable (ExpertKey) -> Bool = { _ in false },
+        originalBesideHot: @escaping @Sendable () -> Bool = { false }, reader: @escaping Reader
     ) {
+        self.originalBesideHot = originalBesideHot
         self.cache = cache
         self.scheduler = scheduler
         self.replicaArena = replicaArena
@@ -436,7 +440,8 @@ public final class SourceExpertLoader: @unchecked Sendable {
                     })
                 entry.replica = race
                 if speculative { race.markSpeculative() }
-                let available: [IOSource] = packedAvailable() ? [.externalSSD, .internalSSD] : [.internalSSD]
+                let both = packedAvailable() || mirrored && originalBesideHot()
+                let available: [IOSource] = both ? [.externalSSD, .internalSSD] : [.internalSSD]
                 let base =
                     calibration.replicaDelaySeconds ?? 4
                     * calibration.estimatedSeconds(
@@ -473,7 +478,8 @@ public final class SourceExpertLoader: @unchecked Sendable {
             }
             if preferredSource == nil && policy == .earliestCompletion {
                 entry.io = try scheduler.submitEarliest(
-                    availableSources: packedAvailable() ? [.externalSSD, .internalSSD] : [.internalSSD],
+                    availableSources: packedAvailable() || mirrored && originalBesideHot()
+                        ? [.externalSSD, .internalSSD] : [.internalSSD],
                     estimate: placement.estimatedSeconds, idleProbeSource: probe, priority: priority, generation: generation,
                     byteCount: PackStore.expertBytes,
                     operation: operation, completion: completion)

@@ -40,9 +40,12 @@ enum Models {
 
     /// Downloads `repo` into the data folder. Resumes partial files and checks each file's SHA-256.
     /// `include`: the repo's top-level files to fetch (by default weights, configs, tokenizer, template and licence);
-    /// `folder`: where they go (by default `<models_dir>/<owner>--<name>`).
-    static func download(repo: String, settings: Settings, include: ((String) -> Bool)? = nil, into folder: URL? = nil) async throws -> URL
-    {
+    /// `folder`: where they go (by default `<models_dir>/<owner>--<name>`); `files`: instead of `include`, these paths of
+    /// the repo (subfolders allowed; each lands in `folder` under its own name), each with the SHA-256 it must have (a
+    /// pinned build, `Wizard`), nil to take the Hub's.
+    static func download(
+        repo: String, settings: Settings, include: ((String) -> Bool)? = nil, into folder: URL? = nil, files: [String: String?]? = nil
+    ) async throws -> URL {
         guard repo.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else {
             throw CLIError("\(repo) is not a Hugging Face repo id; give it as owner/name, such as \(defaultRepo)")
         }
@@ -52,10 +55,10 @@ enum Models {
         let token = HubRepo.token
         func request(_ url: URL) -> URLRequest {
             var request = URLRequest(url: url)
-            if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            if let token, HubRepo.takesToken(url) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
             return request
         }
-        let info = URL(string: "https://huggingface.co/api/models/\(repo)/revision/main?blobs=true")!
+        let info = URL(string: "\(HubRepo.endpoint)/api/models/\(repo)/revision/main?blobs=true")!
         let data: Data
         let response: URLResponse
         do { (data, response) = try await URLSession.shared.data(for: request(info)) } catch {
@@ -71,17 +74,33 @@ enum Models {
                 "Hugging Face does not list \(repo) (HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)); check the name, "
                     + "and for a gated or private repo set HF_TOKEN and accept the model's licence on huggingface.co")
         }
-        let wanted = siblings.compactMap { entry -> (name: String, size: Int64, sha256: String?)? in
-            // Plain top-level names only: no folders, no hidden files, nothing a URL or a path could misread.
-            guard let name = entry["rfilename"] as? String,
-                name.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil,
+        var wanted = try siblings.compactMap { entry -> (name: String, size: Int64, sha256: String?, path: String)? in
+            // Plain names only: no hidden files, nothing a URL or a path could misread; folders only for a pinned path.
+            guard let path = entry["rfilename"] as? String,
+                path.range(of: "^([A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil
+            else { return nil }
+            let name = String(path.split(separator: "/").last!)
+            if let files {
+                guard let pinned = files[path] else { return nil }
+                let hub = (entry["lfs"] as? [String: Any])?["sha256"] as? String
+                if let pinned, let hub, pinned != hub {
+                    throw CLIError(
+                        "\(path) on Hugging Face is not the file Origami's list pins (its checksum differs); nothing was downloaded")
+                }
+                return (name, (entry["size"] as? NSNumber)?.int64Value ?? 0, pinned ?? hub, path)
+            }
+            guard !path.contains("/"),
                 include?(name)
                     ?? (name.hasSuffix(".safetensors") || name.hasSuffix(".json") || name.hasSuffix(".jinja")
                         || ["merges.txt", "vocab.json", "LICENSE"].contains(name))
             else { return nil }
             let lfs = entry["lfs"] as? [String: Any]
-            return (name, (entry["size"] as? NSNumber)?.int64Value ?? 0, lfs?["sha256"] as? String)
+            return (name, (entry["size"] as? NSNumber)?.int64Value ?? 0, lfs?["sha256"] as? String, path)
         }
+        if let files, let missing = files.keys.sorted().first(where: { path in !wanted.contains { $0.path == path } }) {
+            throw CLIError("Hugging Face does not list \(missing) in \(repo); nothing was downloaded")
+        }
+        wanted.sort { $0.path < $1.path }
         let total = wanted.reduce(Int64(0)) { $0 + $1.size }
         let free = Int64(PromptCache.freeDiskBytes(at: destination))
         let present = wanted.reduce(Int64(0)) { sum, file in
@@ -113,7 +132,7 @@ enum Models {
             func next() {
                 guard let file = pending.next() else { return }
                 running += 1
-                let url = URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(file.name)")!
+                let url = URL(string: "\(HubRepo.endpoint)/\(repo)/resolve/\(revision)/\(file.path)")!
                 let target = destination.appendingPathComponent(file.name)
                 let present = DownloadResume.decide(
                     name: file.name, existing: fileSize(target), size: file.size, sha256: file.sha256, revision: revision, record: record)
@@ -129,7 +148,8 @@ enum Models {
             }
         }
         progress.finish()
-        try DownloadResume.record(repo: repo, revision: revision, files: wanted).write(to: recordURL, options: .atomic)
+        try DownloadResume.record(repo: repo, revision: revision, files: wanted.map { ($0.name, $0.size, $0.sha256) }).write(
+            to: recordURL, options: .atomic)
         return destination
     }
 

@@ -600,6 +600,7 @@ let tests: [(String, () throws -> Void)] =
         ("prefill_read_ahead_maximum_rolling_ownership", prefillReadAheadMaximumRollingOwnership),
         ("prefill_read_ahead_follows_shrunk_cache", prefillReadAheadFollowsShrunkCache),
         ("prefill_read_ahead_after_cut", prefillReadAheadAfterCut),
+        ("prefill_read_ahead_routed_only", prefillReadAheadRoutedOnly),
         ("prefill_read_ahead_completion_refill_late_retirement", prefillReadAheadCompletionRefillAndLateRetirement),
         ("decode_slab_preparation_configuration_admission", decodeSlabPreparationConfigurationAndAdmission),
         ("decode_slab_preparation_preserving_cancellation", decodeSlabPreparationPreservesDemandAndCancellation),

@@ -291,6 +291,7 @@ enum Diagnostics {
         }
         let server = Commands.serverState(settings)
         print("info  server: " + server)
+        if let update = UpdateCheck.available(settings) { print("info  update: " + UpdateCheck.line(update)) }
         if settings.listenLAN && settings.remoteKey != nil {
             print("warn  network: listen lan sends the key in clear over plain HTTP; for TLS, see docs/integration.md#tls")
         }

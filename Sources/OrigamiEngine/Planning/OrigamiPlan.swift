@@ -419,7 +419,13 @@ public struct OrigamiPlan: Sendable {
         // One drive: a pack saves eight of nine reads per expert, so it always wins; hedging a
         // drive against itself only adds load.
         let twoDrives = storage.packFolder != nil && !storage.packSharesModelDrive
-        if !twoDrives {
+        // GGUF experts keep a hot copy only off their file's drive (`Stores.plan`): a prompt's reads then go to both, each
+        // to the drive expected to finish it first. Replies keep to the copy.
+        let hotBesideFile = storage.packFolder == nil && storage.hotCopyFolder != nil && ModelLayout.ggufExperts != nil
+        if hotBesideFile {
+            execution["expert_decode_source_policy"] = "packedPreferred"
+            execution["decode_ple_internal_race"] = false
+        } else if !twoDrives {
             execution["expert_prefill_source_policy"] = "packedPreferred"
             execution["expert_decode_source_policy"] = "packedPreferred"
             execution["expert_tail_replicas"] = false

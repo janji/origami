@@ -15,10 +15,16 @@ enum Terminal {
             FileHandle.standardOutput.write(
                 Data(("\r" + text + String(repeating: " ", count: max(0, lastLength - text.count)) + (line == nil ? "\r" : "")).utf8))
             lastLength = line == nil ? 0 : text.count
-        } else if let line {
+        } else if let line, line != lastPrinted, Date().timeIntervalSince(lastPrintedAt) >= pipeInterval {
+            // Into a pipe or a file (a dashboard job, a script): a new line only when it says something new, every few seconds.
             print(line)
+            lastPrinted = line
+            lastPrintedAt = Date()
         }
     }
+    nonisolated(unsafe) private static var lastPrinted = "", lastPrintedAt = Date.distantPast
+    /// Seconds between progress lines without a terminal.
+    static let pipeInterval: TimeInterval = 5
 
     /// A progress reporter for `done` of `total` steps, at most one update per second.
     static func steps(_ label: String) -> @Sendable (Int, Int) -> Void {

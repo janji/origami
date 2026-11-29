@@ -1101,6 +1101,10 @@ final class ModelFront: @unchecked Sendable {
         case "/v1/models/found":
             guard request.method == "GET" else { return reject(ServingFailure("Use GET for found models", status: 405)) }
             answer(found(fresh: formQueryItems(request.target).contains { $0.name == "fresh" }))
+        // The setup steps for this Mac, as `origami setup --json` gives them (`Wizard`).
+        case "/v1/setup":
+            guard request.method == "GET" else { return reject(ServingFailure("Use GET for the setup steps", status: 405)) }
+            do { answer(try Wizard.planJSON(try Settings.load(flags: flags))) } catch { reject(ServingFailure.from(error)) }
         case "/v1/models/check":
             guard request.method == "GET" else { return reject(ServingFailure("Use GET to check a model", status: 405)) }
             let items = formQueryItems(request.target)
@@ -1293,6 +1297,7 @@ final class ModelFront: @unchecked Sendable {
                 ((try? Settings.readConfig(fresh.dataDir.appendingPathComponent("last-working.json")))?[fresh.model ?? ""] != nil),
             "presets": Presets.list(fresh), "last_tuning": DashboardState.lastRun(fresh),
             "tuning_proposal": (try? Settings.readConfig(Tuning.proposalFile(fresh))) ?? [:],
+            "update": UpdateCheck.notice(fresh) ?? NSNull(),
         ]
         if scheduler.current?.id == Self.servedID(fresh), scheduler.current?.child.configuration == DashboardState.configuration(fresh) {
             DashboardState.checkpoint(fresh, status: state)
@@ -1701,6 +1706,23 @@ final class ModelFront: @unchecked Sendable {
                 kind: "add", title: "Adding \(shown)",
                 arguments: ["model", "add", source, "--yes"] + (name.map { ["--name=\($0)"] } ?? []) + (to.map { ["--to=\($0)"] } ?? [])
                     + (base.map { ["--base=\($0)"] } ?? []) + (body["lossy"] as? Bool == true ? ["--lossy"] : []))
+        // The setup steps' choices (`origami setup --answer step=choice`); starting at login and the test request stay
+        // Terminal's, as this server already runs.
+        case "setup":
+            guard let answers = body["answers"] as? [String: String], !answers.isEmpty else {
+                throw ServingFailure("answers must be an object of step: choice")
+            }
+            var arguments = ["setup"]
+            for (step, choice) in answers.sorted(by: { $0.key < $1.key }) where !["service", "test"].contains(step) {
+                guard Wizard.order.contains(step), (1...1_024).contains(choice.count), !choice.hasPrefix("-"),
+                    !choice.contains(where: \.isNewline), !choice.contains("\0")
+                else { throw ServingFailure("\(step) is not a setup step, or its choice is not one") }
+                arguments.append("--answer=\(step)=\(choice)")
+            }
+            lock.withLock { foundCache?.date = .distantPast }
+            try jobs.start(
+                kind: "setup", title: "Setting up this Mac",
+                arguments: arguments + ["--answer=service=no", "--answer=test=no"] + (body["lossy"] as? Bool == true ? ["--lossy"] : []))
         // `origami tune` against this server: the memory measurement, or the quality levels' speeds.
         case "tune":
             // The reason the dashboard shows next to its tuning buttons, word for word.
@@ -1869,7 +1891,7 @@ final class ModelFront: @unchecked Sendable {
                     return try outcome.get()
                 }
             }
-        default: throw ServingFailure("kind must be prepare, add, move, remove or prune")
+        default: throw ServingFailure("kind must be prepare, add, setup, move, remove or prune")
         }
     }
 
@@ -2479,6 +2501,9 @@ final class ModelFront: @unchecked Sendable {
             }
         }
         Thread.detachNewThread { front.run(listener: listener) }
+        // Network only, off every request's path: GitHub's newest release, at start and then once a day (`update_check`).
+        let updates = Task.detached { await UpdateCheck.keepChecking(flags: flags) }
+        defer { updates.cancel() }
         let previousINT = signal(SIGINT, SIG_IGN)
         let previousTERM = signal(SIGTERM, SIG_IGN)
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())

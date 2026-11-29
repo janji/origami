@@ -4,6 +4,54 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.0 (2026-11-29)
+
+Replies at temperature 0 are unchanged.
+
+- **Prompts start sooner on Qwen with GGUF experts.** A prompt of 1,000 tokens or more uses nearly every expert once,
+  and until now each layer's experts were read only after the whole layer was routed, with the GPU waiting. Now a
+  layer's experts start loading as each 256-row tile is routed, and with a hot copy (which is kept only off the
+  model's drive) a prompt's reads go to both drives, each read to the one expected to finish it first. The first long
+  prompt after a load also reads ahead without waiting for an earlier prompt to show that routing is dense. On an M2
+  Pro with 32 GB (IQ3_XXS experts, hot copy on the internal SSD, model on a Thunderbolt drive), seconds to the first
+  token from a fresh start, 3.2.2 → 3.3.0: 20.1 → 15.7 at 1.1K tokens, 21.4 → 16.6 at 1.8K, 30.9 → 26.8 at 3.5K,
+  49.3 → 45.4 at 6.7K. Only reads change. The model's drive is read more during prompts than before (about half of
+  a prompt's expert bytes), so a drive that slows on heavily read blocks is due for `origami refresh` sooner; a slow
+  drive is noticed and given fewer reads.
+- **A first-time setup.** `origami setup` on a terminal now goes through every step a new Mac needs, one question at
+  a time, and pressing Return at each gives a working server: this Mac's memory and drives (free space, internal,
+  Thunderbolt or USB, and what an external or exFAT drive cannot do); for each model a short list of vetted builds,
+  each with its download size, the memory it needs, its score and the Origami version that scored it, and whether it runs as published or is
+  converted (a lossy conversion says so); one recommended for this Mac; or another build (a Hugging Face repo, a file or
+  a folder), checked from its headers before anything is downloaded and marked not vetted from then on. Then the drive
+  for the models (the fastest with room, the room checked before the first byte), the hot copy, saved prompts and
+  request records; context, memory and quality; whether to check GitHub for new releases once a day (`update_check`);
+  starting at login, with the Removable Volumes permission announced
+  before macOS asks; and a first test request. Qwen is downloaded by default; GLM and DeepSeek are offered.
+- A build already on a connected drive is used where it is (also when given as another build); a network share is
+  never offered; the hot copy step says what is copied and how big, and a copy of all experts is a choice of its own
+  with its size (setup no longer builds one unasked); sizes are said as "about"; without a terminal, a progress line
+  is printed only when it changes, every few seconds.
+- Every step can be skipped, and on a Mac already set up every default keeps what is there, so running it again
+  changes nothing. In scripts: `--yes` takes every default, `--answer <step>=<choice>` gives one, `--json` prints
+  the steps and changes nothing. `origami setup --model …`, `--store …`, and `setup` without a terminal, `--yes` or
+  `--answer` are the setup of one model as before.
+- The dashboard's first run offers **Set up this Mac…**: the same steps from the same description (`GET v1/setup`),
+  run as a job; starting at login and the test request stay in Terminal.
+- The vetted list is one data file (`Sources/origami/VettedBuilds.swift`) a release updates: pinned repos and files,
+  SHA-256s where the downloads recorded them, scores with the version that scored them. A figure that was never
+  measured is shown as "not measured"; only builds Origami has scored are listed, and speeds are not (they depend on
+  the Mac and its drive).
+- Downloads of a listed GGUF build fetch exactly its pinned files, resumable, each checked against its pinned SHA-256
+  (a file the Hub lists with another checksum is not downloaded). `HF_ENDPOINT` points downloads at a mirror.
+- **Origami says when a newer release is out.** A running server asks GitHub's public releases API for the newest
+  release (no account; the request carries only Origami's version) when it starts and then at most once a day, and
+  keeps the answer in the data folder; drafts and pre-releases are ignored, and a failed, offline or rate-limited check
+  says nothing. The dashboard's Now tab shows "3.x.y is available" with the release's first lines, its Replies
+  paragraph and the commands to copy; `origami status` and `origami doctor` give the same line. `origami update`
+  prints what is installed, what is available and the commands that update a build from source (`--check` asks
+  now). Nothing installs by itself yet. `update_check false` turns it off.
+
 ## 3.2.2 (2026-11-29)
 
 **Replies:** Qwen with GGUF experts can differ slightly from 3.2.1 at temperature 0 (the prompt read now computes small
