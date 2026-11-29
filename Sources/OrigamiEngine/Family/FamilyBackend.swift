@@ -186,8 +186,8 @@ package func makeFamilyModel(
 /// splitting as Qwen. One conversation state: a prompt that extends what the model has read continues from it; any
 /// other starts from the longest saved prompt it begins with (`promptCache`, Qwen's own: the end of a system prompt,
 /// and of each whole prompt with its logits), else from nothing (recurrent layers cannot rewind). The quality dial acts
-/// on decode rows only, as for Qwen: a prompt is read exactly, and a conversation continues only from rows of the same
-/// level (or from an exact one).
+/// on decode rows only, as for Qwen: a prompt is read exactly, and a conversation continues, live or from a save (which
+/// records its level), only from rows of the same level (or from an exact one).
 /// Value-only telemetry captured while the backend exclusively owns an idle model. The dictionary contains
 /// scalar/String/Array/Dictionary values, never live cache owners. Copy-on-write preserves each published value.
 package struct FamilyServingStatusSnapshot: @unchecked Sendable {
@@ -581,12 +581,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         return shared > 0 ? shared : nil
     }
 
-    /// The longest saved prefix of `prompt` written back into the model: its tokens and, for a whole prompt, its logits.
-    /// A saved state that fails its checks is removed and the next one tried. A restore once begun finishes (a read of
-    /// the state's bytes) and a cancel takes effect after it, so the cancelled request keeps the restored state as its
-    /// conversation (`keep`) instead of a half-written one that must be reset.
-    private func restore(_ prompt: [Int], cancellation: GenerationControl) throws -> (tokens: Int, logits: [Float]?) {
-        guard let cache = promptCache else { return (0, nil) }
+    /// The longest saved prefix of `prompt` written back into the model: its tokens, for a whole prompt its logits, and
+    /// whether its rows are exact. Only a save of `quality`'s level or an exact one is used (as live continuation); one of
+    /// another level is passed over and kept. A saved state that fails its checks is removed and the next one tried. A
+    /// restore once begun finishes (a read of the state's bytes) and a cancel takes effect after it, so the cancelled
+    /// request keeps the restored state as its conversation (`keep`) instead of a half-written one that must be reset.
+    private func restore(_ prompt: [Int], quality: QualityDial, cancellation: GenerationControl) throws -> (
+        tokens: Int, logits: [Float]?, exact: Bool
+    ) {
+        guard let cache = promptCache else { return (0, nil, true) }
         for candidate in cache.candidates(for: prompt.map(Int64.init)) {
             let folder = cache.stateFolder(candidate.slot)
             do {
@@ -594,6 +597,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 let header = try FamilyStateFile.header(folder, epoch: epoch, prompt: prompt)
                 // A whole prompt starts the reply from its logits; one saved without them is no use here.
                 if header.tokens.count == prompt.count && header.logits == 0 { continue }
+                if let saved = header.quality, quality.isExact || saved != quality.signature { continue }
                 try model.reset()
                 restoreProbe?()
                 let logits = try FamilyStateFile.read(
@@ -601,7 +605,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     expectedLogits: model.vocabulary)
                 model.restored(header.tokens)
                 cache.touch(candidate.slot)
-                return (header.tokens.count, logits)
+                return (header.tokens.count, logits, header.quality == nil)
             } catch {
                 // Cancellation says nothing about the saved state's integrity: the entry survives for the next request.
                 if cancellation.isCancelled {
@@ -613,22 +617,23 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 try? model.reset()
             }
         }
-        return (0, nil)
+        return (0, nil, true)
     }
 
     /// Saves the model's state at `tokens` (its position now), with `logits` for a whole prompt. A save that fails
-    /// costs only the reuse, never the reply. Request cancellation is propagated rather than swallowed. Only exact
-    /// states are ever saved: rows read after fast reply rows hold their bits, and a saved state has no quality to say so.
+    /// costs only the reuse, never the reply. Request cancellation is propagated rather than swallowed. Rows read after
+    /// fast reply rows hold their bits, so the save records `historyQuality` (`restore` matches it).
     private func save(_ tokens: [Int], logits: [Float]?, kind: String?, replacing: Int? = nil, cancellation: GenerationControl) throws {
         try cancellation.check()
-        guard historyQuality.isExact, let cache = promptCache else { return }
+        guard let cache = promptCache else { return }
         let parts = model.stateParts(at: tokens.count)
         let started = Date()
         do {
             try cache.writeState(tokens: tokens, kind: kind, replacing: replacing, bytes: FamilyStateFile.bytes(parts, logits: logits)) {
                 folder in
                 try FamilyStateFile.write(
-                    parts, logits: logits, tokens: tokens, epoch: epoch, to: folder,
+                    parts, logits: logits, tokens: tokens, epoch: epoch,
+                    quality: historyQuality.isExact ? nil : historyQuality.signature, to: folder,
                     checkCancellation: cancellation.check)
             }
             log?(
@@ -643,14 +648,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
 
     /// At `origami stop`, an unload or a model switch (`LocalHTTPServer.stopAndJoin`): the live conversation saved as
     /// leaving it for another prompt saves it (`prepare`), so the next start restores it instead of reading it again.
-    /// Only exact history that a save does not hold already. A save still writing after the save bound for its bytes
+    /// Only history that a save does not hold already. A save still writing after the save bound for its bytes
     /// (`PrefixReuseController.saveBound`) is cancelled and logged, so a slow drive does not hold the stop up.
     public func serverStopped() { saveLiveConversation() }
     public func promptTokens(_ request: ServingRequest) throws -> Int { try ServingPrompt.encode(request, tokenizer: tokenizer).count }
     @discardableResult package func saveLiveConversation() -> Bool {
         guard (try? stopWarming()) != nil, (try? lockBounded()) != nil else { return false }
         defer { lock.unlock() }
-        guard !busy, historySaves, historyQuality.isExact, historyFed == nil, model.position == history.count,
+        guard !busy, historySaves, historyFed == nil, model.position == history.count,
             history.count >= GenerationDriver.minimumSavedTokens, let cache = promptCache, cache.savesOff == nil,
             case let ids = history.map(Int64.init), !cache.contains(ids[...])
         else { return false }
@@ -888,7 +893,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 // (its prompt's), so a side request or a later mismatch costs it no re-read of its reply when it comes
                 // back. Not when this prompt branches from that saved end (a regenerated or edited turn): restoring
                 // it serves this prompt, and the branch left is not coming back.
-                if owner.historySaves, owner.historyQuality.isExact, owner.historyFed == nil, model.position == owner.history.count,
+                if owner.historySaves, owner.historyFed == nil, model.position == owner.history.count,
                     owner.history.count >= GenerationDriver.minimumSavedTokens, let cache = owner.promptCache, cache.savesOff == nil,
                     case let ids = owner.history.map(Int64.init), !cache.contains(ids[...])
                 {
@@ -902,10 +907,11 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 owner.history = []
                 owner.historyQuality = .exact
                 try model.reserveState(reach)
-                let saved = try owner.restore(prompt, cancellation: cancellation)
+                let saved = try owner.restore(prompt, quality: request.quality, cancellation: cancellation)
                 reused = saved.tokens
                 restored = saved.tokens > 0
                 logits = saved.logits ?? []
+                if !saved.exact { owner.historyQuality = request.quality }
                 owner.history = Array(prompt.prefix(reused))
             }
             if hadToolAnchor { (model as? FamilyRunner)?.fitExperts() }
@@ -1037,8 +1043,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 }
             }
             if let name = request.keep, let cache, cache.keep(prompt.map(Int64.init)[...], name: name) == false {
-                let why = owner.historyQuality.isExact ? "" : " (it continues fast reply rows, and only exact states are saved)"
-                owner.log?("keep: no saved state holds this prompt (\(prompt.count) tokens)\(why), so \(name) was not kept")
+                owner.log?("keep: no saved state holds this prompt (\(prompt.count) tokens), so \(name) was not kept")
             }
             let prefillEnded = ProcessInfo.processInfo.systemUptime
             (model as? FamilyRunner)?.activityChanged = nil

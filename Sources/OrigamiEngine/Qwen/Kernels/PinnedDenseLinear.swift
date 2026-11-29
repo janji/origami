@@ -237,7 +237,7 @@ public final class PinnedDenseLinear {
             try encode(
                 command, pipeline: splitK[dtype], buffers: [input, weights, partials], shape: shape,
                 grid: MTLSize(width: (outputs + 7) / 8, height: (rows + 7) / 8, depth: plan.splitKPartitions),
-                group: MTLSize(width: 32, height: 1, depth: 1))
+                group: MTLSize(width: 32, height: 1, depth: 1), bytes: width * outputs * 4, detail: "\(width)x\(outputs)")
             try encode(
                 command, pipeline: accumulate[dtype], buffers: [partials, output], shape: shape,
                 grid: MTLSize(width: (rows * outputs + 255) / 256, height: 1, depth: 1),
@@ -247,7 +247,8 @@ public final class PinnedDenseLinear {
             try encode(
                 command, pipeline: gemv[dtype], buffers: [weights, input, output], shape: shape,
                 grid: MTLSize(width: outputs, height: rows, depth: 1),
-                group: MTLSize(width: 32, height: plan.reductionSIMDGroups, depth: 1))
+                group: MTLSize(width: 32, height: plan.reductionSIMDGroups, depth: 1), bytes: width * outputs * 4,
+                detail: "\(width)x\(outputs)")
         }
         return plan
     }
@@ -258,11 +259,12 @@ public final class PinnedDenseLinear {
     }
     private func encode(
         _ command: MTLCommandBuffer, pipeline: MTLComputePipelineState, buffers: [MTLBuffer],
-        shape: [UInt32], grid: MTLSize, group: MTLSize
+        shape: [UInt32], grid: MTLSize, group: MTLSize, bytes: Int = 0, detail: String? = nil
     ) throws {
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw EngineError("Pinned dense encoder allocation failed", code: "insufficient_memory")
         }
+        KernelProfile.note(encoder, bytes: bytes, detail: detail)
         encoder.setComputePipelineState(pipeline)
         for (index, buffer) in buffers.enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
         shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: buffers.count) }

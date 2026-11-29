@@ -99,11 +99,14 @@ func familyServingRestoreMatchesLive(_ family: ModelFamily) throws {
     }
 }
 
-/// Only exact states are saved: a fast turn A, a fast turn B continuing it live (B's prompt read after A's fast reply
+/// Saves record their level: a fast turn A, a fast turn B continuing it live (B's prompt read after A's fast reply
 /// rows), then an exact B must not restore past A's prompt, in the same server or after a restart (a new backend on the
-/// same cache folder), and must reply and end bitwise as a cold exact B. `keep` on the fast B pins nothing. The expert
-/// budget is held under the routed experts' size so fast levels skip misses. Before the fix B's whole prompt was saved
-/// over A's fast rows and the exact request restored it.
+/// same cache folder), and must reply and end bitwise as a cold exact B. After the restart a fast B first restores B's
+/// fast save whole, with the live fast B's state and token. B's fast save names the dial's signature; the exact B's save
+/// (over it) has no `quality` in its header, as a save from before the field, and after the restart a third server's
+/// exact B restores it whole (absent reads as exact); `keep` on the fast B pins its save.
+/// The expert budget is held under the routed experts' size so fast levels skip misses. Before saves held their level,
+/// B's whole prompt was saved over A's fast rows and the exact request restored it.
 func familyExactNeverRestoresFastState(_ family: ModelFamily) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
     let name = family == .glm ? "glm" : "deepseek"
@@ -157,6 +160,15 @@ func familyExactNeverRestoresFastState(_ family: ModelFamily) throws {
     func after(_ runner: FamilyRunner) throws -> (String, [UInt32]) {
         (digest(runner), try (runner as! FamilyModel).forward([97]).map(\.bitPattern))
     }
+    /// Whether a save of `tokens` tokens exists, and its header's `quality` (nil when absent).
+    func savedQuality(_ backend: FamilyServingBackend, _ tokens: Int) -> (found: Bool, quality: Any?) {
+        guard let cache = backend.promptCache, let entry = cache.entries.first(where: { $0.tokens == tokens }),
+            let slot = Int(entry.id.split(separator: "-")[0]),
+            let data = try? Data(contentsOf: FamilyStateFile.headerURL(cache.stateFolder(slot))),
+            let header = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return (false, nil) }
+        return (true, header["quality"])
+    }
     // Every requirement is judged on its own, so each hole shows by its own message.
     var problems: [String] = []
     for restart in [false, true] {
@@ -164,7 +176,9 @@ func familyExactNeverRestoresFastState(_ family: ModelFamily) throws {
             if !condition { problems.append("\(name) exact after fast turns\(restart ? " and a restart" : ""): " + what) }
         }
         var fastPrompt = ""
-        var kept = true
+        var kept = false
+        var fastToken: [Int]?
+        var exactSave: (found: Bool, quality: Any?) = (false, nil)
         let cacheName = "cache-\(restart)"
         var promptA = 0
         var b: [[String: String]] = []
@@ -182,13 +196,35 @@ func familyExactNeverRestoresFastState(_ family: ModelFamily) throws {
             let fastB = try serve(backend, b, mode: "fastest", keep: "fast", maximumTokens: 1)
             require(fastB.cachedTokens > promptA, "the fast B did not continue A live (\(fastB.cachedTokens) of \(promptA))")
             fastPrompt = digest(runner)
-            kept = backend.promptCache?.keptSessions.isEmpty == true
-            if !restart { exact = (try serve(backend, b, mode: "exact"), try after(runner)) }
+            fastToken = fastB.outputTokens
+            kept = backend.promptCache?.keptSessions.isEmpty == false
+            let (savedB, qualityB) = savedQuality(backend, fastB.promptTokens)
+            require(
+                savedB && qualityB as? String == fastB.quality.signature && !fastB.quality.isExact,
+                "B's fast save is missing or does not name its level (\(String(describing: qualityB)))")
+            if !restart {
+                exact = (try serve(backend, b, mode: "exact"), try after(runner))
+                exactSave = savedQuality(backend, fastB.promptTokens)
+            }
         }
         if restart {
             try autoreleasepool {
                 let (backend, runner) = try session(cacheName)
+                let fast = try serve(backend, b, mode: "fastest", maximumTokens: 1)
+                require(
+                    fast.cachedTokens == fast.promptTokens && digest(runner) == fastPrompt && fast.outputTokens == fastToken,
+                    "the fast B did not restore B's fast save whole with the live state and token (\(fast.cachedTokens) of \(fast.promptTokens))"
+                )
                 exact = (try serve(backend, b, mode: "exact"), try after(runner))
+                exactSave = savedQuality(backend, fast.promptTokens)
+            }
+            try autoreleasepool {
+                let (backend, _) = try session(cacheName)
+                let again = try serve(backend, b, mode: "exact", maximumTokens: 1)
+                require(
+                    again.cachedTokens == again.promptTokens
+                        && again.outputTokens == exact.map { Array(($0.0.outputTokens ?? []).prefix(1)) },
+                    "an exact B did not restore the quality-free save whole (\(again.cachedTokens) of \(again.promptTokens))")
             }
         }
         let (cold, coldAfter) = try autoreleasepool {
@@ -208,7 +244,11 @@ func familyExactNeverRestoresFastState(_ family: ModelFamily) throws {
         require(cold.cachedTokens == 0, "the cold B reused \(cold.cachedTokens) tokens")
         require(reply.outputTokens == cold.outputTokens, "the reply differs from a cold exact one")
         require(state.0 == coldAfter.0 && state.1 == coldAfter.1, "the state after the reply differs from a cold exact one")
-        require(kept, "keep pinned a state read after fast rows")
+        require(kept, "keep did not pin the fast B's save")
+        // The exact B's save, over B's fast one in its slot, is written as saves were before the field.
+        require(
+            exactSave.found && exactSave.quality == nil,
+            "the exact B's save is missing or names a quality (\(String(describing: exactSave.quality)))")
     }
     if !problems.isEmpty { throw EngineError(problems.joined(separator: "; ")) }
 }

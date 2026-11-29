@@ -354,6 +354,87 @@ package enum DecodePreroutingReadHygieneSelfChecks {
             "A dropped hold was not released")
     }
 
+    /// Demand first (with read hygiene, the engine's path): a prediction issued while a demand read runs on its drive
+    /// starts only after that read (one deferral counted per prediction). The records the demand windows consume carry
+    /// the same bytes as without read hygiene, where the predictions start beside the demand read and nothing is counted.
+    package static func demandFirstDefersPredictions() throws {
+        func run(demandFirst: Bool) throws -> (bytes: [UInt8], order: [String], deferrals: UInt64?) {
+            let ledger = try MemoryLedger(ceiling: 400_000_000, transientMargin: 1_000_000)
+            var result: (bytes: [UInt8], order: [String], deferrals: UInt64?) = ([], [], nil)
+            try autoreleasepool {
+                guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("Metal unavailable") }
+                let log = Log()
+                let gate = DispatchSemaphore(value: 0)
+                let started = DispatchSemaphore(value: 0)
+                let configuration = ExpertExecutionConfiguration(
+                    mode: .slabPackedPreferred, cacheSlots: 16, slotsPerSlab: 2, demandWindow: 4, readConcurrency: 2)
+                let execution = try ExpertExecution(
+                    device: device, ledger: ledger, configuration: configuration, prerouting: true, readHygiene: demandFirst,
+                    packedAvailable: { false }
+                ) { key, _, bytes in
+                    log.add("\(key.layer).\(key.expert)")
+                    if key == (try ExpertKey(layer: 1, expert: 3)) {
+                        started.signal()
+                        guard gate.wait(timeout: .now() + 10) == .success else { throw EngineError("Demand-first fixture read timed out") }
+                    }
+                    bytes.initializeMemory(as: UInt8.self, repeating: UInt8(key.layer * 16 + key.expert))
+                }
+                try execution.beginSequence()
+                try execution.beginDecodePhase()
+                let factory = try execution.preroutingFactory()
+                // Layer 1's demand reads: 1.3 stays running (held by the reader), 1.4 completes.
+                let first = try execution.makeWindow(layer: 1, experts: [3, 4])
+                try wait(started, "demand read")
+                for _ in 0..<2_000 where log.count("1.4") == 0 { Thread.sleep(forTimeInterval: 0.001) }
+                var issue = try factory([5, 6], 2, { true })
+                try Check.require(issue.issued == 2, "Fixture predictions were not issued: \(issue.issued)")
+                if demandFirst {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    let held = drive(execution.snapshot())
+                    try Check.require(
+                        held.queuedPrefetch == 2 && held.runningPrefetch == 0 && held.runningDemand == 1
+                            && log.values.count == 2 && execution.snapshot().io.demandFirstDeferrals == 2,
+                        "Predictions started beside a running demand read: \(held), \(log.values)")
+                } else {
+                    for _ in 0..<2_000 where log.values.count < 4 { Thread.sleep(forTimeInterval: 0.001) }
+                    try Check.require(
+                        log.values.count == 4 && execution.snapshot().io.demandFirstDeferrals == nil,
+                        "Off: predictions did not start beside the demand read: \(log.values)")
+                }
+                gate.signal()
+                for expert in [3, 4] {
+                    try first.consume(expert: expert) {
+                        result.bytes.append(contentsOf: [$0.bytes[0], $0.bytes[PackStore.expertBytes - 1]])
+                    }
+                }
+                first.close()
+                let target = try execution.makeWindow(layer: 2, experts: [5, 7])
+                for expert in [5, 7] {
+                    try target.consume(expert: expert) {
+                        result.bytes.append(contentsOf: [$0.bytes[0], $0.bytes[PackStore.expertBytes - 1]])
+                    }
+                }
+                target.close()
+                issue.requests.removeAll()
+                result.order = log.values
+                result.deferrals = execution.snapshot().io.demandFirstDeferrals
+                try execution.finishSequence()
+            }
+            for _ in 0..<2_000 where ledger.snapshot().reserved > 0 { Thread.sleep(forTimeInterval: 0.001) }
+            try Check.require(ledger.snapshot().reserved == 0, "Demand-first fixture leaked")
+            return result
+        }
+        let on = try run(demandFirst: true)
+        let off = try run(demandFirst: false)
+        try Check.require(
+            on.bytes == off.bytes && on.bytes == [19, 19, 20, 20, 37, 37, 39, 39],
+            "Consumed records differ with demand-first reads: \(on.bytes) against \(off.bytes)")
+        try Check.require(on.deferrals == 2 && off.deferrals == nil, "Demand-first deferrals differ: \(on.deferrals as Any)")
+        try Check.require(
+            Set(on.order.prefix(2)) == ["1.3", "1.4"] && on.order.count == 5 && Set(on.order) == Set(off.order),
+            "Demand-first reads differ: \(on.order) against \(off.order)")
+    }
+
     /// The flag defaults off; off, the execution exposes no hygiene path; a trace configuration
     /// that sets it loads, an older one does not, and it is refused without pre-routing.
     package static func offStateAndConfiguration() throws {

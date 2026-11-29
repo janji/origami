@@ -500,6 +500,7 @@ let tests: [(String, () throws -> Void)] =
             DecodePreroutingReadHygieneSelfChecks.schedulerHoldAndCancellation
         ),
         ("decode_prerouting_read_hygiene_off_state_and_configuration", DecodePreroutingReadHygieneSelfChecks.offStateAndConfiguration),
+        ("demand_first_reads_defer_predictions", DecodePreroutingReadHygieneSelfChecks.demandFirstDefersPredictions),
         ("decode_ple_internal_race_either_source_wins_exactly", DecodePLERaceSelfChecks.eitherSourceWinsExactly),
         ("decode_ple_internal_race_failures_cancellation_default", DecodePLERaceSelfChecks.failuresCancellationAndDefault),
         ("decode_ple_internal_race_configuration_and_report", DecodePLERaceSelfChecks.configurationAndReport),
@@ -633,6 +634,8 @@ let tests: [(String, () throws -> Void)] =
         ("partial_read_failure", partialReadNeverSucceeds),
         ("invalid_reads", invalidReadsDoNotInvokeIO),
         ("unaligned_uncached_reads_leave_no_file_cache", unalignedUncachedReadsLeaveNoFileCache),
+        ("qwen_slots_take_direct_reads", qwenSlotsTakeDirectReads),
+        ("ple_pieces_read_as_aligned_blocks", plePiecesReadAsAlignedBlocks),
         ("memory_reservations", memoryCeilingReservationsAndReleaseAreExact),
         ("memory_owners_report", memoryOwnersReportSumsToReserved),
         ("phase_workspace_admission_failure_reuse", phaseWorkspacePreservesAdmissionAcrossFailureAndReuse),
@@ -923,10 +926,15 @@ let tests: [(String, () throws -> Void)] =
         ("converter_gguf", converterGGUF),
         ("model_format_matrix", modelFormatMatrix),
         ("gguf_experts_match_reference", ggufExpertsMatchReference),
+        ("gguf_prefill_split_matches_whole", ggufPrefillSplitMatchesWhole),
+        ("prefill_continuation_whole_read_tiles", WholeReadContinuationSelfChecks.run),
         ("gguf_expert_manifest_bounds", ggufExpertManifestBounds),
         ("gguf_experts_hot_copy_matches_gguf", ggufExpertsHotCopyMatchesGGUF),
         ("gguf_experts_variant_pairing", ggufExpertsVariantPairing),
         ("gguf_queued_decode_matches_joined", ggufQueuedDecodeMatchesJoined),
+        ("kernel_profile_bitwise", kernelProfileBitwise),
+        ("kernel_profile_request_record", kernelProfileRequestRecord),
+        ("shared_expert_pair_bitwise", QwenBench.sharedPairBitwise),
         ("gguf_pruned_router_never_selects_padding", GGUFExpertSelfChecks.prunedRouting),
         ("routing_profile_ranking", routingProfileRanking),
         ("routing_profile_miss_ranking", routingProfileMissRanking),
@@ -934,6 +942,7 @@ let tests: [(String, () throws -> Void)] =
         ("serving_wire_translations", servingWireTranslations),
         ("serving_wire_endpoints", servingWireEndpoints),
         ("serving_request_records", servingRequestRecords),
+        ("serving_kernel_profile_record", servingKernelProfileRecord),
         ("serving_keep_sessions", servingKeepSessions),
         ("scheduler_demand_reserves", schedulerDemandHasReservedExecutionAndAdmission),
         ("scheduler_cancellation_join_generations", schedulerCancellationJoinsWritersAndInvalidatesGenerations),
@@ -1086,6 +1095,20 @@ if arguments.first == "--bench-qwen" {
 }
 if arguments.first == "--bench-expert-types" {
     do { try expertTypeBench(Array(arguments.dropFirst())) } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+if arguments.first == "--bench-gather-width" {
+    do { try gatherWidthBench(Array(arguments.dropFirst())) } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+if arguments.first == "--bench-gather-tiles" {
+    do { try gatherTileBench(Array(arguments.dropFirst())) } catch {
         FileHandle.standardError.write(Data("\(error)\n".utf8))
         exit(1)
     }

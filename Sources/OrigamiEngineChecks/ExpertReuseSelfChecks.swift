@@ -260,7 +260,7 @@ package enum ExpertReuseSelfChecks {
             let split = cache.snapshot().sizeClasses ?? []
             try require(
                 split.count == 3 && split.map(\.byteLimit).reduce(0, +) <= limit
-                    && zip(split, sizes.recordBytes).allSatisfy { $0.recordBytes == $1 && $0.byteLimit % UInt64(8 * $1) == 0 },
+                    && zip(split, sizes.slotBytes).allSatisfy { $0.recordBytes == $1 && $0.byteLimit % UInt64(8 * $1) == 0 },
                 "Limits were not split in whole slabs: \(split)")
             try require(
                 split.map { Int($0.byteLimit) / $0.recordBytes } == (0..<3).map { cache.slotLimit(sizeClass: $0) }

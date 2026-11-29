@@ -123,7 +123,8 @@ public final class GenerationDriver {
         if let conversation = prefixReuse?.conversation {
             return try conversation.prepare(
                 prompt: prompt, maximumOutput: maximumOutput, executor: executor,
-                exactTimeline: Self.exactTimeline(quality), images: images, reuse: !isolatedPrefill)
+                exactTimeline: Self.exactTimeline(quality), images: images, reuse: !isolatedPrefill,
+                saved: { [prefixReuse] in prefixReuse?.hasSaved(prompt.prefix($0), images: images) ?? false })
         }
         return try executor.begin(inputTokens: prompt.count, outputTokens: maximumOutput)
     }
@@ -511,6 +512,8 @@ public final class GenerationDriver {
             ]
             result.phaseCounters = countersPrefilled.delta(from: countersStarted, phase: "prefill_and_prepare")
                 .merging(countersGenerated.delta(from: countersPrefilled, phase: "generation")) { $1 }
+            countersPrefilled.logProfile(from: countersStarted, phase: "prompt", tokens: prompt.count, unit: "prompt token")
+            countersGenerated.logProfile(from: countersPrefilled, phase: "reply", tokens: output.ids.count, unit: "token")
             for (key, value) in verifierProbe { result.phaseCounters["verifier_probe." + key] = value }
             if quality.delayedExperts != nil {
                 result.phaseCounters["request.delayed_capacity_refusals"] = Double(executor.delayedExpertCounters.capacityRefusals)
@@ -540,7 +543,7 @@ public final class GenerationDriver {
                 requestIDs: prompt.map(Int64.init), images: imageKeys, into: state, exactTimeline: exactTimeline)
         }
         restoreEnded = ProcessInfo.processInfo.systemUptime
-        conversation.discardPendingIfAbsent(state, prompt: prompt)
+        conversation.discardPendingIfAbsent(state, prompt: prompt, exact: exactTimeline)
         // A matching pending output is a distinct row-one prefill segment
         // in the new request's recorded timeline; never replay it twice.
         if let pending = state.emittedButUnconsumed {

@@ -187,6 +187,7 @@ public final class SerialExecutor {
         hcExactFusion: Bool = false, decodePreroutingReadHygiene: Bool = false, decodePLERacePool: SpanReadPool? = nil,
         hcDecodeFusion: Bool = false, prefillPLERacePool: SpanReadPool? = nil, fastOptInTau: Double? = nil
     ) throws {
+        KernelProfile.startFromEnvironment()
         guard !quantizedMMABF16 || quantizedTiledPrefetch else {
             throw EngineError("quantized_mma_bf16 requires quantized_tiled_prefetch", code: "invalid_configuration")
         }
@@ -586,7 +587,7 @@ public final class SerialExecutor {
             let geometry = try ConversationGeometry(context: context, fileBacked: fileBacked)
             let longest = try geometry.maximumFixedBytes(input: 8192, residentBytes: 0)
             let this = try geometry.maximumFixedBytes(input: rows, residentBytes: 0)
-            let slab = UInt64(experts.slotsPerSlab * PackStore.expertBytes)
+            let slab = UInt64(experts.slotsPerSlab * ExpertCache.slotBytes)
             // The plan's prefill cache counts the whole arena; the key/value room this request cannot reach is lent too,
             // but no more than the host has free (the old over-count was the margin that kept prompt reads out of pressure).
             let scope = longest > this ? longest - this : 0

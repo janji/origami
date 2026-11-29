@@ -231,6 +231,7 @@ public final class FusedHCDecode {
         guard !schedule.kind.hasPrefix("qmm"), let encoder = command.makeComputeCommandEncoder() else {
             throw EngineError("HC decode requires the row-one QMV schedule")
         }
+        KernelProfile.note(encoder, bytes: outputs * width / 2 + outputs * width / ModelLayout.group * 4, detail: "\(width)x\(outputs)")
         let shape = [
             width, outputs, 1, ModelLayout.group, schedule.splitK, schedule.partitionSize, schedule.valuesPerLane, schedule.laneCount,
         ].map(UInt32.init)
@@ -366,6 +367,7 @@ public final class FusedHCDecode {
             try handoff(command, pipeline: narrow, input: buffers.norm, output: buffers.normBF16, count: 10240)
         }
         guard let downEncoder = command.makeComputeCommandEncoder() else { throw EngineError("HC fused down encoder allocation failed") }
+        KernelProfile.note(downEncoder, bytes: 320 * 10240 / 2 + 320 * 10240 / ModelLayout.group * 4)
         downEncoder.setComputePipelineState(fusedDown)
         for (index, buffer) in [buffers.normBF16, downWeights.words, downWeights.scales, downWeights.biases].enumerated() {
             downEncoder.setBuffer(buffer, offset: 0, index: index)
@@ -384,6 +386,7 @@ public final class FusedHCDecode {
         downEncoder.endEncoding()
 
         guard let upEncoder = command.makeComputeCommandEncoder() else { throw EngineError("HC fused up encoder allocation failed") }
+        KernelProfile.note(upEncoder, bytes: 320 * 10240 / 2 + 320 * 10240 / ModelLayout.group * 4)
         upEncoder.setComputePipelineState(fusedUp)
         for (index, buffer) in [buffers.activation, upWeights.words, upWeights.scales, upWeights.biases].enumerated() {
             upEncoder.setBuffer(buffer, offset: 0, index: index)
@@ -413,6 +416,7 @@ public final class FusedHCDecode {
         guard let injectionEncoder = command.makeComputeCommandEncoder() else {
             throw EngineError("HC fused injection encoder allocation failed")
         }
+        KernelProfile.note(injectionEncoder, bytes: 4 * 10240 * 4)
         injectionEncoder.setComputePipelineState(fusedInjection)
         for (index, buffer) in [injectionWeights, buffers.norm, buffers.rawInjection].enumerated() {
             injectionEncoder.setBuffer(buffer, offset: 0, index: index)

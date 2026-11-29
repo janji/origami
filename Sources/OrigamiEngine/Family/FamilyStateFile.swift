@@ -5,9 +5,10 @@ import Metal
 
 /// One saved family-engine state (GLM-5.3-Flash, DeepSeek-V4.1-Flash) in a prompt-cache slot: `state.bin` holds the
 /// model's state parts (`FamilyModel.stateParts`) in order, then the last token's logits when it holds a whole prompt;
-/// `state.json` the epoch, the tokens, each part's size and the SHA-256 of the tokens and every byte. Both are written
-/// under staging names and renamed, the header last; a read goes straight into the model's buffers and is checked
-/// before the state is used.
+/// `state.json` the epoch, the tokens, each part's size, the quality its rows were made at (`QualityDial.signature`,
+/// absent for exact, as in every save before it was recorded) and the SHA-256 of the tokens, that quality and every
+/// byte. Both are written under staging names and renamed, the header last; a read goes straight into the model's
+/// buffers and is checked before the state is used.
 package enum FamilyStateFile {
     package struct Header: Codable, Equatable {
         let epoch: String
@@ -15,12 +16,15 @@ package enum FamilyStateFile {
         let parts: [Int]
         let logits: Int
         let sha256: String
-        package init(epoch: String, tokens: [Int], parts: [Int], logits: Int, sha256: String) {
+        /// The non-exact dial's signature its rows were made at; nil (or absent, as in older saves): exact.
+        package let quality: String?
+        package init(epoch: String, tokens: [Int], parts: [Int], logits: Int, sha256: String, quality: String? = nil) {
             self.epoch = epoch
             self.tokens = tokens
             self.parts = parts
             self.logits = logits
             self.sha256 = sha256
+            self.quality = quality
         }
     }
     package static func dataURL(_ folder: URL) -> URL { folder.appendingPathComponent("state.bin") }
@@ -30,17 +34,20 @@ package enum FamilyStateFile {
         UInt64(parts.reduce(0) { $0 + $1.bytes } + (logits?.count ?? 0) * 4)
     }
 
-    private static func digest(_ tokens: [Int]) -> SHA256 {
+    private static func digest(_ tokens: [Int], quality: String?) -> SHA256 {
         var hash = SHA256()
         tokens.map { Int64($0).littleEndian }.withUnsafeBufferPointer { hash.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        // Exact saves hash as before; a lost or changed quality fails the digest instead of reading as exact.
+        if let quality { hash.update(data: Data(quality.utf8)) }
         return hash
     }
     private static let chunk = 64 << 20
 
-    /// Writes `parts` (read from the model's shared buffers, which the GPU has finished) for `tokens` into `folder`.
+    /// Writes `parts` (read from the model's shared buffers, which the GPU has finished) for `tokens` into `folder`;
+    /// `quality`: the signature of the non-exact dial its rows were made at, nil for exact.
     package static func write(
-        _ parts: [(buffer: MTLBuffer, bytes: Int)], logits: [Float]?, tokens: [Int], epoch: String, to folder: URL,
-        checkCancellation: () throws -> Void = {}
+        _ parts: [(buffer: MTLBuffer, bytes: Int)], logits: [Float]?, tokens: [Int], epoch: String, quality: String? = nil,
+        to folder: URL, checkCancellation: () throws -> Void = {}
     ) throws {
         try checkCancellation()
         guard parts.allSatisfy({ $0.bytes >= 0 && $0.bytes <= $0.buffer.length }) else {
@@ -59,7 +66,7 @@ package enum FamilyStateFile {
         guard FileManager.default.createFile(atPath: stagingData.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw EngineError("Cannot write a saved state in \(folder.path)", code: "storage_unavailable")
         }
-        var hash = digest(tokens)
+        var hash = digest(tokens, quality: quality)
         do {
             let handle = try FileHandle(forWritingTo: stagingData)
             defer { try? handle.close() }
@@ -96,7 +103,8 @@ package enum FamilyStateFile {
         }
         let sum = hash.finalize().map { String(format: "%02x", $0) }.joined()
         let encoded = try JSONEncoder().encode(
-            Header(epoch: epoch, tokens: tokens, parts: parts.map(\.bytes), logits: logits?.count ?? 0, sha256: sum))
+            Header(
+                epoch: epoch, tokens: tokens, parts: parts.map(\.bytes), logits: logits?.count ?? 0, sha256: sum, quality: quality))
         try encoded.write(to: stagingHeader, options: .atomic)
         try checkCancellation()
         // Keep a valid previous state usable throughout staging. Remove its publication marker only once every
@@ -151,7 +159,7 @@ package enum FamilyStateFile {
         guard fcntl(handle.fileDescriptor, F_NOCACHE, 1) == 0 else {
             throw EngineError("Cannot configure saved-state reads: errno=\(errno)", code: "storage_unavailable")
         }
-        var hash = digest(header.tokens)
+        var hash = digest(header.tokens, quality: header.quality)
         func take(_ base: UnsafeMutableRawPointer, _ count: Int) throws {
             var done = 0
             while done < count {

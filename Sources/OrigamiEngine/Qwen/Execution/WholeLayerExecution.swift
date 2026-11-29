@@ -425,8 +425,17 @@ package final class WholeLayerExecution {
                 command, input: input, words: p.words, scales: p.scales, biases: p.biases,
                 output: s[output], partials: s.optional(partial), plan: plan, simdMatrix: simdMatrix)
         }
-        try project(w.sharedGate, input: s[.mixedMoEBF16], output: .sharedGate, partial: .sharedGatePartial, width: 2560, count: 640)
-        try project(w.sharedUp, input: s[.mixedMoEBF16], output: .sharedUp, partial: .sharedUpPartial, width: 2560, count: 640)
+        // One row: gate and up in one tile8 dispatch (each row the one-matrix kernel's bits), twice the threadgroups.
+        let (g, u) = (w.sharedGate, w.sharedUp)
+        if try rows != 1
+            || !kernels.encodePairedDecodeProjection(
+                command, input: s[.mixedMoEBF16], width: 2560,
+                first: .init(words: g.words, scales: g.scales, biases: g.biases, rows: 640), firstOutput: s[.sharedGate],
+                second: .init(words: u.words, scales: u.scales, biases: u.biases, rows: 640), secondOutput: s[.sharedUp])
+        {
+            try project(g, input: s[.mixedMoEBF16], output: .sharedGate, partial: .sharedGatePartial, width: 2560, count: 640)
+            try project(u, input: s[.mixedMoEBF16], output: .sharedUp, partial: .sharedUpPartial, width: 2560, count: 640)
+        }
         try scalars.encodeProduct(
             command, gate: s[.sharedGate], up: s[.sharedUp], output: s[.sharedProduct], exceptions: s[.sharedFlags], rows: rows)
         try project(w.sharedDown, input: s[.sharedProduct], output: .sharedOutput, partial: .sharedDownPartial, width: 640, count: 2560)

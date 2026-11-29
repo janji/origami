@@ -397,13 +397,14 @@ final class GGUFExpertKernels {
 
     /// Output z = part of record z times its input rows: input z at `inputOffset + z * inputStride` (0 shares one input),
     /// output z at `outputOffset + z * outputStride`. One dispatch for the group where ggml's batch kernel applies (up to 8
-    /// rows), else one per record; the same bits either way.
+    /// rows), else one per record; the same bits either way. `matrix`: mul_mm at any row count (prefill tiles).
     func encode(
         _ e: MTLComputeCommandEncoder, _ part: GGUFExperts.Part, records: [(buffer: MTLBuffer, offset: Int)],
-        input: MTLBuffer, inputOffset: Int, inputStride: Int, rows: Int, output: MTLBuffer, outputOffset: Int, outputStride: Int
+        input: MTLBuffer, inputOffset: Int, inputStride: Int, rows: Int, output: MTLBuffer, outputOffset: Int, outputStride: Int,
+        matrix: Bool = false
     ) throws {
         let weights = records.map { (buffer: $0.buffer, offset: $0.offset + part.record) }
-        if weights.count > 1, rows <= 8, matrices.batches(type: part.type) {
+        if !matrix, weights.count > 1, rows <= 8, matrices.batches(type: part.type) {
             return try matrices.encodeBatch(
                 e, type: part.type, matrices: weights, width: part.width, outputs: part.outputs,
                 input: input, inputOffset: inputOffset, inputStride: inputStride, rows: rows,
@@ -413,7 +414,7 @@ final class GGUFExpertKernels {
             try matrices.encode(
                 e, type: part.type, weights: weight.buffer, weightOffset: weight.offset, width: part.width, outputs: part.outputs,
                 input: input, inputOffset: inputOffset + z * inputStride, rows: rows,
-                output: output, outputOffset: outputOffset + z * outputStride)
+                output: output, outputOffset: outputOffset + z * outputStride, matrix: matrix)
         }
     }
 
@@ -429,7 +430,7 @@ final class GGUFExpertKernels {
         guard try records.allSatisfy({ try layout.layer(of: $0.buffer, offset: $0.offset) == layer }) else {
             throw EngineError("A GGUF expert decode group mixes layers")
         }
-        guard let e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
+        guard var e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
         defer { e.endEncoding() }
         try encodeWiden(e, input, into: floats, count: 2560)
         // Consecutive ranks share a dispatch; a resident-first group of scattered ranks takes one per run.
@@ -442,21 +443,37 @@ final class GGUFExpertKernels {
         for run in runs {
             let at = ranks[run[0]]
             let group = run.map { records[$0] }
+            e = KernelProfile.split(e, command)
             try encode(
                 e, g, records: group, input: floats, inputOffset: 0, inputStride: 0, rows: 1, output: gate, outputOffset: at * 640 * 4,
                 outputStride: 640 * 4)
+            e = KernelProfile.split(e, command)
             try encode(
                 e, u, records: group, input: floats, inputOffset: 0, inputStride: 0, rows: 1, output: up, outputOffset: at * 640 * 4,
                 outputStride: 640 * 4)
+            e = KernelProfile.split(e, command)
             try encodeSwiGLU(e, gate: gate, gateOffset: at * 640 * 4, up: up, upOffset: at * 640 * 4, count: run.count * 640)
+            e = KernelProfile.split(e, command)
             try encode(
                 e, d, records: group, input: gate, inputOffset: at * 640 * 4, inputStride: 640 * 4, rows: 1,
                 output: down, outputOffset: at * 2560 * 4, outputStride: 2560 * 4)
         }
     }
 
+    /// Queued decode's grid for `layer` (`GatheredExpertDecode.deferredWidths`): ggml's threadgroups across gate and up
+    /// (at least 20, the SwiGLU's 640 values in groups of 32), depth 2 when they run as one dispatch, ggml's across down.
+    func deferredWidths(_ layer: GGUFExperts.Layer) throws -> (product: UInt32, depth: UInt32, down: UInt32) {
+        let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
+        let product = try max(
+            20, matrices.gatherGroups(type: g.type, width: g.width, outputs: g.outputs),
+            matrices.gatherGroups(type: u.type, width: u.width, outputs: u.outputs))
+        return (UInt32(product), pairs(layer) ? 2 : 1, UInt32(try matrices.gatherGroups(type: d.type, width: d.width, outputs: d.outputs)))
+    }
+    /// Gate and up of one type run as one gathered dispatch (`encodeGatheredPair`, grid depth 2).
+    private func pairs(_ layer: GGUFExperts.Layer) -> Bool { layer.parts[0].type == layer.parts[1].type }
+
     /// Queued decode: `encodeGroup` for records not known when it is encoded. `records` holds ten GPU addresses and `ranks` ten
-    /// UInt32 ranks, as many used as the grids say (`grids` at `offset`: two (x, records, 1) UInt32 triples, read when it
+    /// UInt32 ranks, as many used as the grids say (`grids` at `offset`: two (x, records, depth) UInt32 triples, read when it
     /// runs, as the tile8 kernels read them); all are `layer`'s records (the residency table and the host fill only take
     /// that layer's). Each record runs the kernels `encodeGroup` runs for it on the same spans, so the bytes are the same.
     func encodeDeferredGroup(
@@ -466,22 +483,31 @@ final class GGUFExpertKernels {
         guard gate.length >= 10 * 640 * 4, up.length >= 10 * 640 * 4, ranks.length >= 40 else {
             throw EngineError("GGUF expert decode buffers are too short")
         }
-        guard let e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
+        guard var e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
         defer { e.endEncoding() }
         try encodeWiden(e, input, into: floats, count: 2560)
         let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
-        for (part, output) in [(g, gate), (u, up)] {
+        if pairs(layer) {
+            e = KernelProfile.split(e, command)
+            try matrices.encodeGatheredPair(
+                e, type: g.type, parts: (g.record, u.record), width: g.width, outputs: g.outputs, records: records, ranks: ranks,
+                grid: (grids, offset), input: floats, outputs: (gate, up), outputStride: 640 * 4)
+        }
+        for (part, output) in pairs(layer) ? [] : [(g, gate), (u, up)] {
+            e = KernelProfile.split(e, command)
             try matrices.encodeGathered(
                 e, type: part.type, part: part.record, width: part.width, outputs: part.outputs, records: records, ranks: ranks,
                 grid: (grids, offset), input: floats, inputOffset: 0, inputStride: 0, output: output, outputOffset: 0,
                 outputStride: 640 * 4)
         }
+        e = KernelProfile.split(e, command)
         e.setComputePipelineState(swigluRanks)
         e.setBuffer(gate, offset: 0, index: 0)
         e.setBuffer(up, offset: 0, index: 1)
         e.setBuffer(ranks, offset: 0, index: 2)
         e.dispatchThreadgroups(
             indirectBuffer: grids, indirectBufferOffset: offset, threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        e = KernelProfile.split(e, command)
         try matrices.encodeGathered(
             e, type: d.type, part: d.record, width: d.width, outputs: d.outputs, records: records, ranks: ranks,
             grid: (grids, offset + 12), input: gate, inputOffset: 0, inputStride: 640 * 4, output: down, outputOffset: 0,
@@ -490,7 +516,9 @@ final class GGUFExpertKernels {
 
     /// Prefill tiles of one layer, each one record over `rows` gathered bf16 rows in `input`: widened into `output`, gate and
     /// up into `gate` and `up`, the product into `gate`, down into `output` (f32 [rows][2560], what the scatter reads).
-    /// Stages are separated by barriers, so the tiles of a wave run side by side on a concurrent encoder.
+    /// Stages are separated by barriers, so the tiles of a wave run side by side on a concurrent encoder. Every tile takes
+    /// mul_mm, even of 8 rows or fewer: a row then has the same bits however many rows share its expert in a scope, so a
+    /// prompt read in parts across a restored prefix equals the same prompt read whole (`gguf_prefill_split_matches_whole`).
     struct Tile {
         let record: (buffer: MTLBuffer, offset: Int)
         let rows: Int
@@ -504,7 +532,7 @@ final class GGUFExpertKernels {
             for (part, out) in [(layer.parts[0], t.gate), (layer.parts[1], t.up)] {
                 try encode(
                     e, part, records: [t.record], input: t.output, inputOffset: 0, inputStride: 0, rows: t.rows, output: out,
-                    outputOffset: 0, outputStride: 0)
+                    outputOffset: 0, outputStride: 0, matrix: true)
             }
         }
         e.memoryBarrier(scope: .buffers)
@@ -513,7 +541,7 @@ final class GGUFExpertKernels {
         for (t, layer) in zip(tiles, layers) {
             try encode(
                 e, layer.parts[2], records: [t.record], input: t.gate, inputOffset: 0, inputStride: 0, rows: t.rows, output: t.output,
-                outputOffset: 0, outputStride: 0)
+                outputOffset: 0, outputStride: 0, matrix: true)
         }
     }
 
@@ -530,11 +558,12 @@ final class GGUFExpertKernels {
                                        uint i [[thread_position_in_grid]]) {
             if (i < n) { float g = gate[i]; gate[i] = g / (1.0f + exp(-g)) * up[i]; }
         }
-        // gguf_expert_swiglu over the 640 values of each grid row's rank (queued decode: the indirect grid of 20 x records
-        // threadgroups of 32 that the tile8 product kernel reads).
+        // gguf_expert_swiglu over the 640 values of each grid row's rank (queued decode: the indirect grid of gate and up,
+        // at least 20 x records threadgroups of 32).
         kernel void gguf_expert_swiglu_ranks(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
-                                             constant uint *ranks [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
-            if (t.x >= 640) return;  // the grid is 640 wide today; a wider one must not touch the next rank's values
+                                             constant uint *ranks [[buffer(2)]], uint3 t [[thread_position_in_grid]]) {
+            // A grid wider than 640 must not touch the next rank's values, and a paired gate and up's depth 2 runs it once.
+            if (t.x >= 640 || t.z != 0) return;
             uint i = ranks[t.y] * 640 + t.x;
             float g = gate[i]; gate[i] = g / (1.0f + exp(-g)) * up[i];
         }

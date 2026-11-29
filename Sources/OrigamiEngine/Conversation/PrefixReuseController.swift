@@ -56,7 +56,7 @@ public final class PrefixReuseController: @unchecked Sendable {
     private enum Reason: String {
         case diskUnavailable, diskVerificationFailed, saveQueued, diskSaveFailed, miss
         case liveConversationHit, diskTimelineMismatch, diskTimelineHit
-        case fastTimelineExcluded, frontierSaveSkipped
+        case fastTimelineExcluded, frontierSaveSkipped, wholeReadTileBoundary
     }
 
     public init(
@@ -175,6 +175,13 @@ public final class PrefixReuseController: @unchecked Sendable {
                 }
                 if exactTimeline, try !FastLateMissSkip.isExactTimeline(hint.segments, arithmeticEpoch: identity.arithmeticEpoch) {
                     record(.fastTimelineExcluded)
+                    continue
+                }
+                // An exact request restores where a whole read's tiles start, when that is saved too (`continuesWholeRead`).
+                if exactTimeline, !PersistentConversation.continuesWholeRead(n, segments: hint.segments, prompt: requestIDs.count),
+                    n < 256 || promptCache.contains(requestIDs.prefix(n / 256 * 256), images: ImageKey.below(images, n / 256 * 256))
+                {
+                    record(.wholeReadTileBoundary)
                     continue
                 }
                 // No retained frontier is a prefix of this request (prepare found none): they give way to its pages.

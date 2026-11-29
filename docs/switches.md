@@ -53,6 +53,7 @@ Other experiments:
 | `ORIGAMI_FAMILY_RESIDENT_Q4_PACK` | unset | A folder holding a prepared pack of smaller always-resident weights (Q8_0 to Q4_K). **Changes replies**; answer quality is not validated. Decided by 3.2 with quality measured on checkable tasks (ROADMAP N5): the default or deleted. | experiment |
 | `ORIGAMI_FAMILY_PHASE_TIMING` | off | `1`: time each host-side phase of a request and report it in the status; log the SHA-256 digests of the state and logits a reply starts from and of each decode step's logits and the state it ends at, to compare runs. | debug |
 | `ORIGAMI_FAMILY_ROUTE_TRACE` | off | `1`: record which experts each token was routed to (bounded), with their weights, the next layer's guess and which experts were in memory, and report it in the status. | debug |
+| `ORIGAMI_KERNEL_PROFILE` | off | `1`: GPU time per kernel (each compute encoder timed by counter samples at its start and end), its encoders, dispatches and the weight and state bytes it reads and writes, and GPU time per command-buffer label, in the request's phase counters (`kernel_seconds.<kernel>`, `kernel_bytes.<kernel>`, `command_seconds.<label>`, …). Output and arithmetic are unchanged; small kernels read a few microseconds slower each. | debug |
 | `ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS` | off | `1`: record how guessed reads turned out and report it in the status, with the last 256 hedge decisions (`hedge_trace`). | debug |
 
 ## Variables read only by the checks

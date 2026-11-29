@@ -79,6 +79,10 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
     private var writerScheduled = false
     private var accepted: UInt64 = 0, settled: UInt64 = 0, sinkCalls: UInt64 = 0, decodeFailures: UInt64 = 0
     private var droppedFull: UInt64 = 0, droppedOversize: UInt64 = 0, droppedInvalid: UInt64 = 0
+    /// Where a dropped record is said, one line each (the serve log: standard error); checks replace it.
+    nonisolated(unsafe) package static var dropLog: @Sendable (String) -> Void = {
+        FileHandle.standardError.write(Data("origami: \($0)\n".utf8))
+    }
 
     public convenience init(scope: String, record: (@Sendable ([String: Any]) -> Void)? = nil) {
         self.init(
@@ -125,12 +129,15 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
         recent.append(live)
         if recent.count > 50 { recent.removeFirst(recent.count - 50) }
         var schedule = false
+        var dropped: String?
         if record != nil {
             if let encoded {
                 if encoded.count > maximumRecordBytes {
                     droppedOversize &+= 1
+                    dropped = "\(encoded.count) bytes, over the \(maximumRecordBytes)-byte limit"
                 } else if pending.count >= maximumPendingRecords || encoded.count > maximumPendingBytes - pendingBytes {
                     droppedFull &+= 1
+                    dropped = "\(encoded.count) bytes, the writer's queue is full (\(pending.count) records, \(pendingBytes) bytes)"
                 } else {
                     pending.append(encoded)
                     pendingBytes += encoded.count
@@ -143,9 +150,11 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
                 }
             } else {
                 droppedInvalid &+= 1
+                dropped = valid ? "it could not be encoded" : "not valid JSON in \(live["invalid_metric_fields"] ?? [])"
             }
         }
         lock.unlock()
+        if let dropped { Self.dropLog("request record not written (\(scope), request \(row["request_id"] ?? "?")): \(dropped)") }
         // At most one drain block is scheduled per nonempty burst, never one task per row.
         if schedule { writer.async { [self] in drain() } }
     }
@@ -167,6 +176,7 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
                 record?(row)
                 return true
             }
+            if !decoded { Self.dropLog("request record not written (\(scope)): \(data.count) bytes did not decode") }
             lock.lock()
             activeBytes = 0
             settled &+= 1

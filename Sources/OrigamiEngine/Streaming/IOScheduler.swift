@@ -279,6 +279,9 @@ public final class IOScheduler: @unchecked Sendable {
         public let generation: UInt64
         public let accepting: Bool
         public let drives: [DriveSnapshot]
+        /// Demand first (nil when off): prefetch jobs whose start waited at least once for a running
+        /// demand read on their drive.
+        public var demandFirstDeferrals: UInt64? = nil
     }
 
     private final class Job {
@@ -293,7 +296,7 @@ public final class IOScheduler: @unchecked Sendable {
         /// Read hygiene only: the prefetch job's reader-pool priority (immutable reference) and
         /// whether a prefetch hold has already deferred its start once (counted once).
         let token: IOReadPriority?
-        var deferred = false
+        var deferred = false, demandDeferred = false
 
         init(
             ticket: IOTicket, byteCount: Int, priority: IOPriority, token: IOReadPriority? = nil,
@@ -337,6 +340,10 @@ public final class IOScheduler: @unchecked Sendable {
     /// Checks only (`holdStarts`): live holds that stop every queued job, demand included, from starting.
     private var startHolds = 0
     private var holdDeferrals: UInt64 = 0, cancelledQueued: UInt64 = 0
+    /// Demand first (requires read hygiene; Qwen's decode and GLM/DeepSeek use it): no prefetch job starts on a drive
+    /// while a demand read runs there, so a late expert's read does not share the drive with predictions (live on Qwen
+    /// IQ3_XXS: reads 1.72 -> 1.55 ms, 10.2 -> 10.6 tok/s, same tokens). Nil when off.
+    private var demandFirstDeferrals: UInt64?
     /// Told under the lock as a job starts (nil) and as a started job ends (its successful bytes, else 0); must not call back.
     private var runObserver: (@Sendable (IOSource, Int?) -> Void)?
     package func observeRuns(_ observer: @escaping @Sendable (IOSource, Int?) -> Void) { lock.withLock { runObserver = observer } }
@@ -345,13 +352,18 @@ public final class IOScheduler: @unchecked Sendable {
     /// allocations and captured model state remain owned by their original ledger
     /// reservations and are not double-counted as I/O buffers. `readHygiene` adds
     /// reader-pool priority tokens, prefetch holds and queued-only cancellation;
-    /// off, admission and dispatch are unchanged.
+    /// off, admission and dispatch are unchanged. `demandFirst` (requires `readHygiene`) defers prefetch starts
+    /// behind running demand reads; only start order changes.
     public init(
         ledger: MemoryLedger, internalLimits: Limits, externalLimits: Limits,
-        readHygiene: Bool = false
+        readHygiene: Bool = false, demandFirst: Bool = false
     ) throws {
         try internalLimits.validate()
         try externalLimits.validate()
+        guard !demandFirst || readHygiene else {
+            throw EngineError("Demand-first reads require read hygiene", code: "invalid_configuration")
+        }
+        demandFirstDeferrals = demandFirst ? 0 : nil
         let count = UInt64(internalLimits.maximumOutstanding + externalLimits.maximumOutstanding)
         metadataReservation = try ledger.reserve(bytes: count * 2_048, category: "io-scheduler-metadata")
         self.ledger = ledger
@@ -766,6 +778,14 @@ public final class IOScheduler: @unchecked Sendable {
                         }
                         break
                     }
+                    // Demand first: a prediction starts only once this drive's demand reads have finished.
+                    if demandFirstDeferrals != nil, drive.runningDemand > 0 {
+                        for queued in drive.prefetch where !queued.demandDeferred {
+                            queued.demandDeferred = true
+                            demandFirstDeferrals! &+= 1
+                        }
+                        break
+                    }
                     job = drive.prefetch.removeFirst()
                     drive.runningPrefetch += 1
                 } else {
@@ -853,7 +873,7 @@ public final class IOScheduler: @unchecked Sendable {
     public func snapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
-        return Snapshot(
+        var value = Snapshot(
             generation: sequence, accepting: accepting,
             drives: IOSource.allCases.map { source in
                 let drive = drives[source]!
@@ -864,5 +884,7 @@ public final class IOScheduler: @unchecked Sendable {
                     outstandingBytes: drive.outstandingBytes, successfulBytes: drive.successfulBytes,
                     succeeded: drive.succeeded, failed: drive.failed, cancelled: drive.cancelled)
             })
+        value.demandFirstDeferrals = demandFirstDeferrals
+        return value
     }
 }

@@ -27,8 +27,8 @@ package enum ConversationPhaseBudget {
             experts.replicaOwnerBytes + experts.readAheadOwnerBytes
                 + experts.layerCommandOwnerBytes + experts.reuseOwnerBytes + experts.decodeSlabOwnerBytes)
         guard !overflow, owners <= usable else { throw EngineError("Phase owners exceed the whole budget", code: "insufficient_memory") }
-        let slab = UInt64(experts.slotsPerSlab * PackStore.expertBytes)
-        let minimum = min((UInt64(minimumSlots * PackStore.expertBytes) + slab - 1) / slab * slab, experts.prefillCacheBytes)
+        let slab = UInt64(experts.slotsPerSlab * ExpertCache.slotBytes)
+        let minimum = min((UInt64(minimumSlots * ExpertCache.slotBytes) + slab - 1) / slab * slab, experts.prefillCacheBytes)
         let room = owners < usable && fixed < usable - owners ? (usable - fixed - owners) / slab * slab : 0
         return max(minimum, min(ceiling ?? experts.cacheBytes, room))
     }

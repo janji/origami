@@ -44,15 +44,19 @@ public final class RequestRecorder: @unchecked Sendable {
         }
         self.unitBytes = unitBytes
         guard JSONSerialization.isValidJSONObject(row), var line = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
-        else { return }
+        else { return HTTPRequestMetrics.dropLog("request record not written: not valid JSON (request \(row["request_id"] ?? "?"))") }
         line.append(0x0a)
         let day = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
         let url = folder.appendingPathComponent("requests-\(day).jsonl")
         if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: line)
+        do {
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
+        } catch {
+            HTTPRequestMetrics.dropLog("request record not written to \(url.path): \(error.localizedDescription)")
+        }
     }
 
     private func prune() {

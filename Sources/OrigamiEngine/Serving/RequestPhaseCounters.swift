@@ -4,6 +4,8 @@ import Foundation
 /// reads (including speculative reads), not an estimate of physical disk traffic.
 package struct RequestPhaseCounters {
     private let values: [String: Double]
+    /// `ORIGAMI_KERNEL_PROFILE`'s totals, reported per phase by `KernelProfile.phase` (bounded).
+    private let profile: [String: Double]
 
     package init(executor: SerialExecutor) {
         let source = executor.weights.store.status()
@@ -49,6 +51,9 @@ package struct RequestPhaseCounters {
             values["cache_misses"] = Double(cache.misses)
             values["cache_layer0_misses"] = Double(cache.layerZeroMisses)
         }
+        if let deferrals = executor.expertExecutionSnapshot?.io.demandFirstDeferrals {
+            values["demand_first_deferrals"] = Double(deferrals)
+        }
         if let timing = executor.decodeTiming {
             let c = timing.counts
             values.merge([
@@ -91,12 +96,22 @@ package struct RequestPhaseCounters {
             ]) { $1 }
         }
         self.values = values
+        profile = KernelProfile.shared?.snapshot() ?? [:]
+    }
+
+    /// `ORIGAMI_KERNEL_PROFILE`: the phase's kernel table in the serve log (`KernelProfile.report`); nothing when off.
+    package func logProfile(from previous: Self, phase: String, tokens: Int, unit: String) {
+        guard !profile.isEmpty else { return }
+        for line in KernelProfile.report(profile, since: previous.profile, phase: phase, tokens: tokens, unit: unit) {
+            FileHandle.standardError.write(Data("origami: \(line)\n".utf8))
+        }
     }
 
     package func delta(from previous: Self, phase: String) -> [String: Double] {
         Dictionary(
             uniqueKeysWithValues: values.map {
                 (phase + "." + $0.key, max(0, $0.value - (previous.values[$0.key] ?? 0)))
-            })
+            }
+        ).merging(profile.isEmpty ? [:] : KernelProfile.phase(profile, since: previous.profile, phase: phase)) { $1 }
     }
 }

@@ -1518,7 +1518,7 @@ A family engine (`FamilyModel`) adds three hooks:
 
 With these hooks, saved prompts go into Qwen's `PromptCache` (same index, slot pools, pinning, keep, forget and
 free-disk rule). A slot holds `FamilyStateFile`'s `state.bin` and `state.json`: the tokens and every byte under one
-SHA-256, read straight into the buffers and checked before use.
+SHA-256 (with the level of a non-exact save), read straight into the buffers and checked before use.
 
 `FamilyServingBackend` saves two states, each at least 512 tokens, synchronously at the slice boundary:
 
@@ -1655,7 +1655,14 @@ headers at once and a `: keepalive` comment every 10 s.
 state it asks `PrefixReuseController.restoreConversation` for the longest prompt-cache entry whose token IDs (and image
 keys) are a prefix of the prompt; the entry's pages are verified as they are read and restored into the attention
 arena. If the conversation has a sampled but not yet forwarded token (`emittedButUnconsumed`) and the prompt continues
-with it, it is replayed as a one-row prefill; otherwise it is discarded.
+with it, it is replayed as a one-row prefill; otherwise it is discarded. An exact request continues a timeline only at a multiple of 256, at
+the prompt's end or past decode rows (`PersistentConversation.continuesWholeRead`): a prompt read that ended inside a
+tile ended in a short tail tile, whose dense projections and experts take other schedules than the full tile a whole
+read computes there. So it backs up to the last multiple of 256 when memory or a save holds it (at most 255 tokens
+read again; saves sit there because reads start there), never replays a pending token as a one-row tile, and then
+computes exactly the tiles a read of the whole prompt computes (`prefill_continuation_whole_read_tiles`). Rows a
+reply decoded cannot equal prompt-read rows (other kernels), so a turn continuing after a reply is not bit-equal to
+the same text read whole.
 
 The rest of the prompt is read by `PrefillReadSchedule`: read scopes of up to 8,192 tokens, each split into 256-row
 compute tiles (`prefill.read_scope`, `prefill.compute_tile`). With `ragged_prefill_scope` a short last tile joins the
@@ -2391,7 +2398,7 @@ records take the plain BM32 kernel.
 | `expert_gathered_qmv10` | `GatheredExpertDecode` | decode, the joined path: gate, up and down for ten records whose GPU addresses come from an 80-byte argument buffer; grid (outputs × 32, n) | the QMV lane schedule; output to the canonical rank span |
 | `expert_gate_up_product`, `expert_down_tile8` | `GatheredExpertTiledKernel` | decode, the encoded path: 8 rows per SIMD group sharing the activation expansion; gate/up computes `product = round_bf16(SiLU_table[bf16(gate)] · up)` | BITWISE vs qmv10 plus the fused product |
 | `expert_resident_group` | `GatheredExpertDecode` | queued experts: one thread looks the ten ids up in the GPU residency table (epoch rule), writes records, ranks and both indirect grids | integer only |
-| ggml's `mul_mv` (and its batch twin), `mul_mm`, `gguf_expert_widen`, `gguf_expert_swiglu` | `GGUFExpertKernels` | GGUF experts (`gguf-experts`): decode groups by rank run and prefill tiles, f32 activations and products | NUMERIC (llama.cpp's arithmetic) |
+| ggml's `mul_mv` (and its batch twin), `mul_mm`, `gguf_expert_widen`, `gguf_expert_swiglu` | `GGUFExpertKernels` | GGUF experts (`gguf-experts`): decode groups by rank run (`mul_mv`) and prefill tiles (`mul_mm` at every row count, so a row's bits do not depend on how many rows of its scope share the expert, and a prompt read across a restored prefix equals it read whole: `gguf_prefill_split_matches_whole`), f32 activations and products | NUMERIC (llama.cpp's arithmetic) |
 | `expert_qmv_rows8` | `ExpertMultirowQMV` | cached experts with more than one row, not grouped: one SIMD group per (output row, 8 input rows) | BITWISE per row vs one-row QMV |
 | `qmm_grouped_tiled_16_32_32` | `GroupedExpertKernel` | grouped expert prefill below 32 rows | BITWISE vs the grouped SIMD path |
 | BM32, BM32 prefetch, 64 × 64 MMA | see above | grouped expert prefill from 32 and 192 rows | as above |
@@ -3085,9 +3092,11 @@ this with a family state slot; rebuilding from Qwen checkpoint slots is untested
 **What is saved.** After each response, on the save queue, for states of at least 512 tokens: the state where this
 turn's reply begins (which the chat's next turn re-renders even when the client drops the reasoning), the full
 conversation state and the prompt-end state, in that order. A request restores the longest saved prefix of its tokens (and images); in-memory
-frontiers take over from there. Only exact state is saved: a fast turn saves nothing (`keep` on it keeps nothing, and
-the log says why), and a Qwen exact request never reuses rows a fast level computed, `allow_fast` on or off. GLM and
-DeepSeek also save the exact conversation in memory when the server stops, unloads or switches models
+frontiers take over from there. A Qwen exact request never reuses rows a fast level computed, `allow_fast` on or off.
+GLM and DeepSeek record the level with each save (`state.json`'s `quality`, the dial's signature; absent, as in saves
+before it, for exact) and restore one only into a request of that level, an exact save into any (a save of another
+level is passed over and kept); `family_<glm|deepseek>_exact_never_restores_fast_state`. They also save the
+conversation in memory when the server stops, unloads or switches models
 (`FamilyServingBackend.saveLiveConversation`, cancelled past the save bound).
 
 **Which entry goes.** A save takes the same tokens' entry, else a free slot of its pool, else the unpinned entry with

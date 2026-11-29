@@ -74,7 +74,7 @@ private func ggufClose(_ actual: [Float], _ expected: [Double], _ tolerance: Dou
 /// dequantized weights (SiLU, products, the rank-weighted sum) within relative 5e-3 (worst seen 1.7e-3, the reduction's bf16
 /// output): the ten-expert decode (`evaluate`); its resident-first split into groups of scattered ranks
 /// (`diagnosticReadySplit`, the encoded decode's groups), equal bit for bit; the prefill layer command (`evaluateDeviceLayer`,
-/// waves 1 and 2; mul_mv at 5 rows, mul_mm at 12 and 16) and the device batches of the 256K tier (`evaluateDeviceBatch`),
+/// waves 1 and 2; mul_mm at 5, 12 and 16 rows) and the device batches of the 256K tier (`evaluateDeviceBatch`),
 /// equal to each other bit for bit. Layers: IQ2_XS, IQ3_S and IQ4_NL mixed; Q2_0; IQ1_M, IQ2_S and Q4_0. The layout is
 /// pruned to ten experts, and the prefill read-ahead reads no other. A wrong type, part offset or rank is off by ~100%.
 func ggufExpertsMatchReference() throws {
@@ -201,6 +201,76 @@ func ggufExpertsMatchReference() throws {
         try ggufRequire(read.pinnedSlots == 0, "prefill kept a record pinned")
     }
     try ggufRequire(ledger.snapshot().reserved == 0, "GGUF expert fixture leaked resources")
+}
+
+/// A prompt read whole and the same prompt read in two parts (a restored prefix, then the rest) give every row the same
+/// GGUF expert bits: a prefill row's result must not depend on how many other rows of the scope share its expert, or a
+/// turn that restores part of its prompt diverges from the same prompt read from nothing (seen live 2026-11-28 on
+/// IQ3_XXS: a 768-token restore + 23,854 read differed from 24,622 from nothing at the 12th reply token). Each scope runs
+/// the prefill layer command; every token routes to all ten experts, so an expert's job is the scope's row count (≤ 8
+/// took ggml's mul_mv, more mul_mm). Splits at 3, 8, 9 and 37 of 40 rows (one side ≤ 8 rows, or both above), three
+/// layers of mixed types; the reduced rows are compared bit for bit.
+func ggufPrefillSplitMatchesWhole() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
+    let layout = GGUFExperts(experts: 10, types: ggufCheckTypes)
+    ModelLayout.use(.ggufExperts, gguf: layout)
+    defer { ModelLayout.use(.affine4Group64) }
+    let data = (0..<3).map { ggufRecords(layout, layer: $0) }
+    let tokens = 40
+    let input = (0..<(tokens * 2560)).map { BF16.decode(BF16.encode(Float(($0 * 103) % 991 - 495) / 4000)) }
+    let weights = (0..<(tokens * 10)).map { Float($0 % 17 + 1) / 128 }
+    let ledger = try MemoryLedger(ceiling: 4_000_000_000, transientMargin: 100_000_000)
+    let reader: SourceExpertLoader.Reader = { key, _, destination in
+        data[key.layer].records[key.expert].withUnsafeBytes { destination.copyMemory(from: $0) }
+    }
+    try autoreleasepool {
+        let kernels = try ReferenceKernels(pinnedUnary: true, ledger: ledger)
+        let reductions = try PinnedReductions(ledger: ledger)
+        let fused = try FusedExpertExecution(arithmetic: kernels.arithmetic, ledger: ledger, scratchReuse: true)
+        let transfer = try PrefillMoETransfer()
+        // One read scope of tokens `range` on `layer`: its reduced rows.
+        func scope(_ layer: Int, _ range: Range<Int>) throws -> [Float] {
+            var rows: [Int: [(Int, Int)]] = [:]
+            for token in 0..<range.count {
+                for rank in 0..<10 { rows[((range.lowerBound + token) * 7 + rank) % 10, default: []].append((token, rank)) }
+            }
+            let experts = rows.keys.sorted()
+            let workspace = try PrefillMoEWorkspace(
+                input: Array(input[(range.lowerBound * 2560)..<(range.upperBound * 2560)]), selectedRows: rows,
+                budget: PrefillMoEBudget(ledger: ledger, bytes: PrefillMoEBudget.bytesForScope(tokens: range.count)),
+                transfer: transfer)
+            let prefill = try ExpertExecution(
+                device: device, ledger: ledger,
+                configuration: ExpertExecutionConfiguration(
+                    mode: .slabPackedPreferred, cacheSlots: 528, slotsPerSlab: 8, demandWindow: 16, readConcurrency: 4,
+                    prefillReadAhead: true, prefillLayerCommand: true),
+                packedAvailable: { false }, reader: reader)
+            try prefill.beginSequence()
+            try prefill.beginPrefillReadAhead(layers: layer + 1)
+            for earlier in 0..<layer { try prefill.finishPrefillReadAheadLayer(earlier) }
+            let window = try prefill.makeWindow(layer: layer, experts: experts)
+            try window.consumeLayer { buffers in
+                try fused.evaluateDeviceLayer(
+                    experts: experts, buffers: buffers, selectedRows: rows, workspace: workspace, simdMatrix: true)
+            }
+            try prefill.finishPrefillReadAheadLayer(layer)
+            prefill.finishPrefillReadAhead()
+            try prefill.finishSequence()
+            return try workspace.reduce(weights: Array(weights[(range.lowerBound * 10)..<(range.upperBound * 10)]), using: reductions)
+        }
+        for layer in 0..<3 {
+            let whole = try scope(layer, 0..<tokens)
+            for split in [3, 8, 9, 37] {
+                let parts = try scope(layer, 0..<split) + scope(layer, split..<tokens)
+                if let row = (0..<tokens).first(where: { r in
+                    (r * 2560..<(r + 1) * 2560).contains { parts[$0].bitPattern != whole[$0].bitPattern }
+                }) {
+                    throw EngineError("layer \(layer): read in two parts at row \(split), row \(row) differs from the whole read")
+                }
+            }
+        }
+    }
+    try ggufRequire(ledger.snapshot().reserved == 0, "GGUF split fixture leaked resources")
 }
 
 /// `ggufCheckTypes`' banks, ten experts per layer, one after another in a sparse 1 GiB `experts.gguf` in `root`: its
@@ -375,4 +445,166 @@ func ggufQueuedDecodeMatchesJoined() throws {
         try gathered.trim()
     }
     try ggufRequire(ledger.snapshot().reserved == 0, "GGUF queued decode fixture leaked resources")
+}
+
+/// `ORIGAMI_KERNEL_PROFILE` (`KernelProfile`): one token's ten GGUF experts as production runs them (IQ3_XXS gate and
+/// up, IQ4_NL down; the joined group, the ten-rank reduction, then queued groups filled by the host and by the GPU)
+/// give the same bytes with the profile running as without it, and the profile reports each kernel with GPU time, its
+/// encoders and dispatches, its noted bytes (a queued group's from the GPU-written count) and the command's label.
+func kernelProfileBitwise() throws {
+    guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+        throw FixtureUnavailable(description: "no Metal device")
+    }
+    let layout = GGUFExperts(experts: 10, types: Array(repeating: [18, 18, 20], count: ModelContract.layers))
+    ModelLayout.use(.ggufExperts, gguf: layout)
+    defer { ModelLayout.use(.affine4Group64) }
+    let data = ggufRecords(layout, layer: 0).records
+    let input = (0..<2560).map { BF16.decode(BF16.encode(Float(($0 * 103) % 991 - 495) / 4000)) }
+    func zeroed(_ n: Int) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: n, options: .storageModeShared) else { throw EngineError("No check buffer") }
+        memset(b.contents(), 0, n)
+        return b
+    }
+    /// The joined group and reduction's output and the group's down rows; the queued groups check themselves.
+    func run() throws -> [UInt8] {
+        try autoreleasepool {
+            let ledger = try MemoryLedger(ceiling: 1_000_000_000, transientMargin: 100_000_000)
+            let kernels = try ReferenceKernels(pinnedUnary: true, ledger: ledger)
+            let reductions = try PinnedReductions(ledger: ledger)
+            let fused = try FusedExpertExecution(arithmetic: kernels.arithmetic, ledger: ledger, scratchReuse: true)
+            let gathered = try GatheredExpertDecode(ledger: ledger, fused: fused, reductions: reductions)
+            let records = try data.map { bytes -> GatheredExpertDecode.Record in
+                let b = try zeroed(bytes.count)
+                bytes.withUnsafeBytes { b.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+                return .init(buffer: b, offset: 0)
+            }
+            let x = try zeroed(2560 * 2)
+            for i in 0..<2560 { x.contents().assumingMemoryBound(to: UInt16.self)[i] = BF16.encode(input[i]) }
+            let weights = try zeroed(40)
+            for i in 0..<10 { weights.contents().assumingMemoryBound(to: Float.self)[i] = Float(i + 1) / 55 }
+            let region = try GatheredExpertDecode.RegionBuffers(
+                gate: zeroed(10 * 640 * 4), up: zeroed(10 * 640 * 4), product: zeroed(10 * 2560 * 4),
+                down: zeroed(10 * 2560 * 4), descriptors: zeroed(gathered.regionArgumentBufferBytes), ranks: zeroed(40))
+            let output = try zeroed(2560 * 4)
+            guard let command = queue.makeCommandBuffer() else { throw EngineError("No check command") }
+            command.label = "profile-check-region 0"
+            try gathered.encodeRegion(
+                command, inputBF16: x, weights: weights, records: records, canonicalRanks: [3, 8, 0, 9, 1, 6, 4, 2, 7, 5], output: output,
+                buffers: region)
+            command.commit()
+            try command.waitBounded()
+            guard command.status == .completed else { throw EngineError.gpu("Profile check command failed", command.error) }
+            try gathered.deferredGroupParity(
+                records: Array(records.prefix(7)), canonicalRanks: [3, 8, 0, 9, 1, 6, 4], input: input, layer: 0)
+            try gathered.trim()
+            return [UInt8](UnsafeRawBufferPointer(start: output.contents(), count: output.length))
+                + [UInt8](UnsafeRawBufferPointer(start: region.down.contents(), count: region.down.length))
+        }
+    }
+    KernelProfile.stop()
+    let plain = try run()
+    let profile = try KernelProfile.start()
+    defer { KernelProfile.stop() }
+    let profiled = try run()
+    try ggufRequire(plain == profiled, "the profiled experts' bytes differ from the unprofiled ones")
+    let gate = "kernel_mul_mv_batch_iq3_xxs_f32 [2560x640]"
+    let gathered = "kernel_mul_mv_gather2_iq3_xxs_f32 [2560x640 x2]"  // gate and up of one type: one dispatch
+    // Gate and up: 10 matrices of 640 rows of 980 bytes, a 2560-float input and 640 outputs each; the queued groups ran
+    // 7 (host-filled), 0 and 5 (GPU-filled) records.
+    let perMatrix = 640 * 980 + 2560 * 4 + 640 * 4
+    var values: [String: Double] = [:]
+    for _ in 0..<100 {
+        values = profile.snapshot()
+        if values["kernel_encoders." + gathered] == 3 { break }
+        usleep(10_000)
+    }
+    try ggufRequire(values["kernel_encoders." + gate] ?? 0 >= 2, "no gate and up encoders in \(values.keys.sorted())")
+    try ggufRequire((values["kernel_seconds." + gate] ?? 0) > 0, "no GPU time for \(gate)")
+    try ggufRequire(
+        values["kernel_encoders." + gathered] == 3, "queued gate and up encoders \(values["kernel_encoders." + gathered] ?? -1)")
+    try ggufRequire(
+        values["kernel_bytes." + gathered] == Double(12 * 2 * perMatrix), "queued bytes \(values["kernel_bytes." + gathered] ?? -1)")
+    try ggufRequire(values["command_count.profile-check-region"] == 1, "no command label in \(values.keys.sorted())")
+    try ggufRequire(values["kernel_profile_unresolved"] == 0, "unresolved spans")
+    let joinedBytes = values["kernel_bytes." + gate] ?? 0
+    try ggufRequire(joinedBytes > 0 && Int(joinedBytes) % perMatrix == 0, "joined gate and up bytes \(joinedBytes)")
+}
+
+/// `ORIGAMI_KERNEL_PROFILE` in a request record: a long prompt runs hundreds of kernel shapes, and a record past
+/// `HTTPRequestMetrics`' 128 KB is dropped whole (the profile once lost a live request's record that way). Each phase
+/// reports its 40 costliest kernels and the rest as `other` (`KernelProfile.phase`), so a record with a real profiled
+/// kernel, 600 more kernels in each of two phases and the 178 ordinary counters reaches `RequestRecorder`'s file with its
+/// `kernel_seconds` keys; the unbounded keys it used to carry would not.
+func kernelProfileRequestRecord() throws {
+    guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+        throw FixtureUnavailable(description: "no Metal device")
+    }
+    let profile = try KernelProfile.start()
+    defer { KernelProfile.stop() }
+    let library = try device.makeLibrary(
+        source: "kernel void profile_record_touch(device uint *p [[buffer(0)]], uint i [[thread_position_in_grid]]) { p[i] += 1u; }",
+        options: nil)
+    let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "profile_record_touch")!)
+    guard let target = device.makeBuffer(length: 4096, options: .storageModeShared), let command = queue.makeCommandBuffer(),
+        let e = command.makeComputeCommandEncoder()
+    else { throw EngineError("No check command") }
+    command.label = "profile-record 1"
+    e.setComputePipelineState(pipeline)
+    e.setBuffer(target, offset: 0, index: 0)
+    e.dispatchThreads(MTLSize(width: 1024, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+    e.endEncoding()
+    command.commit()
+    command.waitUntilCompleted()
+    var real: [String: Double] = [:]
+    for _ in 0..<100 where real["kernel_encoders.profile_record_touch"] == nil {
+        usleep(10_000)
+        real = profile.snapshot()
+    }
+    try ggufRequire(real["kernel_encoders.profile_record_touch"] == 1, "the profiled kernel is missing from \(real.keys.sorted())")
+    var now = real
+    for i in 0..<600 {
+        let name = "kernel_mul_mm_batch_iq3_xxs_f32 [\(2560 + i)x640 tile]"
+        // Shorter than any real kernel, so the real one ranks first.
+        (now["kernel_seconds." + name], now["kernel_encoders." + name]) = (1e-9 * Double(i + 1), 2)
+        (now["kernel_dispatches." + name], now["kernel_bytes." + name]) = (2, 1e9)
+    }
+    var counters: [String: Double] = [:]
+    for i in 0..<178 { counters["generation.counter_\(i)_with_a_name_this_long"] = Double(i) * 1.5 }
+    let bounded = counters.merging(KernelProfile.phase(now, since: [:], phase: "prefill_and_prepare")) { $1 }
+        .merging(KernelProfile.phase(now, since: [:], phase: "generation")) { $1 }
+    var unbounded = counters
+    for phase in ["prefill_and_prepare", "generation"] { for (k, v) in now { unbounded[phase + "." + k] = v } }
+    try ggufRequire(
+        try JSONSerialization.data(withJSONObject: ["phase_counters": unbounded]).count > 128 * 1_024,
+        "the unbounded profile keys fit a record: the fixture no longer shows the loss")
+    let root = CheckFixtures.scratch.appendingPathComponent("profile-record-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let recorder = try RequestRecorder(folder: root)
+    let metrics = HTTPRequestMetrics(scope: "check") { recorder.record($0, units: [:]) }
+    let lifecycle = metrics.begin()
+    lifecycle.fields(["phase_counters": bounded])
+    metrics.finish(lifecycle, outcome: "completed")
+    var rows: [[String: Any]] = []
+    for _ in 0..<200 where rows.isEmpty {
+        usleep(10_000)
+        let files = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        for url in files where url.lastPathComponent.hasPrefix("requests-") {
+            rows = String(decoding: (try? Data(contentsOf: url)) ?? Data(), as: UTF8.self).split(separator: "\n").compactMap {
+                (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+            }
+        }
+    }
+    let written = rows.first?["phase_counters"] as? [String: Double] ?? [:]
+    try ggufRequire(!written.isEmpty, "the profiled request left no record")
+    try ggufRequire(written["generation.kernel_encoders.profile_record_touch"] == 1, "the real kernel's counters are missing")
+    try ggufRequire((written["generation.kernel_seconds.profile_record_touch"] ?? 0) > 0, "the real kernel has no GPU time")
+    try ggufRequire(written["generation.command_count.profile-record"] == 1, "the command label is missing")
+    let kernels = Set(written.keys.filter { $0.hasPrefix("generation.kernel_seconds.") })
+    try ggufRequire(kernels.count == KernelProfile.reportedKernels + 1, "\(kernels.count) kernels reported, not 40 and other")
+    try ggufRequire(written["generation.kernel_encoders.other"] == Double(2 * (601 - KernelProfile.reportedKernels)), "other's encoders")
+    // The serve-log table of a phase (`KernelProfile.report`): a header, 41 kernels eight a line, the labels.
+    let lines = KernelProfile.report(now, since: [:], phase: "reply", tokens: 10, unit: "token")
+    try ggufRequire(
+        lines.count == 1 + 6 + 1 && lines[0].hasPrefix("kernel profile, reply (10 tokens): ") && lines[1].contains("profile_record_touch")
+            && lines[6].contains("other ") && lines[7].contains("profile-record"), "report lines \(lines)")
 }

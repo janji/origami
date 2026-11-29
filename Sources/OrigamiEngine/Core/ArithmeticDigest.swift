@@ -12,13 +12,13 @@ public struct ArithmeticDigest: Sendable, Equatable {
     /// (`PromptCanary.adopt`; their canary is still checked). nil once they changed.
     public let before: String?
     public static let qwen = ArithmeticDigest(
-        name: "qwen", value: "f71e358ef29d0be5008414065baa7f8c69362b7b7b0021f36d28a0774eb029eb",
+        name: "qwen", value: "0af460d3214498ab19d050ede3ee029deefe3c2a5d5800113a080a7e1977b568",
         before: nil)
     public static let qwenGGUF = ArithmeticDigest(
-        name: "qwen_gguf", value: "12e51c01db25501ede56e1a813c2cedf966989ffd18c2b2e3748614b9beec694",
+        name: "qwen_gguf", value: "9482722f1c5334e761c0ec1ad0d51b55ac98a1833b8aa25d195a2a856e41b451",
         before: nil)
     public static let family = ArithmeticDigest(
-        name: "family", value: "a0168d45ba84e76dde23830e37075d5ab907eb2795e65a36b573eea31b3c60b1",
+        name: "family", value: "2ea13f14848095fd6e1ce766f8045e50bf7a3228de585792aafb80d1c2e2f29d",
         before: nil)
     /// The engine that runs a model: Qwen's two by where its experts are read from, or GLM's and DeepSeek's.
     public static func forQwen(ggufExperts: Bool) -> ArithmeticDigest { ggufExperts ? qwenGGUF : qwen }

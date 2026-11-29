@@ -4,7 +4,7 @@ import OrigamiEngine
 
 /// Check: the tile8 decode projection, reached through the real encoders (planned, paired and synchronous routes), is
 /// bit-identical to `qmv_pinned_reference` at the production decode shapes; aliased outputs are refused, and shapes
-/// outside tile8 keep their original schedule. Registered for group 64 and group 32.
+/// outside tile8 keep their original schedule; one-row `qmv` shapes take projection_qmv8_rows8, also bit-identical. Registered for group 64 and group 32.
 package enum DecodeProjectionSelfChecks {
     package static func actualEncoderParity() throws {
         let control = try ReferenceKernels(quantizedTiled: false)
@@ -119,6 +119,27 @@ package enum DecodeProjectionSelfChecks {
                     try !control.encodePairedDecodeProjection(
                         unsubmitted, input: x, width: width, first: w0,
                         firstOutput: b0, second: w1, secondOutput: b1), "Reference unexpectedly enabled tile8")
+            }
+        }
+        // One row of the 8-a-lane `qmv` schedule (the shared expert's down; HC up's width; a short output) takes
+        // projection_qmv8_rows8, bit for bit the reference.
+        for (width, outputs) in [(640, 2560), (320, 10240), (640, 8)] {
+            try autoreleasepool {
+                let x = try buffer(width * 2)
+                let w = try weights(width, outputs)
+                let xp = x.contents().assumingMemoryBound(to: UInt16.self)
+                for i in 0..<width { xp[i] = BF16.encode(Float(Int(random() % 2001) - 1000) / 256) }
+                let (a, b) = (try buffer(outputs * 4), try buffer(outputs * 4))
+                for (kernels, output, name) in [(control, a, "qmv_pinned_reference"), (candidate, b, "projection_qmv8_rows8")] {
+                    let plan = try kernels.pinnedProjectionPlan(rows: 1, width: width, outputs: outputs, simdMatrix: true)
+                    try need(plan.kernel == name, "\(width) x \(outputs) took \(plan.kernel), not \(name)")
+                    try command { c in
+                        try kernels.encodePinnedProjection(
+                            c, input: x, words: w.words, scales: w.scales, biases: w.biases, output: output, partials: nil, plan: plan,
+                            simdMatrix: true)
+                    }
+                }
+                try equal(a, b, outputs)
             }
         }
         // These shapes keep their schedule. Two rows do take tile8 (the MTP verify step; see two_row_projection_matches_one_row).

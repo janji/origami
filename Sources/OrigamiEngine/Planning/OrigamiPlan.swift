@@ -244,11 +244,11 @@ public struct OrigamiPlan: Sendable {
                 code: "insufficient_memory")
         }
         let fixed = try configuration.memoryAdmission()
-        let slab = UInt64(slabSlots * PackStore.expertBytes)
+        let slab = UInt64(slabSlots * ExpertCache.slotBytes)
         func slots(_ budget: UInt64, less fixed: UInt64) -> Int {
             budget > fixed ? Int((budget - fixed) / slab) * slabSlots : 0
         }
-        let minimum = fixed.coldFixedBytes + UInt64(minimumSlots * PackStore.expertBytes) + slab
+        let minimum = fixed.coldFixedBytes + UInt64(minimumSlots * ExpertCache.slotBytes) + slab
         guard ownerCap >= minimum else {
             if let refusal = beyondThisMac("a budget of \(gigabytes(minimum + margin))") { throw refusal }
             throw EngineError(

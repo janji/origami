@@ -4,6 +4,33 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.2.2 (2026-11-29)
+
+**Replies:** Qwen with GGUF experts can differ slightly from 3.2.1 at temperature 0 (the prompt read now computes small
+expert groups with the same kernel as large ones); the 4-bit MLX Qwen, GLM and DeepSeek are unchanged. Saved prompts of
+every model are read again once.
+
+- **Qwen with GGUF experts: the same prompt gives the same reply whether part of it was restored from a save or all of
+  it was read.** Two causes are fixed. An expert chosen by 8 rows or fewer of a read scope ran another kernel than a
+  larger group, so a restore that moved the scopes changed the bits; every prompt-read group now runs the matrix
+  kernel. And a prompt continued from a point that is not a multiple of 256 tokens was computed in other tiles than a
+  whole read; an exact request now continues from the last multiple of 256 and reads up to 255 tokens again (about
+  1 s, only on such turns). One limit stays: a turn continued after a reply is not bit-equal to the same text read
+  whole, because a reply's rows are computed by the decode kernels.
+- **Qwen replies are a few percent faster** (two same-prompt pairs against 3.2.1 on the IQ3_XXS build: 9.84 → 10.88
+  and 9.79 → 9.91 tok/s; the replies differ, see above). A read the token is waiting for no longer shares the drive
+  with the next layer's prediction reads (10.2 → 10.6 tok/s with the same tokens), and the shared expert and the
+  routed GGUF experts run in fewer, wider GPU dispatches (GPU kernels 58 → 53 ms a token, same bits).
+- **Qwen reads about a quarter of the bytes from the model drive during a prompt read** (12.8 → 3.6 GB for 24K
+  tokens): each small per-layer embedding piece made macOS read a whole 16 KiB page; it is now read as its own 4 KiB
+  blocks. Expert cache slots are rounded up to 4 KiB so an uncached read lands in its slot in one piece.
+- **GLM and DeepSeek save conversations that continue a fast reply.** A save records the quality level its state was
+  made with and is restored only by a request at that level; an exact request never restores a fast save. Older saves
+  read as exact.
+- **A request record that cannot be written says so in the log** (it was dropped silently when larger than 128 KB).
+- **`ORIGAMI_KERNEL_PROFILE=1`** (debug) reports GPU time, encoders and bytes per kernel and per command label of a
+  request, in its record and in the serve log; output is unchanged with it on.
+
 ## 3.2.1 (2026-11-28)
 
 **Replies:** unchanged. Saved prompts of every model are read again once (the reading code under all three engines

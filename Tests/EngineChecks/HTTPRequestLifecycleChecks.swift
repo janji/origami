@@ -82,6 +82,15 @@ private func httpRequestMetricsPersistenceChecks() throws {
         row.fields(fields)
         metrics.finish(row, outcome: "completed")
     }
+    // Every dropped record is said in the serve log, with its size and why.
+    final class Lines: @unchecked Sendable {
+        let lock = NSLock()
+        var lines: [String] = []
+    }
+    let said = Lines()
+    let dropLog = HTTPRequestMetrics.dropLog
+    HTTPRequestMetrics.dropLog = { line in said.lock.withLock { said.lines.append(line) } }
+    defer { HTTPRequestMetrics.dropLog = dropLog }
     let sink = BlockedMetricSink()
     let metrics = HTTPRequestMetrics(
         scope: "fixture", maximumPendingRecords: 2, maximumPendingBytes: 8_192,
@@ -108,6 +117,11 @@ private func httpRequestMetricsPersistenceChecks() throws {
     try require(
         blocked["dropped_queue_full"] as? UInt64 == 1 && blocked["dropped_oversize"] as? UInt64 == 1
             && blocked["dropped_invalid_json"] as? UInt64 == 1, "drop reasons are inaccurate")
+    let lines = said.lock.withLock { said.lines }
+    try require(
+        lines.count == 3 && lines[0].contains("request overflow") && lines[0].contains("queue is full")
+            && lines[1].contains("request oversize") && lines[1].contains("over the 2048-byte limit")
+            && lines[2].contains("request invalid") && lines[2].contains("not valid JSON"), "drops were not logged: \(lines)")
     try require(blocked["sink_calls_returned"] as? UInt64 == 0 && !metrics.flush(timeout: 0), "blocked sink falsely reported completion")
     try require(
         metrics.snapshot["finished"] as? UInt64 == 6 && (metrics.snapshot["recent"] as? [[String: Any]])?.count == 6,

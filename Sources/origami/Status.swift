@@ -179,7 +179,7 @@ final class StatusSource: @unchecked Sendable {
         let memory = chosen.memory
         let budget = chosen.configuration.experts.cacheBytes
         let perSlab = chosen.configuration.experts.slotsPerSlab
-        let record = model.expertRecordBytes
+        let record = ExpertSlotShape.slotBytes(record: model.expertRecordBytes)
         let held = min(OrigamiPlan.maximumSlots, Int(budget / UInt64(record)) / perSlab * perSlab)
         let context = OrigamiPlan.contextPlan(
             model: model, host: host, context: changed.context, memoryLimit: changed.memoryLimit, expertMemory: changed.expertMemory,

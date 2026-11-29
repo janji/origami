@@ -46,15 +46,17 @@ package final class GGMLMatrixKernels {
     }
 
     /// output[r][o] = sum_i W[o][i] * input[r][i] for r in 0..<rows (input rows `width` f32 apart, output rows
-    /// `outputs` f32 apart). Small `rows` (decode, up to 8) use ggml's mul_mv kernels, larger ones mul_mm.
+    /// `outputs` f32 apart). Small `rows` (decode, up to 8) use ggml's mul_mv kernels, larger ones mul_mm; `matrix` takes
+    /// mul_mm at any count, which gives a row the same bits in a dispatch of any size.
     /// Validates sizes and alignment and throws EngineError on misuse. Encodes into the caller's encoder.
     /// Offsets are multiples of 16 bytes; rows x outputs stays below 2^31 (ggml's int32 output indexing, both paths).
     package func encode(
         _ encoder: MTLComputeCommandEncoder, type: Int, weights: MTLBuffer, weightOffset: Int,
         width: Int, outputs: Int, input: MTLBuffer, inputOffset: Int, rows: Int,
-        output: MTLBuffer, outputOffset: Int
+        output: MTLBuffer, outputOffset: Int, matrix: Bool = false
     ) throws {
         let shape = try self.shape(type: type, width: width, outputs: outputs, rows: rows)
+        let mm = (rows > 8 || matrix) && width >= 64
         try check(
             shape, weights: weights, weightOffset: weightOffset, input: input, inputOffset: inputOffset, output: output,
             outputOffset: outputOffset)
@@ -63,7 +65,7 @@ package final class GGMLMatrixKernels {
         let memory: Int
         let groups: MTLSize
         let simdgroups: Int
-        if rows > 8 && width >= 64 {
+        if mm {
             let edge = outputs % 64 != 0 || rows % 32 != 0
             pipeline = try self.pipeline(
                 "kernel_mul_mm_\(shape.kernel.name)_f32", [(700, width % 32 != 0 ? 1 : 0), (701, edge ? 1 : 0)],
@@ -79,7 +81,8 @@ package final class GGMLMatrixKernels {
             (pipeline, args, memory, groups, simdgroups) = try mulMV(
                 shape, type: type, width: width, outputs: outputs, rows: rows, variant: "")
         }
-        let encoder = try willDispatch?(encoder, "\(rows > 8 && width >= 64 ? "mm" : "mv")_\(type)") ?? encoder
+        let encoder = try willDispatch?(encoder, "\(mm ? "mm" : "mv")_\(type)") ?? encoder
+        KernelProfile.note(encoder, bytes: shape.weightBytes + shape.inputBytes + shape.outputBytes, detail: "\(width)x\(outputs)")
         encoder.setComputePipelineState(pipeline)
         args.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
         encoder.setBuffer(weights, offset: weightOffset, index: 1)
@@ -132,6 +135,8 @@ package final class GGMLMatrixKernels {
             used[ObjectIdentifier(matrix.buffer)] = matrix.buffer
         }
         let encoder = try willDispatch?(encoder, "mvbatch_\(type)") ?? encoder
+        KernelProfile.note(
+            encoder, bytes: matrices.count * (shape.weightBytes + shape.inputBytes + shape.outputBytes), detail: "\(width)x\(outputs)")
         encoder.setComputePipelineState(pipeline)
         args.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
         encoder.setBuffer(input, offset: inputOffset, index: 2)
@@ -276,6 +281,10 @@ package final class GGMLMatrixKernels {
             shape, type: type, width: width, outputs: outputs, rows: 1, variant: "gather_")
         var table = [UInt64(part), UInt64(inputStride), UInt64(outputStride), UInt64(groups.width)]
         let encoder = try willDispatch?(encoder, "mvgather_\(type)") ?? encoder
+        // The matrix count is the grid's second value, written before the dispatch runs.
+        KernelProfile.note(
+            encoder, bytes: shape.weightBytes + shape.inputBytes + shape.outputBytes, times: (grid.buffer, grid.offset + 4),
+            detail: "\(width)x\(outputs)")
         encoder.setComputePipelineState(pipeline)
         args.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
         encoder.setBuffer(input, offset: inputOffset, index: 2)
@@ -283,6 +292,60 @@ package final class GGMLMatrixKernels {
         encoder.setBytes(&table, length: 32, index: 4)
         encoder.setBuffer(records, offset: 0, index: 5)
         encoder.setBuffer(ranks, offset: 0, index: 6)
+        encoder.setThreadgroupMemoryLength(max(memory, 16), index: 0)
+        encoder.dispatchThreadgroups(
+            indirectBuffer: grid.buffer, indirectBufferOffset: grid.offset,
+            threadsPerThreadgroup: MTLSize(width: 32, height: simdgroups, depth: 1))
+    }
+
+    /// Queued decode's tile by ggml type: simdgroups a threadgroup and rows a simdgroup of the gathered kernels (otherwise
+    /// ggml's). Rows other than ggml's take the `_r<rows>` kernels; the IQ2/IQ3 types keep 2 simdgroups (their codebook
+    /// fill assumes it). A row computes the same bits in any tile. IQ4_NL and Q2_0 take 4 x 8 (ggml: 2 x 2 and 2 x 8): one
+    /// record's 640-wide down was 640 and 160 threadgroups of a few blocks each (`--bench-gather-tiles`: IQ4_NL about
+    /// half the time, Q2_0 a tenth less); the IQ2/IQ3 types measured no faster in other tiles.
+    nonisolated(unsafe) package static var gatherTiles: [Int: (simdgroups: Int, rows: Int)] = [20: (4, 8), 42: (4, 8)]
+
+    /// The threadgroups `encodeGathered` steps over for one matrix of `type` (ggml's mul_mv grid width for one row).
+    package func gatherGroups(type: Int, width: Int, outputs: Int) throws -> Int {
+        try mulMV(
+            shape(type: type, width: width, outputs: outputs, rows: 1), type: type, width: width, outputs: outputs, rows: 1,
+            variant: "gather_"
+        )
+        .3.width
+    }
+
+    /// `encodeGathered` of two matrices of each record in one dispatch (a layer's gate and up, one type and shape, the
+    /// same input): matrix z at `parts.0` into `outputs.0`, at `parts.1` into `outputs.1`, each the bits `encodeGathered`
+    /// gives it. The grid at `grid` must have depth 2.
+    package func encodeGatheredPair(
+        _ encoder: MTLComputeCommandEncoder, type: Int, parts: (Int, Int), width: Int, outputs count: Int, records: MTLBuffer,
+        ranks: MTLBuffer, grid: (buffer: MTLBuffer, offset: Int), input: MTLBuffer, outputs: (MTLBuffer, MTLBuffer), outputStride: Int
+    ) throws {
+        let shape = try self.shape(type: type, width: width, outputs: count, rows: 1)
+        guard batches(type: type), parts.0 >= 0, parts.0 % 16 == 0, parts.1 >= 0, parts.1 % 16 == 0, outputStride >= shape.outputBytes,
+            records.length >= 80, ranks.length >= 40, grid.offset >= 0, grid.offset % 4 == 0, grid.offset + 12 <= grid.buffer.length,
+            shape.inputBytes <= input.length, 9 * outputStride + shape.outputBytes <= min(outputs.0.length, outputs.1.length),
+            [records, ranks, grid.buffer, input, outputs.0, outputs.1].allSatisfy({ $0.device.registryID == device.registryID }),
+            input !== outputs.0, input !== outputs.1, outputs.0 !== outputs.1
+        else {
+            throw EngineError("Invalid gathered \(GGUFQuant.name(type)) matrix pairs of \(count) x \(width)")
+        }
+        let (pipeline, args, memory, groups, simdgroups) = try mulMV(
+            shape, type: type, width: width, outputs: count, rows: 1, variant: "gather2_")
+        var table = [UInt64(parts.0), 0, UInt64(outputStride), UInt64(groups.width)]
+        var second = UInt64(parts.1)
+        KernelProfile.note(
+            encoder, bytes: 2 * (shape.weightBytes + shape.inputBytes + shape.outputBytes), times: (grid.buffer, grid.offset + 4),
+            detail: "\(width)x\(count) x2")
+        encoder.setComputePipelineState(pipeline)
+        args.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(outputs.0, offset: 0, index: 3)
+        encoder.setBytes(&table, length: 32, index: 4)
+        encoder.setBuffer(records, offset: 0, index: 5)
+        encoder.setBuffer(ranks, offset: 0, index: 6)
+        encoder.setBuffer(outputs.1, offset: 0, index: 7)
+        encoder.setBytes(&second, length: 8, index: 8)
         encoder.setThreadgroupMemoryLength(max(memory, 16), index: 0)
         encoder.dispatchThreadgroups(
             indirectBuffer: grid.buffer, indirectBufferOffset: grid.offset,
@@ -351,6 +414,10 @@ package final class GGMLMatrixKernels {
         } else if Self.splits.contains(type), width / 32 < 32, 32 % (width / 32) == 0 {
             nr0 = 8
             split = true
+        }
+        if variant.hasPrefix("gather"), !split, let tile = Self.gatherTiles[type], tile.rows != nr0 || tile.simdgroups != sg {
+            if tile.rows != nr0 { name = "kernel_mul_mv_\(variant)\(shape.kernel.name)_r\(tile.rows)_f32" }
+            (sg, nr0) = (tile.simdgroups, tile.rows)
         }
         let pipeline = try self.pipeline(name, [(600, sg), (605, split ? 1 : 0)], shorts: [602, 603, 604], simdgroups: sg)
         let args = Self.kargs([
@@ -4151,6 +4218,31 @@ package final class GGMLMatrixKernels {
                 const uint3 tgpig = uint3(x, 0, 0); \
                 __VA_ARGS__; \
             } \
+        } \
+        /* gather2: two matrices of each record in one dispatch, grid depth 2: z = 0 the one at `part` into dst, z = 1 */ \
+        /* the one at `part2` into dst2 (a layer's gate and up over one input); each row the gather kernel's bits. */ \
+        [[host_name("kernel_mul_mv_gather2_" #NAME "_f32")]] \
+        kernel void kernel_mul_mv_gather2_##NAME##_f32( \
+                constant ggml_metal_kargs_mul_mv & args [[buffer(0)]], \
+                device const char * src1_base [[buffer(2)]], \
+                device       char * dst_base [[buffer(3)]], \
+                constant origami_mv_gather & table [[buffer(4)]], \
+                constant origami_records10 & records [[buffer(5)]], \
+                constant uint * ranks [[buffer(6)]], \
+                device       char * dst2_base [[buffer(7)]], \
+                constant uint64_t & part2 [[buffer(8)]], \
+                threadgroup  char * shmem [[threadgroup(0)]], \
+                uint3  position[[threadgroup_position_in_grid]], \
+                uint3  grid[[threadgroups_per_grid]], \
+                ushort tiisg[[thread_index_in_simdgroup]], \
+                ushort sgitg[[simdgroup_index_in_threadgroup]]) { \
+            device const char * src0 = records.values[position.y] + (position.z == 0 ? table.part : part2); \
+            device const char * src1 = src1_base + ranks[position.y] * table.inputStride; \
+            device       char * dst  = (position.z == 0 ? dst_base : dst2_base) + ranks[position.y] * table.outputStride; \
+            for (uint x = position.x; x < table.groups; x += grid.x) { \
+                const uint3 tgpig = uint3(x, 0, 0); \
+                __VA_ARGS__; \
+            } \
         }
         ORIGAMI_MV_GATHER(q2_0, kernel_mul_mv_q2_0_f32_impl<N_R0_Q2_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg))
         ORIGAMI_MV_GATHER(q4_0, mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
@@ -4173,5 +4265,22 @@ package final class GGMLMatrixKernels {
         ORIGAMI_MV_GATHER(iq4_nl, kernel_mul_mv_iq4_nl_f32_impl<N_R0_IQ4_NL, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         ORIGAMI_MV_GATHER(iq4_xs, kernel_mul_mv_iq4_xs_f32_impl<N_R0_IQ4_XS, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         ORIGAMI_MV_GATHER(mxfp4, kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        // Origami: queued decode's wider tiles (`gatherTiles`): the same kernels with more rows a simdgroup. Each row's
+        // arithmetic does not depend on how many rows a simdgroup holds, so a row's bits are the default tile's.
+        ORIGAMI_MV_GATHER(q2_0_r16, kernel_mul_mv_q2_0_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(q2_0_r32, kernel_mul_mv_q2_0_f32_impl<32, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq4_nl_r4, kernel_mul_mv_iq4_nl_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq4_nl_r8, kernel_mul_mv_iq4_nl_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq4_nl_r16, kernel_mul_mv_iq4_nl_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq2_xxs_r8, kernel_mul_mv_iq2_xxs_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq2_xxs_r16, kernel_mul_mv_iq2_xxs_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq2_xs_r8, kernel_mul_mv_iq2_xs_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq2_xs_r16, kernel_mul_mv_iq2_xs_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq3_xxs_r8, kernel_mul_mv_iq3_xxs_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq3_xxs_r16, kernel_mul_mv_iq3_xxs_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq3_s_r8, kernel_mul_mv_iq3_s_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq3_s_r16, kernel_mul_mv_iq3_s_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq2_s_r8, kernel_mul_mv_iq2_s_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_GATHER(iq2_s_r16, kernel_mul_mv_iq2_s_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         """#
 }

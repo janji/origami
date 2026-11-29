@@ -54,13 +54,13 @@ extension RuntimeConfiguration {
         let short = try fixed(1)
         let noFrontier = try fixed(0, elasticDecodeResidency ? 0 : nil)
         let lent = elasticDecodeResidency ? try fixed(0, 0, geometry.heldArenaBytes(live: 0, growth: 0)) : noFrontier
-        let slab = UInt64(experts.slotsPerSlab * PackStore.expertBytes)
+        let slab = UInt64(experts.slotsPerSlab * ExpertCache.slotBytes)
         func slots(_ fixed: UInt64) throws -> Int {
             let bytes = min(experts.cacheBytes, (usable - fixed) / slab * slab)
             guard bytes >= experts.prefillCacheBytes else {
                 throw EngineError("Phase owners displace required prefill experts", code: "insufficient_memory")
             }
-            return Int(bytes / UInt64(PackStore.expertBytes))
+            return Int(bytes / UInt64(ExpertCache.slotBytes))
         }
         guard experts.prefillCacheBytes <= usable - cold, experts.cacheBytes <= usable - lent else {
             throw EngineError("Configured expert capacity exceeds complete admission", code: "insufficient_memory")

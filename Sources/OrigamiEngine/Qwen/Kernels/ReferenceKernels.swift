@@ -414,6 +414,15 @@ public final class ReferenceKernels {
             tileRows = rows
             groupWidth = 256
             partialBytes = 0
+        } else if quantizedTiled && rows == 1 && schedule.kind == "qmv" && schedule.valuesPerLane == 8 && schedule.laneCount == 32
+            && DecodeProjectionKernel.supportsQMV8(width: width, outputs: outputs)
+        {
+            // One row of the 8-a-lane schedule: eight output rows a SIMD group, each row the reference's arithmetic.
+            implementation = "pinned_qmv_rows8_shared_activation"
+            kernel = "projection_qmv8_rows8"
+            tileRows = 1
+            groupWidth = 64
+            partialBytes = 0
         } else {
             implementation = schedule.kind.hasPrefix("qmm") ? "scalar_float32_k_order" : "pinned_qmv_lane_schedule"
             kernel = schedule.kind.hasPrefix("qmm") ? "qmm_pinned_reference" : "qmv_pinned_reference"
@@ -449,6 +458,11 @@ public final class ReferenceKernels {
         else {
             throw EngineError("Encoded affine4 plan or buffer differs from source contract")
         }
+        if plan.kernel == "projection_qmv8_rows8" {
+            return try decodeProjection().encodeQMV8(
+                command, input: input, width: plan.width,
+                weights: .init(words: words, scales: scales, biases: biases, rows: plan.outputs), output: output)
+        }
         if plan.kernel == "projection_tile8" {
             try decodeProjection().encode(
                 command, input: input, width: plan.width,
@@ -471,6 +485,9 @@ public final class ReferenceKernels {
         }
         let target = plan.partialBytes == 0 ? output : partials!
         let (first, state) = try encoder(plan.kernel, inputs: [input, words, scales, biases], result: target)
+        KernelProfile.note(
+            first, bytes: plan.outputs * plan.width / 2 + plan.outputs * plan.width / ModelLayout.group * 4,
+            detail: "\(plan.width)x\(plan.outputs)\(plan.rows > 1 ? " tile" : "")")
         if plan.kernel == "qmm_pinned_tiled_partitions" || plan.kernel == "qmm_pinned_tiled32_partitions"
             || plan.kernel == "qmm_pinned_tiled32_prefetch_partitions" || plan.kernel == QuantizedMMABF16Kernel.name
         {
@@ -780,6 +797,7 @@ public final class ReferenceKernels {
         guard pipeline.threadExecutionWidth == 32, pipeline.maxTotalThreadsPerThreadgroup >= 32,
             let encoder = command.makeComputeCommandEncoder()
         else { throw EngineError("GDN recurrence encoder allocation failed") }
+        KernelProfile.note(encoder, bytes: 2 * stateCount * 4)
         encoder.setComputePipelineState(pipeline)
         for (index, buffer) in inputs.enumerated() {
             encoder.setBuffer(buffer, offset: index < 3 ? qkvOffsets[index] : (index == 5 ? initialOffset : 0), index: index)

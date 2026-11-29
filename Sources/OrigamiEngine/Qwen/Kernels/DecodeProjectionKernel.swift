@@ -86,6 +86,9 @@ package final class DecodeProjectionKernel {
             pipelines[key] = pipeline
         }
         guard let e = command.makeComputeCommandEncoder() else { throw EngineError("Tile8 projection encoder unavailable") }
+        KernelProfile.note(
+            e, bytes: weights.reduce(0) { $0 + width * $1.rows / 2 + width * $1.rows / ModelLayout.group * 4 },
+            detail: "\(width)x\(weights.map { String($0.rows) }.joined(separator: "+"))")
         let other = second ?? first
         e.setComputePipelineState(pipeline)
         for (i, buffer) in [
@@ -97,6 +100,39 @@ package final class DecodeProjectionKernel {
         e.dispatchThreads(
             MTLSize(width: (first.rows + (second?.rows ?? 0)) / 8 * 32, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        e.endEncoding()
+    }
+
+    /// `projection_qmv8_rows8`'s widths: one-row `qmv` schedules (8 values a lane) in whole 8-value chunks.
+    static func supportsQMV8(width: Int, outputs: Int) -> Bool { width % 8 == 0 && width % 512 != 0 && outputs % 8 == 0 }
+    /// One row of `weights` (an 8-values-a-lane `qmv` schedule) on `projection_qmv8_rows8`.
+    func encodeQMV8(_ command: MTLCommandBuffer, input: MTLBuffer, width: Int, weights w: Weights, output: MTLBuffer) throws {
+        guard Self.supportsQMV8(width: width, outputs: w.rows), command.commandQueue.device.registryID == device.registryID,
+            command.status == .notEnqueued, input.length >= width * 2, output.length >= w.rows * 4,
+            [input, w.words, w.scales, w.biases, output].allSatisfy({ $0.device.registryID == device.registryID }),
+            ![input, w.words, w.scales, w.biases].contains(where: { $0 === output }), w.words.length >= width * w.rows / 2,
+            w.scales.length >= width * w.rows / ModelLayout.group * 2, w.biases.length >= width * w.rows / ModelLayout.group * 2
+        else { throw EngineError("Invalid qmv8 decode projection resources") }
+        let pipeline: MTLComputePipelineState
+        if let cached = pipelines["qmv8"] {
+            pipeline = cached
+        } else {
+            pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "projection_qmv8_rows8")!)
+            guard pipeline.threadExecutionWidth == 32, pipeline.maxTotalThreadsPerThreadgroup >= 64 else {
+                throw EngineError("qmv8 decode projection resource limit differs")
+            }
+            pipelines["qmv8"] = pipeline
+        }
+        guard let e = command.makeComputeCommandEncoder() else { throw EngineError("qmv8 projection encoder unavailable") }
+        KernelProfile.note(
+            e, bytes: width * w.rows / 2 + width * w.rows / ModelLayout.group * 4, detail: "\(width)x\(w.rows)")
+        e.setComputePipelineState(pipeline)
+        for (i, buffer) in [input, w.words, w.scales, w.biases].enumerated() { e.setBuffer(buffer, offset: 0, index: i) }
+        var shape = [UInt32(width), UInt32(w.rows)]
+        e.setBytes(&shape, length: 8, index: 4)
+        e.setBuffer(output, offset: 0, index: 5)
+        e.dispatchThreads(
+            MTLSize(width: w.rows / 8 * 32, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
         e.endEncoding()
     }
 
@@ -160,6 +196,43 @@ package final class DecodeProjectionKernel {
                 #pragma unroll
                 for(uint r=0;r<8;r++) {float sum=simd_sum(result[xr][r]);if(lane==0)out[xr*stride+row+r]=round_bf16(sum);}
             }
+        }
+        // The one-row `qmv` schedule (8 values a lane, 256 a step: widths that are not multiples of 512, such as the shared
+        // expert's down at 640), eight output rows a SIMD group sharing the activation loads and bias sums. Each row keeps
+        // qmv_pinned_reference's chunk arithmetic, step order and SIMD sum, so it is BITWISE equal to it.
+        kernel void projection_qmv8_rows8(device const ushort *x [[buffer(0)]], device const uint *words [[buffer(1)]],
+            device const ushort *scales [[buffer(2)]], device const ushort *biases [[buffer(3)]],
+            constant uint *shape [[buffer(4)]], device float *out [[buffer(5)]],
+            uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+            uint width=shape[0], first=(tid/32)*8;
+            float result[8]={0,0,0,0,0,0,0,0};
+            for(uint lo=lane*8;lo<width;lo+=256) {
+                float values[8];float biasSum=0.0f;
+                #pragma unroll
+                for(uint i=0;i<8;i+=4) {
+                    #pragma unroll
+                    for(uint j=0;j<4;j++)values[i+j]=from_bf16(x[lo+i+j]);
+                    biasSum=biasSum+round_bf16(round_bf16(round_bf16(values[i]+values[i+1])+values[i+2])+values[i+3]);
+                }
+                #pragma unroll
+                for(uint r=0;r<8;r++) {
+                    uint row=first+r;
+                    uint packed=words[row*(width/8)+lo/8];
+                    float quantSum=0.0f;
+                    #pragma unroll
+                    for(uint i=0;i<8;i+=4) {
+                        float products[4];
+                        #pragma unroll
+                        for(uint j=0;j<4;j++)products[j]=values[i+j]*QVAL((packed>>((i+j)*4))&15);
+                        quantSum=quantSum+(((products[0]+products[1])+products[2])+products[3]);
+                    }
+                    uint index=row*(width/QGROUP)+lo/QGROUP;
+                    float dot=fma(QSCALE(scales,biases,index),quantSum,biasSum*QBIAS(biases,index));
+                    result[r]=result[r]+dot;
+                }
+            }
+            #pragma unroll
+            for(uint r=0;r<8;r++) {float sum=simd_sum(result[r]);if(lane==0)out[first+r]=round_bf16(sum);}
         }
 
         """#

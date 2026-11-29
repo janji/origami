@@ -119,9 +119,10 @@ public final class PersistentConversation {
     /// suffix supplied on trust. New sampling/parser state is owned by the driver.
     /// `exactTimeline` (an exact request): reuse only timelines without fast decode rows
     /// (FastLateMissSkip.isExactTimeline); otherwise the selection is unchanged.
+    /// `saved(n)`: the prompt cache holds this prompt's first n tokens (an exact request backs up to it, `backsUp`).
     package func prepare(
         prompt: [Int], maximumOutput: Int, executor: SerialExecutor, exactTimeline: Bool = false,
-        images: [ImageKey] = [], reuse: Bool = true
+        images: [ImageKey] = [], reuse: Bool = true, saved: (Int) -> Bool = { _ in false }
     ) throws -> SequenceState {
         // In memory, fast rows exist only where fast is allowed (fixed at load): every request is exact otherwise, and
         // the one way in from disk (`PrefixReuseController.restoreConversation`) tests every exact request's image.
@@ -137,7 +138,8 @@ public final class PersistentConversation {
             consumedIDs.count <= ids.count, consumedIDs.elementsEqual(ids.prefix(consumedIDs.count)),
             ImageKey.below(timelineImages, consumedIDs.count) == ImageKey.below(images, consumedIDs.count),
             state.tokenCount < ids.count || logits != nil,
-            try !memoryExact || FastLateMissSkip.isExactTimeline(segments, arithmeticEpoch: identity.arithmeticEpoch)
+            try !memoryExact || FastLateMissSkip.isExactTimeline(segments, arithmeticEpoch: identity.arithmeticEpoch),
+            !exactTimeline || !backsUp(state.tokenCount, segments: segments, ids: ids, images: images, saved: saved)
         {
             try state.validate()
             try executor.resume(
@@ -153,7 +155,8 @@ public final class PersistentConversation {
         leaveTimeline(for: ids, images: images)
         // An isolated tuning run cannot borrow a matching prompt's pages; let admission evict its protection if needed.
         if !reuse { protectedPrompt = nil }
-        let selected = try reusableFrontier(for: ids, images: images, exactTimeline: memoryExact, reuse: reuse)
+        let selected = try reusableFrontier(
+            for: ids, images: images, exactTimeline: memoryExact, wholeRead: exactTimeline, reuse: reuse, saved: saved)
         let state = try executor.begin(
             inputTokens: prompt.count, outputTokens: maximumOutput, pageArena: arena,
             upcomingInput: frontierStore == nil ? nil : prompt.count - (selected?.consumedIDs.count ?? 0))
@@ -196,10 +199,35 @@ public final class PersistentConversation {
         return protectedPrompt.map { matches($0.consumedIDs, $0.images) } ?? false
     }
 
+    /// An exact request continues a timeline only where a whole read of the prompt holds the same rows: at a multiple
+    /// of 256 (where a whole read's tiles start), at the prompt's end, or past a reply's decode rows (decode arithmetic,
+    /// which no prompt read reproduces, so such a timeline is continued as it is). A prompt read that ended inside a tile
+    /// ended in a short tail tile, whose dense projections and experts take other schedules than the full tile a whole
+    /// read computes there, and tiles counted from it would never meet a whole read's again.
+    package static func continuesWholeRead(_ consumed: Int, segments: [CheckpointSegment], prompt: Int) -> Bool {
+        consumed % 256 == 0 || consumed == prompt || segments.contains { $0.phase == .decode }
+    }
+    /// Whether an exact request should leave a timeline of `consumed` tokens for its last multiple of 256 (re-reading
+    /// at most 255 tokens): it does not continue a whole read, and that point is held in memory or saved, or is 0.
+    private func backsUp(
+        _ consumed: Int, segments: [CheckpointSegment], ids: [Int64], images: [ImageKey], saved: (Int) -> Bool
+    ) -> Bool {
+        guard !Self.continuesWholeRead(consumed, segments: segments, prompt: ids.count) else { return false }
+        let aligned = consumed / 256 * 256
+        return aligned == 0 || saved(aligned)
+            || frontiers.images.contains { image in
+                image.identity == identity && image.consumedIDs.count == aligned && image.consumedIDs.elementsEqual(ids.prefix(aligned))
+                    && image.images == ImageKey.below(images, aligned)
+            }
+    }
+
     /// Isolated prefill tuning bypasses even a complete matching image, without removing unrelated cached images.
-    package func reusableFrontier(for ids: [Int64], images: [ImageKey] = [], exactTimeline: Bool = false, reuse: Bool = true) throws
-        -> ModelCheckpoint?
-    {
+    /// `wholeRead` (an exact request): an image that does not continue a whole read gives way to its last multiple of
+    /// 256 when that is held (`backsUp`): the image there, or none (a cold state, which the saved prompt then restores).
+    package func reusableFrontier(
+        for ids: [Int64], images: [ImageKey] = [], exactTimeline: Bool = false, wholeRead: Bool = false, reuse: Bool = true,
+        saved: (Int) -> Bool = { _ in false }
+    ) throws -> ModelCheckpoint? {
         guard reuse else { return nil }
         let compatible = frontiers.images.filter { image in
             let n = image.consumedIDs.count
@@ -215,6 +243,16 @@ public final class PersistentConversation {
                 try FastLateMissSkip.isExactTimeline($0.segments, arithmeticEpoch: identity.arithmeticEpoch)
             }
             .max { $0.consumedIDs.count < $1.consumedIDs.count }
+        }
+        if wholeRead, let longest = selected,
+            backsUp(longest.consumedIDs.count, segments: longest.segments, ids: ids, images: images, saved: saved)
+        {
+            record("whole_read_tile_boundary")
+            let aligned = longest.consumedIDs.count / 256 * 256
+            selected = try compatible.first {
+                try $0.consumedIDs.count == aligned
+                    && (!exactTimeline || FastLateMissSkip.isExactTimeline($0.segments, arithmeticEpoch: identity.arithmeticEpoch))
+            }
         }
         return selected
     }
@@ -264,9 +302,10 @@ public final class PersistentConversation {
         }
     }
 
-    package func discardPendingIfAbsent(_ state: SequenceState, prompt: [Int]) {
+    /// `exact`: a pending output is always read with the prompt, never as a one-row tile (`continuesWholeRead`).
+    package func discardPendingIfAbsent(_ state: SequenceState, prompt: [Int], exact: Bool = false) {
         guard let pending = state.emittedButUnconsumed else { return }
-        if state.tokenCount >= prompt.count || prompt[state.tokenCount] != pending {
+        if exact || state.tokenCount >= prompt.count || prompt[state.tokenCount] != pending {
             state.emittedButUnconsumed = nil
             counters.pendingDiscarded += 1
         }

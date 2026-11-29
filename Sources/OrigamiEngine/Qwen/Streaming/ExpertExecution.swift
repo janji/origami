@@ -85,7 +85,7 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
         guard (1...512).contains(slotsPerSlab), (1...64).contains(readConcurrency), demandWindow > 0 else {
             throw EngineError("Invalid expert byte-budget configuration", code: "invalid_configuration")
         }
-        let slabBytes = UInt64(slotsPerSlab * PackStore.expertBytes)
+        let slabBytes = UInt64(slotsPerSlab * ExpertCache.slotBytes)
         let slabCount = cacheBytes / slabBytes
         guard slabCount > 0, slabCount <= UInt64(48 * 512 / slotsPerSlab) else {
             throw EngineError("Expert cache byte ceiling is outside bounded slab capacity", code: "invalid_configuration")
@@ -127,8 +127,8 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
             onlineCalibration: try values.decodeIfPresent(ExpertSourceOnlineCalibration.self, forKey: .onlineCalibration))
         try validate()
     }
-    public var cacheBytes: UInt64 { UInt64(cacheSlots * PackStore.expertBytes) }
-    public var prefillCacheBytes: UInt64 { UInt64(effectivePrefillCacheSlots * PackStore.expertBytes) }
+    public var cacheBytes: UInt64 { UInt64(cacheSlots * ExpertCache.slotBytes) }
+    public var prefillCacheBytes: UInt64 { UInt64(effectivePrefillCacheSlots * ExpertCache.slotBytes) }
     func validate() throws {
         try sourceCalibration.validate()
         try onlineCalibration?.validate()
@@ -387,7 +387,8 @@ public final class ExpertExecution {
                     reservedDemandConcurrent: min(configuration.readConcurrency * drives, demandOutstanding, running),
                     maximumOutstanding: outstanding, reservedDemandOutstanding: demandOutstanding,
                     maximumOutstandingBytes: pendingBytes, reservedDemandBytes: demandBytes)
-            scheduler = try IOScheduler(ledger: ledger, internalLimits: limits, externalLimits: packed, readHygiene: readHygiene)
+            scheduler = try IOScheduler(
+                ledger: ledger, internalLimits: limits, externalLimits: packed, readHygiene: readHygiene, demandFirst: readHygiene)
             let arena = configuration.tailReplicas ? try ExpertReplicaArena(ledger: ledger, device: device) : nil
             let estimator = try configuration.onlineCalibration.map {
                 try ExpertSourceOnlineEstimator(
@@ -495,9 +496,9 @@ public final class ExpertExecution {
     package func trimToBudget() throws -> UInt64 {
         // shortcut: a preparation still running when the trim arrives counts its slabs as cache here, so the trim can take
         // that much extra; they come back at the next growth. Prepared slabs are released first and never count.
-        let slab = UInt64(configuration.slotsPerSlab * PackStore.expertBytes)
+        let slab = UInt64(configuration.slotsPerSlab * ExpertCache.slotBytes)
         let minimum = min(
-            (UInt64(ConversationPhaseBudget.minimumSlots * PackStore.expertBytes) + slab - 1) / slab * slab, configuration.prefillCacheBytes
+            (UInt64(ConversationPhaseBudget.minimumSlots * ExpertCache.slotBytes) + slab - 1) / slab * slab, configuration.prefillCacheBytes
         )
         return try cache.trimToBudget(minimumBytes: minimum)
     }
@@ -564,11 +565,11 @@ public final class ExpertExecution {
         }
         let bytes = next == .prefill ? (prefillBytes ?? configuration.prefillCacheBytes) : (decodeBytes ?? configuration.cacheBytes)
         let recovery = recoveryBytes ?? bytes
-        guard bytes >= min(UInt64(ConversationPhaseBudget.minimumSlots * PackStore.expertBytes), configuration.prefillCacheBytes),
+        guard bytes >= min(UInt64(ConversationPhaseBudget.minimumSlots * ExpertCache.slotBytes), configuration.prefillCacheBytes),
             bytes <= configuration.cacheBytes,
-            bytes % UInt64(configuration.slotsPerSlab * PackStore.expertBytes) == 0,
+            bytes % UInt64(configuration.slotsPerSlab * ExpertCache.slotBytes) == 0,
             recovery >= bytes, recovery <= configuration.cacheBytes,
-            recovery % UInt64(configuration.slotsPerSlab * PackStore.expertBytes) == 0
+            recovery % UInt64(configuration.slotsPerSlab * ExpertCache.slotBytes) == 0
         else {
             throw EngineError("Prospective phase cache is outside configured slab bounds", code: "invalid_configuration")
         }
@@ -577,8 +578,8 @@ public final class ExpertExecution {
         // Set both limits under the cache lock so a concurrent lazy recovery cannot restore the preceding phase.
         if next == .decode, phase == .prefill {
             let prompt = cache.snapshot().byteLimit
-            prefillScheduling.promptCacheSlots += prompt / UInt64(PackStore.expertBytes)
-            prefillScheduling.promptCacheSlotsBelowDecode += (bytes > prompt ? bytes - prompt : 0) / UInt64(PackStore.expertBytes)
+            prefillScheduling.promptCacheSlots += prompt / UInt64(ExpertCache.slotBytes)
+            prefillScheduling.promptCacheSlotsBelowDecode += (bytes > prompt ? bytes - prompt : 0) / UInt64(ExpertCache.slotBytes)
         }
         try cache.resizeQuiescent(
             to: bytes, growthCeiling: next == .decode ? recovery : 0,
@@ -978,7 +979,7 @@ public final class ExpertExecution {
         let current = cache.snapshot()
         var value = Snapshot(
             mode: configuration.mode, configuration: configuration, cache: current, io: scheduler.snapshot(),
-            phase: phase, targetCacheSlots: Int(current.byteLimit / UInt64(PackStore.expertBytes)),
+            phase: phase, targetCacheSlots: Int(current.byteLimit / UInt64(ExpertCache.slotBytes)),
             targetCacheBytes: current.byteLimit,
             phaseTransitions: phaseTransitions, sequences: sequences, windows: windows,
             demandedExperts: demanded, consumedExperts: consumed, consumerJoinSeconds: consumerJoinSeconds,

@@ -1,3 +1,4 @@
+import CExactIO
 import CryptoKit
 import Foundation
 
@@ -357,7 +358,7 @@ public final class PackStore: @unchecked Sendable {
         guard length == buffer.count else { throw EngineError("Tensor destination length differs from span") }
         let file = try originalFile(span.file)
         try file.validateIdentity()
-        try file.read(offset: offset, into: buffer)
+        try Self.readPiece(file, offset: offset, into: buffer)
         try file.validateIdentity()
         if model.zeroCentredNorms, row == nil, span.dtype == "BF16", span.shape.count == 1,
             CheckpointConverter.plusOneNorms.contains(where: { canonical.hasSuffix($0) })
@@ -523,7 +524,7 @@ public final class PackStore: @unchecked Sendable {
         if let copy, let packed {
             do {
                 try packed.validateIdentity()
-                try packed.read(offset: Int64(row) * 100, into: buffer)
+                try Self.readPiece(packed, offset: Int64(row) * 100, into: buffer)
                 try packed.validateIdentity()
                 lock.lock()
                 packedPLEBytes += 100
@@ -556,6 +557,23 @@ public final class PackStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return copies.contains { $0.experts != nil && $0.held == ModelContract.layers * ModelContract.experts }
+    }
+
+    /// A read of less than a 16 KiB page (a PLE row or its pieces, an embedding row) that is not 4 KiB-aligned reads
+    /// the aligned 4 KiB blocks around it into an aligned buffer, uncached and direct, and copies its bytes out: read as
+    /// it is, the file cache would take a whole 16 KiB page from the drive for it. Same bytes either way.
+    package static func readPiece(_ file: ExactFile, offset: Int64, into buffer: UnsafeMutableRawBufferPointer) throws {
+        let align = Int64(ORIGAMI_UNALIGNED_PIECE_ALIGN)
+        let end = offset + Int64(buffer.count)
+        guard buffer.count > 0, buffer.count < 16_384, offset >= 0, UInt64(end) <= file.identity.size,
+            (offset | end) % align != 0 || Int(bitPattern: buffer.baseAddress) % Int(align) != 0
+        else { return try file.read(offset: offset, into: buffer) }
+        let start = offset / align * align
+        let blocks = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: Int(min(Int64(file.identity.size), (end + align - 1) / align * align) - start), alignment: Int(align))
+        defer { blocks.deallocate() }
+        try file.read(offset: start, into: blocks)
+        buffer.copyMemory(from: UnsafeRawBufferPointer(rebasing: blocks[Int(offset - start)..<Int(end - start)]))
     }
 
     private func readOriginalPLESpans(_ row: Int, into buffer: UnsafeMutableRawBufferPointer) throws {

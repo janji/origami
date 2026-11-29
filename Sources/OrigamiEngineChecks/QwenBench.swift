@@ -319,11 +319,126 @@ package enum QwenBench {
                 c, input: input, words: p.words, scales: p.scales, biases: p.biases, output: output, partials: partial, plan: plan,
                 simdMatrix: true)
         }
-        try project(w.sharedGate, s.inputBF16, s.sharedGate, s.sharedPartials[0], 2560, 640)
-        try project(w.sharedUp, s.inputBF16, s.sharedUp, s.sharedPartials[1], 2560, 640)
+        // As `WholeLayerExecution.encodeShared`: one row pairs gate and up in one dispatch.
+        let (g, u) = (w.sharedGate, w.sharedUp)
+        if try s.rows != 1
+            || !f.kernels.encodePairedDecodeProjection(
+                c, input: s.inputBF16, width: 2560, first: .init(words: g.words, scales: g.scales, biases: g.biases, rows: 640),
+                firstOutput: s.sharedGate, second: .init(words: u.words, scales: u.scales, biases: u.biases, rows: 640),
+                secondOutput: s.sharedUp)
+        {
+            try project(g, s.inputBF16, s.sharedGate, s.sharedPartials[0], 2560, 640)
+            try project(u, s.inputBF16, s.sharedUp, s.sharedPartials[1], 2560, 640)
+        }
         try f.scalars.encodeProduct(
             c, gate: s.sharedGate, up: s.sharedUp, output: s.sharedProduct, exceptions: s.sharedFlags, rows: s.rows)
         try project(w.sharedDown, s.sharedProduct, s.sharedOut, s.sharedPartials[2], 640, 2560)
+    }
+
+    /// The shared expert's decode gate and up (2560 -> 640 each) paired in one tile8 dispatch give the bits of the two
+    /// separate projections, the row-one plan's kernel (`WholeLayerExecution.encodeShared`).
+    package static func sharedPairBitwise() throws {
+        let f = try fixture()
+        let w = try layerWeights(f, seed: 41)
+        let x = try constant(f.device, count: 2560) { BF16.encode(Float(($0 * 37) % 1009 - 504) / 700) }
+        let plan = try f.kernels.pinnedProjectionPlan(rows: 1, width: 2560, outputs: 640, simdMatrix: true)
+        let outputs = try (0..<4).map { _ in try zeroed(f.device, 640 * 4) }
+        guard let command = f.queue.makeCommandBuffer() else { throw EngineError("No check command") }
+        for (p, o) in [(w.sharedGate, outputs[0]), (w.sharedUp, outputs[1])] {
+            try f.kernels.encodePinnedProjection(
+                command, input: x, words: p.words, scales: p.scales, biases: p.biases, output: o, partials: nil, plan: plan,
+                simdMatrix: true)
+        }
+        let (g, u) = (w.sharedGate, w.sharedUp)
+        guard
+            try f.kernels.encodePairedDecodeProjection(
+                command, input: x, width: 2560, first: .init(words: g.words, scales: g.scales, biases: g.biases, rows: 640),
+                firstOutput: outputs[2], second: .init(words: u.words, scales: u.scales, biases: u.biases, rows: 640),
+                secondOutput: outputs[3])
+        else { throw EngineError("The release plan does not pair the shared expert's gate and up") }
+        command.commit()
+        try command.waitBounded()
+        guard command.status == .completed else { throw EngineError.gpu("Shared pair check failed", command.error) }
+        for (a, b) in [(outputs[0], outputs[2]), (outputs[1], outputs[3])] {
+            guard memcmp(a.contents(), b.contents(), 640 * 4) == 0 else { throw EngineError("Paired shared projection differs") }
+        }
+        guard (0..<640).contains(where: { outputs[0].contents().assumingMemoryBound(to: Float.self)[$0] != 0 }) else {
+            throw EngineError("Shared pair check computed zeros")
+        }
+    }
+
+    /// `--bench-qwen shared-pair`: the shared expert's decode gate and up as two tile8 dispatches against one paired
+    /// dispatch, and its down on the reference QMV against projection_qmv8_rows8, 48 layers a token over four rotating weight sets, the two alternating encoder by encoder in the same
+    /// command buffers and timed by `KernelProfile` (a GPU shared with another process slows both alike).
+    static func sharedPairBench() throws {
+        let profile = try KernelProfile.start()
+        defer { KernelProfile.stop() }
+        let f = try fixture()
+        let sets = try (0..<4).map { try layerWeights(f, seed: UInt64(100 * $0)) }
+        let x = try constant(f.device, count: 2560) { BF16.encode(Float(($0 * 37) % 1009 - 504) / 700) }
+        let plan = try f.kernels.pinnedProjectionPlan(rows: 1, width: 2560, outputs: 640, simdMatrix: true)
+        let outputs = try (0..<4).map { _ in try zeroed(f.device, 640 * 4) }
+        // The down projection (640 -> 2560) on the reference QMV and on projection_qmv8_rows8.
+        let control = try ReferenceKernels(quantizedTiled: false)
+        let downPlans = try [control, f.kernels].map { try $0.pinnedProjectionPlan(rows: 1, width: 640, outputs: 2560, simdMatrix: true) }
+        let product = try constant(f.device, count: 640) { BF16.encode(Float(($0 * 53) % 1013 - 506) / 600) }
+        let downs = try (0..<2).map { _ in try zeroed(f.device, 2560 * 4) }
+        let runs = 9
+        for run in 0...runs {
+            if run == 1 { try KernelProfile.start() }  // the first run warms pipelines and pages
+            guard let command = f.queue.makeCommandBuffer() else { throw EngineError("Bench command unavailable") }
+            for layer in 0..<48 {
+                let w = sets[layer % 4]
+                let separate = {
+                    for (p, o) in [(w.sharedGate, outputs[0]), (w.sharedUp, outputs[1])] {
+                        try f.kernels.encodePinnedProjection(
+                            command, input: x, words: p.words, scales: p.scales, biases: p.biases, output: o, partials: nil, plan: plan,
+                            simdMatrix: true)
+                    }
+                }
+                let paired = {
+                    let (g, u) = (w.sharedGate, w.sharedUp)
+                    _ = try f.kernels.encodePairedDecodeProjection(
+                        command, input: x, width: 2560, first: .init(words: g.words, scales: g.scales, biases: g.biases, rows: 640),
+                        firstOutput: outputs[2], second: .init(words: u.words, scales: u.scales, biases: u.biases, rows: 640),
+                        secondOutput: outputs[3])
+                }
+                let down = { (k: Int) in
+                    try [control, f.kernels][k].encodePinnedProjection(
+                        command, input: product, words: w.sharedDown.words, scales: w.sharedDown.scales, biases: w.sharedDown.biases,
+                        output: downs[k], partials: nil, plan: downPlans[k], simdMatrix: true)
+                }
+                if (run + layer) % 2 == 0 {
+                    try separate()
+                    try paired()
+                    try down(0)
+                    try down(1)
+                } else {
+                    try paired()
+                    try separate()
+                    try down(1)
+                    try down(0)
+                }
+            }
+            command.commit()
+            command.waitUntilCompleted()
+        }
+        usleep(100_000)
+        let v = (KernelProfile.shared ?? profile).snapshot()
+        let matrix = 48 * Double(640 * 2560 / 2 + 640 * 2560 / 64 * 4)
+        for (name, key, bytes) in [
+            ("gate+up, two dispatches", "projection_tile8 [2560x640]", 2 * matrix),
+            ("gate+up, one paired", "projection_tile8 [2560x640+640]", 2 * matrix),
+            ("down, qmv_pinned_reference", "qmv_pinned_reference [640x2560]", matrix),
+            ("down, projection_qmv8_rows8", "projection_qmv8_rows8 [640x2560]", matrix),
+        ] {
+            let seconds = (v["kernel_seconds." + key] ?? 0) / Double(runs)
+            Swift.print(
+                String(
+                    format: "shared %@: %.3f ms/token (%.0f encoders), %.0f GB/s", name, seconds * 1e3,
+                    (v["kernel_encoders." + key] ?? 0) / Double(runs), bytes / seconds / 1e9))
+        }
+        guard memcmp(downs[0].contents(), downs[1].contents(), 2560 * 4) == 0 else { throw EngineError("qmv8 down differs") }
     }
 
     /// `ExpertProjection`-shaped records with sane scales and biases, `count` of them in buffers of 64.
@@ -354,9 +469,11 @@ package enum QwenBench {
     }
 
     package static func run(_ arguments: [String]) throws {
-        guard let mode = arguments.first, ["prefill", "decode"].contains(mode) else {
-            throw EngineError("Usage: engine-checks --bench-qwen <prefill [tokens] [waves] [MMA floor] [even]|decode>")
+        guard let mode = arguments.first, ["prefill", "decode", "shared-pair"].contains(mode) else {
+            throw EngineError("Usage: engine-checks --bench-qwen <prefill [tokens] [waves] [MMA floor] [even]|decode|shared-pair>")
         }
+        if mode == "shared-pair" { return try sharedPairBench() }
+        KernelProfile.startFromEnvironment()  // `ORIGAMI_KERNEL_PROFILE=1`: decode prints the token's kernels
         let f = try fixture(mmaMinRows: arguments.count > 3 ? Int(arguments[3]) ?? 192 : 192)
         if mode == "prefill" {
             let tokens = arguments.count > 1 ? Int(arguments[1]) ?? 2526 : 2526
@@ -525,6 +642,7 @@ package enum QwenBench {
         var commits: [Double] = []
         var singleEncode: [Double] = []
         // Runs 5 to 8 encode the same token into one command buffer: what the host's encode costs without new buffers.
+        let profile = KernelProfile.shared == nil ? nil : try KernelProfile.start()
         for run in 0...8 {
             let single = run >= 5 ? f.queue.makeCommandBuffer() : nil
             var commands: [MTLCommandBuffer] = []
@@ -581,6 +699,22 @@ package enum QwenBench {
                     "token (48 GDN-shaped layers, 97 commands, %.0f dispatches): GPU busy %.2f ms, GPU span %.2f ms, host encode and commit %.2f ms (commits %.2f ms; includes waits at the queue's in-flight limit)",
                 counts[0].rounded(.down), median(busy) * 1e3, median(spans) * 1e3, median(encode) * 1e3, median(commits) * 1e3))
         Swift.print(String(format: "the same token encoded into one command buffer: host encode %.2f ms", median(singleEncode) * 1e3))
+        if let profile {
+            usleep(100_000)  // the last completed handlers
+            let v = profile.snapshot()
+            let names = v.keys.filter { $0.hasPrefix("kernel_seconds.") }.map { String($0.dropFirst(15)) }
+            let total = names.reduce(0.0) { $0 + v["kernel_seconds." + $1]! } / 9
+            Swift.print(String(format: "kernel profile, per token (9 runs; timed encoders sum to %.2f ms):", total * 1e3))
+            Swift.print("     ms  share  encoders      MB   GB/s  kernel")
+            for name in names.sorted(by: { v["kernel_seconds." + $0]! > v["kernel_seconds." + $1]! }) {
+                let seconds = v["kernel_seconds." + name]! / 9
+                let bytes = v["kernel_bytes." + name]! / 9
+                Swift.print(
+                    String(
+                        format: "%7.3f %5.1f%% %9.0f %7.1f %6.0f  %@", seconds * 1e3, seconds / total * 100,
+                        v["kernel_encoders." + name]! / 9, bytes / 1e6, seconds > 0 ? bytes / seconds / 1e9 : 0, name))
+            }
+        }
         Swift.print("real model: about 100 ms of GPU per token (73% of 137 ms at 7.3 tok/s)")
         try encoderCost(f)
     }

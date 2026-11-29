@@ -64,9 +64,14 @@ public final class ExpertBuffer: @unchecked Sendable {
 /// up to three classes (`SizeClasses`), the byte limit split between them by their layers' bytes, so each layer keeps the
 /// same share of records as with one class while the padding of smaller layers' slots holds more records.
 public final class ExpertCache: @unchecked Sendable {
-    /// Record size classes: each class's slot bytes, and each layer's class.
+    /// One slot: `PackStore.expertBytes` rounded up to 4 KiB, so an uncached read lands in the slot directly (the 4-bit
+    /// records already are; a GGUF's are not). Cache sizes, slabs and memory plans count slots in these bytes.
+    public static var slotBytes: Int { ExpertSlotShape.slotBytes(record: PackStore.expertBytes) }
+    /// Record size classes: each class's record bytes (its largest record), and each layer's class.
     public struct SizeClasses: Equatable, Sendable {
         public let recordBytes, layerClasses: [Int]
+        /// Each class's slot: its record bytes rounded up to 4 KiB (`ExpertSlotShape.slotBytes`).
+        package var slotBytes: [Int] { recordBytes.map { ExpertSlotShape.slotBytes(record: $0) } }
         public init(recordBytes: [Int], layerClasses: [Int]) {
             self.recordBytes = recordBytes
             self.layerClasses = layerClasses
@@ -77,7 +82,7 @@ public final class ExpertCache: @unchecked Sendable {
         }
         /// Each class's share of a byte limit: its layers' count times its slot bytes.
         var weights: [UInt64] {
-            recordBytes.indices.map { c in UInt64(layerClasses.filter { $0 == c }.count * recordBytes[c]) }
+            slotBytes.indices.map { c in UInt64(layerClasses.filter { $0 == c }.count * slotBytes[c]) }
         }
         /// For records of `layerBytes` (per layer, each at most the largest): at most three classes, the grouping of the
         /// sorted distinct sizes that leaves the least padding (each class is its largest member's size). One class when
@@ -272,7 +277,7 @@ public final class ExpertCache: @unchecked Sendable {
 
     /// `sizes`: the record size classes asked for (`SizeClasses.grouping` of a mixed-size GGUF's layers). They are used
     /// only when each class's share of `byteLimit` holds `minimumClassRecords` records (and the 32 reuse admission needs);
-    /// otherwise every slot is `PackStore.expertBytes`, as with one class. Limits are in bytes either way.
+    /// otherwise every slot is `ExpertCache.slotBytes`, as with one class. Limits are in bytes either way.
     public init(
         device: MTLDevice, ledger: MemoryLedger, byteLimit: UInt64, slotsPerSlab: Int = 8,
         maximumByteLimit: UInt64? = nil, reuseAdmission: Bool = false, sizes asked: SizeClasses = .one, minimumClassRecords: Int = 0
@@ -281,7 +286,7 @@ public final class ExpertCache: @unchecked Sendable {
         let enough = max(minimumClassRecords, reuseAdmission ? 32 : 0, slotsPerSlab)
         let sizes =
             asked.recordBytes.count > 1
-                && zip(Self.split(byteLimit, asked, slotsPerSlab: slotsPerSlab), asked.recordBytes).allSatisfy {
+                && zip(Self.split(byteLimit, asked, slotsPerSlab: slotsPerSlab), asked.slotBytes).allSatisfy {
                     $0 >= UInt64(enough * $1)
                 }
             ? asked : .one
@@ -294,7 +299,7 @@ public final class ExpertCache: @unchecked Sendable {
             classes: sizes.recordBytes.indices.map { c in
                 let layers = sizes.layerClasses.filter { $0 == c }.count
                 return .init(
-                    recordBytes: sizes.recordBytes[c], slotsPerSlab: slotsPerSlab, byteLimit: limits[c], maximumByteLimit: maxima[c],
+                    recordBytes: sizes.slotBytes[c], slotsPerSlab: slotsPerSlab, byteLimit: limits[c], maximumByteLimit: maxima[c],
                     mandatorySlots: (ConversationPhaseBudget.minimumSlots * layers + 47) / 48,
                     regularFrom: ExpertReusePolicy.transientSlots,
                     category: "expert-slabs")
@@ -309,7 +314,7 @@ public final class ExpertCache: @unchecked Sendable {
         self.ledger = ledger
         self.slotsPerSlab = slotsPerSlab
         self.maximumByteLimit = maximum
-        guard !reuseAdmission || (slotsPerSlab == 8 && byteLimit >= UInt64(32 * PackStore.expertBytes)) else {
+        guard !reuseAdmission || (slotsPerSlab == 8 && byteLimit >= UInt64(32 * ExpertCache.slotBytes)) else {
             throw EngineError("Reuse admission requires whole 8-slot slabs and 24 transient slots")
         }
         eviction.configure(classes: classes.count, layerClasses: sizes.layerClasses)
@@ -324,8 +329,8 @@ public final class ExpertCache: @unchecked Sendable {
         let weights = sizes.weights
         let sum = Double(weights.reduce(0, +))
         return sizes.recordBytes.indices.map { c in
-            let slab = UInt64(slotsPerSlab * sizes.recordBytes[c])
-            let keys = UInt64(sizes.layerClasses.filter { $0 == c }.count * 512 * sizes.recordBytes[c]) / slab * slab
+            let slab = UInt64(slotsPerSlab * sizes.slotBytes[c])
+            let keys = UInt64(sizes.layerClasses.filter { $0 == c }.count * 512 * sizes.slotBytes[c]) / slab * slab
             return min(UInt64(Double(total) * Double(weights[c]) / sum) / slab * slab, keys)
         }
     }
@@ -500,7 +505,7 @@ public final class ExpertCache: @unchecked Sendable {
         let allocated = allocatedLocked
         let actualOthers = reserved > allocated ? reserved - allocated : 0
         let others = max(actualOthers, growthCeiling > 0 ? growthOthers : 0)
-        let slab = UInt64(slotsPerSlab * PackStore.expertBytes)
+        let slab = UInt64(slotsPerSlab * ExpertCache.slotBytes)
         let target = max(minimumBytes, (usable > others ? usable - others : 0) / slab * slab)
         if target < limitLocked {
             try validateLimit(target)
@@ -549,7 +554,7 @@ public final class ExpertCache: @unchecked Sendable {
         return result
     }
     private func validateLimit(_ bytes: UInt64) throws {
-        guard bytes <= maximumByteLimit, bytes % UInt64(slotsPerSlab * PackStore.expertBytes) == 0 else {
+        guard bytes <= maximumByteLimit, bytes % UInt64(slotsPerSlab * ExpertCache.slotBytes) == 0 else {
             throw EngineError("Expert cache resize exceeds bounded whole slabs", code: "invalid_configuration")
         }
     }
@@ -596,7 +601,7 @@ public final class ExpertCache: @unchecked Sendable {
         let ceiling = min(growthCeiling, usable > growthOthers ? usable - growthOthers : 0)
         let available = usable > reserved ? usable - reserved : 0
         let (room, overflow) = allocatedLocked.addingReportingOverflow(available)
-        let slab = UInt64(slotsPerSlab * PackStore.expertBytes)
+        let slab = UInt64(slotsPerSlab * ExpertCache.slotBytes)
         let target = min(ceiling, overflow ? .max : room) / slab * slab
         if target > limitLocked {
             // A class that grew past its share keeps its limit.
@@ -665,7 +670,7 @@ public final class ExpertCache: @unchecked Sendable {
             }
             lock.unlock()
         }
-        let batchSize = max(1, Int(Self.growthBatchBytes / UInt64(slotsPerSlab * PackStore.expertBytes)))
+        let batchSize = max(1, Int(Self.growthBatchBytes / UInt64(slotsPerSlab * ExpertCache.slotBytes)))
         var total = 0
         let page = Int(getpagesize())
         let swapStart = origami_swapout_bytes()
@@ -725,7 +730,7 @@ public final class ExpertCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard ledger.optionalGrowthAllowed, !core.slabGrowthHeld, !pendingTrimLocked, !preparedGrowth.isEmpty else { return 0 }
-        let added = min(preparedGrowth.count, max(1, Int(Self.growthBatchBytes / UInt64(slotsPerSlab * PackStore.expertBytes))))
+        let added = min(preparedGrowth.count, max(1, Int(Self.growthBatchBytes / UInt64(slotsPerSlab * ExpertCache.slotBytes))))
         let before = classes.map { max($0.byteLimit, $0.allocated) }
         var grown = [UInt64](repeating: 0, count: classes.count)
         for (c, storage) in preparedGrowth.prefix(added) {

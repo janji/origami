@@ -217,6 +217,7 @@ public final class GatheredExpertDecode {
                 floats: s.product, gate: s.gate, up: s.up, down: s.down, layout: layout)
         }
         guard let gate = command.makeComputeCommandEncoder() else { throw EngineError("Gathered tile8 product encoder unavailable") }
+        KernelProfile.note(gate, bytes: records.count * 2 * ModelLayout.experts.bytes(width: 2560, outputs: 640))
         gate.setComputePipelineState(tiledProduct)
         for (i, buffer) in [input, s.descriptors, s.ranks, s.product, fused.decodeRegionSiLUTable].enumerated() {
             gate.setBuffer(buffer, offset: 0, index: i)
@@ -227,6 +228,7 @@ public final class GatheredExpertDecode {
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         gate.endEncoding()
         guard let down = command.makeComputeCommandEncoder() else { throw EngineError("Gathered tile8 down encoder unavailable") }
+        KernelProfile.note(down, bytes: records.count * ModelLayout.experts.bytes(width: 2560, outputs: 640))
         down.setComputePipelineState(tiledDown)
         for (i, buffer) in [s.product, s.descriptors, s.ranks, s.down].enumerated() { down.setBuffer(buffer, offset: 0, index: i) }
         for record in records { down.useResource(record.buffer, usage: .read) }
@@ -311,6 +313,7 @@ public final class GatheredExpertDecode {
                 grids: grids, offset: offset, floats: s.product, gate: s.gate, up: s.up, down: s.down)
         }
         guard let gate = command.makeComputeCommandEncoder() else { throw EngineError("Deferred product encoder unavailable") }
+        KernelProfile.note(gate, bytes: 2 * ModelLayout.experts.bytes(width: 2560, outputs: 640), times: (grids, offset + 4))
         gate.setComputePipelineState(tiledProduct)
         for (i, buffer) in [inputBF16, s.descriptors, s.ranks, s.product, fused.decodeRegionSiLUTable].enumerated() {
             gate.setBuffer(buffer, offset: 0, index: i)
@@ -320,6 +323,7 @@ public final class GatheredExpertDecode {
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         gate.endEncoding()
         guard let down = command.makeComputeCommandEncoder() else { throw EngineError("Deferred down encoder unavailable") }
+        KernelProfile.note(down, bytes: ModelLayout.experts.bytes(width: 2560, outputs: 640), times: (grids, offset + 16))
         down.setComputePipelineState(tiledDown)
         for (i, buffer) in [s.product, s.descriptors, s.ranks, s.down].enumerated() { down.setBuffer(buffer, offset: 0, index: i) }
         down.dispatchThreadgroups(
@@ -342,10 +346,11 @@ public final class GatheredExpertDecode {
         else {
             throw EngineError("Invalid resident group lookup")
         }
+        let widths = try deferredWidths(layer: layer)
         e.setComputePipelineState(residentLookup)
         for (i, buffer) in [pairs, table.keys, table.slots].enumerated() { e.setBuffer(buffer, offset: 0, index: i) }
-        var arguments = SIMD2<UInt32>(UInt32(layer), epoch)
-        e.setBytes(&arguments, length: 8, index: 3)
+        var arguments = SIMD4<UInt32>(UInt32(layer), epoch, widths.product | widths.depth << 16, widths.down)
+        e.setBytes(&arguments, length: 16, index: 3)
         e.setBuffer(s.descriptors, offset: 0, index: 4)
         e.setBuffer(s.ranks, offset: 0, index: 5)
         e.setBuffer(grids, offset: offset, index: 6)
@@ -354,14 +359,25 @@ public final class GatheredExpertDecode {
     }
     /// Writes a deferred group's records, ranks and grid; zero records leave both dispatches empty.
     func fillDeferredGroup(records: [Record], canonicalRanks: [Int], buffers s: RegionBuffers, grids: MTLBuffer, offset: Int) throws {
-        if !records.isEmpty {
+        var widths = (product: UInt32(20), depth: UInt32(1), down: UInt32(80))
+        if let first = records.first {
             try validate(records, canonicalRanks, partial: true)
             bind(records, canonicalRanks, descriptors: s.descriptors, map: s.ranks)
+            if let gguf = fused.gguf, let layout = ModelLayout.ggufExperts {
+                widths = try gguf.deferredWidths(layout.layer(of: first.buffer, offset: first.offset))
+            }
         }
-        // The grids `encodeTiledGroup` dispatches: 640 / 8 * 32 and 2560 / 8 * 32 threads in groups of 128, one row per record.
         let grid = grids.contents().advanced(by: offset).assumingMemoryBound(to: UInt32.self)
         let rows = UInt32(records.count)
-        (grid[0], grid[1], grid[2], grid[3], grid[4], grid[5]) = (20, rows, 1, 80, rows, 1)
+        (grid[0], grid[1], grid[2], grid[3], grid[4], grid[5]) = (widths.product, rows, widths.depth, widths.down, rows, 1)
+    }
+    /// A deferred group's grid: threadgroups across gate and up, their depth, then across down (the tile8 kernels' 640 / 8
+    /// * 32 and 2560 / 8 * 32 threads in groups of 128; GGUF records ggml's own group counts, and depth 2 when gate and
+    /// up run as one dispatch). Any width computes the same bits: a gathered threadgroup steps over its matrix's groups by
+    /// the grid width.
+    func deferredWidths(layer: Int) throws -> (product: UInt32, depth: UInt32, down: UInt32) {
+        guard let gguf = fused.gguf, let layout = ModelLayout.ggufExperts else { return (20, 1, 80) }
+        return try gguf.deferredWidths(layout.layers[layer])
     }
     /// Check: a deferred group queued behind a wait does not run before its signal, then computes the ready group's
     /// bits from records it was given after encoding; an empty fill leaves its outputs untouched.
@@ -402,6 +418,11 @@ public final class GatheredExpertDecode {
             guard command.status == .completed else { throw EngineError.gpu("Deferred expert group failed", command.error) }
         }
         try run { try fillDeferredGroup(records: records, canonicalRanks: canonicalRanks, buffers: deferred, grids: grids, offset: 0) }
+        let widths = try deferredWidths(layer: layer)
+        guard grids.contents().load(as: UInt32.self) == widths.product,
+            grids.contents().load(fromByteOffset: 8, as: UInt32.self) == widths.depth,
+            grids.contents().load(fromByteOffset: 12, as: UInt32.self) == widths.down
+        else { throw EngineError("Deferred expert group grid is not its layer's widths") }
         for (a, b) in [(ready.product, deferred.product), (ready.down, deferred.down)] {
             guard memcmp(a.contents(), b.contents(), min(a.length, b.length)) == 0 else {
                 throw EngineError("Deferred expert group differs from the ready group")
@@ -629,10 +650,10 @@ public final class GatheredExpertDecode {
     // weight and output addressing adds the independent expert dimension.
     static let source = #"""
         // Queued-experts decode: one thread builds a layer's resident group from the router's ranks and the cache's GPU
-        // residency table, then writes both dispatch grids (zero rows when nothing is resident). keys[layer * 512 + id]:
+        // residency table, then writes both dispatch grids at the layer's widths (zero rows when nothing is resident). keys[layer * 512 + id]:
         // slot + 1 in the low 32 bits (0 = absent) and the epoch it was published in; slots[slot]: the record's address.
         kernel void expert_resident_group(device const uint *pairs [[buffer(0)]], device const ulong *keys [[buffer(1)]],
-            device const ulong *slots [[buffer(2)]], constant uint2 &layerEpoch [[buffer(3)]], device ulong *records [[buffer(4)]],
+            device const ulong *slots [[buffer(2)]], constant uint4 &layerEpoch [[buffer(3)]], device ulong *records [[buffer(4)]],
             device uint *ranks [[buffer(5)]], device uint *grid [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
             if (tid != 0) return;
             uint n = 0;
@@ -642,7 +663,7 @@ public final class GatheredExpertDecode {
                 if (slot != 0 && uint(entry >> 32) < layerEpoch.y) { records[n] = slots[slot - 1]; ranks[n] = rank; ++n; }
             }
             for (uint i = n; i < 10; ++i) { records[i] = 0; }
-            grid[0] = 20; grid[1] = n; grid[2] = 1; grid[3] = 80; grid[4] = n; grid[5] = 1;
+            grid[0] = layerEpoch.z & 0xffffu; grid[1] = n; grid[2] = layerEpoch.z >> 16; grid[3] = layerEpoch.w; grid[4] = n; grid[5] = 1;
         }
         // Argument buffer of the ten expert records: raw GPU addresses, 80 bytes (the resident lookup writes them directly).
         struct ExpertRecords10 { array<device const uchar*, 10> values [[id(0)]]; };

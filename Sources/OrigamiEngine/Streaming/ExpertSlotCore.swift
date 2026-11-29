@@ -220,6 +220,13 @@ package struct ExpertSlotShape {
             self.ownerSized = ownerSized
         }
     }
+    /// A slot for a record of `record` bytes: rounded up to the 4 KiB `origami_pread_exact` reads whole, so slots at
+    /// `index * slotBytes` in a page-aligned slab are aligned and an uncached read lands in the slot directly instead of
+    /// through the file cache.
+    package static func slotBytes(record: Int) -> Int {
+        let alignment = Int(ORIGAMI_UNALIGNED_PIECE_ALIGN)
+        return (record + alignment - 1) / alignment * alignment
+    }
     package var layers, expertsPerLayer: Int
     package var classes: [SizeClass]
     /// The size class of each layer.
