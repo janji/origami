@@ -599,6 +599,10 @@ func servingHealthAndLedgerLifetime() throws {
     try servingAssert(status == 200 && String(decoding: health, as: UTF8.self).contains("\"status\":\"ready\""), "Health endpoint missing")
     try servingAssert(server!.stopAndJoin(), "Stopped server retained work")
     server = nil
+    // The last connection's handler can hold the server for a moment after the join (seen once on a CI runner): a leak
+    // is a reservation that stays.
+    let released = Date(timeIntervalSinceNow: 2)
+    while ledger.snapshot().reserved != 0 && Date() < released { Thread.sleep(forTimeInterval: 0.01) }
     try servingAssert(ledger.snapshot().reserved == 0, "HTTP reservation leaked")
 }
 

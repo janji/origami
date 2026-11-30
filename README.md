@@ -11,7 +11,8 @@
 Origami runs mixture-of-experts language models that are much larger than your Mac's memory, on Apple Silicon.
 The idea: in these models each token uses only a few "experts" out of hundreds. Origami keeps the always-used
 weights in memory and reads each token's experts from the SSD as they are needed, with a cache, read-ahead and
-fused Metal kernels to make that fast. Qwen3.8-Flash-Next's 104 GB checkpoint runs on a 32 GB Mac.
+fused Metal kernels to make that fast. Qwen3.8-Flash-Next's 105 GB checkpoint runs on a 32 GB Mac: about 13 tokens a
+second, and a 1,800-token prompt answered from nothing in about 11 seconds ([what to expect](#what-to-expect)).
 
 It is one native binary (Swift and Metal, no Python, no MLX) with a local server that speaks the OpenAI, Anthropic
 and Ollama APIs, and a dashboard in the browser.
@@ -21,13 +22,21 @@ The current release is 3.3.1 ([what changed](CHANGELOG.md)).
 
 ![The dashboard's Now tab: the model, its speed, where the last request's time went, where experts were read from, memory and health](docs/images/dashboard-now.png)
 
-*The dashboard while Qwen3.8-Flash-Next serves on an M2 Pro with 32 GB (Origami 3.1.0, at the opt-in `fast`
-level). More pictures [below](#the-dashboard).*
+*The dashboard's Now tab for Qwen3.8-Flash-Next on an M2 Pro with 32 GB (Origami 3.3.1). The page is the real one,
+filled from recorded requests of 30 November 2026 rather than one live session. More pictures
+[below](#the-dashboard).*
 
 ## What it does
 
 - **Runs models larger than memory.** The always-used weights stay in memory; each token's experts are read from
   the SSD as they are needed, with a cache, read-ahead and fused Metal kernels.
+- **Reads prompts fast.** A prompt uses nearly every expert once: Origami reads whole layers ahead while the GPU
+  works, from the hot copy and the model's own file at once, and runs every row of the prompt through the same
+  fused kernels. From 3.3.1 some of those kernels follow [Splash](https://github.com/paperniuk/splash)'s
+  ([next to other engines](#next-to-other-engines)).
+- **Sets itself up.** `origami setup` walks a new Mac through everything, one question at a time: vetted builds of
+  each model with their size, memory and score, the drives, the hot copy, memory and context, starting at login,
+  and a first test request. Return at each step gives a working server.
 - **Exact by default.** At `quality exact` replies are the model's own. Faster levels and low-bit experts are
   opt-in, measured on checkable tasks, and named in the status, the dashboard and the logs.
 - **A hot copy.** While it serves, Origami copies the experts it misses most to the fastest drive with room and
@@ -43,14 +52,19 @@ level). More pictures [below](#the-dashboard).*
 - **Several models on one port.** Load and switch between them by name; requests wait in a queue.
 - **Looks after the drive.** Measures each drive's speed, tells you when the model's drive reads slowly and
   rewrites its files in place (`origami refresh`), and carries on by itself when a drive is replugged.
-- **Tools for the rest.** `origami setup` finds or downloads the model (resumable), `doctor` says what to fix,
-  `bench` and `report` measure your Mac, `verify` checks the copies, `service install` starts it at login.
+- **Low-bit experts, opt-in.** A published 2- or 3-bit experts file can stand in for the model's own experts
+  (`origami model add <experts.gguf> --base <model>`, or a choice in `origami setup`): more experts fit in memory and
+  replies come faster, and the status, the dashboard and the logs say that replies differ from the model's own.
+- **Tells you about updates.** Once a day it looks on GitHub for a newer release and says so on the dashboard and in
+  `origami status`; `origami update` prints the commands. It installs nothing by itself.
+- **Tools for the rest.** `doctor` says what to fix, `bench` and `report` measure your Mac, `verify` checks the
+  copies, `refresh` rewrites a slowed drive's files, `service install` starts it at login.
 
 ## Supported models
 
 | Model | What Origami reads | Status |
 |---|---|---|
-| **Qwen3.8-Flash-Next** | MLX 4-bit builds; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion | Mature: the main, most-tested path. Text and images. |
+| **Qwen3.8-Flash-Next** | MLX 4-bit builds; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion; published low-bit expert files (GGUF) on the 4-bit model, as they are | Mature: the main, most-tested path. Text and images. |
 | **GLM-5.3-Flash** | GGUF files; FP8 or BF16 safetensors after a one-time conversion | Newer. Text only. Slow on 32 GB. |
 | **DeepSeek-V4.1-Flash** | GGUF files | Newer. Text only. Slow on 32 GB. |
 
@@ -80,7 +94,8 @@ into a GitHub issue. It shows the Mac, the memory plan and a short benchmark, wi
 
 - An Apple Silicon Mac with **macOS 15** or later (tested on macOS 26).
 - **24 GB of memory** or more; 32 GB recommended.
-- A fast SSD with room for the model. For Qwen: about **110 GB** for the model, plus about 18 GB for a copy of its
+- A fast SSD with room for the model. For Qwen: about **110 GB** for the model (a 105.3 GB download; 47 GB more for
+  the IQ3_XXS experts file if you choose it), plus about 18 GB for a copy of its
   most-used experts (more if it pays) and room for saved prompts. Origami keeps space free on each drive: saved prompts
   and expert copies leave 10 GB, the hot copy 20 GB, and a download needs 5 GB more than its size. GLM and DeepSeek
   are larger: the UD-Q4_K_XL files Origami runs are **199.7 GB** (GLM-5.3-Flash) and **500.7 GB**
@@ -115,6 +130,15 @@ out, build, restart the server). It installs nothing by itself; `origami config 
 off ([docs/guide.md](docs/guide.md#updating)).
 
 ## Run
+
+The whole way from a new Mac to a model that answers:
+
+1. `origami setup` asks its questions, downloads the model and ends with a test request.
+2. `origami serve` runs the server (or setup starts it at login). The port answers at once; the model loads in the
+   background.
+3. `origami dashboard` shows what it is doing and holds every setting.
+4. Point an app at `http://127.0.0.1:11439` ([connecting apps](#connecting-apps)).
+5. When the dashboard says a newer release is out, `origami update` prints the commands.
 
 ```sh
 origami setup            # sets up this Mac step by step; Return at each step takes its default
@@ -170,15 +194,17 @@ One request runs at a time; others wait in a queue.
 `origami dashboard` opens it. The **Now** tab is the picture at the top of this page. **Setup** has the context,
 quality, thinking and memory as dials, with this Mac's memory answering each move, and tuning:
 
-![The Setup tab: dials for context, quality, thinking and the memory limit beside a picture of this Mac's memory](docs/images/dashboard-setup.png)
+![The Setup tab: dials for context, quality, thinking and the memory limit, and tuning for this Mac](docs/images/dashboard-setup.png)
 
 **Models** loads, adds and removes models, and shows where the experts are read from, each drive's share of the
 reads, and every file Origami keeps:
 
-![The Models tab: three models, and where the loaded model's experts are read from](docs/images/dashboard-models.png)
+![The Models tab: three models, the drives, and every file Origami keeps for each model](docs/images/dashboard-models.png)
 
-The fourth tab, **Connect**, has the address and model name an app needs, who can reach Origami, and the log. The
-pictures are of Origami 3.1.0 on the development Mac (3.1.1 looks the same); that Mac's network name and its access
+The fourth tab, **Connect**, has the address and model name an app needs, who can reach Origami, and the log. On a
+Mac that is not set up yet the page offers **Set up this Mac…** (the steps of `origami setup`), and it says when a
+newer release is out. The pictures show Origami 3.3.1's own page on the development Mac, filled from the status and
+request records of real runs on 30 November 2026 instead of a live session; that Mac's network name and its access
 line are left out of them. Every control: [docs/dashboard.md](docs/dashboard.md).
 
 ## What to expect
@@ -199,14 +225,34 @@ same model on the same Mac writes several times faster or slower from one reques
   down on heavily read files.
 - **Quality and thinking.** The faster levels read fewer experts. Thinking writes tokens before the answer starts.
 
-The picture at the top shows it: the same 25-token request waited 4.9 s for its first word and wrote 8.9 tok/s the
-first time, then 0.1 s and 14.5 tok/s on its repeats, with the prompt reused and the experts in memory (Qwen at the
-opt-in `fast` level). The dashboard's Now tab says for every request where its time went and, when it was slow,
+The picture at the top shows it: a 7,652-token agent prompt waited 38.4 s for its first word the first time and
+0.2 s when it came again, with the prompt reused; two short questions wrote 13.2 and 13.7 tok/s, the replies after
+the long prompt 9 to 11. The dashboard's Now tab says for every request where its time went and, when it was slow,
 why. `origami bench` measures your own Mac.
 
 ### On an M2 Pro with 32 GB
 
-Measured with Origami 3.1 on the development Mac: an M2 Pro with 32 GB on macOS 26, the models on an external NVMe
+**Qwen on 3.3.1** (30 November 2026). The development Mac, macOS 26, exact mode, a 128K context, automatic memory
+(24.4 GB at the start), the MLX 4-bit model with ISTA-DASLab's GSQ-RCO IQ3_XXS experts, the model on an external
+NVMe drive over Thunderbolt and a hot copy of all its experts on the internal SSD:
+
+| Request | First token | Writing |
+|---|---|---|
+| Short question, first replies after a load | 2.6–3.8 s | 13.4–14.0 tok/s |
+| 1,100-token prompt, read from nothing | 8.4 s | |
+| 1,800-token prompt | 10.8 s | |
+| 3,500-token prompt | 19.8 s | |
+| 6,700-token prompt | 37.2 s | |
+| 14,200-token prompt | 78.9 s | |
+| An 8K agent prompt with eight tools, then the same prompt again | 38.7 s, then 0.3 s | 9.5–11.2 tok/s after it |
+| A real agent turn: 70.5K-token conversation, 70.1K of it saved | 7.2 s | 9.6 tok/s over 9,973 tokens |
+
+Single runs. The prompt times are from a fresh start each and depend on the model's drive: when it slows down on
+heavily read blocks a short prompt takes about 6 s longer. After a memory squeeze Origami starts lower and the first
+replies write about 10.4 tok/s until its cache has grown back. 3.2.2 needed 20.1, 21.4, 30.9, 49.3 and 100.1 s for
+the five prompts ([what changed](CHANGELOG.md)).
+
+**The three models on 3.1.** Measured with Origami 3.1 on the development Mac: an M2 Pro with 32 GB on macOS 26, the models on an external NVMe
 drive over Thunderbolt (its files freshly rewritten, see [the model drive got
 slow](docs/troubleshooting.md#the-model-drive-got-slow)), exact mode, and the memory limit
 `origami tune --memory` measured for each model (Qwen 24 GB, GLM and DeepSeek 22.5 GB). Single runs. Other Macs
@@ -289,6 +335,7 @@ drive; Slotstream runs only its own 4-bit build). Greedy, one engine loaded at a
 |---|---|---|---|---|---|
 | [Splash for M1/M2](https://github.com/paperniuk/splash) 1.7.3-m1.1 | 13.8–16.6 tok/s | 36–49 s | 0.45 s | yes | about 15 GB of experts |
 | Origami 3.2.2 | 13.3–13.5 tok/s | 54–68 s | 0.27 s | yes | 21 GB |
+| Origami 3.3.1 (measured 30 November) | 13.4–14.0 tok/s | 38.7–41.2 s | 0.29 s | yes | 21 GB |
 | [Strata](https://github.com/Niko1221/Strata) 0.2.23, expert arena set to 18 GB | 12.9–13.6 tok/s | 91–102 s | not run | not run | 21 GB |
 | Strata 0.2.23, as installed | 4.7–5.2 tok/s | 118 s | 0.92 s | yes | 13.5 GB |
 | [Slotstream](https://github.com/carloslfu/slotstream) 0.2.30 (4-bit MLX build) | 4.3–4.7 tok/s | 129–149 s | 0.05 s | yes | 10.5 GB |
@@ -396,7 +443,7 @@ sampling fields work in every API.
 
 Origami is licensed under the Apache License 2.0 (see [LICENSE](LICENSE)). Parts of its arithmetic are adapted from
 [SlotStream](https://github.com/carloslfu/slotstream), [MLX](https://github.com/ml-explore/mlx), Ollama and ggml
-(all MIT); it links Apple's and Hugging Face's Swift packages (Apache 2.0) and two MIT packages. See
+(all MIT), and three of its prompt kernels from [Splash](https://github.com/paperniuk/splash) (Apache 2.0); it links Apple's and Hugging Face's Swift packages (Apache 2.0) and two MIT packages. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Origami's license covers its code, not the models.
 
 ### Model licenses
