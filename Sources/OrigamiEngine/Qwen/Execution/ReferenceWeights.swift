@@ -144,8 +144,9 @@ public final class ReferenceWeights {
             ? try FusedExpertExecution(
                 arithmetic: kernels.arithmetic, ledger: ledger, groupedTiled: groupedExpertTiled, groupedBM32: groupedExpertBM32,
                 groupedBM32MinRows: groupedExpertBM32MinRows, scratchReuse: expertScratchReuse,
-                groupedPrefetch: groupedExpertBM32 && kernels.quantizedTiledPrefetch, groupedMMAMinRows: groupedExpertMMAMinRows) : nil
-        denseKernels = pinnedDense ? try PinnedDenseLinear(ledger: ledger) : nil
+                groupedPrefetch: groupedExpertBM32 && kernels.quantizedTiledPrefetch, groupedMMAMinRows: groupedExpertMMAMinRows,
+                groupedMMAOneBarrier: kernels.quantizedMMAOneBarrier, groupedMMAInterleaved: kernels.quantizedMMAInterleaved) : nil
+        denseKernels = pinnedDense ? try PinnedDenseLinear(ledger: ledger, splitKRegisters: kernels.denseSplitKRegisters) : nil
         gdnInputs =
             gdnInputComposition
             ? try GDNInputProjections(kernels: kernels, dense: denseKernels!, ledger: ledger, simdMatrix: simdMatrix) : nil
@@ -798,13 +799,13 @@ public final class ReferenceWeights {
     func expertDeviceLayer(
         experts: [Int], buffers: [ExpertBuffer], selectedRows: [Int: [(Int, Int)]],
         workspace: PrefillMoEWorkspace, ungroupedTailStart: Int? = nil,
-        waves: Int = 1, groupedExpert: Bool = true, partial: Bool = false, shouldContinue: () -> Bool
+        waves: Int = 1, groupedExpert: Bool = true, partial: Bool = false, fusedTile: Bool = false, shouldContinue: () -> Bool
     ) throws {
         guard let fusedExpertExecution else { throw EngineError("Layer command requires fused expert execution") }
         try fusedExpertExecution.evaluateDeviceLayer(
             experts: experts, buffers: buffers, selectedRows: selectedRows,
             workspace: workspace, simdMatrix: simdMatrix, ungroupedTailStart: ungroupedTailStart,
-            waves: waves, groupedExpert: groupedExpert, partial: partial, shouldContinue: shouldContinue)
+            waves: waves, groupedExpert: groupedExpert, partial: partial, fusedTile: fusedTile, shouldContinue: shouldContinue)
     }
     /// A prompt was read through: the layer command's buffers may grow back (`CommandBudget`).
     func recoverCommandBudget() { fusedExpertExecution?.commandBudget.recover() }

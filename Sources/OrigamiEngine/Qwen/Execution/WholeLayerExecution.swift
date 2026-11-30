@@ -43,6 +43,8 @@ package final class WholeLayerExecution {
     final class Pending {
         let command: MTLCommandBuffer, weights: WholeLayerWeights, workspace: WholeExecutionWorkspace
         let oldGDN: GDNState?, nextGDN: GDNRecurrentStorage?, qsa: QSAExecutionBlock.Pending?
+        /// The tile's real rows: the workspace's rows, or fewer for a padded ragged tail (`prefill_device_tail`).
+        let rows: Int
         private var finished = false
         /// Pre-encoded decode: the router signal encoded after this layer's attention and router fired. Flags and routing are final
         /// then; the shared expert and pre-routing queued behind it may still run, and publication waits for them.
@@ -53,8 +55,9 @@ package final class WholeLayerExecution {
         }
         fileprivate init(
             command: MTLCommandBuffer, weights: WholeLayerWeights, workspace: WholeExecutionWorkspace,
-            oldGDN: GDNState?, nextGDN: GDNRecurrentStorage?, qsa: QSAExecutionBlock.Pending?
+            oldGDN: GDNState?, nextGDN: GDNRecurrentStorage?, qsa: QSAExecutionBlock.Pending?, rows: Int
         ) {
+            self.rows = rows
             self.command = command
             self.weights = weights
             self.workspace = workspace
@@ -72,7 +75,7 @@ package final class WholeLayerExecution {
                 .gdnPrepareFlags, .gdnGateFlags,
             ] {
                 let p = s[slot].contents().assumingMemoryBound(to: UInt32.self)
-                let count = (slot == .hcAFlags || slot == .hcMFlags) ? s.layout.rows * 80 : 1
+                let count = (slot == .hcAFlags || slot == .hcMFlags) ? rows * 80 : 1
                 if (0..<count).contains(where: { p[$0] != 0 }) { return true }
             }
             return try qsa?.requiresReplay() ?? false
@@ -81,7 +84,6 @@ package final class WholeLayerExecution {
         /// this after speculative encoding but before completion is rejected.
         func routing() throws -> Routing {
             guard try !requiresReplay() else { throw EngineError("Whole routing needs original-path replay") }
-            let rows = workspace.layout.rows
             let pairs = workspace[.routerPairs].contents().assumingMemoryBound(to: UInt32.self)
             let probability = workspace[.routerWeights].contents().assumingMemoryBound(to: Float.self)
             var ids: [[Int]] = []
@@ -112,7 +114,6 @@ package final class WholeLayerExecution {
         func publish(state: SequenceState) throws {
             guard try !requiresReplay() else { throw EngineError("Whole state publication requires replay") }
             let s = workspace
-            let rows = s.layout.rows
             let layer = weights.layer
             if let oldGDN {
                 guard state.gdn[layer]?.offset == oldGDN.offset else { throw EngineError("Whole GDN publication frontier differs") }
@@ -129,7 +130,7 @@ package final class WholeLayerExecution {
                 if let nextGDN {
                     next.publishRecurrent(nextGDN)
                 } else {
-                    let p = s[.gdnNext].contents().assumingMemoryBound(to: Float.self).advanced(by: rows * 6144)
+                    let p = s[.gdnNext].contents().assumingMemoryBound(to: Float.self).advanced(by: s.layout.rows * 6144)
                     next.recurrent = Array(UnsafeBufferPointer(start: p, count: 48 * 128 * 128))
                 }
                 next.offset += rows
@@ -245,10 +246,15 @@ package final class WholeLayerExecution {
         workspace s: WholeExecutionWorkspace,
         joinSelection: ((MTLCommandBuffer) throws -> MTLCommandBuffer)? = nil,
         gdnChain: GDNChain? = nil,
-        afterAttention: ((inout MTLCommandBuffer) throws -> Void)? = nil
+        afterAttention: ((inout MTLCommandBuffer) throws -> Void)? = nil,
+        activeRows: Int? = nil
     ) throws -> Pending {
         let rows = s.layout.rows
-        guard (0..<48).contains(w.layer), command.status == .notEnqueued,
+        // `prefill_device_tail`: rows past `active` are padding. Row-independent stages run all `rows` (the full tile's
+        // schedule and bits); the GDN recurrence masks the padding and QSA's positional stages see only `active`.
+        let active = activeRows ?? rows
+        guard (0..<48).contains(w.layer), command.status == .notEnqueued, (1...rows).contains(active),
+            active == rows || (rows == 256 && gdnChain == nil),
             command.commandQueue.device.registryID == kernels.device.registryID,
             residual.length >= rows * 10240 * 4, residual.device.registryID == kernels.device.registryID
         else {
@@ -288,7 +294,8 @@ package final class WholeLayerExecution {
         var pendingQSA: QSAExecutionBlock.Pending?
         let attentionOutput: MTLBuffer
         if let gw = w.gdn {
-            guard let old = gdnChain?.state ?? state.gdn[w.layer], w.qsa == nil, old.offset + rows <= min(state.capacity, s.layout.capacity)
+            guard let old = gdnChain?.state ?? state.gdn[w.layer], w.qsa == nil,
+                old.offset + active <= min(state.capacity, s.layout.capacity)
             else { throw EngineError("Whole GDN old state differs") }
             try old.validate()
             oldGDN = old
@@ -314,7 +321,10 @@ package final class WholeLayerExecution {
                     throw EngineError("Whole convolution history copy extent differs")
                 }
             }
-            s[.gdnMask].contents().assumingMemoryBound(to: UInt32.self).initialize(repeating: 1, count: rows)
+            let mask = s[.gdnMask].contents().assumingMemoryBound(to: UInt32.self)
+            mask.initialize(repeating: 1, count: active)
+            // A masked row leaves the recurrent state unchanged: the state after the tile is the state after `active` rows.
+            if active < rows { mask.advanced(by: active).initialize(repeating: 0, count: rows - active) }
             let initial: MTLBuffer
             let offset: Int
             if let chain = gdnChain {
@@ -376,7 +386,7 @@ package final class WholeLayerExecution {
             }
             pendingQSA = try qsa.encode(
                 command, inputFP32: s[.hcAMixed], inputBF16: s[.mixedAttentionBF16], weights: w,
-                state: old, mirror: mirror, paged: paged, workspace: s, joinSelection: joinSelection)
+                state: old, mirror: mirror, paged: paged, workspace: s, joinSelection: joinSelection, activeRows: active)
             command = pendingQSA!.command
             attentionOutput = s[.qsaOutput]
         }
@@ -411,7 +421,7 @@ package final class WholeLayerExecution {
             try pendingQSA?.discard()
             throw error
         }
-        return Pending(command: command, weights: w, workspace: s, oldGDN: oldGDN, nextGDN: nextGDN, qsa: pendingQSA)
+        return Pending(command: command, weights: w, workspace: s, oldGDN: oldGDN, nextGDN: nextGDN, qsa: pendingQSA, rows: active)
     }
 
     func encodeShared(_ command: MTLCommandBuffer, weights w: WholeLayerWeights, workspace s: WholeExecutionWorkspace) throws {

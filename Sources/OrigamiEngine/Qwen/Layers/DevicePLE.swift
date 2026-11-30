@@ -192,9 +192,11 @@ package final class DevicePLE {
     /// convolution state (9*10240 BF16). The caller keeps `projections` and `workspace` alive until join.
     package func encode(
         _ command: MTLCommandBuffer, residual: MTLBuffer, rows: Int, packedRows: UnsafeRawBufferPointer,
-        state: [UInt16], projections: Projections, workspace: Workspace, decode: Bool
+        state: [UInt16], projections: Projections, workspace: Workspace, decode: Bool, stateRows: Int? = nil
     ) throws {
-        guard rows == workspace.rows, packedRows.count == rows * 1600, state.count == 92160,
+        // `prefill_device_tail`: rows past `stateRows` are padding; the next state follows the real rows only.
+        let stateRows = stateRows ?? rows
+        guard rows == workspace.rows, (1...rows).contains(stateRows), packedRows.count == rows * 1600, state.count == 92160,
             residual.length >= rows * 40960, residual.storageMode == .shared,
             command.status == .notEnqueued, command.commandQueue.device.registryID == device.registryID
         else {
@@ -232,12 +234,13 @@ package final class DevicePLE {
         try dispatch(
             command, convolution, [workspace.state, workspace.normalized, convolutionWeights, workspace.gated, siluTable, residual],
             count: wide)
-        try dispatch(command, stateTail, [workspace.state, workspace.normalized, workspace.nextState], count: 92160, extra: UInt32(rows))
+        try dispatch(
+            command, stateTail, [workspace.state, workspace.normalized, workspace.nextState], count: 92160, extra: UInt32(stateRows))
         if decode {
             counts.decodeTokens += 1
         } else {
             counts.prefillTiles += 1
-            counts.prefillRows += UInt64(rows)
+            counts.prefillRows += UInt64(stateRows)
         }
     }
 

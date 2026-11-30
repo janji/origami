@@ -92,41 +92,62 @@ package final class WholePrefillScope {
             }
         }
     }
-    package func encodeTileInput(_ command: MTLCommandBuffer, start: Int, workspace: WholeExecutionWorkspace) throws {
-        guard (1...256).contains(workspace.layout.rows), start >= 0, start % workspace.layout.rows == 0,
-            start <= layout.tokens - workspace.layout.rows,
+    /// `rows` < the workspace's rows (`prefill_device_tail`): the scope's ragged last tile; `padTile` fills the rest.
+    package func encodeTileInput(_ command: MTLCommandBuffer, start: Int, workspace: WholeExecutionWorkspace, rows: Int? = nil) throws {
+        let rows = rows ?? workspace.layout.rows
+        guard (1...256).contains(workspace.layout.rows), (1...workspace.layout.rows).contains(rows), start >= 0,
+            start % workspace.layout.rows == 0, start <= layout.tokens - rows,
             command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
         else { throw EngineError("Whole scope tile extent/command differs") }
         e.copy(
             from: self[.residual], sourceOffset: start * 10240 * 4, to: workspace[.residual], destinationOffset: 0,
-            size: workspace.layout.rows * 10240 * 4)
+            size: rows * 10240 * 4)
+        e.endEncoding()
+        if rows < workspace.layout.rows { try Self.padTile(command, workspace[.residual], rows: rows, of: workspace.layout.rows) }
+    }
+    /// `prefill_device_tail`: rows `rows..<tileRows` of `buffer` (10240 FP32 values a row) become copies of row
+    /// `i % rows`, so a padded row computes what a real row computes and raises no flag a real row would not.
+    package static func padTile(_ command: MTLCommandBuffer, _ buffer: MTLBuffer, rows: Int, of tileRows: Int) throws {
+        guard (1..<tileRows).contains(rows), buffer.length >= tileRows * 40960, let e = command.makeBlitCommandEncoder() else {
+            throw EngineError("Whole tile padding extent/command differs")
+        }
+        var filled = rows
+        while filled < tileRows {
+            let count = min(filled, tileRows - filled)
+            e.copy(from: buffer, sourceOffset: 0, to: buffer, destinationOffset: filled * 40960, size: count * 40960)
+            filled += count
+        }
         e.endEncoding()
     }
     /// Provisional outputs remain private to this scope. The original input
     /// stays in workspace.residual until all flags/state validate. No following
     /// layer or demand owner may observe these slices before that point.
-    package func encodeTileOutputs(_ command: MTLCommandBuffer, start: Int, workspace s: WholeExecutionWorkspace) throws {
-        guard (1...256).contains(s.layout.rows), start >= 0, start % s.layout.rows == 0, start <= layout.tokens - s.layout.rows,
-            command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
+    package func encodeTileOutputs(
+        _ command: MTLCommandBuffer, start: Int, workspace s: WholeExecutionWorkspace, rows: Int? = nil
+    ) throws {
+        let rows = rows ?? s.layout.rows
+        guard (1...256).contains(s.layout.rows), (1...s.layout.rows).contains(rows), start >= 0, start % s.layout.rows == 0,
+            start <= layout.tokens - rows, command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
         else { throw EngineError("Whole scope output extent/command differs") }
         for (from, to, width) in [
             (WholeExecutionWorkspace.Slot.afterAttention, Slot.residual, 10240),
             (.hcMMixed, .input, 2560), (.hcMInjection, .injection, 4), (.routerWeights, .routingWeights, 10),
             (.sharedOutput, .shared, 2560), (.sharedSigmoid, .sharedGate, 1),
         ] {
-            e.copy(from: s[from], sourceOffset: 0, to: self[to], destinationOffset: start * width * 4, size: s.layout.rows * width * 4)
+            e.copy(from: s[from], sourceOffset: 0, to: self[to], destinationOffset: start * width * 4, size: rows * width * 4)
         }
         e.endEncoding()
     }
-    package func encodeMixInput(_ command: MTLCommandBuffer, start: Int, workspace s: WholeExecutionWorkspace) throws {
-        guard (1...256).contains(s.layout.rows), start >= 0, start % s.layout.rows == 0, start <= layout.tokens - s.layout.rows,
-            command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
+    package func encodeMixInput(_ command: MTLCommandBuffer, start: Int, workspace s: WholeExecutionWorkspace, rows: Int? = nil) throws {
+        let rows = rows ?? s.layout.rows
+        guard (1...256).contains(s.layout.rows), (1...s.layout.rows).contains(rows), start >= 0, start % s.layout.rows == 0,
+            start <= layout.tokens - rows, command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
         else { throw EngineError("Whole scope mix extent/command differs") }
         for (from, to, width) in [
             (Slot.residual, WholeExecutionWorkspace.Slot.afterAttention, 10240),
             (.injection, .hcMInjection, 4), (.shared, .sharedOutput, 2560), (.sharedGate, .sharedSigmoid, 1), (.routed, .routed, 2560),
         ] {
-            e.copy(from: self[from], sourceOffset: start * width * 4, to: s[to], destinationOffset: 0, size: s.layout.rows * width * 4)
+            e.copy(from: self[from], sourceOffset: start * width * 4, to: s[to], destinationOffset: 0, size: rows * width * 4)
         }
         e.endEncoding()
     }
@@ -137,14 +158,15 @@ package final class WholePrefillScope {
     // for the throwing Void method; the success return appeared to throw a
     // buffer address. A non-inlined Bool result also prevents that tail call.
     @inline(never)
-    package func publishMix(start: Int, workspace s: WholeExecutionWorkspace, command: MTLCommandBuffer) -> Bool {
-        guard command.status == .completed, (1...256).contains(s.layout.rows), start >= 0, start % s.layout.rows == 0,
-            start <= layout.tokens - s.layout.rows
+    package func publishMix(start: Int, workspace s: WholeExecutionWorkspace, command: MTLCommandBuffer, rows: Int = 0) -> Bool {
+        let rows = rows == 0 ? s.layout.rows : rows
+        guard command.status == .completed, (1...256).contains(s.layout.rows), (1...s.layout.rows).contains(rows), start >= 0,
+            start % s.layout.rows == 0, start <= layout.tokens - rows
         else {
             return false
         }
         self[.residual].contents().advanced(by: start * 10240 * 4).copyMemory(
-            from: s[.result].contents(), byteCount: s.layout.rows * 10240 * 4)
+            from: s[.result].contents(), byteCount: rows * 10240 * 4)
         return true
     }
     /// Joined discard of a double-buffered successor tile: its encodeTileOutputs already copied

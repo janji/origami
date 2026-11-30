@@ -21,10 +21,13 @@ package enum QuantizedTensorOpsKernel {
         return false
     }
     /// The 64 x 64 prefill MMA pipeline for this Mac (`QuantizedMMABF16Kernel.name`), compiled in a library of its own
-    /// with the owner's `defines` and `options`; only the TensorOps twin raises the language version, to 4.0.
-    static func pipeline(device: MTLDevice, defines: String, options: MTLCompileOptions) throws -> MTLComputePipelineState {
+    /// with the owner's `defines` and `options`; only the TensorOps twin raises the language version, to 4.0. On M5 the
+    /// twin wins over `oneBarrier` and `interleaved` (`QuantizedMMABF16Kernel.source(oneBarrier:interleaved:)`).
+    package static func pipeline(
+        device: MTLDevice, defines: String, options: MTLCompileOptions, oneBarrier: Bool = false, interleaved: Bool = false
+    ) throws -> MTLComputePipelineState {
         let own = options.copy() as! MTLCompileOptions
-        var kernel = QuantizedMMABF16Kernel.source
+        var kernel = QuantizedMMABF16Kernel.source(oneBarrier: oneBarrier, interleaved: interleaved)
         if #available(macOS 26.0, *), enabled {
             own.languageVersion = .version4_0
             kernel = source

@@ -11,6 +11,11 @@ package struct PrefillReadPolicy {
         PromptReadRows.minimum(expertsPerToken: ModelContract.geometry["num_experts_per_tok"]!, experts: ModelLayout.routedExperts)
     }
     package static let minimumCoverage = 0.75
+    /// With a second source for every record (a pack or the model's file beside the hot copy, on another drive) the
+    /// reads of a whole layer fit beside the layer before it at half the coverage: unrouted records cost drive time
+    /// that would otherwise idle, not GPU time.
+    package static let twoSourceCoverage = 0.5
+    package var coverage = PrefillReadPolicy.minimumCoverage
     private var learnedCoverage: Double? = 1
     private var rows = 0, layers = 0, experts = 0
     package private(set) var usesBroadScan = false
@@ -19,7 +24,7 @@ package struct PrefillReadPolicy {
         self.rows = rows
         layers = 0
         experts = 0
-        usesBroadScan = rows >= Self.minimumBroadRows && (learnedCoverage ?? 0) >= Self.minimumCoverage
+        usesBroadScan = rows >= Self.minimumBroadRows && (learnedCoverage ?? 0) >= coverage
         return usesBroadScan
     }
     package mutating func observe(experts: Int, domain: Int) {
@@ -27,7 +32,7 @@ package struct PrefillReadPolicy {
         layers += 1
         self.experts += experts
         // The caller excludes the deliberately pruned terminal layer.
-        if Double(experts) / Double(domain) < Self.minimumCoverage { learnedCoverage = nil }
+        if Double(experts) / Double(domain) < coverage { learnedCoverage = nil }
     }
     package mutating func end(completed: Bool, domain: Int) {
         if completed && rows >= Self.minimumBroadRows && layers > 0 && domain > 0 {

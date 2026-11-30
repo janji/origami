@@ -32,6 +32,10 @@ public struct RuntimeConfiguration: Sendable {
     /// Exact QSA prefill kernels (double-buffered compact QK, direct register-fragment PV on both
     /// prefill paths); requires batched pinned attention. Path proof: qsaExactPVTiles > 0.
     public var qsaExactKernels = false
+    /// Fused sparse prompt attention (FusedSparsePrefillAttention: block lists, one QK + online softmax + PV
+    /// kernel and a split reduce on the compact-reuse path; changes output bits within checked bounds); requires
+    /// fused_selected_prefill_attention. Experiment, default off. Path proof: fusedSparsePrefillDispatches > 0.
+    public var fusedSparsePrefillAttention = false
     /// Exact hc_ple fusion. Tile HCs run one fused narrow + grouped RMS + narrow entry instead of
     /// three dispatches, and encoded pinned projections with 2-31 split-K partitions reduce with one thread per
     /// output (the current lane order replayed); 32+ partitions keep the current reducer (counted). Requires
@@ -127,9 +131,24 @@ public struct RuntimeConfiguration: Sendable {
     /// 0 = off; otherwise grouped BM32 expert jobs with at least this many rows (64...256) use the
     /// bfloat-MMA kernel. Requires quantized_mma_bf16 and grouped_expert_bm32.
     public var groupedExpertMMAMinRows = 0
+    /// Experiments (one release): the bfloat-MMA kernel with clamped tail rows and no SIMD-group barriers (bitwise,
+    /// `QuantizedMMABF16Kernel.oneBarrierSource`), or Splash's register-activation tile with K interleaved inside each
+    /// K32 group (changes bits; wins over one_barrier). Dense and grouped-expert MMA projections; not on M5 (TensorOps).
+    /// Require quantized_mma_bf16.
+    public var quantizedMMAOneBarrier = false
+    public var quantizedMMAInterleaved = false
     /// Eight-row register-tiled GDN recurrence and vector-load preparation convolution (both exact).
     /// Requires fused_gdn_preparation.
     public var gdnExactKernels = false
+    /// Experiment: the pinned dense split-K and its partition sum in one register-operand dispatch (same bits).
+    public var denseSplitKRegisters = false
+    /// Experiment: prompt-tile GDN recurrence over inputs staged in threadgroup memory, `gdn_exact_rows8`'s bits.
+    public var gdnStagedInputs = false
+    /// Experiment: prompt-tile GDN recurrence on Splash's staged scan (changes bits; bounded by its check).
+    public var gdnStagedScan = false
+    /// Experiment: a scope's ragged last tile (1...255 rows) runs the 256-row device tile path, padded; its rows get the
+    /// bits they would get inside a full tile.
+    public var prefillDeviceTail = false
     /// Per-request fast decode allowance (`fast.allow_opt_in` with `fast.late_miss_skip_tau` in (0, 1]): the τ a
     /// request that sends `"origami_mode": "fast"` (or the `-fast` model id) runs with; nil = such requests are refused.
     /// Requests without it stay exact; fast requests are NUMERIC. See FastLateMissSkip.
@@ -172,17 +191,20 @@ public struct RuntimeConfiguration: Sendable {
             "prefill_expert_cache_slots", "expert_prefill_source_policy", "expert_decode_source_policy", "expert_source_calibration",
             "expert_source_online_calibration", "expert_source_online_bounds", "expert_tail_replicas", "expert_prefill_read_ahead",
             "expert_prefill_layer_command", "expert_reuse_admission", "preallocate_decode_slabs", "wire_decode_slabs", "expert_pack_drives",
-            "expert_layer_waves", "simd_matrix",
+            "expert_layer_waves", "simd_matrix", "gguf_expert_fused_tile",
             "pinned_unary", "gathered_expert_decode", "moe_shared_read_overlap", "gdn_buffer_region", "gdn_device_block",
             "decode_early_demand", "decode_preencoded_layers", "decode_token_plan", "device_ple", "io_reader_pool",
             "host_stage_prefetch",
             "prefill_double_buffer", "decode_next_layer_prerouting", "decode_prerouting_slot_override", "decode_prerouting_read_hygiene",
-            "decode_ple_internal_race", "prefill_ple_overlap", "quantized_mma_bf16", "gdn_exact_kernels",
+            "decode_ple_internal_race", "prefill_ple_overlap", "quantized_mma_bf16", "quantized_mma_one_barrier",
+            "quantized_mma_interleaved", "gdn_exact_kernels", "dense_splitk_registers",
+            "gdn_staged_inputs", "gdn_staged_scan", "prefill_device_tail",
             "whole_execution_schedule", "ragged_prefill_scope", "elastic_decode_residency", "gdn_input_composition",
             "resident_small_tensors", "gdn_resident_state", "fused_hc_prefill", "fused_hc_decode", "fused_gdn_preparation",
             "fused_hc_epilogue", "fused_residual_injection", "quantized_tiled_bm32", "quantized_tiled_prefetch", "quantized_tiled",
             "pinned_rms", "batched_selector", "pinned_reductions", "pinned_attention", "qsa_decode_reuse",
             "batched_pinned_attention", "fused_selected_prefill_attention", "compact_pv_grouped", "qsa_exact_kernels",
+            "fused_sparse_prefill_attention",
             "hc_exact_fusion", "hc_decode_fusion", "batched_rope", "pinned_rope", "pinned_indexer",
             "register_qsa_decode", "gpu_keepalive", "pinned_dense", "grouped_expert_bm32",
             "grouped_expert_tiled", "moe_device_prefill", "expert_scratch_reuse", "fused_experts", "grouped_expert_prefill",
@@ -290,9 +312,13 @@ public struct RuntimeConfiguration: Sendable {
             quantizedMMABF16: quantizedMMABF16, groupedExpertMMAMinRows: groupedExpertMMAMinRows, gdnExactKernels: gdnExactKernels,
             decodeNextLayerPrerouting: decodeNextLayerPrerouting, decodePreroutingMargin: decodePreroutingMargin,
             decodePreroutingOverrideWidth: decodePreroutingSlotOverride ? decodePreroutingOverrideWidth : 0,
-            qsaExactKernels: qsaExactKernels, hcExactFusion: hcExactFusion, decodePreroutingReadHygiene: decodePreroutingReadHygiene,
+            qsaExactKernels: qsaExactKernels, fusedSparsePrefillAttention: fusedSparsePrefillAttention, hcExactFusion: hcExactFusion,
+            decodePreroutingReadHygiene: decodePreroutingReadHygiene,
             decodePLERacePool: decodePLERacePool, hcDecodeFusion: hcDecodeFusion, prefillPLERacePool: prefillPLERacePool,
-            fastOptInTau: fastOptInTau)
+            fastOptInTau: fastOptInTau, quantizedMMAOneBarrier: quantizedMMAOneBarrier,
+            quantizedMMAInterleaved: quantizedMMAInterleaved,
+            denseSplitKRegisters: denseSplitKRegisters, gdnStagedInputs: gdnStagedInputs, gdnStagedScan: gdnStagedScan,
+            prefillDeviceTail: prefillDeviceTail)
     }
 
     public static func load(_ url: URL) throws -> RuntimeConfiguration {
@@ -472,6 +498,12 @@ public struct RuntimeConfiguration: Sendable {
             preallocateDecodeSlabs: preallocateDecodeSlabs, onlineCalibration: onlineCalibration)
         result.experts.layerWaves = try integer(execution, "expert_layer_waves", 1)
         result.experts.packDrives = try integer(execution, "expert_pack_drives", 1)
+        if let value = execution["gguf_expert_fused_tile"] {
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw EngineError("gguf_expert_fused_tile must be boolean", code: "invalid_configuration")
+            }
+            result.experts.ggufFusedTile = number.boolValue
+        }
         guard (1...16).contains(result.experts.packDrives) else {
             throw EngineError("expert_pack_drives must be in 1...16", code: "invalid_configuration")
         }
@@ -522,7 +554,13 @@ public struct RuntimeConfiguration: Sendable {
             ("decode_ple_internal_race", { (value: Bool) in result.decodePLEInternalRace = value }),
             ("prefill_ple_overlap", { (value: Bool) in result.prefillPLEOverlap = value }),
             ("quantized_mma_bf16", { (value: Bool) in result.quantizedMMABF16 = value }),
+            ("quantized_mma_one_barrier", { (value: Bool) in result.quantizedMMAOneBarrier = value }),
+            ("quantized_mma_interleaved", { (value: Bool) in result.quantizedMMAInterleaved = value }),
             ("gdn_exact_kernels", { (value: Bool) in result.gdnExactKernels = value }),
+            ("dense_splitk_registers", { (value: Bool) in result.denseSplitKRegisters = value }),
+            ("gdn_staged_inputs", { (value: Bool) in result.gdnStagedInputs = value }),
+            ("gdn_staged_scan", { (value: Bool) in result.gdnStagedScan = value }),
+            ("prefill_device_tail", { (value: Bool) in result.prefillDeviceTail = value }),
             ("whole_execution_schedule", { (value: Bool) in result.wholeExecutionSchedule = value }),
             ("ragged_prefill_scope", { (value: Bool) in result.raggedPrefillScope = value }),
             ("elastic_decode_residency", { (value: Bool) in result.elasticDecodeResidency = value }),
@@ -546,6 +584,7 @@ public struct RuntimeConfiguration: Sendable {
             ("fused_selected_prefill_attention", { (value: Bool) in result.fusedSelectedPrefillAttention = value }),
             ("compact_pv_grouped", { (value: Bool) in result.compactPVGrouped = value }),
             ("qsa_exact_kernels", { (value: Bool) in result.qsaExactKernels = value }),
+            ("fused_sparse_prefill_attention", { (value: Bool) in result.fusedSparsePrefillAttention = value }),
             ("hc_exact_fusion", { (value: Bool) in result.hcExactFusion = value }),
             ("hc_decode_fusion", { (value: Bool) in result.hcDecodeFusion = value }),
             ("batched_rope", { (value: Bool) in result.batchedRoPE = value }),
@@ -595,6 +634,10 @@ public struct RuntimeConfiguration: Sendable {
         }
         guard !result.quantizedMMABF16 || result.quantizedTiledPrefetch else {
             throw EngineError("quantized_mma_bf16 requires quantized_tiled_prefetch", code: "invalid_configuration")
+        }
+        guard result.quantizedMMABF16 || !(result.quantizedMMAOneBarrier || result.quantizedMMAInterleaved) else {
+            throw EngineError(
+                "quantized_mma_one_barrier and quantized_mma_interleaved require quantized_mma_bf16", code: "invalid_configuration")
         }
         result.groupedExpertMMAMinRows = try integer(execution, "grouped_expert_mma_min_rows", 0)
         guard
@@ -659,6 +702,9 @@ public struct RuntimeConfiguration: Sendable {
         }
         guard !result.qsaExactKernels || (result.batchedPinnedAttention && result.pinnedAttention) else {
             throw EngineError("qsa_exact_kernels requires batched_pinned_attention", code: "invalid_configuration")
+        }
+        guard !result.fusedSparsePrefillAttention || result.fusedSelectedPrefillAttention else {
+            throw EngineError("fused_sparse_prefill_attention requires fused_selected_prefill_attention", code: "invalid_configuration")
         }
         guard !result.hcExactFusion || (result.fusedHCPrefill && result.simdMatrix) else {
             throw EngineError("hc_exact_fusion requires fused_hc_prefill and simd_matrix", code: "invalid_configuration")

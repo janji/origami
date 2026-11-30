@@ -350,11 +350,11 @@ extension GGUFExperts {
 /// experts: activations widened from bf16 to f32, gate and up, SiLU(gate) × up in f32, down. Decode groups take a layer's
 /// records at their canonical ranks (`GatheredExpertDecode`); prefill tiles take rows `PrefillMoEWorkspace` gathers
 /// (`FusedExpertExecution`). Other weights and other arithmetic than the MLX schedules, so NUMERIC by construction.
-final class GGUFExpertKernels {
-    let matrices: GGMLMatrixKernels
+package final class GGUFExpertKernels {
+    package let matrices: GGMLMatrixKernels
     private let widen, swiglu, swigluRanks: MTLComputePipelineState
 
-    init(device: MTLDevice) throws {
+    package init(device: MTLDevice) throws {
         matrices = try GGMLMatrixKernels(device: device)
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
@@ -543,6 +543,64 @@ final class GGUFExpertKernels {
                 e, layer.parts[2], records: [t.record], input: t.gate, inputOffset: 0, inputStride: 0, rows: t.rows, output: t.output,
                 outputOffset: 0, outputStride: 0, matrix: true)
         }
+    }
+
+    /// `encodeTiles` for consecutive tiles of one layer whose rows lie back to back in `input` (bf16), `gate`, `up` and
+    /// `output` (tile z's rows after tile z - 1's): each stage is one dispatch for all of them, the same bits as a tile
+    /// at a time (`encodeRowsBatch` is `encode` per matrix; the elementwise stages do not see tile boundaries).
+    package func encodeTileRun(
+        _ e: MTLComputeCommandEncoder, records: [(buffer: MTLBuffer, offset: Int)], rows: [Int],
+        input: MTLBuffer, gate: MTLBuffer, up: MTLBuffer, output: MTLBuffer, layout: GGUFExperts
+    ) throws {
+        guard let first = records.first, records.count == rows.count, records.count <= GGMLMatrixKernels.rowsBatchCapacity else {
+            throw EngineError("Invalid GGUF expert tile run")
+        }
+        let layer = try layout.layer(of: first.buffer, offset: first.offset)
+        guard
+            try records.allSatisfy({ try layout.layer(of: $0.buffer, offset: $0.offset).parts.map(\.record) == layer.parts.map(\.record) })
+        else { throw EngineError("A GGUF expert tile run mixes layers") }
+        var starts: [Int] = []
+        var total = 0
+        for count in rows {
+            starts.append(total)
+            total += count
+        }
+        func run(_ part: GGUFExperts.Part, from source: MTLBuffer, to destination: MTLBuffer) throws {
+            try matrices.encodeRowsBatch(
+                e, type: part.type, matrices: records.map { (buffer: $0.buffer, offset: $0.offset + part.record) },
+                width: part.width, outputs: part.outputs, input: source, inputOffsets: starts.map { $0 * part.width * 4 }, rows: rows,
+                output: destination, outputOffsets: starts.map { $0 * part.outputs * 4 }, matrix: true)
+        }
+        try encodeWiden(e, input, into: output, count: total * 2560)
+        e.memoryBarrier(scope: .buffers)
+        try run(layer.parts[0], from: output, to: gate)
+        try run(layer.parts[1], from: output, to: up)
+        e.memoryBarrier(scope: .buffers)
+        try encodeSwiGLU(e, gate: gate, gateOffset: 0, up: up, upOffset: 0, count: total * 640)
+        e.memoryBarrier(scope: .buffers)
+        try run(layer.parts[2], from: gate, to: output)
+    }
+
+    /// Whether `encodeFusedTileRun` decodes `layer`'s three types.
+    package static func fusesTiles(_ layer: GGUFExperts.Layer) -> Bool {
+        layer.parts.allSatisfy { GGMLMatrixKernels.tileTypes.contains($0.type) }
+    }
+    /// `encodeTileRun` on the fused tile (`gguf_expert_fused_tile`, `GGMLMatrixKernels.encodeTileRun`): gate and up with
+    /// SiLU(gate) × up in one dispatch from the bf16 rows (no widen, no SwiGLU pass), the f32 product into `product`, then
+    /// down straight to row `slots[slotsOffset / 4 + r]` of `output` (the scatter's destination; identity slots give
+    /// `encodeTileRun`'s [rows][2560]). Other bits than `encodeTileRun` (summation order; the activations and the product
+    /// are not staged as half), the same for a row whatever rows share its expert, tile or run.
+    package func encodeFusedTileRun(
+        _ e: MTLComputeCommandEncoder, records: [(buffer: MTLBuffer, offset: Int)], rows: [Int],
+        input: MTLBuffer, product: MTLBuffer, output: MTLBuffer, slots: MTLBuffer, slotsOffset: Int, layout: GGUFExperts
+    ) throws {
+        guard let first = records.first else { throw EngineError("Invalid GGUF expert tile run") }
+        let layer = try layout.layer(of: first.buffer, offset: first.offset)
+        guard Self.fusesTiles(layer), try records.allSatisfy({ try layout.layer(of: $0.buffer, offset: $0.offset) == layer })
+        else { throw EngineError("A fused GGUF expert tile run mixes layers or has a type the tile does not decode") }
+        try matrices.encodeTileRun(
+            e, parts: layer.parts, records: records, rows: rows, input: input, product: product, output: output, slots: slots,
+            slotsOffset: slotsOffset)
     }
 
     private static let source = #"""

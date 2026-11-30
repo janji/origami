@@ -4,6 +4,22 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.1 (2026-11-30)
+
+Replies at temperature 0 change on Macs with an M2 or later: the prompt kernels below sum in another order and round at
+other points than before, at the same precision (FP32 sums, BF16 activations). On twelve checkable tasks 3.3.0 and
+this build both solve twelve. An M1 keeps the earlier kernels and its replies.
+
+- **Prompts start much sooner on Qwen with GGUF experts.** Seconds to the first token from a fresh start on an M2 Pro
+  with 32 GB (IQ3_XXS, hot copy on the internal SSD), 3.3.0 → this build: 15.7 → 8.5 at 1.1K tokens, 16.6 → 10.8 at
+  1.8K, 26.8 → 19.8 at 3.5K, 45.4 → 37.2 at 6.7K, 100.1 → 81.7 at 14K. What changed: the last, ragged 1 to 255 rows of
+  a prompt took a slow reference path in every layer (about 4 s a prompt) and now run with the other rows; the routed
+  experts, the block-sparse attention and the GDN recurrence use kernels ported from Splash 1.7.3-m1.1 (Apache-2.0),
+  the dense kernels lost some barriers and passes, and a wave's expert tiles share their dispatches; with a hot copy
+  the prompt reads ahead whole layers on both drives.
+- `ORIGAMI_EXECUTION` keys for each of these (`gguf_expert_fused_tile`, `fused_sparse_prefill_attention`,
+  `gdn_staged_scan`, `quantized_mma_one_barrier`, `dense_splitk_registers`, `prefill_device_tail`) turn one off.
+
 ## 3.3.0 (2026-11-29)
 
 Replies at temperature 0 are unchanged.

@@ -2036,6 +2036,23 @@ demand window leave each layer reading its own union by demand. After a memory c
 no more records than the smaller cache has (it allocates nothing). The policy picks reads only: rows and arithmetic do
 not change.
 
+**The prompt kernels of 3.3.1** (`OrigamiPlan`, on where the GPU has bfloat matrices; each is an `ORIGAMI_EXECUTION`
+key that turns it off). Three stages follow Splash 1.7.3-m1.1's kernels (Apache-2.0, `THIRD_PARTY_NOTICES.md`) and
+change the bits of a prompt's rows at the same precision (FP32 sums, BF16 activations): `gguf_expert_fused_tile`
+(`GGUFExpertTile.swift`: for a run of expert tiles one gate-and-up dispatch that reads the gathered BF16 rows and
+applies SwiGLU, and one down dispatch that writes to the scatter destination; weights decoded 32 at a time to the
+values ggml's `dequantize_<type>` gives; 8-row blocks past a tile's live rows are skipped),
+`fused_sparse_prefill_attention` (`FusedSparsePrefillAttention.swift`: block lists, then one kernel for query-key
+products, an online softmax held in registers and the value products, then a reduce; a row's result does not depend
+on the other rows of its group) and `gdn_staged_scan` (`GDNExactKernels.swift`: the prompt recurrence with its
+operands staged per 16 tokens and without the Kahan sum). Two keep every bit: `quantized_mma_one_barrier` (the
+64 x 64 dense tile without its SIMD-group barriers and with clamped rows) and `dense_splitk_registers` (the FP32
+split-K matmul and its partition sum in one dispatch, operands in registers). `prefill_device_tail` runs a scope's
+ragged last tile (1 to 255 rows) on the device path padded to 256 rows with copies of its own rows, masked in the
+GDN recurrence and cut back to its rows for attention, routing and publication, instead of the host reference path
+(about 4 s a prompt); with it a prompt under about 1,500 tokens keeps its remainder in its one scope. A tail of one
+or two rows in an attention layer, and a scope under 256 rows, keep the host path.
+
 **Decode early demand** (`DecodeEarlyDemand`, `decode_early_demand`). The attention-and-router command signals an
 `MTLSharedEvent` right after the router and its validity writes, before the shared expert. A serial
 `MTLSharedEventListener` queue checks every validity flag, reads the ten (score, id) pairs and issues the ten demand

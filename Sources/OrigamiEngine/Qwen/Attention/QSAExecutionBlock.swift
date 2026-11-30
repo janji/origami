@@ -169,15 +169,19 @@ package final class QSAExecutionBlock {
     func encode(
         _ initialCommand: MTLCommandBuffer, inputFP32: MTLBuffer, inputBF16: MTLBuffer, weights owner: WholeLayerWeights,
         state: QSAState, mirror: QSADecodeStorage?, paged: QSAPagedAttentionStorage? = nil,
-        workspace s: WholeExecutionWorkspace, joinSelection: ((MTLCommandBuffer) throws -> MTLCommandBuffer)? = nil
+        workspace s: WholeExecutionWorkspace, joinSelection: ((MTLCommandBuffer) throws -> MTLCommandBuffer)? = nil,
+        activeRows: Int? = nil
     ) throws -> Pending {
         var command = initialCommand
         try state.validate()
-        let rows = s.layout.rows
+        // `prefill_device_tail`: the projections run the workspace's rows (padding included, the full tile's
+        // schedule); RoPE, index, pool, selection, K/V append and attention run the `rows` real ones.
+        let tileRows = s.layout.rows
+        let rows = activeRows ?? tileRows
         let keys = state.offset + rows
         let blocks = keys / 4
         let newBlocks = blocks - state.offset / 4
-        guard let w = owner.qsa, owner.layer % 4 == 3, keys <= s.layout.capacity,
+        guard let w = owner.qsa, owner.layer % 4 == 3, keys <= s.layout.capacity, (1...tileRows).contains(rows),
             (mirror == nil) != (paged == nil), keys <= (mirror?.capacityTokens ?? paged!.capacityTokens),
             (mirror?.capacityTokens ?? paged!.capacityTokens) <= s.layout.capacity, inputBF16.length >= rows * 2560 * 2,
             command.commandQueue.device.registryID == kernels.device.registryID, command.status == .notEnqueued
@@ -191,7 +195,7 @@ package final class QSAExecutionBlock {
             _ p: GDNDeviceBlock.Projection, input: MTLBuffer, output: WholeExecutionWorkspace.Slot,
             partial: WholeExecutionWorkspace.Slot, width: Int, count: Int
         ) throws {
-            let plan = try kernels.pinnedProjectionPlan(rows: rows, width: width, outputs: count, simdMatrix: simdMatrix)
+            let plan = try kernels.pinnedProjectionPlan(rows: tileRows, width: width, outputs: count, simdMatrix: simdMatrix)
             try kernels.encodePinnedProjection(
                 command, input: input, words: p.words, scales: p.scales, biases: p.biases,
                 output: s[output], partials: s.optional(partial), plan: plan, simdMatrix: simdMatrix)
@@ -201,7 +205,7 @@ package final class QSAExecutionBlock {
         try project(w.value, input: inputBF16, output: .qsaValue, partial: .qsaVPartial, width: 2560, count: 512)
         try dense.encodeRows(
             command, input: inputFP32, weights: w.index, output: s[.qsaIndexQK], partials: s.optional(.qsaIndexPartial),
-            rows: rows, width: 2560, outputs: 640, outputBF16: true)
+            rows: tileRows, width: 2560, outputs: 640, outputBF16: true)
         try scalar.encodeSplit(command, qg: s[.qsaQG], queries: s[.qsaQuery], gates: s[.qsaGates], rows: rows)
         try kernels.encodeQSARMS(
             command, input: s[.qsaQuery], weights: w.queryNorm, output: s[.qsaQueryNorm], groups: rows * 24, width: 256)

@@ -79,6 +79,11 @@ The dashboard says so on the drive's Health line (with the command to copy), `/v
 with a `fix` line, once more than 20% of the drive's reading time (over at least a minute of reading) went below a
 third of the speed the same drive reached shortly before.
 
+From 3.3.0 a model with GGUF experts and a hot copy reads prompts from both: about half of a prompt's expert bytes
+come from the model's own file, so such a drive slows sooner than when only the copy was read. Origami notices slow
+reads and gives that drive fewer; a prompt then takes about as long as before 3.3.0 until the drive recovers or its
+files are refreshed.
+
 Quit `origami serve` (or stop the service that runs it: `origami stop` alone keeps the server answering, and refresh
 refuses while one does), then write the files' own bytes back where they are, so the drive stores them on fresh blocks:
 

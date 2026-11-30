@@ -300,7 +300,7 @@ public final class GDNDeviceBlock {
             try kernels.encodeGDNRecurrence(
                 command, inputs: [s.prepared, s.prepared, s.prepared, s.decay, s.beta, initial, s.mask],
                 initialOffset: initialOffset, output: recurrence, tokens: rows, contractUpdates: true,
-                qkvOffsets: [0, rows * 2048 * 4, rows * 4096 * 4])
+                qkvOffsets: [0, rows * 2048 * 4, rows * 4096 * 4], prompt: true)
         }
         try kernels.encodeGDNRMS(command, input: recurrence, weights: s.normWeights, output: s.normed, tokens: rows)
         try preparation.encodeGate(

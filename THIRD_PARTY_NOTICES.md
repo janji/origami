@@ -137,11 +137,29 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Splash
+
+`GGUFExpertTile.swift` (the `gguf_expert_fused_tile` prompt tile for GGUF experts) ports Splash's simdgroup MMA tile
+for GGUF experts on M1 and M2 (`runtime/metal/kernels/shared/moe_gguf_mma.metal`, `common/gguf_mma_tile.h`,
+`common/gguf_staged.h`, `common/sgmatrix.h`; https://github.com/paperniuk/splash commit `4291c566`, Copyright Erik
+Paperniuk), licensed under the Apache License 2.0, whose text is below (Apache License 2.0 section).
+
 ## DeepSeek's reference model and DwarfStar's GLM-5.3 converter
 
 `DeepSeekModel.swift` also follows DeepSeek's `inference/model.py` (MIT, Copyright (c) 2023 DeepSeek), and
 `FamilyConverter.swift` follows the tensor plan of DwarfStar's `glm53_quantize.py` (MIT): their arithmetic and tensor
 layouts, not their code. Both are MIT licensed under the terms above with their own copyright lines.
+
+## Splash
+
+`FusedSparsePrefillAttention.swift` ports Splash's Apple7/8 register-tile sparse attention (`q8sgf::sparse_tile` in
+`runtime/metal/kernels/common/sparse_attention_sgf.h`, the fragment maps of `paged_attention_sgf.h` and the split
+combine of `paged_attention_tile.h`), Splash 1.7.3-m1.1, Apache License 2.0 (the license text is reproduced with the
+Swift packages below).
+
+Splash 1.7.3-m1.1 (Apache-2.0, licence text below): the register-operand split-K layout of `PinnedDenseLinear.swift`'s
+`origami_dense_splitk_reg*` follows `runtime/metal/kernels/shared/gguf_float.metal`, and `GDNExactKernels.swift`'s
+staged recurrences (`gdn_staged_rows8`, `gdn_staged_scan`) port `runtime/metal/kernels/prefill/gdn.metal`.
 
 ## Model files in the check fixtures
 
@@ -157,6 +175,13 @@ Each model's licence applies to its files: Qwen3.8-Flash-Next's Qwen Community L
 Qwen), GLM-5.3-Flash's MIT License (Copyright (c) 2026 Z.AI Co., Ltd) and DeepSeek-V4.1-Flash's MIT License
 (Copyright (c) 2023 DeepSeek). The MIT terms are those quoted above. The Qwen Community License 1.0 is in the model's
 release ([Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE)).
+
+## Ported kernel structure
+
+The `quantized_mma_one_barrier` and `quantized_mma_interleaved` twins in `QuantizedMMABF16Kernel.swift` port the
+prefill tile structure of Splash 1.7.3-m1.1 (`runtime/metal/kernels/common/gguf_mma_tile.h`: clamped tail rows,
+double-buffered weight stage with one barrier per step, register activations with the K interleave inside each
+32-input group), Apache-2.0.
 
 ## Model weights Origami serves
 

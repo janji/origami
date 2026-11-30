@@ -32,8 +32,10 @@ public final class PinnedDenseLinear {
     private let queue: MTLCommandQueue
     private let ledger: MemoryLedger
     private let dot, gemv, splitK, accumulate: [MTLComputePipelineState]
+    /// `dense_splitk_registers`: split-K in one dispatch (`origami_dense_splitk_reg4` / `_reg1`), same bits.
+    private let registers: [[MTLComputePipelineState]]?
 
-    public init(ledger: MemoryLedger) throws {
+    public init(ledger: MemoryLedger, splitKRegisters: Bool = false) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("Pinned dense Metal runtime unavailable")
         }
@@ -55,6 +57,7 @@ public final class PinnedDenseLinear {
         gemv = try pipelines("origami_dense_mv")
         splitK = try pipelines("origami_dense_splitk")
         accumulate = try pipelines("origami_dense_accumulate")
+        registers = splitKRegisters ? [try pipelines("origami_dense_splitk_reg1"), try pipelines("origami_dense_splitk_reg4")] : nil
         guard gemv.allSatisfy({ $0.maxTotalThreadsPerThreadgroup >= 256 }) else {
             throw EngineError("Pinned dense requires the source 256-thread narrow GEMV reduction")
         }
@@ -137,6 +140,8 @@ public final class PinnedDenseLinear {
                 try encode(
                     command, pipeline: dot[dtype], buffers: [x, weights, result], shape: [UInt32(width)],
                     grid: MTLSize(width: rows, height: 1, depth: 1), group: MTLSize(width: 512, height: 1, depth: 1))
+            } else if plan.kind == .splitK, let fused = registerPipeline(plan, dtype) {
+                try encodeRegisters(command, fused, plan, buffers: [x, weights, result], rows: rows, width: width, outputs: outputs)
             } else if plan.kind == .splitK {
                 let partials = try allocate(rows * outputs * plan.splitKPartitions * 4)
                 let shape = [UInt32(rows), UInt32(outputs), UInt32(width), UInt32(plan.splitKPartitions), UInt32(plan.splitKPartitionSize)]
@@ -227,7 +232,11 @@ public final class PinnedDenseLinear {
             throw EngineError("Encoded dense buffer/geometry mismatch")
         }
         let dtype = outputBF16 ? 1 : 0
-        if plan.kind == .splitK {
+        if plan.kind == .splitK, let fused = registerPipeline(plan, dtype) {
+            try encodeRegisters(
+                command, fused, plan, buffers: [input, weights, output], rows: rows, width: width, outputs: outputs,
+                bytes: width * outputs * 4, detail: "\(width)x\(outputs)")
+        } else if plan.kind == .splitK {
             guard let partials, partials.device.registryID == device.registryID, partials.storageMode == .shared,
                 partials.length >= rows * outputs * plan.splitKPartitions * 4
             else {
@@ -251,6 +260,26 @@ public final class PinnedDenseLinear {
                 detail: "\(width)x\(outputs)")
         }
         return plan
+    }
+    /// One threadgroup per 8 columns and 8 x F rows, one SIMD group per partition: F = 4 up to 16 partitions, else 1.
+    /// nil (two dispatches) when the key is off or the GPU cannot hold a SIMD group per partition.
+    private func registerPipeline(_ plan: Plan, _ dtype: Int) -> MTLComputePipelineState? {
+        guard let registers else { return nil }
+        let pipeline = registers[Self.fragments(plan) == 4 ? 1 : 0][dtype]
+        return pipeline.maxTotalThreadsPerThreadgroup >= plan.splitKPartitions * 32 ? pipeline : nil
+    }
+    // Measured on M2 Pro at 256 rows: four fragments win from 2 to 16 partitions, one at 32 (1024 threads).
+    private static func fragments(_ plan: Plan) -> Int { plan.splitKPartitions <= 16 ? 4 : 1 }
+    private func encodeRegisters(
+        _ command: MTLCommandBuffer, _ pipeline: MTLComputePipelineState, _ plan: Plan, buffers: [MTLBuffer],
+        rows: Int, width: Int, outputs: Int, bytes: Int = 0, detail: String? = nil
+    ) throws {
+        let fragmentRows = 8 * Self.fragments(plan)
+        let shape = [UInt32(rows), UInt32(outputs), UInt32(width), UInt32(plan.splitKPartitions), UInt32(plan.splitKPartitionSize)]
+        try encode(
+            command, pipeline: pipeline, buffers: buffers, shape: shape,
+            grid: MTLSize(width: (outputs + 7) / 8, height: (rows + fragmentRows - 1) / fragmentRows, depth: 1),
+            group: MTLSize(width: 32 * plan.splitKPartitions, height: 1, depth: 1), bytes: bytes, detail: detail)
     }
     private func copy(_ values: [Float]) throws -> MTLBuffer {
         let result = try allocate(values.count * 4)
@@ -384,6 +413,96 @@ public final class PinnedDenseLinear {
             float sum = 0;
             for (uint part = 0; part < shape[3]; ++part) sum += partials[part * size + index];
             output[index] = typed(sum);
+        }
+
+        // dense_splitk_registers: origami_dense_splitk and origami_dense_accumulate in one dispatch, same bits. Register
+        // operand layout after Splash's runtime/metal/kernels/shared/gguf_float.metal (Apache-2.0): SIMD group sg owns
+        // partition sg for F fragments of 8 rows, operands set through thread_elements (lane: row fm, columns fn, fn+1),
+        // the weight pair loaded once per K8 step for all F fragments, operands loaded four steps ahead. Each fragment's MMAs
+        // run in the ascending K8 order of origami_dense_splitk; the partials meet in threadgroup memory and one thread per
+        // output adds them from 0 in ascending partition order as origami_dense_accumulate does.
+        template <uint F>
+        inline void dense_splitk_reg(device const float *input, device const float *weights, device float *output,
+            constant uint *shape, threadgroup float2 *parts, uint2 block, uint sg, uint lane, uint tid) {
+            const uint m = shape[0], n = shape[1], k = shape[2], partitions = shape[3], span = shape[4];
+            const uint fm = ((lane >> 2) & 4) | ((lane >> 1) & 3), fn = (((lane >> 2) & 2) << 1) | ((lane & 1) << 1);
+            const uint rowBase = block.y * 8 * F, column = block.x * 8 + fn, start = sg * span;
+            const uint end = sg + 1 == partitions ? k : start + span;
+            const bool c0 = column < n, c1 = column + 1 < n;
+            device const float *w0 = weights + min(column, n - 1) * k + fm, *w1 = weights + min(column + 1, n - 1) * k + fm;
+            float2 acc[F];
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < F; ++f) acc[f] = float2(0.0f);
+            // Raw operands load P K8 steps ahead of their MMAs (a register ring of P steps).
+            constexpr uint P = 4;
+            float2 ringB[P], ringA[P][F];
+            device const float *x[F];
+            bool live[F];
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < F; ++f) {
+                const uint row = rowBase + f * 8 + fm;
+                live[f] = row < m;
+                x[f] = input + min(row, m - 1) * k + fn;
+            }
+            #pragma clang loop unroll(full)
+            for (uint p = 0; p < P; ++p) {
+                const uint at = min(start + p * 8, end - 8);
+                ringB[p] = float2(c0 ? w0[at] : 0.0f, c1 ? w1[at] : 0.0f);
+                #pragma clang loop unroll(full)
+                for (uint f = 0; f < F; ++f) ringA[p][f] = live[f] ? *reinterpret_cast<device const float2 *>(x[f] + at) : float2(0.0f);
+            }
+            for (uint kk = start; kk < end; kk += 8 * P) {
+                #pragma clang loop unroll(full)
+                for (uint p = 0; p < P; ++p) {
+                    if (kk + p * 8 >= end) continue;  // not break: MMAs after a non-uniform-looking exit misbehave
+                    const float2 bv = float2(typed(ringB[p].x), typed(ringB[p].y));
+                    float2 av[F];
+                    #pragma clang loop unroll(full)
+                    for (uint f = 0; f < F; ++f) av[f] = float2(typed(ringA[p][f].x), typed(ringA[p][f].y));
+                    const uint ahead = kk + (p + P) * 8;
+                    if (ahead < end) {
+                        ringB[p] = float2(c0 ? w0[ahead] : 0.0f, c1 ? w1[ahead] : 0.0f);
+                        #pragma clang loop unroll(full)
+                        for (uint f = 0; f < F; ++f) {
+                            if (live[f]) ringA[p][f] = *reinterpret_cast<device const float2 *>(x[f] + ahead);
+                        }
+                    }
+                    #pragma clang loop unroll(full)
+                    for (uint f = 0; f < F; ++f) {
+                        if (rowBase + f * 8 >= m) continue;
+                        simdgroup_float8x8 a, b, c, d;
+                        a.thread_elements()[0] = av[f].x; a.thread_elements()[1] = av[f].y;
+                        b.thread_elements()[0] = bv.x; b.thread_elements()[1] = bv.y;
+                        c.thread_elements()[0] = acc[f].x; c.thread_elements()[1] = acc[f].y;
+                        simdgroup_multiply_accumulate(d, a, b, c);
+                        acc[f] = float2(d.thread_elements()[0], d.thread_elements()[1]);
+                    }
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint f = 0; f < F; ++f) parts[(sg * F + f) * 32 + lane] = acc[f];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint o = tid; o < F * 64; o += partitions * 32) {
+                const uint f = o / 64, l = (o % 64) / 2, e = o % 2;
+                const uint row = rowBase + f * 8 + (((l >> 2) & 4) | ((l >> 1) & 3));
+                const uint col = block.x * 8 + ((((l >> 2) & 2) << 1) | ((l & 1) << 1)) + e;
+                if (row >= m || col >= n) continue;
+                float sum = 0;
+                for (uint part = 0; part < partitions; ++part) sum += parts[(part * F + f) * 32 + l][e];
+                output[row * n + col] = typed(sum);
+            }
+        }
+        kernel void origami_dense_splitk_reg4(device const float *input [[buffer(0)]], device const float *weights [[buffer(1)]],
+            device float *output [[buffer(2)]], constant uint *shape [[buffer(3)]], uint2 block [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float2 parts[16 * 4 * 32];
+            dense_splitk_reg<4>(input, weights, output, shape, parts, block, sg, lane, tid);
+        }
+        kernel void origami_dense_splitk_reg1(device const float *input [[buffer(0)]], device const float *weights [[buffer(1)]],
+            device float *output [[buffer(2)]], constant uint *shape [[buffer(3)]], uint2 block [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float2 parts[32 * 32];
+            dense_splitk_reg<1>(input, weights, output, shape, parts, block, sg, lane, tid);
         }
         """#
 }

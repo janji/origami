@@ -11,19 +11,22 @@ private func ggufRequire(_ value: @autoclosure () throws -> Bool, _ message: @au
 /// gate, IQ3_S up, IQ4_NL down), layer 1 is Q2_0 throughout, layer 2 IQ1_M, IQ2_S and Q4_0, the others Q2_0.
 private let ggufCheckTypes: [[Int]] = [[17, 21, 20], [42, 42, 42], [29, 22, 2]] + Array(repeating: [42, 42, 42], count: 45)
 
-/// Seeded records of `layer`'s ten experts (header, then random valid blocks at the layout's offsets) and their weights
-/// as GGUFQuant dequantizes them, [expert][projection][output * width + input].
-private func ggufRecords(_ layout: GGUFExperts, layer: Int) -> (records: [[UInt8]], weights: [[[Double]]]) {
+/// Seeded records of `layer`'s first `count` experts (header, then random valid blocks at the layout's offsets) and, with
+/// `dequantized`, their weights as GGUFQuant dequantizes them, [expert][projection][output * width + input].
+private func ggufRecords(_ layout: GGUFExperts, layer: Int, count: Int = 10, dequantized: Bool = true) -> (
+    records: [[UInt8]], weights: [[[Double]]]
+) {
     var random = MatrixRandom(state: 0x6767_0000 + UInt64(layer))
     var records: [[UInt8]] = []
     var weights: [[[Double]]] = []
-    for expert in 0..<10 {
+    for expert in 0..<count {
         var record = [UInt8](repeating: 0xEE, count: layout.recordBytes)
         var matrices: [[Double]] = []
         record.withUnsafeMutableBytes { layout.prepare($0, layer: layer, expert: expert) }
         for part in layout.layers[layer].parts {
             let raw = randomGGMLBlocks(part.type, values: part.outputs * part.width, &random)
             record.replaceSubrange(part.record..<(part.record + part.bytes), with: raw)
+            guard dequantized else { continue }
             var values = [Float](repeating: 0, count: part.outputs * part.width)
             raw.withUnsafeBytes { r in
                 values.withUnsafeMutableBufferPointer {
@@ -209,7 +212,8 @@ func ggufExpertsMatchReference() throws {
 /// IQ3_XXS: a 768-token restore + 23,854 read differed from 24,622 from nothing at the 12th reply token). Each scope runs
 /// the prefill layer command; every token routes to all ten experts, so an expert's job is the scope's row count (≤ 8
 /// took ggml's mul_mv, more mul_mm). Splits at 3, 8, 9 and 37 of 40 rows (one side ≤ 8 rows, or both above), three
-/// layers of mixed types; the reduced rows are compared bit for bit.
+/// layers of mixed types; the reduced rows are compared bit for bit. Also with `gguf_expert_fused_tile`, whose tile runs
+/// layers 0 and 1.
 func ggufPrefillSplitMatchesWhole() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
     let layout = GGUFExperts(experts: 10, types: ggufCheckTypes)
@@ -229,7 +233,7 @@ func ggufPrefillSplitMatchesWhole() throws {
         let fused = try FusedExpertExecution(arithmetic: kernels.arithmetic, ledger: ledger, scratchReuse: true)
         let transfer = try PrefillMoETransfer()
         // One read scope of tokens `range` on `layer`: its reduced rows.
-        func scope(_ layer: Int, _ range: Range<Int>) throws -> [Float] {
+        func scope(_ layer: Int, _ range: Range<Int>, fused tile: Bool) throws -> [Float] {
             var rows: [Int: [(Int, Int)]] = [:]
             for token in 0..<range.count {
                 for rank in 0..<10 { rows[((range.lowerBound + token) * 7 + rank) % 10, default: []].append((token, rank)) }
@@ -251,21 +255,26 @@ func ggufPrefillSplitMatchesWhole() throws {
             let window = try prefill.makeWindow(layer: layer, experts: experts)
             try window.consumeLayer { buffers in
                 try fused.evaluateDeviceLayer(
-                    experts: experts, buffers: buffers, selectedRows: rows, workspace: workspace, simdMatrix: true)
+                    experts: experts, buffers: buffers, selectedRows: rows, workspace: workspace, simdMatrix: true, fusedTile: tile)
             }
             try prefill.finishPrefillReadAheadLayer(layer)
             prefill.finishPrefillReadAhead()
             try prefill.finishSequence()
             return try workspace.reduce(weights: Array(weights[(range.lowerBound * 10)..<(range.upperBound * 10)]), using: reductions)
         }
-        for layer in 0..<3 {
-            let whole = try scope(layer, 0..<tokens)
-            for split in [3, 8, 9, 37] {
-                let parts = try scope(layer, 0..<split) + scope(layer, split..<tokens)
-                if let row = (0..<tokens).first(where: { r in
-                    (r * 2560..<(r + 1) * 2560).contains { parts[$0].bitPattern != whole[$0].bitPattern }
-                }) {
-                    throw EngineError("layer \(layer): read in two parts at row \(split), row \(row) differs from the whole read")
+        // With `gguf_expert_fused_tile` too: layers 0 and 1 then run the fused tile, layer 2 (IQ1_M, Q4_0) the default.
+        for fused in [false, true] {
+            for layer in 0..<3 {
+                let whole = try scope(layer, 0..<tokens, fused: fused)
+                for split in [3, 8, 9, 37] {
+                    let parts = try scope(layer, 0..<split, fused: fused) + scope(layer, split..<tokens, fused: fused)
+                    if let row = (0..<tokens).first(where: { r in
+                        (r * 2560..<(r + 1) * 2560).contains { parts[$0].bitPattern != whole[$0].bitPattern }
+                    }) {
+                        throw EngineError(
+                            "layer \(layer)\(fused ? " (fused tile)" : ""): read in two parts at row \(split), row \(row) differs from the whole read"
+                        )
+                    }
                 }
             }
         }
@@ -607,4 +616,215 @@ func kernelProfileRequestRecord() throws {
     try ggufRequire(
         lines.count == 1 + 6 + 1 && lines[0].hasPrefix("kernel profile, reply (10 tokens): ") && lines[1].contains("profile_record_touch")
             && lines[6].contains("other ") && lines[7].contains("profile-record"), "report lines \(lines)")
+}
+
+/// `gguf_expert_fused_tile` (`GGUFExpertKernels.encodeFusedTileRun`, Splash's MMA tile) against the default prompt tiles
+/// (`encodeTileRun`, ggml's mul_mm) and a float64 reference of GGUFQuant's dequantized weights, on layers that use each
+/// type the tile decodes (the IQ2/IQ3 types as gate and up over a Q2_0 or IQ4_NL down) and a mixed one (IQ2_XS, IQ3_S):
+/// - the execution key is off when absent and refused unless boolean;
+/// - the tile decodes every group of random blocks (one of scale -0.0, one of 65504) to ggml's `dequantize_<type>` values,
+///   bit for bit;
+/// - one run of experts of 1, 5, 20, 33, 140 and 256 rows (bf16 rows in ±0.12 with -0.0 and ±3e-20 among them; the
+///   33-row expert's rows 16 times larger, past what the default's half staging holds) stays within relative 2e-3 of
+///   the reference per row (L2), as close as the default is (worst seen: tile 4.3e-4, default 5.2e-4), and within the
+///   same of the default where the default is finite;
+/// - a row's bits do not depend on the other rows of its expert, tile or run (its expert split 33 + 107 after another
+///   expert's 5 rows, or a 1-row job each), and a second run gives the same bits.
+/// Then times both on 1.1K-token layers (450 experts x 25 rows, and x 20) and a 7K-token one (480 x 140) of IQ3_XXS gate and up
+/// and IQ4_NL down, 64 distinct records, runs of at most 128 experts and 2048 rows as the layer command cuts them,
+/// interleaved, and prints the GPU times to stderr (indicative: the default's times leave out its scatter pass).
+func ggufExpertFusedTile() throws {
+    guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+        throw FixtureUnavailable(description: "no Metal device")
+    }
+    guard device.argumentBuffersSupport == .tier2 else { throw FixtureUnavailable(description: "no argument buffers tier 2") }
+    // The key: off when absent, a boolean only.
+    let source = CheckFixtures.file("config/prefill-layer-command-8192.json")
+    let original = try JSONSerialization.jsonObject(with: Data(contentsOf: source)) as! [String: Any]
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-fused-tile-" + UUID().uuidString + ".json")
+    defer { try? FileManager.default.removeItem(at: url) }
+    func load(_ value: Any?) throws -> RuntimeConfiguration {
+        var object = original
+        var execution = object["execution"] as! [String: Any]
+        execution["gguf_expert_fused_tile"] = value
+        object["execution"] = execution
+        try JSONSerialization.data(withJSONObject: object).write(to: url)
+        return try RuntimeConfiguration.load(url)
+    }
+    try ggufRequire(
+        try !load(nil).experts.ggufFusedTile && !load(false).experts.ggufFusedTile && load(true).experts.ggufFusedTile,
+        "gguf_expert_fused_tile was not honoured")
+    for value in [1, "true"] as [Any] {
+        var refused = false
+        do { _ = try load(value) } catch is EngineError { refused = true }
+        try ggufRequire(refused, "gguf_expert_fused_tile \(value) was admitted")
+    }
+    let kernels = try GGUFExpertKernels(device: device)
+    let types = GGMLMatrixKernels.tileTypes.sorted()
+    for type in types {
+        var random = MatrixRandom(state: 0x7469_6C65 + UInt64(type))
+        let (block, bytes) = GGUFQuant.sizes[type]!
+        var raw = randomGGMLBlocks(type, values: 64 * block, &random)
+        (raw[0], raw[1], raw[bytes], raw[bytes + 1]) = (0, 0x80, 0xFF, 0x7B)
+        let (tile, ggml) = try kernels.matrices.tileDecodeCheck(type: type, blocks: raw, groups: 2 * block)
+        if let i = tile.indices.first(where: { tile[$0] != ggml[$0] }) {
+            throw EngineError("\(GGUFQuant.name(type)) value \(i): the tile decodes \(tile[i]), ggml \(ggml[i]) (half bits)")
+        }
+    }
+    func buffer(_ bytes: Int) throws -> MTLBuffer {
+        guard let b = device.makeBuffer(length: max(bytes, 16), options: .storageModeShared) else { throw EngineError("No check buffer") }
+        memset(b.contents(), 0, b.length)
+        return b
+    }
+    func buffer<T>(_ values: [T]) throws -> MTLBuffer {
+        let b = try buffer(values.count * MemoryLayout<T>.stride)
+        values.withUnsafeBytes { b.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        return b
+    }
+    func floats(_ b: MTLBuffer, _ count: Int) -> [Float] {
+        Array(UnsafeBufferPointer(start: b.contents().assumingMemoryBound(to: Float.self), count: count))
+    }
+    /// GPU seconds of `body`'s dispatches in one command on a concurrent encoder, as the layer command encodes them.
+    func command(_ body: (MTLComputeCommandEncoder) throws -> Void) throws -> Double {
+        guard let c = queue.makeCommandBuffer(), let e = c.makeComputeCommandEncoder(dispatchType: .concurrent) else {
+            throw EngineError("No check command")
+        }
+        try body(e)
+        e.endEncoding()
+        c.commit()
+        c.waitUntilCompleted()
+        guard c.status == .completed else { throw EngineError.gpu("Fused tile check command failed", c.error) }
+        return c.gpuEndTime - c.gpuStartTime
+    }
+    // Down has 640 inputs: a 32- or 64-value block type (IQ4_NL, Q2_0) under the 256-value IQ types' gate and up.
+    let layerTypes = [
+        [16, 16, 42], [17, 17, 20], [18, 18, 42], [21, 21, 20], [22, 22, 42], [20, 20, 20], [42, 42, 42], [17, 21, 20], [18, 18, 20],
+    ]
+    let layout = GGUFExperts(
+        experts: 10, types: layerTypes + Array(repeating: [42, 42, 42], count: ModelContract.layers - layerTypes.count))
+    let jobRows = [1, 5, 20, 33, 140, 256]
+    let starts = jobRows.indices.map { jobRows[..<$0].reduce(0, +) }
+    let total = jobRows.reduce(0, +)
+    let large = starts[3]..<(starts[3] + jobRows[3])
+    var random = MatrixRandom(state: 0x6675_7365)
+    let input: [UInt16] = (0..<(total * 2560)).map { i in
+        var v = random.unit() * 0.12
+        if i % 97 == 0 { v = -0.0 } else if i % 89 == 0 { v = v < 0 ? -3e-20 : 3e-20 }
+        return BF16.encode(large.contains(i / 2560) ? v * 16 : v)
+    }
+    let x = input.map(BF16.decode)
+    let rowsIn = try buffer(input)
+    let identity = try buffer((0..<UInt32(total)).map { $0 })
+    let (gate, up, oldOut, product, newOut) = try (
+        buffer(total * 640 * 4), buffer(total * 640 * 4), buffer(total * 2560 * 4), buffer(total * 640 * 4), buffer(total * 2560 * 4)
+    )
+    // Row independence: job 5's rows 0..<5, job 4's rows split 33 + 107, then job 5's rows 5..<25 as 1-row jobs.
+    let order = Array(starts[5]..<(starts[5] + 5)) + Array(starts[4]..<starts[5]) + Array((starts[5] + 5)..<(starts[5] + 25))
+    let splitIn = try buffer(order.flatMap { input[($0 * 2560)..<(($0 + 1) * 2560)] })
+    let splitJobs = [5, 4, 4] + Array(repeating: 5, count: 20)
+    let splitRows = [5, 33, 107] + Array(repeating: 1, count: 20)
+    let (splitProduct, splitOut) = try (buffer(order.count * 640 * 4), buffer(order.count * 2560 * 4))
+    var worst = (tile: 0.0, ggml: 0.0, apart: 0.0)
+    for (layer, typesOfLayer) in layerTypes.enumerated() {
+        let what = typesOfLayer.map(GGUFQuant.name).joined(separator: "/")
+        let (bytes, weights) = ggufRecords(layout, layer: layer, count: jobRows.count)
+        let records = try bytes.map { (buffer: try buffer($0), offset: 0) }
+        func fused(_ e: MTLComputeCommandEncoder, _ jobs: [Int], _ rows: [Int], _ input: MTLBuffer, _ product: MTLBuffer, _ out: MTLBuffer)
+            throws
+        {
+            try kernels.encodeFusedTileRun(
+                e, records: jobs.map { records[$0] }, rows: rows, input: input, product: product, output: out, slots: identity,
+                slotsOffset: 0, layout: layout)
+        }
+        _ = try command { e in
+            try kernels.encodeTileRun(
+                e, records: records, rows: jobRows, input: rowsIn, gate: gate, up: up, output: oldOut, layout: layout)
+            try fused(e, Array(jobRows.indices), jobRows, rowsIn, product, newOut)
+            try fused(e, splitJobs, splitRows, splitIn, splitProduct, splitOut)
+        }
+        let (old, new, split) = (floats(oldOut, total * 2560), floats(newOut, total * 2560), floats(splitOut, order.count * 2560))
+        _ = try command { try fused($0, Array(jobRows.indices), jobRows, rowsIn, product, newOut) }
+        guard floats(newOut, total * 2560).map(\.bitPattern) == new.map(\.bitPattern) else {
+            throw EngineError("\(what): two runs of the fused tile differ")
+        }
+        for (at, row) in order.enumerated()
+        where split[(at * 2560)..<((at + 1) * 2560)].map(\.bitPattern) != new[(row * 2560)..<((row + 1) * 2560)].map(\.bitPattern) {
+            throw EngineError("\(what): row \(row) differs when its expert's rows are split or share a run with others")
+        }
+        func relative(_ a: ArraySlice<Float>, _ b: [Double]) -> Double {
+            var (error, norm) = (0.0, 0.0)
+            for (u, v) in zip(a, b) { (error, norm) = (error + (Double(u) - v) * (Double(u) - v), norm + v * v) }
+            return (error / max(norm, 1e-300)).squareRoot()
+        }
+        for (job, rows) in jobRows.enumerated() {
+            for r in Set([0, rows - 1] + Array(stride(from: 0, to: rows, by: 7))) {
+                let row = starts[job] + r
+                let span = (row * 2560)..<((row + 1) * 2560)
+                let reference = ggufExpert(weights[job], x[span])
+                let tile = relative(new[span], reference)
+                guard tile.isFinite, tile < 2e-3 else {
+                    throw EngineError("\(what): row \(r) of the \(rows)-row expert is \(tile) from the float64 reference")
+                }
+                worst.tile = max(worst.tile, tile)
+                guard old[span].allSatisfy(\.isFinite) else {
+                    guard large.contains(row) else { throw EngineError("\(what): the default is not finite on row \(row)") }
+                    continue
+                }
+                let ggml = relative(old[span], reference)
+                let apart = relative(new[span], old[span].map(Double.init))
+                guard apart < 2e-3, tile < 2e-3 + ggml else {
+                    throw EngineError(
+                        "\(what): row \(r) of the \(rows)-row expert: \(tile) from the reference, the default \(ggml), apart \(apart)")
+                }
+                worst = (worst.tile, max(worst.ggml, ggml), max(worst.apart, apart))
+            }
+        }
+    }
+    var report =
+        "gguf_expert_fused_tile: relative to float64, tile \(worst.tile), default \(worst.ggml); tile against default \(worst.apart)"
+    // Timing, IQ3_XXS gate and up, IQ4_NL down (the last layer above).
+    let timed = layerTypes.count - 1
+    let pool = try ggufRecords(layout, layer: timed, count: 64, dequantized: false).records.map { (buffer: try buffer($0), offset: 0) }
+    let scratchIn = try buffer((0..<(2048 * 2560)).map { BF16.encode(Float(($0 * 103) % 991 - 495) / 4000) })
+    let (g2, u2, o2, p2, n2) = try (
+        buffer(2048 * 640 * 4), buffer(2048 * 640 * 4), buffer(2048 * 2560 * 4), buffer(2048 * 640 * 4), buffer(2048 * 2560 * 4)
+    )
+    let slots = try buffer((0..<UInt32(2048)).map { $0 })
+    for (experts, rows) in [(450, 25), (450, 20), (480, 140)] {
+        // The layer command's runs: consecutive experts, at most 128 and 2048 rows.
+        var runs: [[Int]] = [[]]
+        for z in 0..<experts {
+            if runs[runs.count - 1].count == 128 || (runs[runs.count - 1].count + 1) * rows > 2048 { runs.append([]) }
+            runs[runs.count - 1].append(z)
+        }
+        func layerSeconds(_ fusedTile: Bool) throws -> Double {
+            try command { e in
+                for run in runs {
+                    let records = run.map { pool[$0 % pool.count] }
+                    let counts = Array(repeating: rows, count: run.count)
+                    if fusedTile {
+                        try kernels.encodeFusedTileRun(
+                            e, records: records, rows: counts, input: scratchIn, product: p2, output: n2, slots: slots, slotsOffset: 0,
+                            layout: layout)
+                    } else {
+                        try kernels.encodeTileRun(
+                            e, records: records, rows: counts, input: scratchIn, gate: g2, up: u2, output: o2, layout: layout)
+                    }
+                    e.memoryBarrier(scope: .buffers)
+                }
+            }
+        }
+        _ = try (layerSeconds(false), layerSeconds(true))
+        var (old, new): ([Double], [Double]) = ([], [])
+        for _ in 0..<7 {
+            old.append(try layerSeconds(false))
+            new.append(try layerSeconds(true))
+        }
+        let (a, b) = (old.sorted()[3] * 1000, new.sorted()[3] * 1000)
+        let tokens = Double(experts * rows) / 10
+        report += String(
+            format: "; %d experts x %d rows: default %.2f ms (%.3f ms/token), fused %.2f ms (%.3f ms/token), %.2fx", experts, rows, a,
+            a / tokens, b, b / tokens, a / b)
+    }
+    FileHandle.standardError.write(Data((report + "\n").utf8))
 }

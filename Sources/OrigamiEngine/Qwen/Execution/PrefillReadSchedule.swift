@@ -14,7 +14,12 @@ package struct PrefillReadSchedule: Sendable {
         package let computeTile: Int
     }
     package let parts: [Part]
-    package init(promptTokens: Int, computeTile: Int, readScope: Int, startOffset: Int = 0, mergeTerminalTile: Bool = false) throws {
+    /// `admitSmallScope` (`prefill_device_tail`): the remainder also joins a last scope too small for the historical
+    /// allowance, as the executor admits it, so a prompt under about 1,500 tokens is one scope too.
+    package init(
+        promptTokens: Int, computeTile: Int, readScope: Int, startOffset: Int = 0, mergeTerminalTile: Bool = false,
+        admitSmallScope: Bool = false
+    ) throws {
         guard promptTokens > 0, promptTokens <= ModelContract.maximumContext, startOffset >= 0, startOffset < promptTokens,
             (1...256).contains(computeTile), readScope >= computeTile,
             readScope <= 8192, readScope % computeTile == 0
@@ -34,7 +39,8 @@ package struct PrefillReadSchedule: Sendable {
         if start < promptTokens {
             if mergeTerminalTile, computeTile == 256, let last = result.last,
                 promptTokens - last.range.lowerBound <= readScope,
-                try WholePrefillScope.layout(tokens: promptTokens - last.range.lowerBound, allowTail: true) != nil
+                try WholePrefillScope.layout(
+                    tokens: promptTokens - last.range.lowerBound, allowTail: true, admitSmallScope: admitSmallScope) != nil
             {
                 result[result.count - 1] = Part(range: last.range.lowerBound..<promptTokens, computeTile: computeTile)
             } else {

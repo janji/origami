@@ -28,7 +28,7 @@ package final class GGMLMatrixKernels {
     ]
     /// The 256-block IQ types whose mul_mv splits short rows (fewer than 32 chunks of 32) across lanes, eight rows each.
     private static let splits: Set<Int> = [16, 17, 18, 19, 21, 22, 29]
-    private let device: MTLDevice
+    let device: MTLDevice
     private let library: MTLLibrary
     private var pipelines: [String: MTLComputePipelineState] = [:]
     /// The family prefill benchmark's profile: given each dispatch's encoder and kernel ("mm_12", "mv_12", "mvbatch_12"
@@ -42,7 +42,7 @@ package final class GGMLMatrixKernels {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1  // bfloat
         options.mathMode = .safe
-        library = try device.makeLibrary(source: Self.header + Self.tables() + Self.source, options: options)
+        library = try device.makeLibrary(source: Self.header + Self.tables() + Self.source + Self.tileSource, options: options)
     }
 
     /// output[r][o] = sum_i W[o][i] * input[r][i] for r in 0..<rows (input rows `width` f32 apart, output rows
@@ -155,14 +155,15 @@ package final class GGMLMatrixKernels {
     /// `encode` of up to `rowsBatchCapacity` matrices of one type and shape, each over its own rows, in one dispatch, the
     /// same bits as one `encode` each: output rows z = W_z · input rows z, where W_z is at `matrices[z]`, its
     /// `rows[z]` input rows at `inputOffsets[z]` of `input` and its output rows at `outputOffsets[z]` of `output`. Only for
-    /// what `encode` runs on mul_mm (more than 8 rows each, width 64 or more): a prompt's routed experts.
+    /// what `encode` runs on mul_mm (more than 8 rows each, or any count with `matrix`, as `encode` takes it; width 64 or
+    /// more): a prompt's routed experts.
     package func encodeRowsBatch(
         _ encoder: MTLComputeCommandEncoder, type: Int, matrices: [(buffer: MTLBuffer, offset: Int)], width: Int, outputs: Int,
-        input: MTLBuffer, inputOffsets: [Int], rows: [Int], output: MTLBuffer, outputOffsets: [Int]
+        input: MTLBuffer, inputOffsets: [Int], rows: [Int], output: MTLBuffer, outputOffsets: [Int], matrix: Bool = false
     ) throws {
         let count = matrices.count
         guard (1...Self.rowsBatchCapacity).contains(count), inputOffsets.count == count, rows.count == count, outputOffsets.count == count,
-            width >= 64, rows.allSatisfy({ $0 > 8 })
+            width >= 64, rows.allSatisfy({ $0 > 8 || matrix && $0 > 0 })
         else {
             throw EngineError("A batch of \(count) \(GGUFQuant.name(type)) matrices of \(outputs) x \(width) cannot take rows \(rows)")
         }
@@ -432,7 +433,7 @@ package final class GGMLMatrixKernels {
 
     /// The pipeline of `name` with ggml's function constants: `values` (index, value; bools as 0 or 1 at the bool
     /// indices 605, 700, 701), and 1 for the batch constants `shorts` (ne12, ne13, r2, r3: Origami has no batch dims).
-    private func pipeline(_ name: String, _ values: [(Int, Int)], shorts: [Int], simdgroups: Int) throws -> MTLComputePipelineState {
+    func pipeline(_ name: String, _ values: [(Int, Int)], shorts: [Int], simdgroups: Int) throws -> MTLComputePipelineState {
         let key = name + values.map { ":\($0.1)" }.joined()
         if let cached = pipelines[key] { return cached }
         let constants = MTLFunctionConstantValues()

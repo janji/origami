@@ -118,7 +118,8 @@ public final class FusedExpertExecution {
     public init(
         arithmetic: LayerUnaryArithmetic, ledger: MemoryLedger, groupedTiled: Bool = false,
         groupedBM32: Bool = false, groupedBM32MinRows: Int = 128, scratchReuse: Bool = false,
-        groupedPrefetch: Bool = false, groupedMMAMinRows: Int = 0
+        groupedPrefetch: Bool = false, groupedMMAMinRows: Int = 0, groupedMMAOneBarrier: Bool = false,
+        groupedMMAInterleaved: Bool = false
     ) throws {
         // The prefetch and MMA loaders read affine 4-bit words; NVFP4 takes the BM32 kernel.
         let affine4 = ModelLayout.experts.bits == 4 && !ModelLayout.experts.fp4
@@ -189,10 +190,13 @@ public final class FusedExpertExecution {
         }
         mmaPipeline =
             groupedMMAMinRows > 0
-            ? try QuantizedTensorOpsKernel.pipeline(device: device, defines: ModelLayout.expertMetalDefines, options: options) : nil
+            ? try QuantizedTensorOpsKernel.pipeline(
+                device: device, defines: ModelLayout.expertMetalDefines, options: options, oneBarrier: groupedMMAOneBarrier,
+                interleaved: groupedMMAInterleaved) : nil
         if let mmaPipeline {
             guard mmaPipeline.threadExecutionWidth == 32, mmaPipeline.maxTotalThreadsPerThreadgroup >= 128,
-                mmaPipeline.staticThreadgroupMemoryLength == QuantizedMMABF16Kernel.threadgroupBytes,
+                mmaPipeline.staticThreadgroupMemoryLength
+                    == QuantizedMMABF16Kernel.threadgroupBytes(oneBarrier: groupedMMAOneBarrier, interleaved: groupedMMAInterleaved),
                 mmaPipeline.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength
             else {
                 throw EngineError("Grouped MMA pipeline exceeds the 128-thread device contract")
@@ -427,7 +431,7 @@ public final class FusedExpertExecution {
         experts: [Int], buffers: [ExpertBuffer],
         selectedRows: [Int: [(Int, Int)]], workspace: PrefillMoEWorkspace,
         simdMatrix: Bool, ungroupedTailStart: Int? = nil, waves: Int = 1,
-        groupedExpert: Bool = true, partial: Bool = false,
+        groupedExpert: Bool = true, partial: Bool = false, fusedTile: Bool = false,
         shouldContinue: () -> Bool = { true }
     ) throws {
         let prepareStart = DispatchTime.now().uptimeNanoseconds
@@ -518,15 +522,22 @@ public final class FusedExpertExecution {
                     // Waves (`expert_layer_waves`): each stage is encoded for up to `waves` expert tiles, each with its own scratch
                     // set, between full barriers. Every tile computes exactly as before and scatters to its own
                     // (token, rank) rows, so only scheduling changes. One wave reproduces the original chain.
-                    let sets = try (0..<min(waves, max(1, jobs.count))).map { _ in
-                        Scratch(
-                            input: try scratch(256 * 2560 * 2), gate: try scratch(256 * 640 * 4), up: try scratch(256 * 640 * 4),
-                            product: try scratch(256 * 640 * 2), output: try scratch(256 * 2560 * 4))
+                    // GGUF experts: the tiles of a wave lie back to back in one scratch set of the same total size (a wave's
+                    // rows), and each stage is one dispatch for the run instead of one per tile (`encodeTileRun`): a
+                    // dispatch costs about as much as 60 rows of an expert, and a prompt uses each expert for few rows.
+                    let runRows = gguf == nil ? 0 : 256 * min(waves, max(1, jobs.count))
+                    let sets = try (0..<(gguf == nil ? min(waves, max(1, jobs.count)) : 1)).map { _ in
+                        let rows = max(256, runRows)
+                        return Scratch(
+                            input: try scratch(rows * 2560 * 2), gate: try scratch(rows * 640 * 4), up: try scratch(rows * 640 * 4),
+                            product: try scratch(256 * 640 * 2), output: try scratch(rows * 2560 * 4))
                     }
                     // Buffers of at most `commandBudget.limit` (`CommandBudget`), cut between waves: a wave ends in a
                     // full barrier, and a buffer boundary orders as one, so every tile computes as in one buffer. Only
                     // the last is waited for.
-                    let label = sets.count > 1 ? "prefill-expert-layer-waves-one-join" : "prefill-expert-layer-one-encoder-one-join"
+                    let label =
+                        sets.count > 1 || runRows > 256
+                        ? "prefill-expert-layer-waves-one-join" : "prefill-expert-layer-one-encoder-one-join"
                     let limit = commandBudget.limit
                     var committed: [(command: MTLCommandBuffer, work: Double)] = []
                     var command: MTLCommandBuffer!
@@ -540,7 +551,8 @@ public final class FusedExpertExecution {
                     }
                     func open() throws {
                         guard let next = queue.makeCommandBuffer(),
-                            let nextEncoder = next.makeComputeCommandEncoder(dispatchType: sets.count > 1 ? .concurrent : .serial)
+                            let nextEncoder = next.makeComputeCommandEncoder(
+                                dispatchType: sets.count > 1 || runRows > 256 ? .concurrent : .serial)
                         else {
                             throw EngineError("Layer command/encoder allocation failed", code: "insufficient_memory")
                         }
@@ -558,7 +570,47 @@ public final class FusedExpertExecution {
                         largestLayerBufferWork = max(largestLayerBufferWork, work)
                     }
                     try open()
-                    for first in stride(from: 0, to: jobs.count, by: sets.count) {
+                    var next = 0
+                    while let gguf, let layout = ModelLayout.ggufExperts, next < jobs.count {
+                        guard shouldContinue() else { throw IOOperationCancelled() }
+                        // A run: consecutive tiles (their map rows are consecutive too) within the scratch set and the table.
+                        var end = next + 1
+                        var rows = jobs[next].rows
+                        while end < jobs.count, end - next < GGMLMatrixKernels.rowsBatchCapacity, rows + jobs[end].rows <= runRows,
+                            jobs[end].mapOffset == jobs[next].mapOffset + rows * 4
+                        {
+                            rows += jobs[end].rows
+                            end += 1
+                        }
+                        let run = jobs[next..<end]
+                        next = end
+                        let runWork = run.reduce(0.0) { $0 + Double($1.rows) * ($1.grouped ? Self.rowWork : Self.qmvRowWork) }
+                        if work > 0, work + runWork > limit {
+                            commit()
+                            try open()
+                        }
+                        work += runWork
+                        let s = sets[0]
+                        try workspace.encodeGather(
+                            command, map: map, output: s.input, rows: rows, mapOffset: run.first!.mapOffset, encoder: encoder)
+                        encoder.memoryBarrier(scope: .buffers)
+                        let records = run.map { ($0.buffer.buffer, $0.buffer.offset) }
+                        // `gguf_expert_fused_tile`: down writes the scatter's rows itself (the same map, the same f32 copy).
+                        if fusedTile, GGUFExpertKernels.fusesTiles(try layout.layer(of: records[0].0, offset: records[0].1)) {
+                            try gguf.encodeFusedTileRun(
+                                encoder, records: records, rows: run.map(\.rows), input: s.input, product: s.gate,
+                                output: try workspace.scatterDestination(), slots: map, slotsOffset: run.first!.mapOffset, layout: layout)
+                        } else {
+                            try gguf.encodeTileRun(
+                                encoder, records: records, rows: run.map(\.rows), input: s.input, gate: s.gate, up: s.up, output: s.output,
+                                layout: layout)
+                            encoder.memoryBarrier(scope: .buffers)
+                            try workspace.encodeScatter(
+                                command, map: map, input: s.output, rows: rows, mapOffset: run.first!.mapOffset, encoder: encoder)
+                        }
+                        encoder.memoryBarrier(scope: .buffers)
+                    }
+                    for first in stride(from: next, to: jobs.count, by: sets.count) {
                         guard shouldContinue() else { throw IOOperationCancelled() }
                         let wave = Array(zip(jobs[first..<min(first + sets.count, jobs.count)], sets))
                         let waveWork = wave.reduce(0.0) { $0 + Double($1.0.rows) * ($1.0.grouped ? Self.rowWork : Self.qmvRowWork) }
@@ -624,7 +676,7 @@ public final class FusedExpertExecution {
                         // overwrite; all other scratch consumers also retire.
                         encoder.memoryBarrier(scope: .buffers)
                     }
-                    if sets.count > 1 { layerWaveCommands += 1 }
+                    if sets.count > 1 || runRows > 256 { layerWaveCommands += 1 }
                     guard shouldContinue() else { throw IOOperationCancelled() }
                     hostPrepareSeconds += Double(DispatchTime.now().uptimeNanoseconds - prepareStart) / 1e9
                     submittedCommands += 1

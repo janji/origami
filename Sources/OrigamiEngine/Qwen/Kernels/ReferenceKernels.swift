@@ -33,6 +33,9 @@ public final class ReferenceKernels {
     public let quantizedMMABF16: Bool
     public private(set) var quantizedMMAProjections: UInt64 = 0
     public private(set) var quantizedMMAFallbacks: UInt64 = 0
+    /// `quantized_mma_one_barrier` (bitwise) and `quantized_mma_interleaved` (K order inside each K32 group changes):
+    /// the kernel's twins under the same name (`QuantizedMMABF16Kernel.source(oneBarrier:interleaved:)`).
+    public let quantizedMMAOneBarrier: Bool, quantizedMMAInterleaved: Bool
     /// `gdn_exact_kernels`: the encoded recurrence uses the eight-row register-tiled kernel when the
     /// q/k bindings are 16-byte aligned; otherwise the reference kernel runs and the fallback is counted.
     public let gdnExactKernels: Bool
@@ -44,6 +47,12 @@ public final class ReferenceKernels {
     /// (its simd_sum order) and are counted as fallbacks. The synchronous route is unchanged. The owning
     /// FusedHCDecode also enables its fused tile entry from this flag.
     public let hcExactFusion: Bool
+    /// `dense_splitk_registers`: the pinned dense split-K runs in one register-operand dispatch (same bits).
+    public let denseSplitKRegisters: Bool
+    /// `gdn_staged_inputs` / `gdn_staged_scan`: prompt-path recurrences over staged inputs (`GDNExactKernels.stagedSource`);
+    /// the first keeps `gdn_exact_rows8`'s bits, the second (Splash's scan, contracted updates) changes them.
+    public let gdnStagedInputs: Bool
+    public let gdnStagedScan: Bool
     public private(set) var serialSplitReduces: UInt64 = 0
     public private(set) var serialSplitReduceFallbacks: UInt64 = 0
 
@@ -54,7 +63,8 @@ public final class ReferenceKernels {
         pinnedUnary: Bool = false, ledger: MemoryLedger? = nil, pinnedRMS: Bool = false, quantizedTiled: Bool = false,
         quantizedTiledBM32: Bool = false, quantizedBM32MinRows: Int = 32,
         quantizedTiledPrefetch: Bool = false, quantizedMMABF16: Bool = false, gdnExactKernels: Bool = false,
-        hcExactFusion: Bool = false
+        hcExactFusion: Bool = false, quantizedMMAOneBarrier: Bool = false, quantizedMMAInterleaved: Bool = false,
+        denseSplitKRegisters: Bool = false, gdnStagedInputs: Bool = false, gdnStagedScan: Bool = false
     ) throws {
         guard (1...256).contains(quantizedBM32MinRows), !quantizedTiledBM32 || quantizedTiled else {
             throw EngineError("BM32 requires quantized_tiled and minimum rows in 1...256", code: "invalid_configuration")
@@ -65,6 +75,10 @@ public final class ReferenceKernels {
         guard !quantizedMMABF16 || quantizedTiledPrefetch else {
             throw EngineError("quantized_mma_bf16 requires quantized_tiled_prefetch", code: "invalid_configuration")
         }
+        guard quantizedMMABF16 || !(quantizedMMAOneBarrier || quantizedMMAInterleaved) else {
+            throw EngineError(
+                "quantized_mma_one_barrier and quantized_mma_interleaved require quantized_mma_bf16", code: "invalid_configuration")
+        }
         if pinnedUnary && ledger == nil { throw EngineError("Pinned unary tables require a memory ledger") }
         try self.init(
             fastMath: fastMath, fastFunctions: fastFunctions ?? fastMath,
@@ -72,11 +86,14 @@ public final class ReferenceKernels {
                 + (quantizedTiledBM32 ? QuantizedTiled32Kernel.source : "")
                 + (quantizedTiledPrefetch ? QuantizedTiled32PrefetchKernel.source : "")
                 + (gdnExactKernels ? GDNExactKernels.recurrenceSource : "")
-                + (hcExactFusion ? "\n" + HCExactFusionKernels.splitReduceSource : ""),
+                + (hcExactFusion ? "\n" + HCExactFusionKernels.splitReduceSource : "")
+                + (gdnStagedInputs || gdnStagedScan ? "\n" + GDNExactKernels.stagedSource : ""),
             pinnedRMS: pinnedRMS, quantizedTiled: quantizedTiled, quantizedTiledBM32: quantizedTiledBM32,
             quantizedBM32MinRows: quantizedBM32MinRows,
             quantizedTiledPrefetch: quantizedTiledPrefetch, quantizedMMABF16: quantizedMMABF16, gdnExactKernels: gdnExactKernels,
-            hcExactFusion: hcExactFusion)
+            hcExactFusion: hcExactFusion, quantizedMMAOneBarrier: quantizedMMAOneBarrier,
+            quantizedMMAInterleaved: quantizedMMAInterleaved,
+            denseSplitKRegisters: denseSplitKRegisters, gdnStagedInputs: gdnStagedInputs, gdnStagedScan: gdnStagedScan)
         if pinnedUnary { arithmetic = try LayerUnaryArithmetic.pinned(ledger: ledger!) }
     }
 
@@ -88,7 +105,8 @@ public final class ReferenceKernels {
         fastMath: Bool, fastFunctions: Bool, source: String, pinnedRMS: Bool = false, quantizedTiled: Bool = false,
         quantizedTiledBM32: Bool = false, quantizedBM32MinRows: Int = 32,
         quantizedTiledPrefetch: Bool = false, quantizedMMABF16: Bool = false, gdnExactKernels: Bool = false,
-        hcExactFusion: Bool = false
+        hcExactFusion: Bool = false, quantizedMMAOneBarrier: Bool = false, quantizedMMAInterleaved: Bool = false,
+        denseSplitKRegisters: Bool = false, gdnStagedInputs: Bool = false, gdnStagedScan: Bool = false
     ) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("Metal reference runtime unavailable")
@@ -104,6 +122,11 @@ public final class ReferenceKernels {
         self.quantizedMMABF16 = quantizedMMABF16
         self.gdnExactKernels = gdnExactKernels
         self.hcExactFusion = hcExactFusion
+        self.quantizedMMAOneBarrier = quantizedMMAOneBarrier
+        self.quantizedMMAInterleaved = quantizedMMAInterleaved
+        self.denseSplitKRegisters = denseSplitKRegisters
+        self.gdnStagedInputs = gdnStagedInputs
+        self.gdnStagedScan = gdnStagedScan
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         options.mathMode = fastMath ? .fast : .safe
@@ -111,7 +134,8 @@ public final class ReferenceKernels {
         library = try device.makeLibrary(source: ModelLayout.metalDefines + source, options: options)
         if quantizedMMABF16 {
             pipelines[QuantizedMMABF16Kernel.name] = try QuantizedTensorOpsKernel.pipeline(
-                device: device, defines: ModelLayout.metalDefines, options: options)
+                device: device, defines: ModelLayout.metalDefines, options: options, oneBarrier: quantizedMMAOneBarrier,
+                interleaved: quantizedMMAInterleaved)
         }
     }
 
@@ -765,9 +789,9 @@ public final class ReferenceKernels {
 
     /// Existing recurrence encoder for a caller-owned, precharged command.
     /// Uses this instance's unchanged library, math flags and dispatch geometry.
-    func encodeGDNRecurrence(
+    package func encodeGDNRecurrence(
         _ command: MTLCommandBuffer, inputs: [MTLBuffer], initialOffset: Int,
-        output: MTLBuffer, tokens: Int, contractUpdates: Bool, qkvOffsets: [Int] = [0, 0, 0]
+        output: MTLBuffer, tokens: Int, contractUpdates: Bool, qkvOffsets: [Int] = [0, 0, 0], prompt: Bool = false
     ) throws {
         let stateCount = 48 * 128 * 128
         guard (1...256).contains(tokens), inputs.count == 7, qkvOffsets.count == 3, qkvOffsets.allSatisfy({ $0 >= 0 && $0 % 4 == 0 }),
@@ -793,7 +817,16 @@ public final class ReferenceKernels {
         // The eight-row kernel loads q and k as float4: its bindings must be 16-byte aligned.
         let exact = gdnExactKernels && qkvOffsets.allSatisfy { $0 % 16 == 0 }
         if gdnExactKernels { if exact { gdnExactRecurrenceTiles += 1 } else { gdnExactRecurrenceFallbacks += 1 } }
-        let pipeline = try projectionPipeline(named: exact ? GDNExactKernels.recurrenceName : "gdn_reference")
+        // Prompt tiles only: the staged kernels load v as float4 too and need 128-thread threadgroups.
+        let stagedName =
+            !prompt || !qkvOffsets.allSatisfy({ $0 % 16 == 0 })
+            ? nil
+            : gdnStagedScan && contractUpdates
+                ? GDNExactKernels.stagedScanName : gdnStagedInputs ? GDNExactKernels.stagedRowsName : nil
+        let stagedPipeline = try stagedName.map { try projectionPipeline(named: $0) }
+        let staged = stagedPipeline.map { $0.threadExecutionWidth == 32 && $0.maxTotalThreadsPerThreadgroup >= 128 } ?? false
+        let pipeline =
+            staged ? stagedPipeline! : try projectionPipeline(named: exact ? GDNExactKernels.recurrenceName : "gdn_reference")
         guard pipeline.threadExecutionWidth == 32, pipeline.maxTotalThreadsPerThreadgroup >= 32,
             let encoder = command.makeComputeCommandEncoder()
         else { throw EngineError("GDN recurrence encoder allocation failed") }
@@ -805,10 +838,17 @@ public final class ReferenceKernels {
         let shape: [UInt32] = [UInt32(tokens), contractUpdates ? 1 : 0]
         shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 7) }
         encoder.setBuffer(output, offset: 0, index: 8)
-        // One SIMD group per value row (reference) or per eight value rows of one head (exact kernel).
-        encoder.dispatchThreads(
-            MTLSize(width: exact ? stateCount / 32 : stateCount / 4, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(64, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        // One SIMD group per value row (reference) or per eight value rows of one head (exact kernel); 128 threads per
+        // 32 value rows (staged rows8) or 16 (staged scan).
+        if staged {
+            encoder.dispatchThreadgroups(
+                MTLSize(width: stagedName == GDNExactKernels.stagedScanName ? 384 : 192, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else {
+            encoder.dispatchThreads(
+                MTLSize(width: exact ? stateCount / 32 : stateCount / 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: min(64, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        }
         encoder.endEncoding()
     }
 

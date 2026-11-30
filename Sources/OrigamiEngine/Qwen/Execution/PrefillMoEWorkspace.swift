@@ -229,6 +229,8 @@ public final class PrefillMoETransfer {
         gatherPipeline = try device.makeComputePipelineState(function: gather)
         scatterPipeline = try device.makeComputePipelineState(function: scatter)
     }
+    /// Most rows one gather or scatter takes: a run of expert tiles back to back (`FusedExpertExecution`).
+    static let maximumRows = 4096
     func encode(
         _ command: MTLCommandBuffer, gather: Bool, source: MTLBuffer, map: MTLBuffer,
         destination: MTLBuffer, rows: Int, mapOffset: Int = 0,
@@ -236,7 +238,7 @@ public final class PrefillMoETransfer {
     ) throws {
         guard command.device.registryID == device.registryID,
             source.device.registryID == device.registryID, map.device.registryID == device.registryID,
-            destination.device.registryID == device.registryID, (1...256).contains(rows),
+            destination.device.registryID == device.registryID, (1...Self.maximumRows).contains(rows),
             mapOffset >= 0, mapOffset % 4 == 0, mapOffset <= map.length, map.length - mapOffset >= rows * 4,
             let encoder = supplied ?? command.makeComputeCommandEncoder()
         else {
@@ -547,6 +549,12 @@ public final class PrefillMoEWorkspace {
         guard active, !invalidated, input.length >= rows * 2560 * 4 else { throw EngineError("Invalid device MoE scatter") }
         try transfer.encode(
             command, gather: false, source: input, map: map, destination: contributions, rows: rows, mapOffset: mapOffset, encoder: encoder)
+    }
+    /// The buffer `encodeScatter` writes, for a kernel that writes the canonical rows itself through the same map
+    /// (`gguf_expert_fused_tile`).
+    package func scatterDestination() throws -> MTLBuffer {
+        guard active, !invalidated else { throw EngineError("Invalid device MoE scatter") }
+        return contributions
     }
     public func reduce(weights: [Float], using reductions: PinnedReductions) throws -> [Float] {
         guard !active, !invalidated, completedSlots == tokens * 10, (0..<host.count).allSatisfy({ host.covered[$0] & 1 == 1 }) else {

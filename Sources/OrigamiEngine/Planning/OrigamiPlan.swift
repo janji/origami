@@ -447,6 +447,17 @@ public struct OrigamiPlan: Sendable {
             execution["quantized_mma_bf16"] = false
             execution["grouped_expert_mma_min_rows"] = 0
         }
+        // The prompt kernels of 3.3.1 (ROADMAP 0.145): measured and checked on Apple8 (M2) only so far, so a GPU without
+        // bfloat matrices (M1) keeps the earlier ones until they are run there. `fused_sparse_prefill_attention` builds
+        // on the fused selected attention of the 32K tiers and up.
+        if bfloatMatrices {
+            for key in [
+                "quantized_mma_one_barrier", "dense_splitk_registers", "gdn_staged_scan", "gguf_expert_fused_tile", "prefill_device_tail",
+            ] {
+                execution[key] = true
+            }
+            if execution["fused_selected_prefill_attention"] as? Bool == true { execution["fused_sparse_prefill_attention"] = true }
+        }
         for (key, value) in overrides { execution[key] = value }
 
         let geometry = try ConversationGeometry(context: context, fileBacked: fileBacked)

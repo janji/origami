@@ -96,6 +96,8 @@ public final class SerialExecutor {
     /// Double-buffered prefill tiles: two C256 workspaces; a GDN attention tile (layers other than 1)
     /// or a canonical mix tile is joined and flag-checked only after the next tile was submitted.
     private let prefillDoubleBuffer: Bool
+    /// `prefill_device_tail`: a C256 scope's ragged last tile takes the padded 256-row device tile path.
+    let prefillDeviceTail: Bool
     private let quantizedMMABF16: Bool, gdnExactKernels: Bool
     private let gdnPreparationHelper: FusedGDNPreparation?
     /// Exact QSA prefill kernels (`qsa_exact_kernels`), `hc_exact_fusion` and `hc_decode_fusion`.
@@ -184,8 +186,12 @@ public final class SerialExecutor {
         decodeRowPool: SpanReadPool? = nil, prefillDoubleBuffer: Bool = false, quantizedMMABF16: Bool = false,
         groupedExpertMMAMinRows: Int = 0, gdnExactKernels: Bool = false, decodeNextLayerPrerouting: Bool = false,
         decodePreroutingMargin: Double = 0.25, decodePreroutingOverrideWidth: Int = 0, qsaExactKernels: Bool = false,
+        fusedSparsePrefillAttention: Bool = false,
         hcExactFusion: Bool = false, decodePreroutingReadHygiene: Bool = false, decodePLERacePool: SpanReadPool? = nil,
-        hcDecodeFusion: Bool = false, prefillPLERacePool: SpanReadPool? = nil, fastOptInTau: Double? = nil
+        hcDecodeFusion: Bool = false, prefillPLERacePool: SpanReadPool? = nil, fastOptInTau: Double? = nil,
+        quantizedMMAOneBarrier: Bool = false, quantizedMMAInterleaved: Bool = false,
+        denseSplitKRegisters: Bool = false, gdnStagedInputs: Bool = false, gdnStagedScan: Bool = false,
+        prefillDeviceTail: Bool = false
     ) throws {
         KernelProfile.startFromEnvironment()
         guard !quantizedMMABF16 || quantizedTiledPrefetch else {
@@ -377,7 +383,9 @@ public final class SerialExecutor {
             pinnedUnary: pinnedUnary, ledger: ledger, pinnedRMS: pinnedRMS, quantizedTiled: quantizedTiled,
             quantizedTiledBM32: quantizedTiledBM32, quantizedBM32MinRows: quantizedBM32MinRows,
             quantizedTiledPrefetch: quantizedTiledPrefetch, quantizedMMABF16: quantizedMMABF16, gdnExactKernels: gdnExactKernels,
-            hcExactFusion: hcExactFusion)
+            hcExactFusion: hcExactFusion, quantizedMMAOneBarrier: quantizedMMAOneBarrier,
+            quantizedMMAInterleaved: quantizedMMAInterleaved,
+            denseSplitKRegisters: denseSplitKRegisters, gdnStagedInputs: gdnStagedInputs, gdnStagedScan: gdnStagedScan)
         weights = try ReferenceWeights(
             store: store, kernels: kernels, ledger: ledger, simdMatrix: simdMatrix, residentBytes: residentBytes,
             residentSmallTensors: residentSmallTensors, denseResidentBytes: denseResidentBytes, fusedExperts: fusedExperts,
@@ -420,6 +428,7 @@ public final class SerialExecutor {
                         registerDecode: registerQSADecode, fusedPrefill: fusedSelectedPrefillAttention)
                     attention.compactPVGrouped = compactPVGrouped
                     attention.qsaExactKernels = qsaExactKernels
+                    attention.fusedSparsePrefill = fusedSparsePrefillAttention
                     if qsaExactKernels { try attention.prepareExactKernels() }
                     return attention
                 }() : nil, batchedRoPE: batchedRoPE, pinnedRoPE: pinnedRoPE ? try PinnedRoPE(ledger: ledger) : nil,
@@ -475,6 +484,7 @@ public final class SerialExecutor {
             throw EngineError("Double-buffered prefill tiles require whole execution", code: "invalid_configuration")
         }
         self.prefillDoubleBuffer = prefillDoubleBuffer
+        self.prefillDeviceTail = prefillDeviceTail
         self.qsaExactKernels = qsaExactKernels
         self.decodeRowPool = decodeRowPool
         guard decodePLERacePool == nil || (decodeRowPool != nil && devicePLEEnabled) else {
@@ -780,7 +790,7 @@ public final class SerialExecutor {
     ) throws -> [Float] {
         let mixedLayout =
             raggedPrefillScope && computeTile == 256 && ids.count % 256 != 0
-            ? try WholePrefillScope.layout(tokens: ids.count, allowTail: true) : nil
+            ? try WholePrefillScope.layout(tokens: ids.count, allowTail: true, admitSmallScope: prefillDeviceTail) : nil
         guard active == state.id, !executingScope, !ids.isEmpty, ids.count <= 8192,
             (1...256).contains(computeTile), ids.count % computeTile == 0 || mixedLayout != nil,
             ids.count <= state.capacity - state.tokenCount, (1...48).contains(maximumLayers)
@@ -2478,7 +2488,12 @@ extension SerialExecutor {
                         try autoreleasepool {
                             s.clearFlags()
                             var pleResidual: [Float]?
-                            let deviceTile = layerIndex == 1 && owner != nil && rows == tileRows && pleWorkspace != nil
+                            // prefill_device_tail: the ragged last tile runs the 256-row device tile, padded. QSA layers keep
+                            // the host path below three rows (their row-one/two attention needs decode-sized scratch).
+                            let deviceTail =
+                                prefillDeviceTail && tileRows == 256 && rows < tileRows && owner != nil
+                                && (layerIndex % 4 != 3 || rows >= 3)
+                            let deviceTile = layerIndex == 1 && owner != nil && (rows == tileRows || deviceTail) && pleWorkspace != nil
                             if layerIndex == 1 && !deviceTile {
                                 if devicePrefill { devicePLE?.recordFallback() }
                                 let old = try schedule.read(scope[.residual], count: rows * 10240, offset: start * 10240)
@@ -2497,21 +2512,25 @@ extension SerialExecutor {
                             }
                             do {
                                 var routing: WholeLayerExecution.Routing?
-                                if let owner, rows == tileRows {
+                                if let owner, rows == tileRows || deviceTail {
                                     var command = try schedule.command("whole-prefill-attention-router-shared")
                                     if let pleResidual {
                                         try schedule.copy(pleResidual, to: s[.residual])
+                                        if deviceTail { try WholePrefillScope.padTile(command, s[.residual], rows: rows, of: tileRows) }
                                     } else {
-                                        try scope.encodeTileInput(command, start: start, workspace: s)
+                                        try scope.encodeTileInput(command, start: start, workspace: s, rows: rows)
                                     }
                                     if deviceTile, let devicePLE, let workspace = pleWorkspace, let projections = pleProjections,
                                         let prefetch = plePrefetch
                                     {
-                                        let packed = try prefetch.packed(tokens: start..<(start + rows))
+                                        var packed = try prefetch.packed(tokens: start..<(start + rows))
+                                        // Padding rows repeat the real tokens' packed rows, as padTile repeats their residuals.
+                                        while packed.count < tileRows * 1600 { packed += packed.prefix(tileRows * 1600 - packed.count) }
                                         try packed.withUnsafeBytes {
                                             try devicePLE.encode(
-                                                command, residual: s[.residual], rows: rows, packedRows: $0,
-                                                state: state.ple.convolution, projections: projections, workspace: workspace, decode: false)
+                                                command, residual: s[.residual], rows: tileRows, packedRows: $0,
+                                                state: state.ple.convolution, projections: projections, workspace: workspace, decode: false,
+                                                stateRows: rows)
                                         }
                                     }
                                     if layerIndex % 4 == 3, mirror == nil, paged == nil {
@@ -2524,9 +2543,10 @@ extension SerialExecutor {
                                     pending = try schedule.layer.encodeAttentionRouter(
                                         &command, residual: s[.residual], weights: owner,
                                         state: state, mirror: mirror, paged: paged, workspace: s,
-                                        joinSelection: { try schedule.joinedFileSelection($0, shouldContinue: self.shouldContinue) })
+                                        joinSelection: { try schedule.joinedFileSelection($0, shouldContinue: self.shouldContinue) },
+                                        activeRows: rows)
                                     try schedule.layer.encodeShared(command, weights: owner, workspace: s)
-                                    try scope.encodeTileOutputs(command, start: start, workspace: s)
+                                    try scope.encodeTileOutputs(command, start: start, workspace: s, rows: rows)
                                     try schedule.joined(command, shouldContinue: shouldContinue)
                                     // The device PLE result is used by both the encoded and the replay path.
                                     if deviceTile, let devicePLE, let workspace = pleWorkspace {
@@ -2547,7 +2567,7 @@ extension SerialExecutor {
                                     // one tile or a resident-weight group bypasses.
                                     let original =
                                         try pleResidual
-                                        ?? (owner == nil || rows != tileRows
+                                        ?? (owner == nil || (rows != tileRows && !deviceTail)
                                             ? schedule.read(scope[.residual], count: rows * 10240, offset: start * 10240)
                                             : schedule.read(s[.residual], count: rows * 10240))
                                     let values = try wholeOriginalAttention(original, layer: layerIndex, state: state)
@@ -2561,7 +2581,7 @@ extension SerialExecutor {
                                         try schedule.copy(values, to: scope[role], offset: start * width * 4)
                                     }
                                     routing = replay.routing
-                                    if rows == tileRows { schedule.replay() } else { schedule.recordMixedTail(rows: rows) }
+                                    if rows == tileRows || deviceTail { schedule.replay() } else { schedule.recordMixedTail(rows: rows) }
                                 }
                                 var fresh: [Int] = []
                                 for (row, selected) in routing!.ids.enumerated() {
@@ -2614,17 +2634,18 @@ extension SerialExecutor {
                                 try weights.expertDeviceLayer(
                                     experts: experts, buffers: buffers,
                                     selectedRows: rows, workspace: deviceWorkspace,
-                                    ungroupedTailStart: tileRows == 256 && ids.count % 256 != 0 ? ids.count / 256 * 256 : nil,
+                                    ungroupedTailStart: tileRows == 256 && ids.count % 256 != 0 && !prefillDeviceTail
+                                        ? ids.count / 256 * 256 : nil,
                                     waves: execution.configuration.layerWaves, groupedExpert: tileRows == 256,
-                                    partial: true, shouldContinue: shouldContinue)
+                                    partial: true, fusedTile: execution.configuration.ggufFusedTile, shouldContinue: shouldContinue)
                             }
                         } else if execution.configuration.prefillLayerCommand && tileRows == 256 {
                             try window.consumeLayer { buffers in
                                 try weights.expertDeviceLayer(
                                     experts: window.keys.map(\.expert), buffers: buffers,
                                     selectedRows: layerRows, workspace: deviceWorkspace,
-                                    ungroupedTailStart: ids.count % 256 == 0 ? nil : ids.count / 256 * 256,
-                                    waves: execution.configuration.layerWaves,
+                                    ungroupedTailStart: ids.count % 256 == 0 || prefillDeviceTail ? nil : ids.count / 256 * 256,
+                                    waves: execution.configuration.layerWaves, fusedTile: execution.configuration.ggufFusedTile,
                                     shouldContinue: shouldContinue)
                             }
                         } else {
@@ -2648,7 +2669,9 @@ extension SerialExecutor {
                             let rows = min(tileRows, ids.count - start)
                             try boundary()
                             try autoreleasepool {
-                                if rows < tileRows {
+                                // prefill_device_tail: a ragged tail after a full tile mixes on the device, padded.
+                                let deviceMix = prefillDeviceTail && tileRows == 256 && start > 0
+                                if rows < tileRows && !deviceMix {
                                     // The first full tile already joined the canonical reduction
                                     // for every valid row. Preserve the original short-tile mix.
                                     let routed = try schedule.read(scope[.routed], count: rows * 2560, offset: start * 2560)
@@ -2672,7 +2695,7 @@ extension SerialExecutor {
                                     try deviceWorkspace.encodeReduction(
                                         command, weights: scope[.routingWeights], output: scope[.routed], using: schedule.reductions)
                                 }
-                                try scope.encodeMixInput(command, start: start, workspace: s)
+                                try scope.encodeMixInput(command, start: start, workspace: s, rows: rows)
                                 try schedule.layer.encodeMix(command, workspace: s)
                                 try schedule.joined(command, shouldContinue: shouldContinue)
                                 if start == 0 { try deviceWorkspace.completeEncodedReduction(command) }
@@ -2690,7 +2713,7 @@ extension SerialExecutor {
                                     try schedule.copy(result, to: s[.result])
                                     schedule.replay()
                                 }
-                                guard scope.publishMix(start: start, workspace: s, command: command) else {
+                                guard scope.publishMix(start: start, workspace: s, command: command, rows: rows) else {
                                     throw EngineError("Whole scope mix publication is unjoined or outside bounds")
                                 }
                             }

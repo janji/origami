@@ -127,7 +127,7 @@ public final class FusedHCDecode {
         self.queue = queue
         self.ledger = ledger
         reductions = try PinnedReductions(ledger: ledger)
-        dense = try PinnedDenseLinear(ledger: ledger)
+        dense = try PinnedDenseLinear(ledger: ledger, splitKRegisters: prefillKernels?.denseSplitKRegisters ?? false)
         epilogue = try FusedHyperConnection(arithmetic: arithmetic, ledger: ledger, minimumRows: 1)
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1

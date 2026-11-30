@@ -17,7 +17,7 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.3.0 ([what changed](CHANGELOG.md)).
+The current release is 3.3.1 ([what changed](CHANGELOG.md)).
 
 ![The dashboard's Now tab: the model, its speed, where the last request's time went, where experts were read from, memory and health](docs/images/dashboard-now.png)
 
@@ -278,32 +278,44 @@ The lower figures are from the first `origami bench` after the start, the higher
 four replies wrote 10, 18, 27 and 28 tok/s as the experts came into memory, and `origami tune --memory` wrote
 29.6–31.6 tok/s on its repeats.
 
-### Next to Strata, on the same file
+### Next to other engines
 
-[Strata](https://github.com/Niko1221/Strata) v0.2.17 and Origami on this Mac, both reading the experts from the same
-file (ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next) on the same Thunderbolt drive, with no experts' copy
-and Origami held to the memory Strata took (12.5 GB). An 8K context, greedy, thinking off, 320 tokens written, each
-engine started fresh. Strata and Origami 3.1.2 were measured on 20 November 2026:
+Other engines that stream Qwen3.8-Flash-Next's experts from an SSD, on this Mac (M2 Pro, 32 GB), each as it
+installs and all on the same file where they can read it (ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF on the Thunderbolt
+drive; Slotstream runs only its own 4-bit build). Greedy, one engine loaded at a time, measured in one session on
+29 November 2026 with Origami 3.2.2:
 
-| | Strata v0.2.17 | Origami 3.1.2 | Origami 3.1.3 |
-|---|---|---|---|
-| Writing | 4.1–4.2 tok/s | 6.1 tok/s | as 3.1.2 |
-| First token, 1,076-token prompt | 23.1 s | 19.8 s | as 3.1.2 |
-| First token, 7,426-token prompt | 115.8 s | 54.3 s | as 3.1.2 |
-| First token, the same 1K prompt again | 1.35 s | 1.38 s | **0.15 s** |
-| First token, the same 8K prompt again | 1.18 s | 5.10 s | **0.16 s** |
-| Peak memory | 12.8 GB | 9.9 GB | as 3.1.2 |
+| Engine | Writing, short question | First token, 8K agent prompt | The same prompt again | Tool call | Memory |
+|---|---|---|---|---|---|
+| [Splash for M1/M2](https://github.com/paperniuk/splash) 1.7.3-m1.1 | 13.8–16.6 tok/s | 36–49 s | 0.45 s | yes | about 15 GB of experts |
+| Origami 3.2.2 | 13.3–13.5 tok/s | 54–68 s | 0.27 s | yes | 21 GB |
+| [Strata](https://github.com/Niko1221/Strata) 0.2.23, expert arena set to 18 GB | 12.9–13.6 tok/s | 91–102 s | not run | not run | 21 GB |
+| Strata 0.2.23, as installed | 4.7–5.2 tok/s | 118 s | 0.92 s | yes | 13.5 GB |
+| [Slotstream](https://github.com/carloslfu/slotstream) 0.2.30 (4-bit MLX build) | 4.3–4.7 tok/s | 129–149 s | 0.05 s | yes | 10.5 GB |
+| llama.cpp b12359, CPU only | 3.3 tok/s | not run (887 tokens took 126 s) | not run | yes | 17.7 GB |
 
-In 3.1.2 a repeated prompt waited for the reply's saved prompts to reach the drive; 3.1.3 changes that and nothing
-else on this path. Its two times are from the next day, with the same settings and prompts but the 4-bit model
-instead of the IQ3_S file, twice each, with 3.1.2 run in turn beside it (1.5–9.8 s); "as 3.1.2" rows were not
-measured again, and Strata was not run again.
+Splash writes several tokens a step with a draft model and says its greedy output can differ from run to run;
+Origami writes one token a step and its output is the same every time. Origami read from its hot copy on the internal
+SSD, the others from the Thunderbolt drive. Three runs for Splash and Origami, one or two for the others; answers
+were not scored.
 
-One run per engine and cell: the repeat was spoiled by the drive slowing down. The Mac was short of memory (4.9 GB
-of swap in use before the start), so both engines are slower here than on a quiet Mac. Strata's instructions put the
-model on the internal SSD; here it was on the external drive for both. With each engine as it installs (Strata with
-its experts' copy on the internal SSD, Origami with automatic memory and no hot copy) Strata wrote 4.2–4.4 tok/s and
-Origami 6.3–6.7. The replies' quality was not scored, and prompts longer than 8K were not compared.
+Splash read prompts 1.4 to 2 times faster than 3.2.2, and 3.3.0 and 3.3.1 went after that. The same prompts on
+both, each from a fresh start, seconds to the first token (Splash on 29 November, 3.3.1 on 30 November):
+
+| Prompt | Splash 1.7.3-m1.1 | Origami 3.2.2 | Origami 3.3.0 | Origami 3.3.1 |
+|---|---|---|---|---|
+| 1,132 tokens | 9.7 | 20.1 | 15.7 | **8.4** |
+| 1,783 tokens | 11.2 | 21.4 | 16.6 | **10.8** |
+| 3,522 tokens | **16.8** | 30.9 | 26.8 | 19.8 |
+| 6,691 tokens | 38.0 | 49.3 | 45.4 | **37.2** |
+| 14,200 tokens | **66.1** | 100.1 | not run | 78.9 |
+
+Single runs, and 3.3.1's depend on the Thunderbolt drive: a prompt now reads about half of its experts from the
+model's own file beside the hot copy, and when that drive slows down on heavily read blocks (about every fourth
+prompt in a series here) a 1.8K-token prompt takes 16–17 s instead of 10.8. Writing is the same code in 3.2.2,
+3.3.0 and 3.3.1: 3.3.1 wrote 13.4–14.0 tok/s on the short questions with its full memory, and 10.3–10.5 after a
+start at the lower memory the automatic limit had learned from this Mac's squeezes of the days before (the first
+replies after a load then read 2.5 times as many experts; see [Memory](docs/settings.md#memory-context-and-drives-the-trade-off)).
 
 ### On a 16 GB M1 MacBook Air
 

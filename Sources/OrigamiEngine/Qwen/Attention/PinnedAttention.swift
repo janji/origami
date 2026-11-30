@@ -52,6 +52,13 @@ public final class PinnedAttention {
     /// outside those two paths keep their kernels and are counted as fallbacks. Default off; every release
     /// configuration turns it on.
     package var qsaExactKernels = false { didSet { pagedVariant?.qsaExactKernels = qsaExactKernels } }
+    /// `fused_sparse_prefill_attention`: on the compact-reuse path, FusedSparsePrefillAttention's lists, fused
+    /// QK + online softmax + PV and reduce replace QK, softmax and PV (not bitwise; checked bounds). Default off.
+    package var fusedSparsePrefill = false { didSet { pagedVariant?.fusedSparsePrefill = fusedSparsePrefill } }
+    private let fusedSparseLists, fusedSparseAttention, fusedSparseReduce: MTLComputePipelineState?
+    private var fusedSparseCalls: UInt64 = 0
+    /// Path proof: compact-reuse calls served by the fused sparse attention (both libraries).
+    package var fusedSparsePrefillDispatches: UInt64 { fusedSparseCalls + (pagedVariant?.fusedSparsePrefillDispatches ?? 0) }
     private let library: MTLLibrary
     private var exactStripePV, exactCompactQK, exactCompactPV: MTLComputePipelineState?
     private var exactPVUnits: UInt64 = 0, exactQKGroups: UInt64 = 0, exactFallbackCalls: UInt64 = 0
@@ -140,7 +147,10 @@ public final class PinnedAttention {
         let library = try device.makeLibrary(
             source: "#define ORIGAMI_PAGED_KV \(pagedKV ? 1 : 0)\n" + QSAPagedAttentionStorage.preamble + "\n" + Self.source + "\n"
                 + CompactSelectedAttention.source + "\n" + PrefillAttentionReuseKernel.source + "\n" + QSAExactPrefillKernels.stripeSource
-                + "\n" + (fusedPrefill ? CompactPrefillReuse.source + "\n" + QSAExactPrefillKernels.compactSource : "") + "\n"
+                + "\n"
+                + (fusedPrefill
+                    ? CompactPrefillReuse.source + "\n" + QSAExactPrefillKernels.compactSource + "\n" + FusedSparsePrefillAttention.source
+                    : "") + "\n"
                 + (registerDecode ? RegisterAttentionKernel.source : ""), options: options)
         self.library = library
         self.fusedPrefill = fusedPrefill
@@ -182,6 +192,12 @@ public final class PinnedAttention {
         compactReuseSoftmax = try fusedPrefill ? pipeline("origami_compact_softmax_reuse") : nil
         compactReusePV = try fusedPrefill ? pipeline("origami_compact_pv_reuse") : nil
         compactReusePVGrouped = try fusedPrefill ? pipeline("origami_compact_pv_reuse_kv") : nil
+        fusedSparseLists =
+            try fusedPrefill ? Self.makePipeline(library, device, "origami_fused_sparse_lists", pagedKV: pagedKV, threads: 256) : nil
+        fusedSparseAttention =
+            try fusedPrefill ? Self.makePipeline(library, device, "origami_fused_sparse_attention", pagedKV: pagedKV, threads: 384) : nil
+        fusedSparseReduce =
+            try fusedPrefill ? Self.makePipeline(library, device, "origami_fused_sparse_reduce", pagedKV: pagedKV, threads: 256) : nil
         if let compactReusePVGrouped {
             guard compactReusePVGrouped.maxTotalThreadsPerThreadgroup >= 768,
                 compactReusePVGrouped.staticThreadgroupMemoryLength <= 16384
@@ -327,6 +343,7 @@ public final class PinnedAttention {
             fusedPrefill: fusedPrefill)
         made.compactPVGrouped = compactPVGrouped
         made.qsaExactKernels = qsaExactKernels
+        made.fusedSparsePrefill = fusedSparsePrefill
         if qsaExactKernels { try made.prepareExactKernels() }
         pagedVariant = made
         return made
@@ -941,6 +958,24 @@ public final class PinnedAttention {
         let layout = try encodeCompactUnion(command, ids: ids, counts: counts, scores: scores, rows: rows, keys: keys, stride: stride)
         let compact = layout.compact
         let shape = [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(layout.unionWordsPerGroup), UInt32(layout.maximumUnionTiles)]
+        if fusedSparsePrefill {
+            let fused = try FusedSparsePrefillAttention.layout(layout, rows: rows, keys: keys)
+            let shape = shape + [UInt32(fused.groups), UInt32(fused.splitTiles), UInt32(fused.splits)]
+            try encode(
+                command, fusedSparseLists!, [scores, scores, scores, scores], shape,
+                grid: .init(width: fused.groups, height: 1, depth: 1), group: .init(width: 256, height: 1, depth: 1),
+                offsets: [0, layout.unionIDsOffset, layout.unionCountsOffset, fused.masksOffset])
+            try encode(
+                command, fusedSparseAttention!, [query, key, value, scores, scores, scores, scores, scores], shape,
+                grid: .init(width: fused.splits, height: fused.groups, depth: 2), group: .init(width: 384, height: 1, depth: 1),
+                offsets: [0, 0, 0, layout.unionIDsOffset, layout.unionCountsOffset, fused.masksOffset, 0, fused.statisticsOffset])
+            try encode(
+                command, fusedSparseReduce!, [scores, scores, counts, value, output], shape,
+                grid: .init(width: 24, height: rows, depth: 1), group: .init(width: 256, height: 1, depth: 1),
+                offsets: [0, fused.statisticsOffset, 0, 0, 0])
+            fusedSparseCalls += 1
+            return
+        }
         // `qsa_exact_kernels`: the same dispatch grids and buffers; the double-buffered QK keeps 384 threads,
         // the direct PV runs one 128-thread group per 8-row unit (one SIMD group per 64 value columns).
         let exact = qsaExactKernels ? try exactCompactPipelines() : nil

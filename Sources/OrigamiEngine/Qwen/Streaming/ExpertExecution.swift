@@ -39,6 +39,10 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
     /// `expert_layer_waves`: experts per stage wave in the prefill layer command (1 = the serial chain). Each extra
     /// wave slot owns one more C256 scratch set.
     public var layerWaves = 1
+    /// `gguf_expert_fused_tile` (experiment, off by default): GGUF experts' prompt tiles run gate, up and SwiGLU in one
+    /// dispatch and down straight to the scatter's rows (`GGUFExpertKernels.encodeFusedTileRun`); other bits. Set after
+    /// init like `layerWaves`.
+    public var ggufFusedTile = false
     public var layerCommandOwnerBytes: UInt64 {
         prefillLayerCommand
             ? FusedExpertExecution.layerCommandOwnerBytes + UInt64(layerWaves - 1) * FusedExpertExecution.layerWaveScratchBytes : 0
@@ -617,6 +621,9 @@ public final class ExpertExecution {
             // After a memory cut a broad scope still runs, at the width of the smaller cache (`held`): it fills only
             // slots the current budget holds. It falls back to selective reads, per scope, while pressure is live or
             // when the cache cannot hold one layer plus the demand window. Reads only: the output is unchanged.
+            prefillReadPolicy.coverage =
+                configuration.prefillSourcePolicy == .earliestCompletion
+                ? PrefillReadPolicy.twoSourceCoverage : PrefillReadPolicy.minimumCoverage
             let observedBroad = prefillReadPolicy.begin(rows: rows)
             let live = observedBroad && !ledger.optionalReadsAllowed
             let small =
@@ -862,7 +869,7 @@ public final class ExpertExecution {
             // cache hits; all remaining work goes through bounded mandatory demand.
             let live = !ledger.optionalReadsAllowed
             if readAhead != nil
-                && (live || Double(keys.count) / Double(ModelLayout.routedExperts) < PrefillReadPolicy.minimumCoverage)
+                && (live || Double(keys.count) / Double(ModelLayout.routedExperts) < prefillReadPolicy.coverage)
             {
                 if live {
                     ledger.noteOptionalRefusal(live: true)

@@ -27,6 +27,16 @@ func quantizedMMAConfiguration() throws {
         "quantized_mma_bf16": true,
     ]
     try exactKernelRequire(try exactKernelLoad(dense).quantizedMMABF16, "bfloat-MMA selection ignored")
+    try exactKernelRequire(!defaults.quantizedMMAOneBarrier && !defaults.quantizedMMAInterleaved, "MMA variant defaults changed")
+    for key in ["quantized_mma_one_barrier", "quantized_mma_interleaved"] {
+        var input = dense
+        input[key] = true
+        let loaded = try exactKernelLoad(input)
+        try exactKernelRequire(
+            key == "quantized_mma_one_barrier" ? loaded.quantizedMMAOneBarrier : loaded.quantizedMMAInterleaved, "\(key) ignored")
+        input["quantized_mma_bf16"] = false
+        try exactKernelReject { _ = try exactKernelLoad(input) }
+    }
     for key in ["quantized_tiled_prefetch", "quantized_tiled_bm32"] {
         var input = dense
         input[key] = false
@@ -148,6 +158,17 @@ func groupedMMABoundariesAndCounters() throws {
                     && next.groupedPrefetchEncodedProjections == 12 && baseline.groupedBM32EncodedProjections == 15
                     && baseline.groupedMMAEncodedProjections == 0 && baseline.groupedMMABelowMinRowsProjections == 0,
                 "Grouped bfloat-MMA selection counters differ")
+            // `quantized_mma_one_barrier` on the grouped experts: the same bits.
+            let oneBarrier = try FusedExpertExecution(
+                arithmetic: kernels.arithmetic, ledger: ledger, groupedTiled: true, groupedBM32: true,
+                groupedBM32MinRows: 32, groupedPrefetch: true, groupedMMAMinRows: 192, groupedMMAOneBarrier: true)
+            try oneBarrier.evaluateBatch(
+                jobs, capture: { _, _, _ in },
+                consumeOutput: { index, values in
+                    try exactKernelRequire(
+                        values.map(\.bitPattern) == expected[index], "Grouped one-barrier MMA differs at M\(shapes[index])")
+                })
+            try exactKernelRequire(oneBarrier.groupedMMAEncodedProjections == 9, "Grouped one-barrier MMA not selected")
             // Job-row histogram (16-row buckets, one count per tiled job): 31, 32, 127, 128, 191, 192 and 200, 256.
             let buckets: [UInt64] = [0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 0, 1]
             try exactKernelRequire(

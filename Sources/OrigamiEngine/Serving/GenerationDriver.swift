@@ -218,7 +218,8 @@ public final class GenerationDriver {
             var promptImage: ModelCheckpoint?
             var snapshots: [(ModelCheckpoint, String)] = []  // frontiers to save after the request, with their kind
             let schedule = try PrefillReadSchedule(
-                promptTokens: prompt.count, computeTile: computeTile, readScope: readScope, mergeTerminalTile: executor.raggedPrefillScope)
+                promptTokens: prompt.count, computeTile: computeTile, readScope: readScope, mergeTerminalTile: executor.raggedPrefillScope,
+                admitSmallScope: executor.prefillDeviceTail)
             restoreEnded = ProcessInfo.processInfo.systemUptime
             if let conversation {
                 try readPrompt(
@@ -586,7 +587,8 @@ public final class GenerationDriver {
         if state.tokenCount < prompt.count {
             let suffix = try PrefillReadSchedule(
                 promptTokens: prompt.count, computeTile: computeTile, readScope: readScope, startOffset: state.tokenCount,
-                mergeTerminalTile: executor.raggedPrefillScope)
+                mergeTerminalTile: executor.raggedPrefillScope,
+                admitSmallScope: executor.prefillDeviceTail)
             let timeline = try suffix.checkpointSegments(arithmeticEpoch: conversation.identity.arithmeticEpoch)
             for (index, part) in suffix.parts.enumerated() {
                 try checkTimeLimit()
