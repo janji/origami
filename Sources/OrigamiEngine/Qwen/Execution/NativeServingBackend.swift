@@ -336,34 +336,8 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
         let ledger = driver.executor.ledger
         let working = needed.map { VisionEncoder.workingBytes(patches: decoded[$0].rows * decoded[$0].columns) }.max()!
         let need = VisionEncoder.weightBytes(model) + working
-        let budget = ledger.usableBytes
-        // Room is needed in the ledger; automatic mode also reserves free-memory headroom.
-        let reserved = ledger.reservedBytes
-        let available = availableMemoryBytes()
-        let shortfall = max(
-            reserved + need > ledger.maximumUsableBytes ? reserved + need - ledger.maximumUsableBytes : 0,
-            ledger.usesAvailableMemoryFloor && available < ledger.availableFloorBytes + need
-                ? ledger.availableFloorBytes + need - available : 0,
-            ledger.physicalAllocationShortfall(bytes: need))
-        var lowered: UInt64?
-        var released: UInt64 = 0
-        if shortfall > 0 {
-            lowered = min(budget, reserved > shortfall ? reserved - shortfall : 1)
-            ledger.setUsable(lowered!)
-            released = driver.executor.trimToMemoryBudget()
-        }
-        // The governor may have moved the budget meanwhile; only an untouched lowering is undone.
-        defer { if let lowered, ledger.usableBytes == lowered { ledger.setUsable(budget) } }
-        do {
-            // As the family scratch admission (R22): only after a proved cache release may the reclamation wait run.
-            if released > 0, ledger.physicalAllocationShortfall(bytes: need) > 0 {
-                try ReclamationWait.wait(shouldContinue: driver.executor.shouldContinue) {
-                    ledger.physicalAllocationShortfall(bytes: need) == 0
-                }
-            }
-            guard ledger.physicalAllocationShortfall(bytes: need) == 0 else {
-                throw EngineError("Image encoding would exceed memory_limit", code: "insufficient_memory")
-            }
+        let executor = driver.executor
+        try Self.withImageRoom(need, ledger: ledger, trim: executor.trimToMemoryBudget, shouldContinue: executor.shouldContinue) {
             let reservation = try ledger.reserve(bytes: working, category: "vision-working")
             defer { try? ledger.release(reservation) }
             let started = Date()
@@ -379,6 +353,48 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                 String(
                     format: "images: %d of %d (%d tokens) encoded in %.1f s", needed.count, decoded.count, tokens,
                     Date().timeIntervalSince(started)))
+        }
+    }
+
+    /// Runs `body` with `need` bytes free in the ledger: what is short is borrowed from the expert cache (`trim`
+    /// releases down to a lowered budget) and the budget is handed back after `body`.
+    package static func withImageRoom(
+        _ need: UInt64, ledger: MemoryLedger, trim: () -> UInt64, shouldContinue: () -> Bool, _ body: () throws -> Void
+    ) throws {
+        let budget = ledger.usableBytes
+        // Room is needed in the ledger; automatic mode also reserves free-memory headroom.
+        let reserved = ledger.reservedBytes
+        let available = availableMemoryBytes()
+        let shortfall = max(
+            reserved + need > ledger.maximumUsableBytes ? reserved + need - ledger.maximumUsableBytes : 0,
+            ledger.usesAvailableMemoryFloor && available < ledger.availableFloorBytes + need
+                ? ledger.availableFloorBytes + need - available : 0,
+            ledger.physicalAllocationShortfall(bytes: need))
+        var lowered: UInt64?
+        var released: UInt64 = 0
+        if shortfall > 0 {
+            lowered = min(budget, reserved > shortfall ? reserved - shortfall : 1)
+            ledger.setUsable(lowered!)
+            // A retired slab's charge goes with its Metal buffer: without this pool the references the trim leaves on
+            // this thread would keep both until the request ends, and the reservations below would be refused.
+            released = autoreleasepool { trim() }
+        }
+        // The governor may have moved the budget meanwhile; only an untouched lowering is undone.
+        defer { if let lowered, ledger.usableBytes == lowered { ledger.setUsable(budget) } }
+        func short() -> Bool {
+            ledger.reservedBytes + need > ledger.maximumUsableBytes || ledger.physicalAllocationShortfall(bytes: need) > 0
+        }
+        do {
+            // As the family scratch admission (R22): only after a proved cache release may the reclamation wait run.
+            if released > 0, short() { try ReclamationWait.wait(shouldContinue: shouldContinue) { !short() } }
+            guard !short() else {
+                let now = ledger.snapshot()
+                throw EngineError(
+                    "Image encoding would exceed memory_limit: \(need) bytes needed, \(now.reserved) of "
+                        + "\(ledger.maximumUsableBytes) reserved, \(now.physicalFootprint) in use, the expert cache released \(released)",
+                    code: "insufficient_memory")
+            }
+            try body()
         } catch { throw ServingFailure.from(error) }
     }
 

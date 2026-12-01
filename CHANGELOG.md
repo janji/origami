@@ -4,6 +4,12 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.3 (2026-12-01)
+
+- Fixed: a request that added a large image to a long conversation could fail at once with "Insufficient memory for
+  this request" (503), although the same request worked when sent again. The room the image encoder borrows from the
+  expert cache was released too late. A refusal now logs how much was needed, reserved and released.
+
 ## 3.3.2 (2026-12-01)
 
 Replies at temperature 0 are unchanged. Only the dashboard changed.

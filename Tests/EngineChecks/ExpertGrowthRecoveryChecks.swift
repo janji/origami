@@ -105,3 +105,32 @@ func expertLazyGrowthRecoversReducedStart() throws {
         engine.cacheSnapshot.byteLimit == slab && engine.cacheSnapshot.allocatedBytes == 0,
         "A queued recovery crossed into the next prefill phase")
 }
+
+/// An image whose tower and working memory do not fit beside a full expert cache borrows the room from the cache.
+/// The slabs the trim retires must be uncharged before the tower's two reservations (the trim's own references kept
+/// them charged until the request ended: `Memory reservation denied ... for vision-tower`, a 503), and the budget
+/// comes back afterwards.
+func imageRoomIsBorrowedFromExpertCache() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "Metal unavailable") }
+    let ledger = try MemoryLedger(ceiling: 64_000_000_000, transientMargin: 1_000_000, budgetMode: .explicit)
+    let slab = UInt64(8 * PackStore.expertBytes)
+    let full = ledger.maximumUsableBytes
+    let fixed = try ledger.reserve(bytes: full - 8 * slab, category: "fixture-phase-owners")
+    defer { try? ledger.release(fixed) }
+    let cache = try ExpertCache(device: device, ledger: ledger, byteLimit: 8 * slab, slotsPerSlab: 8, maximumByteLimit: 8 * slab)
+    for expert in 0..<64 {
+        let acquired = try cache.acquire(ExpertKey(layer: 2, expert: expert))
+        _ = try cache.beginRead(acquired.ticket)
+        try demand(cache.completeRead(acquired.ticket, verified: true), "Record did not verify")
+    }
+    try demand(ledger.reservedBytes == full, "Fixture must fill the ledger")
+    try NativeServingBackend.withImageRoom(
+        3 * slab, ledger: ledger, trim: { (try? cache.trimToBudget(minimumBytes: slab)) ?? 0 }, shouldContinue: { true }
+    ) {
+        let working = try ledger.reserve(bytes: slab, category: "vision-working")
+        defer { try? ledger.release(working) }
+        let tower = try ledger.reserve(bytes: 2 * slab, category: "vision-tower")
+        try ledger.release(tower)
+    }
+    try demand(ledger.usableBytes == full, "The borrowed budget was not handed back")
+}

@@ -1048,6 +1048,7 @@ let tests: [(String, () throws -> Void)] =
         ("memory_hard_footprint_policy", memoryHardFootprintPolicy),
         ("expert_prepared_growth_recovers_reduced_start", expertPreparedGrowthRecoversReducedStart),
         ("expert_lazy_growth_recovers_reduced_start", expertLazyGrowthRecoversReducedStart),
+        ("image_room_borrowed_from_expert_cache", imageRoomIsBorrowedFromExpertCache),
         ("memory_automatic_ledger_policy", memoryAutomaticAndLedgerPolicy),
         ("memory_explicit_held_level_policy", memoryExplicitHeldLevelPolicy),
         ("memory_held_level_quiet_recovery", memoryHeldLevelQuietRecovery),
