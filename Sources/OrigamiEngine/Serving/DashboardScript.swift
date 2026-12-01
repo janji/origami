@@ -42,6 +42,48 @@ enum DashboardScript {
           ...(SLOW_POSTS[path] && typeof AbortSignal !== "undefined" && AbortSignal.timeout ? { signal: AbortSignal.timeout(SLOW_POSTS[path]) } : {}), body: JSON.stringify(body) });
         const SLOW_POSTS = { "v1/memory/wired": 135000, "v1/chat/completions": 300000 };
         const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+        // What an action said, as a toast at the top right. The notes that actions write (`SAID`) show this way: done fades by
+        // itself, working stays until it ends, failed stays until dismissed. `from` names the source, whose next word replaces it.
+        const SAID = ["model-note", "health-note", "prompt-note", "wired-note", "sm-note", "preset-note", "restore-note", "experts-note", "storage-note", "folders-note", "connect-note", "acc-note", "acc-copy-note", "update-note"];
+        const DONE = /^(Saved|Copied|Deleted|Renamed|Using|Restored|Forgotten|Removed|Added|Done|Kept|Moved|Cleared|Created|Restarting)\b| holds the settings saved now/;
+        const WRONG = /^(Could not|Not |No |It did not|That )|did not|not saved|failed|cannot|can't|refused|is not|was not|too (little|small|large)/i;
+        function toast(text, from, kind) {
+          const box = $("toasts");
+          let el = [...box.children].find((t) => t.dataset.from === from);
+          const gone = (t) => { clearTimeout(t.timer); t.setAttribute("data-out", ""); setTimeout(() => t.remove(), 220); };
+          if (!text) { if (el && el.dataset.kind === "work") gone(el); return; }
+          kind = kind || (/…$/.test(text) ? "work" : DONE.test(text) ? "ok" : WRONG.test(text) ? "bad" : "info");
+          if (!el) { el = document.createElement("div"); el.className = "toast"; el.dataset.from = from; box.appendChild(el); }
+          el.dataset.kind = kind; el.removeAttribute("data-out"); clearTimeout(el.timer);
+          el.innerHTML = "<span>" + esc(text) + '</span><button type="button" aria-label="Dismiss"><svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M1 1l8 8M9 1 1 9" stroke="currentColor" fill="none"/></svg></button>';
+          el.lastChild.onclick = () => gone(el);
+          if (kind === "ok" || kind === "info") el.timer = setTimeout(() => gone(el), kind === "ok" ? 6000 : 12000);
+        }
+        SAID.forEach((id) => new MutationObserver(() => toast($(id).textContent.trim(), id)).observe($(id), { childList: true, characterData: true, subtree: true }));
+        // The word a button shows while its action runs: "Delete…" turns to "Deleting…".
+        const BUSY = { delete: "Deleting…", remove: "Removing…", unlist: "Unlisting…", save: "Saving…", load: "Loading…", start: "Starting…", stop: "Stopping…", try: "Starting…", measure: "Measuring…", add: "Adding…",
+          move: "Moving…", check: "Checking…", look: "Looking…", use: "Applying…", apply: "Applying…", run: "Starting…", reload: "Reloading…", restart: "Restarting…", restore: "Restoring…", rename: "Renaming…",
+          keep: "Saving…", cancel: "Cancelling…", dismiss: "Dismissing…", clear: "Clearing…", forget: "Forgetting…", recover: "Recovering…", create: "Creating…", discard: "Discarding…", update: "Updating…", set: "Setting up…", copy: "Copying…", locate: "Checking…" };
+        const busyWord = (label) => BUSY[(/[a-z]+/i.exec(label || "") || [""])[0].toLowerCase()] || "Working…";
+        // A question before something that cannot be undone, stops replies or takes long: its sentence that asks is the
+        // title, and the button names the action. Resolves true or false; with `value`, the text typed or false.
+        let asked = null;
+        function ask(text, yes = "Continue", { danger = false, value = null } = {}) {
+          if (asked) asked(false);
+          const dialog = $("ask"), parts = String(text).match(/\S.*?[.?!](?=\s|$)/g) || [text], q = parts.findIndex((t) => /\?$/.test(t)), title = parts[q < 0 ? 0 : q];
+          dialog.dataset.asked = text; dialog.toggleAttribute("data-danger", danger);
+          $("ask-title").textContent = title; $("ask-text").textContent = parts.filter((t) => t !== title).join(" ");
+          $("ask-yes").textContent = yes; $("ask-input").hidden = value == null; $("ask-input").value = value == null ? "" : value;
+          return new Promise((resolve) => {
+            asked = (answer) => { asked = null; if (dialog.open) dialog.close(); resolve(answer); };
+            dialog.showModal();
+            (value != null ? $("ask-input") : danger ? $("ask-no") : $("ask-yes")).focus();
+          });
+        }
+        $("ask-yes").addEventListener("click", () => { if (asked) asked($("ask-input").hidden ? true : $("ask-input").value); });
+        $("ask-no").addEventListener("click", () => { if (asked) asked(false); });
+        $("ask").addEventListener("close", () => { if (asked) asked(false); });
+        $("ask-input").addEventListener("keydown", (event) => { if (event.key === "Enter") $("ask-yes").click(); });
         function ago(when) {
           const s = Math.max(0, (Date.now() - new Date(when).getTime()) / 1000);
           return s < 60 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago";
@@ -86,13 +128,14 @@ enum DashboardScript {
         let art = null, sweeping = false;
         function layoutArt() {
           const canvas = $("art"), ctx = canvas.getContext("2d"), dpr = window.devicePixelRatio || 1;
-          const width = canvas.clientWidth, height = canvas.clientHeight, size = width < 420 ? 5 : 6.5;
+          // About a hundred characters across, whatever the canvas's width: the characters stay readable as characters.
+          const width = canvas.clientWidth, height = canvas.clientHeight, size = Math.max(5, Math.min(10, width / 46));
           canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.font = size + "px " + css("--mono"); ctx.textBaseline = "top";
+          ctx.font = "600 " + size + "px " + css("--mono"); ctx.textBaseline = "top";
           const cw = ctx.measureText("M").width, lh = size * 1.18, cols = Math.floor(width / cw), rows = Math.floor(height / lh);
           // The crane fills the height; a character cell is about twice as tall as it is wide.
-          const scale = Math.min(cols * 0.9 / 100, (rows * 2) / 54), left = Math.round(cols / 2 - 50 * scale), top = (rows - 52 * scale / 2) / 2;
+          const scale = Math.min(cols * 0.97 / 100, (rows * 2) / 54), left = Math.round(cols / 2 - 50 * scale), top = (rows - 52 * scale / 2) / 2;
           const cells = [];
           for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
             const x = (c + 0.5 - left) / scale, y = ((r + 0.5 - top) * 2) / scale;
@@ -111,10 +154,13 @@ enum DashboardScript {
           }
           art = { ctx, width, height, cw, lh, cells };
         }
+        // The crane is the state: its colours come from the page's state (the stylesheet sets them on the canvas). While a
+        // request runs a band of light crosses the paper; while a model loads or unloads a line climbs it, lit below.
         function drawArt(phase) {
           if (!art) return;
-          const parse = (v) => v.split(",").map(Number), { ctx, width, height, cw, lh, cells } = art;
-          const [h0, h1, h2] = parse(css("--art-hi")), [l0, l1, l2] = parse(css("--art-lo")), [d0, d1, d2] = parse(css("--art-dot")), bg = parse(css("--art-bg"));
+          const look = getComputedStyle($("art")), parse = (name) => look.getPropertyValue(name).split(",").map(Number), { ctx, width, height, cw, lh, cells } = art;
+          const [h0, h1, h2] = parse("--art-hi"), [l0, l1, l2] = parse("--art-lo"), [d0, d1, d2] = parse("--art-dot"), bg = parse("--art-bg"), [b0, b1, b2] = parse("--art-band");
+          const scanning = phase != null && ["loading", "reloading", "stopping"].includes(liveState);
           ctx.clearRect(0, 0, width, height);
           for (const [c, r, v0, x, y] of cells) {
             if (v0 < 0) {
@@ -122,10 +168,11 @@ enum DashboardScript {
               ctx.fillStyle = "rgb(" + Math.round(bg[0] + (d0 - bg[0]) * g) + "," + Math.round(bg[1] + (d1 - bg[1]) * g) + "," + Math.round(bg[2] + (d2 - bg[2]) * g) + ")";
               ctx.fillText(".", c * cw, r * lh); continue;
             }
-            // While a request runs or the model loads, a band of light crosses the paper.
-            const v = phase == null ? v0 : Math.min(1, v0 + 0.35 * Math.exp(-(((x + y * 0.6) - phase * 150 + 20) ** 2) / 120));
-            const k = Math.min(1, Math.max(0, v));
-            ctx.fillStyle = "rgb(" + Math.round(l0 + (h0 - l0) * k) + "," + Math.round(l1 + (h1 - l1) * k) + "," + Math.round(l2 + (h2 - l2) * k) + ")";
+            let v = v0, lit = 0;
+            if (scanning) { const d = y - 56 * (1 - phase) + 2; lit = Math.exp(-(d * d) / 5); v = Math.min(1, (d > 0 ? v0 : v0 * 0.3) + 0.5 * lit); }
+            else if (phase != null) { lit = Math.exp(-(((x + y * 0.6) - phase * 170 + 20) ** 2) / 900); v = Math.min(1, v0 + 0.6 * lit); }
+            const k = Math.min(1, Math.max(0, v)), mix = (lo, hi, band) => Math.round((lo + (hi - lo) * k) * (1 - lit) + band * lit);
+            ctx.fillStyle = "rgb(" + mix(l0, h0, b0) + "," + mix(l1, h1, b1) + "," + mix(l2, h2, b2) + ")";
             ctx.fillText(RAMP[Math.max(1, Math.min(RAMP.length - 1, Math.round(k * (RAMP.length - 1))))], c * cw, r * lh);
           }
         }
@@ -169,7 +216,7 @@ enum DashboardScript {
           const t = reduced.matches || !strip.from ? 1 : Math.min(1, (now - strip.start) / 420);
           // Columns flip one after another from the left, as folded paper turns over.
           const sweepCol = Math.floor(t * cols);
-          const ink = css("--ink"), accent = "rgb(" + css("--art-accent") + ")", dim = "rgb(" + css("--art-lo") + ")";
+          const ink = css("--ink"), held = css("--sig"), accent = css("--amber"), dim = css("--dim");
           for (let c = 0; c < cols; c++) {
             const ends = c < sweepCol ? to : from;
             const part = ORDER[ends.findIndex((end) => c < end)] || "others";
@@ -178,7 +225,7 @@ enum DashboardScript {
               // The legend's characters, one per part.
               if (part === "freed") { ctx.fillStyle = css("--ink-2"); ctx.fillText("-", c * cw, y); }
               else if (part === "fixed") { ctx.fillStyle = ink; ctx.fillText("#", c * cw, y); }
-              else if (part === "experts") { ctx.fillStyle = accent; ctx.fillText("@", c * cw, y); }
+              else if (part === "experts") { ctx.fillStyle = held; ctx.fillText("@", c * cw, y); }
               else if (part === "context") { ctx.fillStyle = accent; ctx.fillText("/", c * cw, y); }
               else if (c % 2 === 0) { ctx.fillStyle = dim; ctx.fillText(".", c * cw, y); }
             }
@@ -338,7 +385,8 @@ enum DashboardScript {
           if (m) {
             // A saved limit between two stops shows as saved until the dial moves (Apply sends it only then).
             const kept = !autoMemory && storedMemory && initial && v.memory === initial.memory;
-            $("o-memory").textContent = autoMemory ? "Automatic" + (plan && plan.memory.cap_bytes ? " · " + gb(plan.memory.cap_bytes) : "") : gb(kept ? storedMemory : v.memory * GB) + " of " + macGB(m.ram_bytes);
+            // The Automatic switch beside the name says automatic; the value is the limit it chose.
+            $("o-memory").textContent = autoMemory ? (plan && plan.memory.cap_bytes ? gb(plan.memory.cap_bytes) : "Automatic") : gb(kept ? storedMemory : v.memory * GB) + " of " + macGB(m.ram_bytes);
             const first = memoryStops[0], last = memoryStops[memoryStops.length - 1];
             ticks("t-memory", [gb(first * GB), gb((first + last) / 2 * GB), gb(last * GB)], -1);
             $("h-memory").textContent = (autoMemory ? "Adapts to other apps and this Mac’s memory history." : "The most Origami uses. macOS can cut it for a while when memory runs short.")
@@ -415,16 +463,72 @@ enum DashboardScript {
           const n = values.length, tokens = values.reduce((sum, r) => sum + r.completion_tokens, 0), time = values.reduce((sum, r) => sum + r.completion_tokens / r.decode_tps, 0);
           return n ? { tps: tokens / time, count: n } : null;
         }
+        // The speed in pixel digits (5 by 7), as the crane is drawn in characters; any other answer shows as text.
+        const DIGITS = { 0: "01110100011001110101110011000101110", 1: "00100011000010000100001000010001110", 2: "01110100010000100010001000100011111", 3: "11110000010000101110000010000111110",
+          4: "00010001100101010010111110001000010", 5: "11111100001111000001000011000101110", 6: "00110010001000011110100011000101110", 7: "11111000010001000100010000100001000",
+          8: "01110100011000101110100011000101110", 9: "01110100011000101111000010001001100", ".": "0000001" };
+        function setSpeed(text) {
+          const digits = /^[0-9.]+$/.test(text);
+          $("speed").textContent = text; $("speed-line").classList.toggle("px-on", digits);
+          if (!digits || setSpeed.shown === text) return;
+          setSpeed.shown = text;
+          let at = 0, rects = "";
+          for (const ch of text) {
+            const bits = DIGITS[ch], wide = bits.length / 7;
+            for (let i = 0; i < bits.length; i++) if (bits[i] === "1") rects += '<rect x="' + (at + i % wide) + '" y="' + Math.floor(i / wide) + '" width=".86" height=".86"/>';
+            at += wide + 1;
+          }
+          $("speed-px").setAttribute("viewBox", "0 0 " + (at - 1) + " 7"); $("speed-px").innerHTML = rects;
+        }
+        // The last replies' writing speed as bars on a fine grid, the newest at the right, with their average as a dashed
+        // line; the reply being written joins in amber. The scale starts at zero, so a bar's height is its speed.
+        let trace = { speeds: [], live: 0 };
+        function drawTrace() {
+          const canvas = $("trace"), width = canvas.clientWidth, height = canvas.clientHeight;
+          if (!width) return;
+          const ctx = canvas.getContext("2d"), dpr = window.devicePixelRatio || 1, ink = css("--ink"), amber = css("--amber"), axis = 34, foot = 16;
+          canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          const all = trace.live ? trace.speeds.concat(trace.live) : trace.speeds, plotW = width - axis, plotH = height - foot;
+          const top = Math.max(1, ...all), step = top > 30 ? 10 : top > 12 ? 5 : top > 6 ? 2 : 1, hi = Math.ceil(top * 1.08 / step) * step;
+          const py = (v) => 4 + (plotH - 4) * (1 - v / hi);
+          ctx.font = "10px " + css("--mono"); ctx.textBaseline = "middle"; ctx.textAlign = "right";
+          ctx.fillStyle = css("--line");
+          for (let x = axis; x <= width; x += 8) ctx.fillRect(Math.round(x) + 0.5, 4, 1, plotH - 4);
+          for (let v = 0; v <= hi; v += step) {
+            const y = Math.round(py(v)) + 0.5;
+            ctx.fillStyle = v ? css("--line-2") : css("--ink-2"); ctx.fillRect(axis, y, plotW, v ? 1 : 1);
+            ctx.fillStyle = css("--dim"); ctx.fillText(String(v), axis - 8, y);
+          }
+          ctx.textAlign = "left"; ctx.textBaseline = "alphabetic"; ctx.fillStyle = css("--dim");
+          ctx.fillText(all.length > 1 ? "last " + all.length + " replies" : "", axis, height - 2);
+          if (!all.length) return;
+          // The replies the headline averages are lit; the older ones stand dim behind them.
+          const slot = plotW / Math.max(12, all.length), bar = Math.max(2, Math.min(14, slot * 0.56)), lit = trace.speeds.length - Math.min(trace.speeds.length, trace.count || 0);
+          all.forEach((v, i) => {
+            const live = trace.live && i === all.length - 1, x = axis + slot * (i + 0.5) - bar / 2, y = py(v), on = !live && i >= lit;
+            ctx.shadowColor = live ? amber : ink; ctx.shadowBlur = live || on ? 9 : 0;
+            ctx.fillStyle = live ? amber : on ? ink : "rgba(" + css("--ink-rgb") + ", .3)";
+            ctx.fillRect(Math.round(x), Math.round(y), Math.round(bar), Math.round(py(0) - y));
+          });
+          ctx.shadowBlur = 0;
+          if (all.length > 1) {
+            ctx.strokeStyle = "rgba(" + css("--sig-rgb") + ", .75)"; ctx.lineWidth = 1; ctx.beginPath();
+            all.forEach((v, i) => { const x = axis + slot * (i + 0.5), y = py(v) - 6; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke();
+            ctx.fillStyle = css("--sig"); all.forEach((v, i) => ctx.fillRect(Math.round(axis + slot * (i + 0.5)) - 1, Math.round(py(v) - 6) - 1, 3, 3));
+          }
+        }
         function showSpeed() {
           const up = status && status.status === "ready" && !reloading, now = up ? nowSpeed() : null, replies = now ? "last " + (now.count === 1 ? "reply" : now.count + " replies") : "";
           // While a reply is written the headline is its speed, as the header says it; else the last replies' own.
           const current = up && status.requests && status.requests.current, writing = current && current.completion_tokens >= 16 && current.decode_tps > 0 ? current.decode_tps : 0;
           const warming = up && (status.slowed_by || []).some((c) => c.id === "warming_up");
           $("speed-line").title = "Tokens written per second. While a reply is written: that reply, right now. Otherwise: all the tokens of the last replies over the time they took to write. Short replies usually write slower than long ones.";
-          $("speed").textContent = writing ? one.format(writing) : now ? one.format(now.tps) : status && status.status === "stopped" ? "Stopped" : status && status.status === "ready" && !reloading ? "No replies yet" : "—";
+          setSpeed(writing ? one.format(writing) : now ? one.format(now.tps) : status && status.status === "stopped" ? "Stopped" : status && status.status === "ready" && !reloading ? "No replies yet" : "—");
           $("speed-line").classList.toggle("none", !now && !writing);
-          if (!measuring) $("basis").textContent = writing ? "Writing speed right now" + (now ? " · the " + replies + " averaged " + one.format(now.tps) : "") + (warming ? " · warming up" : "")
-            : now ? "Writing speed · average of the " + replies + (warming ? " · warming up, so slower than usual at first" : "") : status && status.status === "ready" && !reloading ? "A test reply takes a few seconds:" : "No current measurement";
+          // The panel's heading already says "Writing speed".
+          if (!measuring) $("basis").textContent = writing ? "Right now" + (now ? " · the " + replies + " averaged " + one.format(now.tps) : "") + (warming ? " · warming up" : "")
+            : now ? "Average of the " + replies + (warming ? " · warming up, so slower than usual at first" : "") : status && status.status === "ready" && !reloading ? "A test reply takes a few seconds:" : "No current measurement";
           $("measure").textContent = "Measure";
         }
         // Tuning (`origami tune`, run as a job): the memory search, or each quality level's speed with a level to apply.
@@ -621,6 +725,7 @@ enum DashboardScript {
           if (disabled && document.activeElement === el) el.dataset.refocus = "1";
           if (working) el.toggleAttribute("data-failed", false);
           el.disabled = disabled; el.setAttribute("aria-busy", String(working));
+          if (working) el.dataset.busy = busyWord(el.textContent);
           if (!disabled && el.dataset.refocus) { delete el.dataset.refocus; if (!el.hidden && document.activeElement === document.body) el.focus(); }
           const reason = disabled && !working ? why || el.getAttribute("data-why") || waitReason() : "";
           if (reason || el.hasAttribute("data-held")) { el.title = reason; el.toggleAttribute("data-held", !!reason); }
@@ -721,7 +826,7 @@ enum DashboardScript {
           const body = restoreWired ? { memory_limit: w.configured_budget_bytes == null ? "auto" : memorySetting(w.configured_budget_bytes / GB) } : modelOnly ? { model: modelChoice } : { ...changes(), ...samplingChanges() };
           const by = restoreWired ? "wired-restore" : noModel ? "use-model" : reload ? "apply" : "save", note = $(restoreWired ? "wired-note" : "apply-note");
           if (conflict || !Object.keys(body).length) return;
-          if (body.model && modelByJob && Object.keys(body).length > 1 && !confirm("This also switches the model. " + modelSwitch() + ". Apply both?")) return;
+          if (body.model && modelByJob && Object.keys(body).length > 1 && !(await ask("This also switches the model. " + modelSwitch() + ". Apply both?", "Apply both"))) return;
           const wired = "memory_limit" in body;
           applying = by; gate(); note.textContent = wired ? "Saving the memory limit… If macOS asks, approve the administrator dialog on this Mac." : "Saving…";
           let ok = false;
@@ -962,7 +1067,8 @@ enum DashboardScript {
             text = "macOS asks before an app reads an external drive. Models there show in the Model menu once you allow it.";
           }
           showFirst(s);
-          $("notice").hidden = !noticeKind || noticeKind === "missing"; $("notice").dataset.kind = noticeKind || "";
+          // Stopped has its one action, Start, beside the crane: no box repeats it.
+          $("notice").hidden = !noticeKind || noticeKind === "missing" || noticeKind === "stopped"; $("notice").dataset.kind = noticeKind || "";
           if (!noticeKind) return;
           $("notice-title").textContent = title; $("notice-text").textContent = text;
           const asks = noticeKind === "permission" || noticeKind === "found";
@@ -1067,8 +1173,9 @@ enum DashboardScript {
           // While a model loads the page names it, in place of the numbers of the one before.
           if (s.status === "loading" && typeof s.model === "string" && s.model) $("title").textContent = modelInitial ? settingName(modelInitial) : s.model;
           if ($("live-text").textContent !== text) { if (keyed) $("live-text").innerHTML = keyed; else $("live-text").textContent = text; }
+          liveState = state;
           setSweeping(state === "busy" || state === "loading" || state === "reloading" || state === "stopping" || running());
-          liveState = state; gate();
+          gate();
         }
 
         // The API's base URL as apps need it: this page's own, also behind a proxy path.
@@ -1076,7 +1183,11 @@ enum DashboardScript {
         const lanPage = () => local() && access && access.listening === "lan" && (access.urls || [])[0];
         const v1Base = () => (lanPage() ? access.urls[0].replace(/#.*$/, "") : location.origin + location.pathname).replace(/\/?(dashboard)?$/, "/v1");
         function recentTable(recent) {
-          if (!recent.length) { $("recent").innerHTML = '<p class="empty">No requests yet. Press Measure for a test reply, or point any OpenAI-compatible app at <code>' + esc(v1Base()) + "</code> with the model <code>origami</code>.</p>"; return; }
+          if (!recent.length) {
+            const line = (name, value) => '<span class="label">' + name + "</span><code>" + esc(value) + '</code><button type="button" class="small" data-key="copy:' + name + '" data-copy-text="' + esc(value) + '" aria-label="Copy the ' + name.toLowerCase() + '">Copy</button>';
+            swap("recent", '<p class="empty">No requests yet. Press Measure for a test reply, or give any OpenAI-compatible app these two:</p><div class="hookup">' + line("Address", v1Base()) + line("Model", "origami") + "</div>");
+            return;
+          }
           const longest = Math.max(0, ...recent.slice(-10).map((r) => r.seconds || 0));
           $("recent").innerHTML = '<table><thead><tr><th>When</th><th>Prompt</th><th class="r">First word</th><th class="r">Tok/s</th><th class="wide">Time</th><th class="wide"></th></tr></thead><tbody>' +
             recent.slice(-10).reverse().map((r) => {
@@ -1087,6 +1198,12 @@ enum DashboardScript {
               '</td><td class="r">' + (measured(r) ? one.format(r.decode_tps) : "–") + '</td><td class="wide t-split">' + timeBar(r, longest) + '</td><td class="wide">' + [endings[r.finish], retried, r.mode && r.mode !== "exact" ? r.mode + (r.exact_from != null ? ", exact in the tool call" : "") : ""].filter(Boolean).map((t) => '<span class="tag">' + esc(t) + "</span>").join(" · ") + "</td></tr>";
             }).join("") + "</tbody></table>";
         }
+        $("recent").addEventListener("click", async (event) => {
+          const b = event.target.closest && event.target.closest("button[data-copy-text]");
+          if (!b) return;
+          try { await navigator.clipboard.writeText(b.dataset.copyText); toast("Copied " + b.dataset.copyText, "copy"); }
+          catch (error) { toast("Copy it by hand: " + b.dataset.copyText, "copy", "info"); }
+        });
         // Every saved entry, system prompts first; each opens in the dialog below.
         function prompts(s) {
           const entries = ((s.prompt_cache && s.prompt_cache.entries) || []).slice().sort((a, b) => (b.kind === "system") - (a.kind === "system"));
@@ -1292,9 +1409,10 @@ enum DashboardScript {
         }
         // The disk budget where storage is shown: per drive, what it keeps free, what copies gave back for saves and the saves
         // skipped for space.
+        // What each drive keeps free for saves (its free space is on the drive's card above).
         function diskBudget(s) {
           return ((s && s.disk_budget) || []).filter((v) => (v.holders || []).length || v.give_backs || v.saves_skipped).map((v) =>
-            '<p class="sub">' + esc(volumeName(v.volume)) + ": keeps " + gbs(v.reserve_bytes || 0) + " free" + (v.free_bytes != null ? ", " + disk(v.free_bytes) + " free now" : "") +
+            '<p class="sub">' + esc(volumeName(v.volume)) + ": keeps " + gbs(v.reserve_bytes || 0) + " free" +
             (v.given_back_bytes ? " · copies gave back " + gbs(v.given_back_bytes) + " for saves" : "") + (v.saves_skipped ? " · " + fmt.format(v.saves_skipped) + " save" + (v.saves_skipped === 1 ? "" : "s") + " skipped for space" : "") + "</p>").join("");
         }
         // The size the slider stands for: at least 1 GB, at most the drive's room and the whole model.
@@ -1438,7 +1556,7 @@ enum DashboardScript {
         $("x-places-save").addEventListener("click", async () => {
           const list = placeList(), removed = list.filter((p) => p.was && !p.on);
           const body = { places: list.filter((p) => p.on).map((p) => Object.assign(p.folder && !p.unused ? { folder: p.folder } : { drive: p.path }, { size: p.cap == null ? "auto" : p.cap === 0 ? "off" : copySize(p.cap) })) };
-          if (removed.length) body.delete_removed = confirm("Also delete the hot copy's files on " + removed.map((p) => place(p.drive)).join(", ") + "? Cancel keeps them.");
+          if (removed.length) body.delete_removed = await ask("Also delete the hot copy's files on " + removed.map((p) => place(p.drive)).join(", ") + "? Cancel keeps them.", "Delete the files", { danger: true });
           const note = $("experts-note");
           xPost = "places"; gate();
           let ok = false;
@@ -1485,7 +1603,7 @@ enum DashboardScript {
           finally { xPost = null; if (button) failed(button, !ok); gate(); }
         }
         const toggle = (key) => { xOpen = xOpen === key ? false : key; xDrive = null; xCap = null; xPlaces = null; expertsCard.acts = null; expertsCard(status); if (xOpen) { const r = $("x-drives").querySelector("input:checked"); if (r) r.focus(); } };
-        $("x-acts").addEventListener("click", (event) => {
+        $("x-acts").addEventListener("click", async (event) => {
           const button = event.target.closest && event.target.closest("button[data-xact]"), act = button && button.dataset.xact, hot = xHot;
           if (!act) return;
           if (act.startsWith("move:")) return toggle(act.slice(5));
@@ -1493,8 +1611,8 @@ enum DashboardScript {
             const c = ((xFrom && xFrom.copy_to) || []).find((x) => x.path === act.slice(5)), packed = (xFrom.sources || []).some((r) => r.role === "pack");
             // About 100 MB/s, as the hot copy's own estimate.
             const size = c && c.bytes ? (packed ? "up to " : "") + gbs(c.bytes) + ", about " + duration(c.bytes / 1e8) : "";
-            if (!confirm("Origami writes " + (packed ? "another copy of the 4-bit experts" : "all experts, 4-bit,") + " to " + place(c && c.drive) + (size ? " (" + size + ")" : "")
-              + (packed ? ", so replies read from both drives" : "") + ", then reloads the model; requests wait while it reloads. Replies are unchanged. Copy them?")) return;
+            if (!(await ask("Origami writes " + (packed ? "another copy of the 4-bit experts" : "all experts, 4-bit,") + " to " + place(c && c.drive) + (size ? " (" + size + ")" : "")
+              + (packed ? ", so replies read from both drives" : "") + ", then reloads the model; requests wait while it reloads. Replies are unchanged. Copy them?", "Copy the experts"))) return;
             return hotCopy({ copy: act.slice(5) }, act, "Saved. Origami copies the experts to " + place(c && c.drive) + " at its next setup.");
           }
           if (!hot) return;
@@ -1514,7 +1632,7 @@ enum DashboardScript {
           xSize = copySize(xCap); showChange();
         });
         $("x-unit").addEventListener("click", (event) => { const u = event.target.closest && event.target.closest("button[data-unit]"); if (u) { xUnit = u.dataset.unit; showChange(); } });
-        $("x-use").addEventListener("click", () => {
+        $("x-use").addEventListener("click", async () => {
           const row = xPanel();
           if (!row) return;
           const hot = row.role === "hot", choices = (hot ? row.choices : row.moves) || [], current = choices.find((c) => c.status === "goes here"), body = {};
@@ -1523,7 +1641,7 @@ enum DashboardScript {
           if (!Object.keys(body).length) { xOpen = false; expertsCard.acts = null; $("experts-note").textContent = "Nothing changed: " + (hot ? "the hot copy stays where it is." : "they stay where they are."); expertsCard(status); return; }
           const c = choices.find((x) => x.path === xDrive);
           if (!hot) {
-            if (!confirm((status.model && status.model.name || "The model") + " stops while its " + roleText(row).replace(/^all experts, /, "") + " experts move to " + place(c && c.drive) + " and starts again; requests wait meanwhile. Move them?")) return;
+            if (!(await ask((status.model && status.model.name || "The model") + " stops while its " + roleText(row).replace(/^all experts, /, "") + " experts move to " + place(c && c.drive) + " and starts again; requests wait meanwhile. Move them?", "Move the experts"))) return;
             xOpen = false; expertsCard.acts = null; storagePath = row.path;
             return startJob({ kind: "move", path: row.path, to: xDrive, drive: true }, $("x-use"), $("experts-note"));
           }
@@ -1540,13 +1658,13 @@ enum DashboardScript {
           if (key) { const again = el.querySelector('[data-key="' + CSS.escape(key) + '"]'); if (again) again.focus(); }
           return true;
         }
-        // A bar drawn in characters, as the memory strip is: one character per part ([character, colour, amount, name, value]),
-        // each part a clipped run of its character, with the key underneath.
-        function abar(parts, label, keys = true, width = 1) {
+        // A bar of parts ([_, look, amount, name, value]): each part as wide as its amount, told apart by pattern as well as
+        // colour (`data-k`), with the key underneath. `kind` "dots" draws the bar as a field of dots.
+        function abar(parts, label, keys = true, width = 1, kind = "") {
           const shown = parts.filter((p) => p[2] > 0), total = shown.reduce((n, p) => n + p[2], 0) || 1, said = label + ": " + shown.map((p) => p[3] + " " + p[4]).join(", ");
-          return '<div class="abar" role="img" style="width:' + Math.max(4, Math.round(100 * width)) + '%" title="' + esc(said) + '" aria-label="' + esc(said) + '">' +
-            shown.map((p) => '<span data-k="' + p[1] + '" style="width:' + (100 * p[2] / total).toFixed(1) + '%" aria-hidden="true">' + p[0].repeat(200) + "</span>").join("") + "</div>" +
-            (keys ? '<div class="akeys" aria-hidden="true">' + shown.map((p) => '<span><i data-k="' + p[1] + '">' + p[0] + "</i>" + esc(p[3]) + " <b>" + esc(p[4]) + "</b></span>").join("") + "</div>" : "");
+          return '<div class="abar' + (kind ? " " + kind : "") + '" role="img" style="width:' + Math.max(4, Math.round(100 * width)) + '%" title="' + esc(said) + '" aria-label="' + esc(said) + '">' +
+            shown.map((p) => '<span data-k="' + p[1] + '" style="flex-grow:' + (1000 * p[2] / total).toFixed(0) + '" aria-hidden="true"></span>').join("") + "</div>" +
+            (keys ? '<div class="akeys" aria-hidden="true">' + shown.map((p) => '<span><i data-k="' + p[1] + '"></i>' + esc(p[3]) + " <b>" + esc(p[4]) + "</b></span>").join("") + "</div>" : "");
         }
         // Where a finished request's time went, from its `stage_seconds`: waiting its turn, setting up (and restoring a saved
         // prompt), reading the prompt, writing, saving. Null for a request without them.
@@ -1603,26 +1721,32 @@ enum DashboardScript {
             (p.lost > 0 && p.why ? " (" + fmt.format(p.wanted) + " could have been reused" + (verdict.includes(restoreWhy(p.why)) ? "" : ", but " + esc(restoreWhy(p.why))) + ")" : "") : "";
           const waits = p.waits.filter((w) => w[1] >= 0.05).map((w) => esc(w[0]) + " " + secs(w[1]));
           const write = p.write > 0 ? "<b>Writing " + secs(p.write) + "</b>" + (p.gpu > 0 ? " · GPU " + secs(p.gpu) : "") + (waits.length ? " · waiting on " + waits.join(", ") : "") : "";
-          return '<div class="why">' + [first, write].filter(Boolean).map((l) => "<p>" + l + "</p>").join("") +
-            '<p class="verdict"' + (slow ? ' data-slow=""' : "") + ">" + esc(verdict.replace(/^./, (c) => c.toUpperCase())) + "</p></div>";
+          const lines = [first, write].filter(Boolean).map((l) => "<p>" + l + "</p>").join("");
+          return '<div class="why"><p class="verdict"' + (slow ? ' data-slow=""' : "") + ">" + esc(verdict.replace(/^./, (c) => c.toUpperCase())) + "</p>" +
+            (lines ? '<details class="more"><summary>Figures</summary>' + lines + "</details>" : "") + "</div>";
         }
         function flow(id, row) {
-          const html = row ? '<div class="flow-head"><span class="label">' + row[0] + "</span><span>" + esc(row[1]) + "</span></div>" + row[2] : "";
-          if ($(id).innerHTML !== html) $(id).innerHTML = html;
+          const html = row ? '<div class="flow-head"><span class="label">' + row[0] + "</span><span>" + esc(row[1]) + "</span></div>" + row[2] : "", el = $(id);
+          if (el.innerHTML === html) return;
+          // Figures left open stay open when the minute turns.
+          const open = !!el.querySelector("details[open]");
+          el.innerHTML = html;
+          if (open) { const again = el.querySelector("details"); if (again) again.open = true; }
         }
         const share = (part, whole) => (100 * Math.min(1, Math.max(0, part / whole))).toFixed(1) + "%";
         const MEMORY_ASK = "Find the fastest memory limit? Origami reloads the model at a few limits and times each: about 10 to 20 minutes, and requests wait meanwhile. Your setting is not changed.";
         // Now: this Mac's own numbers from its last replies; where the last request's time, the expert reads and the memory
         // went; what the model runs as (badges); and Health, a line per thing that can need you.
-        const SPARK = "▁▂▃▄▅▆▇█";
         function showNow(s) {
           const ready = !!s && s.status === "ready", halted = !!s && (s.status === "stopped" || s.status === "stopping");
           // Stopped, the speed, the requests and the saved prompts give way to Start.
-          if (halted || ready && !noModel) document.querySelectorAll("#view-run .running-only").forEach((el) => { el.hidden = halted; });
+          if (halted || ready && !noModel) document.querySelectorAll("#view-run .running-only, .gauge").forEach((el) => { el.hidden = halted; });
           $("health-block").hidden = !ready;
-          const recent = (ready && s.requests && s.requests.recent) || [], speeds = recent.filter(measured).slice(-32).map((r) => r.decode_tps), top = Math.max(0.001, ...speeds), low = Math.min(top * 0.8, ...speeds) * 0.9;
-          $("spark").textContent = speeds.length > 1 ? speeds.map((v) => SPARK[Math.min(7, Math.floor(7.99 * (v - low) / (top - low)))]).join("") : "";
-          $("spark").title = speeds.length > 1 ? "The last " + speeds.length + " replies, " + one.format(Math.min(...speeds)) + " to " + one.format(top) + " tok/s" : "";
+          const recent = (ready && s.requests && s.requests.recent) || [], speeds = recent.filter(measured).slice(-32).map((r) => r.decode_tps), top = Math.max(0.001, ...speeds);
+          const writing = ready && s.requests && s.requests.current, said = speeds.length > 1 ? "The last " + speeds.length + " replies, " + one.format(Math.min(...speeds)) + " to " + one.format(top) + " tok/s" : "Writing speed of the last replies";
+          const headline = nowSpeed();
+          trace = { speeds, count: headline ? headline.count : 0, live: writing && writing.completion_tokens >= 16 && writing.decode_tps > 0 ? writing.decode_tps : 0 };
+          $("trace").title = said; $("trace").setAttribute("aria-label", said); drawTrace();
           const few = recent.filter((r) => r.ttft_s != null).slice(-5), reading = recent.filter((r) => r.prefill_tps > 0).slice(-5).map((r) => r.prefill_tps);
           const asked = few.reduce((n, r) => n + (r.prompt_tokens || 0), 0), reused = few.reduce((n, r) => n + (r.cached_tokens || 0), 0);
           const figure = (name, value, unit, title) => '<div title="' + esc(title) + '"><dt>' + name + "</dt><dd>" + value + "<small>" + unit + "</small></dd></div>";
@@ -1633,18 +1757,23 @@ enum DashboardScript {
           const last = recent.filter(timeParts).slice(-1)[0];
           flow("flow-time", last ? ["Last request", secs(last.seconds) + " · " + ago(last.time), abar(timeParts(last), "Last request") + whyHtml(last, s)] : null);
           const from = (ready && s.experts_from) || {}, sp = from.split;
-          flow("flow-reads", sp && sp.reads ? ["Expert reads", fmt.format(sp.reads), abar([["@", "b", sp.memory || 0, "from memory", pct(sp.memory)],
-            ["#", "a", sp.hot_copy || 0, "from the hot copy", pct(sp.hot_copy)], [":", "c", sp.model_drive || 0, "from the model's drive", pct(sp.model_drive)]], "Expert reads")] : null);
+          flow("flow-reads", sp && sp.reads ? ["Expert reads", fmt.format(sp.reads) + " so far", abar([["@", "a", sp.memory || 0, "from memory", pct(sp.memory)],
+            ["#", "b", sp.hot_copy || 0, "from the hot copy", pct(sp.hot_copy)], [":", "c", sp.model_drive || 0, "from the model's drive", pct(sp.model_drive)]], "Expert reads", true, 1, "dots")] : null);
           // The bar is what the Mac's memory holds now (Origami, free, everything else); under it, how far Origami may grow
           // within its budget and how much of its limit it holds back, and why.
           const m = ready && s.memory, ram = ready && s.mac && s.mac.memory_bytes, use = m ? m.footprint_bytes || 0 : 0, free = m ? Math.max(0, Math.min(ram - use, m.available_bytes || 0)) : 0;
           const budget = m ? m.budget_bytes || m.cap_bytes : 0, grow = Math.max(0, budget - use), held = m ? Math.max(0, m.cap_bytes - Math.max(budget, use)) : 0;
           const heldWhy = !m ? "" : m.last_cut ? "macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + "; it returns once memory is free again"
             : m.learned_start_bytes ? "Origami started at what this Mac usually had free and grows while memory stays free" : "little memory was free; it returns while memory stays free";
-          const memNote = '<div class="why"><p>May still grow by <b>' + gb(grow) + "</b> within its budget of " + gb(budget) + "</p>" +
-            (held >= 1e8 ? "<p><b>" + gb(held) + "</b> of its " + gb(m.cap_bytes) + " limit held back: " + esc(heldWhy) + "</p>" : "") + "</div>";
-          flow("flow-mem", m && ram && use ? ["Memory", "this Mac has " + macGB(ram), abar([["#", "a", use, "Origami uses", gb(use)], ["-", "c", free, "free", gb(free)],
-            [".", "d", Math.max(0, ram - use - free), "other apps and macOS", gb(Math.max(0, ram - use - free))]], "Memory") + memNote] : null);
+          // Two marks stand on the bar: how far Origami may grow now (dashed), and its limit.
+          const at = (bytes, kind, said) => '<i data-t="' + kind + '" style="left:' + share(bytes, ram) + '" title="' + esc(said) + '"></i>';
+          const memNote = '<div class="why"><details class="more"><summary>Room to grow</summary><p>May still grow by <b>' + gb(grow) + "</b> within its budget of " + gb(budget) + "</p>" +
+            (held >= 1e8 ? "<p><b>" + gb(held) + "</b> of its " + gb(m.cap_bytes) + " limit held back: " + esc(heldWhy) + "</p>" : "") + "</details></div>";
+          const memParts = m && ram && use ? [["#", "a", use, "Origami", Math.round(100 * use / ram) + "% of this Mac"], ["-", "f", free, "free", gb(free)], [".", "d", Math.max(0, ram - use - free), "other apps and macOS", gb(Math.max(0, ram - use - free))]] : null;
+          // The Memory instrument also carries Health's memory line and its actions: one place for this Mac's memory.
+          const memFlow = (row) => flow("flow-mem", memParts ? ["Memory", "this Mac has " + macGB(ram), '<div class="mbar">' + abar(memParts, "Memory") + at(budget, "budget", "It may grow to " + gb(budget) + " now") +
+            (held >= 1e8 ? at(m.cap_bytes, "cap", "Its limit: " + gb(m.cap_bytes)) : "") + "</div>" + (row ? '<div class="mem-health">' + row + "</div>" : "") + memNote] : null);
+          memFlow("");
           // What the model runs as: its context, and whether its replies are the model's own.
           const about = ready && s.model && typeof s.model === "object" ? s.model : {}, set = (ready && s.settings) || {}, q = set.quality && LEVEL_LABELS[set.quality.value] ? set.quality.value : null;
           const variant = /low-bit/.test(about.experts || ""), context = ready && (s.context || about.context);
@@ -1654,17 +1783,20 @@ enum DashboardScript {
             (q && q !== "exact" ? badge("<b>" + LEVEL_LABELS[q] + "</b> · replies differ slightly", true) : q && !variant ? badge("<b>Exact</b> replies") : "");
           if ($("badges").innerHTML !== badges) $("badges").innerHTML = badges;
           if (!ready) { swap("health", ""); return; }
+          // What stands behind a line folds away (its ? opens it) unless the line failed or shows work under way; a choice made here is kept.
           const rows = [], row = (mark, name, body, sub, acts) => '<div class="hrow"><i class="mark" data-m="' + mark + '" aria-hidden="true"></i><span class="label">' + name + "</span><div>" + body +
-            (sub ? '<span class="sub">' + sub + "</span>" : "") + '</div><div class="hact">' + (acts || "") + "</div></div>";
+            (sub ? '<details class="hmore"' + ((name in showNow.open ? showNow.open[name] : mark === "fail" || mark === "live") ? ' open=""' : "") + '><summary data-key="about:' + name + '" data-about="' + name + '" aria-label="About ' + name.toLowerCase() + '"></summary><span class="sub">' + sub + "</span></details>" : "") +
+            '</div><div class="hact">' + (acts || "") + "</div></div>";
           const go = (view, label, at) => '<button type="button" class="small" data-key="go:' + (at || view) + '" data-go="' + view + '"' + (at ? ' data-at="' + at + '"' : "") + ">" + label + "</button>";
           const act = (name, label, extra = "") => '<button type="button" class="small" data-key="' + name + '" data-hact="' + name + '"' + extra + ">" + label + "</button>";
           if (m && m.cap_bytes) {
             const w = memoryWords(s), autoOn = ((dashboard && dashboard.saved_settings || {}).memory_auto_measure || {}).value === "true";
-            rows.push(row(w.mark, "Memory", w.title, w.lines.map(esc).join(" "),
+            const memRow = row(w.mark, "Memory", w.title, w.lines.map(esc).join(" "),
               (w.use ? act("use-limit", "Use " + gb(w.use), ' data-value="' + (w.use / 1e9).toFixed(1) + 'GB" title="Sets the limit to ' + gb(w.use) + ' and reloads the model"') : "") +
               (w.measure ? act("tune-memory", w.measure, ' title="Origami reloads the model at a few limits and keeps the highest one macOS does not take memory back from: about 4 minutes for Qwen, 6 for GLM, 10 for DeepSeek. Requests wait meanwhile."') : "") +
               (w.yours || w.testing ? "" : act("auto-measure", autoOn ? "Stop measuring by itself" : "Measure by itself when idle", ' data-value="' + !autoOn + '" title="Origami finds the best limit by itself after half an hour without requests, on power, at most once a day. A request stops it."')) +
-              go("setup", "Change the limit…")));
+              go("setup", "Change the limit…"));
+            if (memParts) memFlow(memRow); else rows.push(memRow);
           }
           // The drives the experts are read from: one that reads far below its own speed says so, with the cure.
           const sources = from.sources || [], speeds2 = s.drive_speeds || [], drives = new Set();
@@ -1689,7 +1821,7 @@ enum DashboardScript {
           if (hot) {
             const state = STATES[hot.state] || ["dim", hot.state], p = hot.progress, building = (hot.state === "building" || hot.state === "paused") && p && p.total_bytes;
             const cover = (hot.coverage || []).find((c) => Math.abs(c.bytes - (hot.budget_bytes || 0)) < 5e8);
-            rows.push(row(worn ? "warn" : state[0], "Hot copy", "<b>" + esc(state[1]) + "</b>" + (hot.bytes ? " · " + gbs(hot.bytes) + " on " + esc(place(hot.drive)) : "") + (hot.state === "ready" && cover ? " · holds " + pct(cover.share) + " of expert uses" : "") +
+            rows.push(row(worn ? "warn" : state[0], "Hot copy", "<b>" + esc(state[1]) + "</b>" + (hot.bytes ? " · " + gbs(hot.bytes) + " on " + esc(place(hot.drive)) : "") + (hot.state === "ready" && cover ? " · holds the experts behind " + pct(cover.share) + " of uses" : "") +
               (building ? '<span class="hbar" data-m="warn" aria-hidden="true"><span style="width:' + share(p.done_bytes, p.total_bytes) + '"></span></span>' : ""),
               building ? gbs(p.done_bytes).replace(" GB", "") + " of " + gbs(p.total_bytes) + (p.seconds_left != null ? " · about " + soon(p.seconds_left) + " left" : "") : worn ? esc(worn.text || "") : hot.state === "ready" ? "" : esc(hot.detail || ""), go("library", "Change…", "experts")));
           } else if (from.no_hot_copy) rows.push(row("none", "Hot copy", "None", esc(from.no_hot_copy), ""));
@@ -1697,8 +1829,9 @@ enum DashboardScript {
             : "<b>This Mac only</b>", "", go("settings", "Change…")));
           swap("health", rows.join(""));
         }
+        showNow.open = {};
         async function useLimit(value, button) {
-          if (!confirm("Set the memory limit to " + memoryText(value) + " and reload the model? Requests wait while it reloads.")) return;
+          if (!(await ask("Set the memory limit to " + memoryText(value) + " and reload the model? Requests wait while it reloads.", "Set and reload"))) return;
           const note = $("health-note");
           applying = "use-limit"; gate(); note.textContent = "Saving… If macOS asks, approve the administrator dialog on this Mac.";
           let ok = false;
@@ -1712,7 +1845,9 @@ enum DashboardScript {
           } catch (error) { note.textContent = error.message || "Could not save"; }
           finally { applying = null; failed(button, !ok); gate(); }
         }
-        $("health").addEventListener("click", async (event) => {
+        async function healthClick(event) {
+          const about = event.target.closest && event.target.closest("summary[data-about]");
+          if (about && about.dataset.about) { showNow.open[about.dataset.about] = !about.parentNode.open; return; }
           const b = event.target.closest && event.target.closest("button");
           if (!b || b.disabled) return;
           if (b.dataset.go) {
@@ -1733,8 +1868,9 @@ enum DashboardScript {
             if (!saved.ok) { if (saved.status === 409) conflict = true; $("health-note").textContent = result.error && result.error.message || "Not saved"; return; }
             revision = result.revision || revision; syncedRevision = null; auxAt = 0; await refresh(); return;
           }
-          if (b.dataset.hact === "tune-memory" && confirm(MEMORY_ASK)) { tuneBy = "st-go"; startJob({ kind: "tune", mode: "memory" }, b, $("health-note")); }
-        });
+          if (b.dataset.hact === "tune-memory" && await ask(MEMORY_ASK, "Find the limit")) { tuneBy = "st-go"; startJob({ kind: "tune", mode: "memory" }, b, $("health-note")); }
+        }
+        $("health").addEventListener("click", healthClick); $("flow-mem").addEventListener("click", healthClick);
         // The Models view: every added model as a row (the running one marked with the header's state, a low-bit variant saying its replies differ),
         // Load and Remove… on each, then what Origami found on this Mac, one Add away.
         const FAMILIES = { "qwen3.8-flash-next": "Qwen3.8-Flash-Next", "glm-5.3-flash": "GLM-5.3-Flash", "deepseek-v4.1-flash": "DeepSeek-V4.1-Flash" };
@@ -1762,7 +1898,7 @@ enum DashboardScript {
           if (f && f.verdict === "converts") return openAdd(path);
           startJob({ kind: "add", source: path }, button);
         }
-        const loadChosen = (setting) => { if (chooseModel(setting)) { $("model").value = modelChoice; apply(true, false, true); } };
+        const loadChosen = async (setting) => { if (await chooseModel(setting)) { $("model").value = modelChoice; await apply(true, false, true); } };
         $("model-list").addEventListener("click", (event) => {
           const b = event.target.closest && event.target.closest("button");
           if (!b || b.disabled) return;
@@ -1778,12 +1914,15 @@ enum DashboardScript {
           const button = (attrs, label, primary) => '<button type="button"' + (primary ? ' class="primary"' : "") + " " + attrs + ">" + label + "</button>";
           let html = "";
           const there = models.filter((m) => !(m.origami && m.origami.availability === "missing"));
+          // The newcomer's path, the step at hand lit and the ones after it dim with what they wait for.
+          const path = (at) => '<ol class="path">' + [["Add a model", "on this Mac or downloaded"], ["Load it", "after it is added"], ["Connect an app", "once it runs"]].map((step, i) =>
+            "<li" + (i < at ? ' data-done=""' : i === at ? ' data-on=""' : "") + "><b>" + step[0] + "</b><span>" + (i < at ? "done" : i === at ? "now" : step[1]) + "</span></li>").join("") + "</ol>";
           if (s.status === "stopped") html = "<p>Stopped: the model is unloaded" + (s.freed_bytes ? " and about " + gb(s.freed_bytes) + " of memory is back with macOS" : "") +
             ". Apps get an error until you start it.</p>" + '<div class="actions">' + button('data-key="start" data-first="start"', "Start", true) + "</div>";
           else if (none && reloading) html = "";
-          else if (none && there.length) html = "<p>No model is loaded.</p>" + '<div class="actions">' + there.slice(0, 3).map((m, i) => button('data-key="load:' + esc(m.origami ? m.origami.setting : m.id) +
+          else if (none && there.length) html = path(1) + "<p>No model is loaded.</p>" + '<div class="actions">' + there.slice(0, 3).map((m, i) => button('data-key="load:' + esc(m.origami ? m.origami.setting : m.id) +
             '" data-mload="' + esc(m.origami ? m.origami.setting : m.id) + '"', "Load " + esc(named(m)), !i)).join("") + "</div>";
-          else if (none) html = "<p>" + (list.length ? "No model added yet. Origami found " + (list.length === 1 ? "one" : list.length) + " on this Mac." : found && found.searching ? "No model yet. Looking on this Mac…"
+          else if (none) html = path(0) + "<p>" + (list.length ? "No model added yet. Origami found " + (list.length === 1 ? "one" : list.length) + " on this Mac." : found && found.searching ? "No model yet. Looking on this Mac…"
             : "No model yet. Download the one Origami is made for, or choose your own.") + '</p><div class="actions">' +
             list.slice(0, 3).map((f, i) => button('data-key="add:' + esc(f.path) + '" data-madd="' + esc(f.path) + '"', "Add " + esc(f.name) + " · " + Math.round(f.bytes / 1e9) + " GB", !i)).join("") +
             button('data-key="wizard" data-first="wizard"', "Set up this Mac…", !list.length) +
@@ -1872,7 +2011,7 @@ enum DashboardScript {
           if ((s.status === "stopped" || s.status === "stopping") && reloading && reloadBy === "power" && Date.now() - reloadAt < 5000) return;
           notice(s);
           if (s.status === "unavailable") {
-            status = s; live(s); showNow(s); $("speed").textContent = "—"; $("basis").textContent = "Model not responding"; $("experts").hidden = true; gate(); return;
+            status = s; live(s); showNow(s); setSpeed("—"); $("basis").textContent = "Model not responding"; $("experts").hidden = true; gate(); return;
           }
           // Stopped or stopping: the front answers; the setup greys out (`gate`), and once stopped the memory strip shows what came back.
           if (s.status === "stopped" || s.status === "stopping") {
@@ -1923,7 +2062,8 @@ enum DashboardScript {
           const started = s.status === "ready" && settled ? (generation || (s.model ? s.model.fingerprint || s.model.name : "ready")) : null;
           // The chip follows at once when the setup ends a reload.
           if (started && started !== setupFor) { setupFor = started; setNoModel(false); loadModels().then(() => { if (!conflict) return loadSetup(s); }).then(() => live(status)); }
-          $("footer").textContent = [s.model && s.model.name ? s.model.name : "", s.context ? fmt.format(s.context) + "-token context" : "", mac ? mac.gpu + ", " + Math.round(mac.memory_bytes / 1073741824) + " GB" : ""].filter(Boolean).join("  ·  ");
+          // The rail names the model and its context; its foot names the machine.
+          $("footer").textContent = [dashboard && dashboard.host ? dashboard.host : "", mac ? mac.gpu + ", " + Math.round(mac.memory_bytes / 1073741824) + " GB" : ""].filter(Boolean).join("  ·  ");
         }
 
         // "Connect an app": the base URL, the model apps send, and Pi's models.json block, from the listing apps read
@@ -2194,7 +2334,7 @@ enum DashboardScript {
             failures += 1; offline = true;
             $("chip").dataset.state = "down"; $("chip-text").textContent = "Not reachable";
             $("live-text").textContent = "Disconnected · reconnecting";
-            $("speed").textContent = "—"; $("basis").textContent = "No current measurement";
+            setSpeed("—"); $("basis").textContent = "No current measurement";
             $("progress").hidden = true; setSweeping(false); gate();
           }
           finally {
@@ -2203,9 +2343,8 @@ enum DashboardScript {
           }
         }
         document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
-        const redraw = () => { layoutArt(); drawArt(null); requestAnimationFrame(drawStrip); };
+        const redraw = () => { layoutArt(); drawArt(null); drawTrace(); requestAnimationFrame(drawStrip); };
         window.addEventListener("resize", () => { clearTimeout(redraw.t); redraw.t = setTimeout(redraw, 120); });
-        matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw);
         ["context", "quality", "reasoning"].forEach((id) => $(id).addEventListener("input", () => dialMoved(id)));
         $("memory").addEventListener("input", () => { autoMemory = false; dialMoved("memory"); });
         // Automatic is where the control returns to in one press; only moving the slider sets a limit.
@@ -2220,11 +2359,11 @@ enum DashboardScript {
           $("add-source").focus();
         }
         // Whether the choice was taken (a found model or Add a model… opens the add panel instead).
-        function chooseModel(value) {
+        async function chooseModel(value) {
           $("model-note").textContent = "";
           if (value === "add") { openAdd(""); return false; }
           if (value.startsWith("found:")) { chooseWorkspace("library"); $("add").hidden = false; $("add-row").hidden = true; checkSource(value.slice(6)); return false; }
-          if (dirty() && value !== modelChoice && !confirm("Discard unsaved settings before choosing another model?")) { $("model").value = modelChoice; return false; }
+          if (dirty() && value !== modelChoice && !(await ask("Discard unsaved settings before choosing another model?", "Discard them", { danger: true }))) { $("model").value = modelChoice; return false; }
           if (dirty()) { rebase(); syncedRevision = null; syncSaved(); }
           closeAdd(); modelChoice = value; modelByJob = false; redrawDials();
           return true;
@@ -2237,25 +2376,25 @@ enum DashboardScript {
         async function startJob(body, button, note = $("model-note")) {
           body = { ...body, ...(revision ? { revision } : {}) };
           jobPost = body.kind; gate();
-          let ok = false, ask = null;
+          let ok = false, doubt = null;
           try {
             const response = await post("v1/jobs", body), result = await response.json();
             if (!response.ok) { note.textContent = (result.error && result.error.message) || "It did not start."; return; }
             // A low-bit experts file that cannot show it belongs with its base: nothing starts until the person says so.
-            ok = true; if (result.confirm) ask = result.confirm; else { jobLive = jobId(result.job); showJob(result.job); refresh(); }
+            ok = true; if (result.confirm) doubt = result.confirm; else { jobLive = jobId(result.job); showJob(result.job); refresh(); }
           } catch (error) { note.textContent = "Could not reach Origami."; }
           finally { jobPost = null; failed(button, !ok); gate(); }
-          if (ask) { if (confirm(ask + " Add it?")) await startJob({ ...body, acknowledged: true }, button, note); else note.textContent = "Not added."; }
+          if (doubt) { if (await ask(doubt + " Add it?", "Add it")) await startJob({ ...body, acknowledged: true }, button, note); else note.textContent = "Not added."; }
         }
-        $("add-go").addEventListener("click", () => { const base = !$("add-base-row").hidden && $("add-base").value;
+        $("add-go").addEventListener("click", async () => { const base = !$("add-base-row").hidden && $("add-base").value;
           // A lossy conversion goes ahead only once agreed to here (`model add --lossy`).
-          if (addLossy && !base && !confirm(addLossy + " Convert it with this loss?")) { $("add-info").textContent = "Not added."; return; }
+          if (addLossy && !base && !(await ask(addLossy + " Convert it with this loss?", "Convert it"))) { $("add-info").textContent = "Not added."; return; }
           startJob({ kind: "add", source: addSource, ...(base ? { base } : addTo ? { to: addTo } : {}), ...(addLossy && !base ? { lossy: true } : {}) }, $("add-go"), $("add-info")); });
         $("add-base").addEventListener("change", () => checkSource(addSource));
         $("add-open").addEventListener("click", () => { if ($("add").hidden || $("add-row").hidden) openAdd(""); else { closeAdd(); fillPicker(); } });
-        $("st-go").addEventListener("click", () => {
+        $("st-go").addEventListener("click", async () => {
           const mode = $("st-mode").value || "memory";
-          if (mode === "memory" && !confirm(MEMORY_ASK)) return;
+          if (mode === "memory" && !(await ask(MEMORY_ASK, "Find the limit"))) return;
           tuneBy = "st-go"; $("st-note").textContent = ""; startJob({ kind: "tune", mode, minutes: +$("st-budget").value || undefined, quality_floor: $("st-floor").value || undefined }, $("st-go"), $("st-note"));
         });
         $("ml-reset").addEventListener("click", async () => {
@@ -2282,7 +2421,7 @@ enum DashboardScript {
         // Stop and unload: a running reply gets its time, then is cancelled (asked first); Start loads the model again.
         async function power(by) {
           const start = liveState === "stopped";
-          if (!start && liveState === "busy" && !confirm("A reply is being written. It gets up to 30 s to finish, then it is cancelled. Stop and unload anyway?")) return;
+          if (!start && liveState === "busy" && !(await ask("A reply is being written. It gets up to 30 s to finish, then it is cancelled. Stop and unload anyway?", "Stop and unload", { danger: true }))) return;
           applying = by; gate();
           let ok = false;
           try {
@@ -2656,7 +2795,7 @@ enum DashboardScript {
               (acts.includes("relink") ? button(i,"relink","Locate…") : '') +
               (acts.includes("forget") ? button(i,"forget","Unlist…") : '') + '</div></li>';
           };
-          const html = '<div class="drive-grid">' + m.drives.map(storageDrive).join('') + '</div>' + [...groups.entries()].map(([name, files]) => '<details class="model-files" data-storage-key="model:' + esc(name) + '" open><summary><h3>' + esc(name) + '</h3><span>' + files.length + (files.length === 1 ? ' item · ' : ' items · ') + disk(files.reduce((n,i) => n + (i.allocated_bytes == null ? i.bytes : i.allocated_bytes),0)) + '</span></summary><ul class="sitems">' + files.map(file).join('') + '</ul></details>').join('') + savedPrompts(m);
+          const html = '<div class="drive-grid">' + m.drives.map(storageDrive).join('') + '</div>' + [...groups.entries()].map(([name, files]) => '<details class="model-files" data-storage-key="model:' + esc(name) + '"><summary><h3>' + esc(name) + '</h3><span>' + files.length + (files.length === 1 ? ' item · ' : ' items · ') + disk(files.reduce((n,i) => n + (i.allocated_bytes == null ? i.bytes : i.allocated_bytes),0)) + '</span></summary><ul class="sitems">' + files.map(file).join('') + '</ul></details>').join('') + savedPrompts(m);
           if (html !== showStorage.html) {
             const expanded = new Map([...$("storage").querySelectorAll("details[data-storage-key]")].map(node => [node.dataset.storageKey, node.open]));
             const focused = document.activeElement && document.activeElement.dataset, focusPath = focused && focused.path, focusAction = focused && focused.sact;
@@ -2690,7 +2829,7 @@ enum DashboardScript {
                 disk(sum(dead, "bytes")) + " · " + dead.length + (dead.length === 1 ? " folder" : " folders") + (newest ? " · last used " + ago(newest * 1000) : "")) : "");
           }).join("");
           const unusable = builds.filter(b => b.state === "unusable");
-          return '<details class="model-files" data-storage-key="prompts" open><summary><h3>Saved prompts</h3><span>' + disk(sum(builds, "bytes")) + '</span></summary><ul class="sitems">' + rows + '</ul>' +
+          return '<details class="model-files" data-storage-key="prompts"><summary><h3>Saved prompts</h3><span>' + disk(sum(builds, "bytes")) + '</span></summary><ul class="sitems">' + rows + '</ul>' +
             (unusable.length ? '<div class="sact"><button type="button" data-sact="prune" data-path="">Remove unusable…</button></div>' : '') + '</details>';
         }
         // Remove unusable…: the server lists what goes; a folder with pinned or named conversations goes only when ticked.
@@ -2768,7 +2907,7 @@ enum DashboardScript {
           if (restarted) {
             ++setupSeq; ++planSeq; base = lastPlan = null; setupFor = null; ready = false;
             showSpeed.last = null; smSeen = null; xFrom = xHot = null; expertsCard.acts = null;
-            $("experts").hidden = true; $("speed").textContent = "—";
+            $("experts").hidden = true; setSpeed("—");
           }
           if (revised || restarted) { syncedRevision = null; auxAt = storageAt = 0; }
           dashboard = next; revision = next.revision; generation = next.generation;
@@ -2856,6 +2995,9 @@ enum DashboardScript {
         });
         function gate() {
           coreGate();
+          // The crane takes its state's colours as soon as the state changes.
+          const look = liveState + "|" + offline;
+          if (look !== gate.look) { gate.look = look; if (!sweeping) drawArt(null); }
           const doing = id => applying === id || reloading && reloadBy === id;
           const busy = running() || !!jobPost || !!applying || reloading || ["loading", "stopping", "unavailable"].includes(liveState);
           if (noticeKind === "missing") $("power").hidden = true;
@@ -2878,6 +3020,8 @@ enum DashboardScript {
           const chosen = models.find(m => (m.origami ? m.origami.setting : m.id) === modelChoice);
           const missing = chosen && chosen.origami && ["not_connected", "no_permission", "missing", "checking", "slow"].includes(chosen.origami.availability);
           $("use-model").hidden = !modelChoice || modelChoice === modelInitial || noticeKind === "missing";
+          // Another model chosen and not loaded yet: the heading names the one that runs, the menu the one chosen.
+          $("page").toggleAttribute("data-choosing", !$("use-model").hidden && !noModel);
           const modelWhy = !modelInitial ? "Choose a model under Models first" : missing ? "The model's files are not found: see Models" : "";
           hold($("use-model"), !canSave || !!missing, doing("use-model"), busy || offline ? "" : conflict ? "Settings changed elsewhere: review them first" : !ready ? "The setup is still loading" : modelWhy);
           hold($("power"), offline || running() || !!jobPost || !!applying || liveState === "stopping" || reloading && reloadBy === "power" || liveState === "stopped" && (!modelInitial || !!missing), doing("power") || liveState === "stopping", busy || offline ? "" : modelWhy);
@@ -2935,8 +3079,9 @@ enum DashboardScript {
           $("health-why").textContent = held && why ? "The memory actions wait. " + why + "." : ""; $("health-reload").hidden = !(held && reloadFirst);
         }
         function chooseWorkspace(view) {
-          workspace = view;
+          workspace = view; $("page").dataset.view = view;
           ["run", "setup", "library", "settings"].forEach(v => $("view-" + v).hidden = v !== view);
+          if (view === "run") redraw();
           document.querySelectorAll("button[data-view]").forEach(b => { if (b.dataset.view === view) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
           if (view === "library") loadStorage();
           if (view === "settings") { loadAccess(); loadConnect(); }
@@ -2944,6 +3089,8 @@ enum DashboardScript {
         }
         $("x-chip").addEventListener("click", event => { event.preventDefault(); chooseWorkspace("library"); $("experts").scrollIntoView({ block: "start" }); });
         document.querySelectorAll("button[data-view]").forEach(b => b.addEventListener("click", () => chooseWorkspace(b.dataset.view)));
+        // A dial's words open with its ?: nothing on the page moves under a passing pointer.
+        document.querySelectorAll(".dial .q").forEach(b => b.addEventListener("click", () => { const open = b.getAttribute("aria-expanded") !== "true"; b.setAttribute("aria-expanded", open); b.closest(".dial").toggleAttribute("data-help", open); }));
         $("save").addEventListener("click", () => apply(false));
         $("wired-restore").addEventListener("click", () => apply(true, true));
         $("discard").addEventListener("click", async () => {
@@ -3011,12 +3158,12 @@ enum DashboardScript {
             if (!(await presetCall("POST", name, null, "preset"))) return;
             note.textContent = "Using " + name + " · " + (liveState === "stopped" ? "Start loads it" : "reload to run with it"); syncedRevision = null; await refresh();
           } else if (act === "update") {
-            if (confirm("Replace " + name + " with the settings saved now?") && await presetCall("POST", null, { name, replace: true }, "preset")) note.textContent = name + " holds the settings saved now.";
+            if (await ask("Replace " + name + " with the settings saved now?", "Replace it") && await presetCall("POST", null, { name, replace: true }, "preset")) note.textContent = name + " holds the settings saved now.";
           } else if (act === "rename") {
-            const to = (prompt("A new name for " + name, name) || "").trim();
+            const to = String(await ask("A new name for " + name + "?", "Rename", { value: name }) || "").trim();
             if (to && to !== name && await presetCall("PATCH", name, { name: to }, "preset")) note.textContent = "Renamed " + name + " to " + to + ".";
           } else if (act === "delete") {
-            if (confirm("Delete the preset " + name + "? The settings stay as they are.") && await presetCall("DELETE", name, null, "preset")) note.textContent = "Deleted " + name + ".";
+            if (await ask("Delete the preset " + name + "? The settings stay as they are.", "Delete", { danger: true }) && await presetCall("DELETE", name, null, "preset")) note.textContent = "Deleted " + name + ".";
           }
         });
         $("st-mode").addEventListener("change", () => {
@@ -3043,7 +3190,7 @@ enum DashboardScript {
         $("storage-confirm").addEventListener("close", () => finishStorageConfirm(false));
         $("storage-recovery").addEventListener("click", async event => {
           const button = event.target.closest && event.target.closest("button[data-recover]");
-          if (button && !button.disabled && confirm("Verify the interrupted move and restore a consistent location?")) { await startJob({ kind: "recover", id: button.dataset.recover }, button, $("storage-note")); storageAt = 0; }
+          if (button && !button.disabled && await ask("Verify the interrupted move and restore a consistent location?", "Recover")) { await startJob({ kind: "recover", id: button.dataset.recover }, button, $("storage-note")); storageAt = 0; }
         });
         $("fs-go").addEventListener("click", () => { $("fs-search").value = ""; fsOpen($("fs-path").value.trim()); });
         $("fs-path").addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); $("fs-search").value = ""; fsOpen($("fs-path").value.trim()); } });
@@ -3052,7 +3199,7 @@ enum DashboardScript {
         $("fs-more").addEventListener("click", () => { if (fsState && fsState.listing) fsOpen(fsState.listing.path, false, fsState.listing.next_offset || 0); });
         setInterval(() => {
           if (observed && Date.now() - observed > 12000 && !document.hidden) {
-            offline = true; $("chip-text").textContent = "Reconnecting"; $("speed").textContent = "—"; gate();
+            offline = true; $("chip-text").textContent = "Reconnecting"; setSpeed("—"); gate();
           }
         }, 2000);
         window.addEventListener("beforeunload", event => { if (dirty()) { event.preventDefault(); event.returnValue = ""; } });

@@ -18,11 +18,11 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.3.1 ([what changed](CHANGELOG.md)).
+The current release is 3.3.2 ([what changed](CHANGELOG.md)).
 
-![The dashboard's Now tab: the model, its speed, where the last request's time went, where experts were read from, memory and health](docs/images/dashboard-now.png)
+![The dashboard's Now tab: the paper crane drawn in characters, the model, its speed with a trace of the last replies, where the last request's time went, where experts were read from, memory, health and the requests](docs/images/dashboard-now.png)
 
-*The dashboard's Now tab for Qwen3.8-Flash-Next on an M2 Pro with 32 GB (Origami 3.3.1). The page is the real one,
+*The dashboard's Now tab for Qwen3.8-Flash-Next on an M2 Pro with 32 GB (Origami 3.3.2). The page is the real one,
 filled from recorded requests of 30 November 2026 rather than one live session. More pictures
 [below](#the-dashboard).*
 
@@ -203,7 +203,7 @@ reads, and every file Origami keeps:
 
 The fourth tab, **Connect**, has the address and model name an app needs, who can reach Origami, and the log. On a
 Mac that is not set up yet the page offers **Set up this Mac…** (the steps of `origami setup`), and it says when a
-newer release is out. The pictures show Origami 3.3.1's own page on the development Mac, filled from the status and
+newer release is out. The pictures show Origami 3.3.2's own page on the development Mac, filled from the status and
 request records of real runs on 30 November 2026 instead of a live session; that Mac's network name and its access
 line are left out of them. Every control: [docs/dashboard.md](docs/dashboard.md).
 

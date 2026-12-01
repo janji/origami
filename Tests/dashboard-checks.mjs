@@ -36,8 +36,10 @@ const context = vm.createContext({
   getComputedStyle: () => ({ getPropertyValue: () => "0, 0, 0" }), requestAnimationFrame: noop, cancelAnimationFrame: noop, setTimeout: () => 0, clearTimeout: noop,
   setInterval: () => 0, clearInterval: noop, performance: { now: () => 0 }, URLSearchParams, CSS: { escape: (s) => s }, fetch,
   AbortSignal: { timeout: (milliseconds) => ({ milliseconds }) },
-  confirm: (text) => { confirmed.push(text); return confirmAnswer; },
 });
+// The page's own question dialog (`ask`) answers as `confirmAnswer` says and records what it asked; the page calls no
+// native confirm (there is none here to call).
+element("ask").showModal = function () { this.open = true; confirmed.push(this.dataset.asked); element(confirmAnswer ? "ask-yes" : "ask-no").click(); };
 const run = (code) => vm.runInContext(code, context);
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 let failures = 0;
@@ -909,7 +911,8 @@ check(JSON.parse(sent.filter(r => r.path === "v1/memory/wired").at(-1).body).mem
   "Save and reload sends Automatic through the unified endpoint before reloading");
 run('memoryRange(224 * GB, 200 * GB)');
 check(run("memoryStops.at(-1)") === 224, "wired bounds follow a different Mac rather than a hardcoded 32 GB machine");
-check(/grid-template-columns: 300px/.test(html) && /grid-template-columns: 104px/.test(html), "the ASCII crane has its own column on desktop and on narrow screens");
+check(/\.shell \{ display: grid; grid-template-columns: 296px minmax\(0, 1fr\);/.test(html) && /<aside class="rail" id="top"[^>]*>[\s\S]*?<canvas class="art" id="art">/.test(html)
+  && /\.shell \{ grid-template-columns: minmax\(0, 1fr\);/.test(html), "the ASCII crane stands in the rail on every view, and the rail becomes a band on narrow screens");
 
 // An upstream error normalized by the front must not fall through to Ready or stale generation progress.
 run('reloading = false; applying = null; job = null; offline = false; render({ status: "unavailable", upstream_http_status: 503, failure: "Reconnecting…", requests: { current: { phase: "decode", completion_tokens: 10 } } })');
@@ -952,7 +955,7 @@ const health = element("health").innerHTML;
     const cut = status.memory.last_cut;
     if (cut && /^-\d+m$/.test(cut.at)) cut.at = new Date(Date.now() - parseInt(cut.at.slice(1), 10) * 60e3 - 20e3).toISOString();
     run("dashboard = { ...(dashboard || {}), saved_settings: " + JSON.stringify(st.saved_settings) + " }; job = " + JSON.stringify(st.job) + "; showNow(" + JSON.stringify(status) + ")");
-    const h = element("health").innerHTML, row = /data-m="(\w+)"[^>]*><\/i><span class="label">Memory<\/span><div>([\s\S]*?)<\/div><div class="hact">([\s\S]*?)<\/div><\/div>/.exec(h);
+    const h = (element("health").innerHTML + element("flow-mem").innerHTML), row = /data-m="(\w+)"[^>]*><\/i><span class="label">Memory<\/span><div>([\s\S]*?)<\/div><div class="hact">([\s\S]*?)<\/div><\/div>/.exec(h);
     const [title, sub] = row ? row[2].split('<span class="sub">') : ["", ""];
     const got = row ? { mark: row[1], title: strip(title), text: strip(sub || ""), buttons: [...row[3].matchAll(/>([^<>]+)<\/button>/g)].map((x) => x[1]) } : null;
     check(!!st.words && JSON.stringify(got) === JSON.stringify(st.words), "Health > Memory, " + st.state + (st.words && JSON.stringify(got) === JSON.stringify(st.words) ? "" : ": " + JSON.stringify(got)));
@@ -995,7 +998,7 @@ run("showNow(" + JSON.stringify(nowStatus) + ")");
 check(/data-b="differs"[^>]*><b>Low-bit experts<\/b> · replies differ from exact/.test(element("badges").innerHTML) && !/Exact/.test(element("badges").innerHTML),
   "a low-bit variant says its replies differ from exact, beside the model's name");
 check(/First word<\/dt><dd>12\.0/.test(element("figures").innerHTML) && /Prompt reused<\/dt><dd>25/.test(element("figures").innerHTML) && /reading the prompt 10\.0 s/.test(element("flow-time").innerHTML)
-  && /from the hot copy 30%/.test(element("flow-reads").innerHTML) && /Origami uses 16\.0 GB/.test(element("flow-mem").innerHTML), "Now shows the first word, the reuse, and where time, reads and memory went");
+  && /from the hot copy 30%/.test(element("flow-reads").innerHTML) && /Origami uses <b>16\.0 GB<\/b>/.test(element("flow-mem").innerHTML) && !/Memory<\/span>/.test(element("health").innerHTML), "Now shows the first word, the reuse, and where time, reads and memory went");
 run('showNow({ status: "stopped" })');
 check(element("health").innerHTML === "" && element("health-block").hidden && element("figures").innerHTML === "" && element("badges").innerHTML === "", "stopped, Now keeps none of the last model's numbers");
 // The measured limit is saved as its advice names it, after a confirm, then the model reloads.
@@ -1147,7 +1150,7 @@ searching.memory.budget_mode = "explicit";
 run('dashboard = { ...(dashboard || {}), reload_required: true }; initial = current(); modelChoice = modelInitial');
 run('showJob(' + JSON.stringify({ kind: "tune", title: "Finding the fastest memory limit", state: "running", stage: "Loading at 21.0GB", lines: [], seconds: 5, started: 77 }) + ')');
 run("showNow(" + JSON.stringify(searching) + "); gate()");
-check(element("savebar").hidden && /A memory search is running/.test(element("health").innerHTML) && !/data-hact="auto-measure"/.test(element("health").innerHTML)
+check(element("savebar").hidden && /A memory search is running/.test((element("health").innerHTML + element("flow-mem").innerHTML)) && !/data-hact="auto-measure"/.test((element("health").innerHTML + element("flow-mem").innerHTML))
   && /Loading at 21\.0 GB/.test(element("job-stage").textContent), "a memory search shows its limit as under test, in the page's GB, and no reload bar");
 run('showJob(null); gate()');
 check(!element("savebar").hidden && !element("reload-saved").hidden && element("save").hidden && element("apply").hidden, "a saved draft shows Reload alone");
@@ -1335,12 +1338,12 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   const reply = (tokens, tps) => ({ decode_tps: tps, completion_tokens: tokens, mode: "exact" });
   const speedOf = (extra) => { run("base = null; status = " + JSON.stringify({ status: "ready", settings: { quality: { value: "exact" } }, slowed_by: [], ...extra, requests: { recent: [reply(120, 5), reply(150, 6), reply(1500, 11)], ...(extra.requests || {}) } }) + "; showSpeed()"); return element("speed").textContent + " | " + element("basis").textContent; };
   const idle = speedOf({}), warm = speedOf({ slowed_by: [{ id: "warming_up", text: "", fix: "" }] }), busy = speedOf({ requests: { current: { phase: "decode", completion_tokens: 182, decode_tps: 10.3 } } });
-  check(idle === "9.5 | Writing speed · average of the last 3 replies" && warm === "9.5 | Writing speed · average of the last 3 replies · warming up, so slower than usual at first"
-    && busy === "10.3 | Writing speed right now · the last 3 replies averaged 9.5", "the headline speed weighs replies by their tokens, follows the reply being written and names warm-up: " + [idle, warm, busy].join(" / "));
+  check(idle === "9.5 | Average of the last 3 replies" && warm === "9.5 | Average of the last 3 replies · warming up, so slower than usual at first"
+    && busy === "10.3 | Right now · the last 3 replies averaged 9.5", "the headline speed weighs replies by their tokens, follows the reply being written and names warm-up: " + [idle, warm, busy].join(" / "));
   // Health > Memory says first whether the limit is what slows replies: not while warming up, yes when replies wait
   // on drives at full memory (the server's finding and its fix), else that it is enough.
   const calm = { ...JSON.parse(JSON.stringify(nowStatus)), memory: { cap_bytes: 22.6e9, budget_bytes: 22.6e9, footprint_bytes: 18.3e9, budget_mode: "explicit" }, memory_learned: {} };
-  const memoryLine = (slowed) => { run("showNow(" + JSON.stringify({ ...calm, slowed_by: slowed }) + ")"); return element("health").innerHTML; };
+  const memoryLine = (slowed) => { run("showNow(" + JSON.stringify({ ...calm, slowed_by: slowed }) + ")"); return (element("health").innerHTML + element("flow-mem").innerHTML); };
   const full = cases.find((c) => /more of the model than fits/.test(c.rule)).slowed_by.find((c) => c.id === "memory_full");
   check(/warming up, so the limit is not what slows it now/.test(memoryLine([{ id: "warming_up", text: "", fix: "" }]))
     && /The limit is holding Origami back: the last replies spent about \d+% of their writing time[^<]*\. Nothing to change: /.test(memoryLine([full]))
@@ -1375,7 +1378,7 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   const row = run("sourceRow(" + JSON.stringify({ role: "hot", state: "ready", drive: "Fast", records: 900, bytes: 40e9, backlog_records: 120, backlog_bytes: 1.9e9, backlog_uses: 3400 }) + ", {})");
   check(/120 swaps wait for the hourly allowance \(1\.9 GB, 3,400 uses\)/.test(row), "the hot copy row shows its swap backlog");
   const kept = run("diskBudget(" + JSON.stringify({ disk_budget: budget }) + ")");
-  check(/Fast: keeps 10 GB free, .* free now · copies gave back 2\.0 GB for saves · 2 saves skipped for space/.test(kept), "the disk budget per drive where storage is shown: " + kept);
+  check(/Fast: keeps 10 GB free · copies gave back 2\.0 GB for saves · 2 saves skipped for space/.test(kept), "the disk budget per drive where storage is shown: " + kept);
 }
 
 // Presets: a row each with its settings in words; Use posts it with the page's revision; saving one waits for a draft
@@ -1410,6 +1413,31 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   check(element("update-commands").textContent === update.commands.join("\n"), "the commands to copy, one per line");
   run(`showUpdate(${JSON.stringify({ ...update, url: "https://github.com/janji/origami/releases/tag/v3.2.10" })})`);
   check(element("update-link").href === "https://github.com/janji/origami/releases/tag/v3.2.10", "the release's own page is kept");
+}
+
+// 3.3.2: the page's own question dialog, the word a button shows at work, the speed's digits and the drawn bars.
+{
+  confirmed = []; confirmAnswer = false;
+  const no = await run('ask("Set the memory limit to 25.5 GB and reload the model? Requests wait while it reloads.", "Set and reload")');
+  check(no === false && element("ask-title").textContent === "Set the memory limit to 25.5 GB and reload the model?" && element("ask-text").textContent === "Requests wait while it reloads."
+    && element("ask-yes").textContent === "Set and reload" && !("data-danger" in element("ask").attrs), "a question's asking sentence is the dialog's title (a decimal point does not split it), and its button names the action");
+  confirmAnswer = true;
+  const yes = await run('ask("Delete the preset Long chats? The settings stay as they are.", "Delete", { danger: true })');
+  check(yes === true && "data-danger" in element("ask").attrs && !element("ask").open, "a question that removes something is marked, and closes once answered");
+  element("ask-input").value = ""; element("ask").showModal = function () { this.open = true; element("ask-input").value = "Short chats"; element("ask-yes").click(); };
+  check(await run('ask("A new name for Long chats?", "Rename", { value: "Long chats" })') === "Short chats", "a question with a field answers with what was typed");
+  element("ask").showModal = function () { this.open = true; confirmed.push(this.dataset.asked); element(confirmAnswer ? "ask-yes" : "ask-no").click(); };
+  check(run('busyWord("Delete…") + busyWord("Stop and unload") + busyWord("Save & reload") + busyWord("")') === "Deleting…Stopping…Saving…Working…", "a button at work names what it is doing");
+  run('hold($("measure"), true, true)');
+  check(element("measure").dataset.busy === "Measuring…" && element("measure").attrs["aria-busy"] === "true", "the working button carries its word for the page to show");
+  run('setSpeed("12.6")');
+  const digits = element("speed-px");
+  check(element("speed").textContent === "12.6" && digits.attrs.viewBox === "0 0 19 7" && (digits.innerHTML.match(/<rect/g) || []).length === 40, "a speed is drawn in pixel digits: 12.6 is 19 by 7 with 40 lit");
+  run('setSpeed("Stopped")');
+  check(element("speed").textContent === "Stopped" && digits.attrs.viewBox === "0 0 19 7", "an answer that is no number stays text");
+  const bar = run('abar([["#", "a", 3, "writing", "3.0 s"], ["/", "b", 1, "reading the prompt", "1.0 s"], [".", "d", 0, "waiting", "0.0 s"]], "Last request")');
+  check(/aria-label="Last request: writing 3\.0 s, reading the prompt 1\.0 s"/.test(bar) && /data-k="a" style="flex-grow:750"/.test(bar) && /data-k="b" style="flex-grow:250"/.test(bar) && !/data-k="d"/.test(bar)
+    && /<i data-k="b"><\/i>reading the prompt <b>1\.0 s<\/b>/.test(bar), "a bar's parts are as wide as their amounts, an empty part is left out, and the bar says itself in words");
 }
 
 process.exit(failures ? 1 : 0);

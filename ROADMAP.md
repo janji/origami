@@ -282,6 +282,28 @@ Origami looks on GitHub for a newer release, shows it on the dashboard and gives
 - **Checks:** a stub release feed (newer, same, older, malformed, unreachable, rate-limited) drives the dashboard and CLI checks; the update itself on a scratch install with a scratch data folder.
 - **Open:** how releases are installed for users who did not build from source (a notarized binary would need an Apple Developer ID). No pre-release channel for now (owner, 2026-11-29).
 
+## 0.17 3.3.2: the dashboard redesigned (owner, 2026-12-01)
+
+**Built 2026-12-01 on branch `dashboard-redesign`, merged to main; not deployed, not pushed (the owner looks first).**
+The owner's order: beautiful and extremely usable; the crane in characters, large; a glowing game look; drawn graphs;
+the least text; hierarchy; the user's workflow first; every action obvious and reactive. Replies are unchanged.
+
+- **What changed:** one dark look (the light theme is gone); the crane is the state; the speed in pixel digits with a
+  trace of the last replies; the last request, the expert reads and the memory as drawn panels; "Slowed by" only while
+  something slows; Health's explanations and a request's figures fold away; the model's name is the model menu; with
+  no request yet, the address and model to copy; a button at work names what it does; results as notices at the top
+  right; the page's own question dialog in place of the browser's. The visual system is in [DESIGN.md](DESIGN.md).
+- **Checks:** `Tests/dashboard-checks.mjs` (the dialog, the busy word, the digits, the bars) with the control and
+  command-line checks. Looked at in Chrome at 1440 and 390 px in every state, against a stand-in API fed with recorded
+  status and request records.
+- **Open:** not yet looked at in Safari or on a real phone or iPad. Health > Memory and the Memory panel both say what
+  Origami uses. The Models view's file groups all stand open. No time axis on the speed trace.
+- **Redone 2026-12-01 on branch `dashboard-console`** after the owner's review ("a glowing effect put on the old one";
+  text that moved the page on hover): a status rail on every tab, chamfered panels, the speed as bars on a grid, Health's
+  memory line in the Memory panel, Setup's memory across the top with the dials as tiles, file groups folded, a
+  three-step first run, explanations behind **?** only. Merged and deployed as 3.3.2 on the owner's order, not pushed. Still
+  open: Safari and a real phone or iPad.
+
 ## 1. Phase 0: done
 
 H1 and H2 were done on 2026-11-10, H3 on 2026-11-11. H3's screen on the real GLM and DeepSeek (one cold start per variant, replies identical to control everywhere) found no experiment switch that beats the default by 3%: early prefetch, prefetch into allocated slots, arriving-first, read lanes at any worker count, buffered reads, the protected cache, compact shrink, the admission variants, grouped prefill gate/up, Engram overlap and memo are neutral or worse; adaptive prefetch off, warm-after-restore and one prompt slice hurt. They are deleted (S4). Not screened: Qwen's switches, DeepSeek's restore and startup looks, the draft items (parked), and O18, which refuses exact mode. The screen's own findings were fixed and confirmed on the real models the same day (the hedge rule, the restart reply, the second long conversation); what is left of them is parked in section 7 (drive slowdown, GLM resume points). Baselines on 3.1 (short runs, 8 GB copy): first token on a 2,500-token prompt GLM 80 s, DeepSeek 149 s, Qwen 37 s; 200-token decode 0.72, 1.08 and 6.59 tok/s.

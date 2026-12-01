@@ -4,6 +4,23 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.2 (2026-12-01)
+
+Replies at temperature 0 are unchanged. Only the dashboard changed.
+
+- **A new layout.** A left rail holds the machine on every tab: the crane as the state, the state plate, what is
+  happening now, the model menu, Stop/Start and the tabs. On a phone the state and Stop/Start stay pinned at the top
+  and the tabs at the bottom. The rest is panels: the speed in pixel digits beside a bar graph of the last replies,
+  then the last request, the expert reads and the memory, then Health as tiles.
+- **Nothing moves under the pointer.** A Setup dial's explanation opens with its **?** instead of appearing on hover.
+- **One place per fact.** Health's memory line and its buttons live in the Memory panel; Setup shows this Mac's
+  memory across the top with the four dials as tiles under it; Models folds each model's files.
+- **A first run shows its path:** add a model, load it, connect an app, the step at hand lit.
+- **Clearer actions.** A button at work names what it does ("Deleting…") and takes no second press; what an action
+  said shows as a notice at the top right, and a failure stays until dismissed; questions before removing files,
+  stopping a reply or a long measurement come in the page's own dialog, whose button names the action.
+- The page no longer has a light theme.
+
 ## 3.3.1 (2026-11-30)
 
 Replies at temperature 0 change on Macs with an M2 or later: the prompt kernels below sum in another order and round at
