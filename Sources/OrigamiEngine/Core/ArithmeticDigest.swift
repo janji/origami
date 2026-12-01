@@ -12,10 +12,10 @@ public struct ArithmeticDigest: Sendable, Equatable {
     /// (`PromptCanary.adopt`; their canary is still checked). nil once they changed.
     public let before: String?
     public static let qwen = ArithmeticDigest(
-        name: "qwen", value: "54e60cbf586653344c29f79542ee5c1a4bdfc9dd4ae23b7f2351b2c578c9e271",
+        name: "qwen", value: "c51f90411ab428ea5ea536345fcaf751093b284d7bdcd0cd52df618dab35e5ea",
         before: nil)
     public static let qwenGGUF = ArithmeticDigest(
-        name: "qwen_gguf", value: "981da20482e0ea1d146ff201392a8dbfb8aa278bcd475d0fb7b4c9547b4046c1",
+        name: "qwen_gguf", value: "ef049a6fadade6633c2adcc9dd077728cab9e3f54dfdab9427591d032ff8618b",
         before: nil)
     public static let family = ArithmeticDigest(
         name: "family", value: "986ad3f896e86838648e57b391d06b140ddd3675162bb12013ac71229c5c40b4",
