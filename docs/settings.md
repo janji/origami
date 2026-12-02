@@ -91,7 +91,8 @@ unless `--yes` is given.
 model's recommendation: its `generation_config.json`, or its GGUF's `general.sampling.*`, else Qwen's
 (temperature 0.7, top_p 0.8, presence_penalty 1.5 without thinking; 1.0 and 0.95 with thinking; 0.2 and 0.9 with
 tools; top_k 20). Qwen's recommendation differs between thinking and not, so a single set from its files is the
-thinking one. `/v1/status` and `/v1/models` show the defaults per mode. A request's `top_p: 0` means greedy. There
+thinking one. A request with thinking and tools uses the thinking values until a tool call opens and the tools values
+from there, so the call's name and arguments are written precisely. `/v1/status` and `/v1/models` show the defaults per mode. A request's `top_p: 0` means greedy. There
 is no repetition penalty, so `repetition_penalty` in a model's files is not read.
 
 ### Server and access

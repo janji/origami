@@ -131,10 +131,11 @@ package enum PrefixReuseSelfChecks {
             state: fixture(ledger, ids: ids), consumedIDs: ids, identity: identity, segments: segments,
             nextLogits: [Float](repeating: 0, count: 248_320), ledger: ledger)
     }
-    private static func cache(_ root: URL, _ ledger: MemoryLedger, capacity: Int = 8192, minimumFreeBytes: UInt64 = 0) throws -> PromptCache
-    {
+    private static func cache(
+        _ root: URL, _ ledger: MemoryLedger, capacity: Int = 8192, minimumFreeBytes: UInt64 = 0, systemEntries: Int = 0
+    ) throws -> PromptCache {
         try PromptCache(
-            root: root, epoch: "fixture", entries: 1, systemEntries: 0,
+            root: root, epoch: "fixture", entries: 1, systemEntries: systemEntries,
             entryBytes: PagedCheckpointFormat.layout(capacity: capacity, tokens: capacity, hasLogits: true).bytes * 2,
             ledger: ledger, capacity: capacity, minimumFreeBytes: minimumFreeBytes)
     }
@@ -145,13 +146,14 @@ package enum PrefixReuseSelfChecks {
     }
 
     /// A request that continues the conversation from memory puts the saves off (`finishSaves(deferring:)`): none is
-    /// written before `resumeSaves`, then they run in order; one whose image the conversation dropped meanwhile is skipped.
+    /// written before `resumeSaves`, then they run in order; one whose image the conversation dropped meanwhile is skipped,
+    /// except a system prompt's snapshot, which nothing newer replaces.
     package static func savesDeferred() throws {
         let ledger = try MemoryLedger(ceiling: 4_000_000_000, transientMargin: 0)
         let parent = try folder()
         defer { try? FileManager.default.removeItem(at: parent) }
         try autoreleasepool {
-            let cache = try cache(parent.appendingPathComponent("0123456789abcdef"), ledger)
+            let cache = try cache(parent.appendingPathComponent("0123456789abcdef"), ledger, systemEntries: 1)
             let controller = try PrefixReuseController(
                 identity: identity(), ledger: ledger,
                 memoryBytes: try ConversationGeometry(context: 8192).conversationBytes, promptCache: cache, conversationContext: 8192)
@@ -159,24 +161,29 @@ package enum PrefixReuseSelfChecks {
             let dropped = kept + [7]
             let keptImage = try image(ledger, ids: kept)
             var droppedImage: ModelCheckpoint? = try image(ledger, ids: dropped)
+            let system = (0..<600).map { Int64($0 % 997 + 2000) }
+            var systemImage: ModelCheckpoint? = try image(ledger, ids: system)
             // The queue is held at a running item while the saves are queued behind it and then put off.
             let gate = DispatchSemaphore(value: 0)
             let after = DispatchSemaphore(value: 0)
             controller.afterSaves { gate.wait() }
             try controller.persistConversation(droppedImage!)
             try controller.persistConversation(keptImage)
+            try controller.persistConversation(systemImage!, kind: "system")
             controller.afterSaves { after.signal() }
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { gate.signal() }
             try controller.finishSaves(deferring: true)
             try require(
-                !cache.contains(kept[...]) && !cache.contains(dropped[...]) && after.wait(timeout: .now()) == .timedOut,
+                !cache.contains(kept[...]) && !cache.contains(dropped[...]) && !cache.contains(system[...])
+                    && after.wait(timeout: .now()) == .timedOut,
                 "Saves put off were written")
             droppedImage = nil
+            systemImage = nil
             controller.resumeSaves()
             try controller.finishSaves()
             try require(
-                cache.contains(kept[...]) && !cache.contains(dropped[...]) && controller.statistics.saves == 1
-                    && after.wait(timeout: .now()) == .success,
+                cache.contains(kept[...]) && !cache.contains(dropped[...]) && cache.contains(system[...])
+                    && controller.statistics.saves == 2 && after.wait(timeout: .now()) == .success,
                 "Saves put off did not run after the request (\(controller.statistics.saves) saved)")
             // Whatever waits for the saves ends the putting off.
             try controller.finishSaves(deferring: true)

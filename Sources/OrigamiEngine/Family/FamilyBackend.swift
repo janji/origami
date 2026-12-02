@@ -1108,6 +1108,9 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             var forced: [Int] = []
             var teacher = request.teacherTokens.map { _ in TeacherAgreement() }
             var toolCalls = ToolCallAnchorTracker(openers: tokenizer.toolCallOpeners, markers: tokenizer.toolCallTextMarkers)
+            // The request's tools set from the token that opens a tool call (`ServingRequest.toolCallSampling`).
+            var sampling = request.sampling
+            var toolSamplingFrom: Int?
             let savesToolAnchor = cache != nil && request.quality.isExact
             (model as? FamilyRunner)?.beginDecode()
             let decodeStart = Date()
@@ -1123,7 +1126,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     var picked: Int
                     if forced.isEmpty {
                         picked = try sampler.next(
-                            logits: constraint?.masked(logits) ?? logits, parameters: request.sampling, generated: generated)
+                            logits: constraint?.masked(logits) ?? logits, parameters: sampling, generated: generated)
                         // Teacher forcing: score this step's own pick, then continue from the teacher's token.
                         if let teacherTokens = request.teacherTokens, output.count < teacherTokens.count {
                             teacher?.record(picked, teacherTokens[output.count], position: output.count, logits: logits)
@@ -1155,6 +1158,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     return (delta, toolCalls.observe(token: token, delta: delta))
                 }
                 if openedTool {
+                    if let inCalls = request.toolCallSampling {
+                        sampling = inCalls
+                        toolSamplingFrom = output.count
+                    }
                     if !request.quality.isExact { exactFrom = output.count }
                     if savesToolAnchor { hostTiming.measure(.toolAnchorCopy) { owner.captureToolAnchor() } }
                 }
@@ -1222,6 +1229,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             if request.returnTokens { statistics.outputTokens = output }
             statistics.teacher = teacher
             statistics.exactFrom = exactFrom
+            statistics.toolSamplingFrom = toolSamplingFrom
             statistics.stopSequence = stops.matched
             if thinking, let end = tokenizer.thinkEnd {
                 statistics.reasoningTokens = output.firstIndex(of: end) ?? output.count

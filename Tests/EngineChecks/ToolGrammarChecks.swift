@@ -80,6 +80,47 @@ private func grammarRun(_ family: ModelFamily, _ pieces: [String], reason: Strin
     return (text, stream.calls, streamed, end.reason)
 }
 
+/// A call that ends inside a parameter without a value or its close (a reply seen on 2026-12-02: `<parameter=wait>`,
+/// then `</function>` and `</tool_call>`) stands without that parameter, whole or split at any character, so the app
+/// answers the missing argument and the agent's turn goes on; a string parameter left open stays the model's text, as
+/// does a parameter cut off with a value. And a thinking request with tools carries the tools set for its calls.
+func toolCallEmptyParameterStands() throws {
+    let qwen = "Waiting.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n<parameter=start_line>\n"
+    let closes = "</function>\n</tool_call>"
+    let characters = (qwen + closes).map(String.init)
+    for pieces in [[qwen + closes], characters] + (1..<characters.count).map({ [characters[..<$0].joined(), characters[$0...].joined()] }) {
+        let run = try grammarRun(.qwen, pieces)
+        try grammarAssert(
+            run.calls.map(\.inputJSON) == ["{\"path\":\"a.txt\"}"] && run.reason == "tool_calls"
+                && run.streamed == run.calls.map(\.inputJSON)
+                && !run.text.contains("<"),
+            "Qwen empty parameter in \(pieces.count) pieces: \(run)")
+    }
+    let glm = try grammarRun(
+        .glm, ["<tool_call>read_file<arg_key>path</arg_key><arg_value>p</arg_value><arg_key>start_line</arg_key><arg_value></tool_call>"])
+    try grammarAssert(glm.calls.map(\.inputJSON) == ["{\"path\":\"p\"}"], "GLM empty parameter: \(glm)")
+    for cut in [
+        "<tool_call>\n<function=read_file>\n<parameter=path>\n" + closes,
+        "<tool_call>\n<function=read_file>\n<parameter=start_line>\n12\n" + closes,
+    ] {
+        let run = try grammarRun(.qwen, [cut])
+        try grammarAssert(run.calls.isEmpty && run.reason == "stop", "an open string or a cut-off value became a call: \(run)")
+    }
+
+    let thinks = try grammarRequest(["think": true])
+    let plain = try grammarRequest()
+    try grammarAssert(
+        thinks.sampling.temperature == 1 && thinks.toolCallSampling?.temperature == 0.2 && thinks.toolCallSampling?.topP == 0.9
+            && plain.sampling.temperature == 0.2 && plain.toolCallSampling == nil,
+        "tool-call sampling: \(thinks.sampling) \(String(describing: thinks.toolCallSampling)) \(String(describing: plain.toolCallSampling))"
+    )
+    let own = try grammarRequest(["think": true, "temperature": 0.5, "top_p": 0.8])
+    try grammarAssert(
+        own.sampling.temperature == 0.5 && (own.toolCallSampling ?? own.sampling).temperature == 0.5
+            && (own.toolCallSampling ?? own.sampling).topP == 0.8,
+        "a request's own values over both sets: \(own.sampling) \(String(describing: own.toolCallSampling))")
+}
+
 /// GLM-5.3's `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>` and DeepSeek-V4.1's DSML calls
 /// become the same tool calls Qwen's do, typed as JSON (strings stay strings, JSON values parse), whole or split at
 /// any character, several per reply; a block naming an undeclared tool or not in the grammar stays text, and so does

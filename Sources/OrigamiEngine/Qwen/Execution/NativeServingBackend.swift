@@ -516,7 +516,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
             }
             let result = try driver.generate(
                 prompt: prompt, maximumOutput: request.maximumTokens,
-                seed: seed, parameters: request.sampling,
+                seed: seed, parameters: request.sampling, toolCallParameters: request.toolCallSampling,
                 computeTile: owner.computeTile,
                 readScope: owner.tunesPrefillScope
                     ? min(owner.readScope, request.tune?.qwenPrefillScope ?? owner.prefillReadScope) : owner.readScope,
@@ -590,6 +590,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
             stats.outputTokens = request.returnTokens ? result.outputIDs : nil
             stats.teacher = result.teacher
             stats.exactFrom = result.exactFrom
+            stats.toolSamplingFrom = result.toolSamplingFrom
             stats.stageSeconds = preparationSeconds.merging(result.stageSeconds) { $1 }
             stats.phaseCounters = result.phaseCounters
             cancellation.report {

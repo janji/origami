@@ -568,6 +568,11 @@ public final class ToolCallSplitter {
         switch state {
         case .text:
             if !buf.isEmpty { out.append(.text(buf)) }
+        case .value where !streamsString && closesCallOnly(valueRaw + buf):
+            // The model opened a parameter, gave it neither a value nor its close, and ended the call
+            // (`<parameter=wait>\n</function>\n</tool_call>`): the parameter is not given and the call stands. The app
+            // then answers a missing argument itself; as text, the reply would end an agent's turn without a word.
+            out.append(contentsOf: finishCall())
         case .value:
             // A length-limited reply still owns the stable argument text it
             // generated. Do not lose the decoder's final holdback on flush.
@@ -584,6 +589,12 @@ public final class ToolCallSplitter {
         rawCall = ""
         state = .text
         return out
+    }
+
+    /// Whether `text`, a parameter's value so far, is nothing but the closing tags of its call (and whitespace).
+    private func closesCallOnly(_ text: String) -> Bool {
+        let tags = text.filter { !$0.isWhitespace }
+        return !tags.isEmpty && [(grammar.callClose ?? "") + grammar.close, grammar.callClose ?? grammar.close].contains(tags)
     }
 
     /// A call is named: a declared tool opens it; any other name sends the block through as the model's text.
@@ -1083,6 +1094,9 @@ public struct ServingRequest: Sendable {
     public let tools: [Jinja.Value]
     public let definitions: [ToolDefinition]
     public let sampling: SamplingParameters
+    /// The sampling from the token that opens a tool call to the reply's end, or nil (the same as `sampling`): a
+    /// thinking request with tools thinks with the thinking set and writes its calls with the tools set.
+    public var toolCallSampling: SamplingParameters? = nil
     public let seed: UInt64?
     public var maximumTokens: Int
     public let contextLimit: Int
@@ -1624,17 +1638,24 @@ public struct ServingRequest: Sendable {
         if case .named(let name) = choice { definitions = definitions.filter { $0.name == name } }
         let thinking = !["none", "minimal"].contains(effort)
         // The server's values for this mode, unless the request sends its own (and `sampling_override` is off).
-        var sampling = defaults.sampling.mode(thinking: thinking, tools: !definitions.isEmpty)
-        if !defaults.samplingOverride || body["origami_tune"] != nil {
-            sampling.temperature = Float(try number("temperature", default: Double(sampling.temperature), range: 0...100))
-            sampling.topP = Float(try number("top_p", default: Double(sampling.topP), range: 0...1))
-            // top_p 0 keeps only the most likely token: greedy.
-            if sampling.topP == 0 { (sampling.temperature, sampling.topP) = (0, 1) }
-            sampling.topK = try integer("top_k", default: sampling.topK, range: 0...248_320)
-            sampling.minP = Float(try number("min_p", default: Double(sampling.minP), range: 0...1))
-            sampling.presencePenalty = Float(try number("presence_penalty", default: Double(sampling.presencePenalty), range: -2...2))
-            sampling.frequencyPenalty = Float(try number("frequency_penalty", default: 0, range: -2...2))
+        func resolved(_ mode: SamplingParameters) throws -> SamplingParameters {
+            var sampling = mode
+            if !defaults.samplingOverride || body["origami_tune"] != nil {
+                sampling.temperature = Float(try number("temperature", default: Double(sampling.temperature), range: 0...100))
+                sampling.topP = Float(try number("top_p", default: Double(sampling.topP), range: 0...1))
+                // top_p 0 keeps only the most likely token: greedy.
+                if sampling.topP == 0 { (sampling.temperature, sampling.topP) = (0, 1) }
+                sampling.topK = try integer("top_k", default: sampling.topK, range: 0...248_320)
+                sampling.minP = Float(try number("min_p", default: Double(sampling.minP), range: 0...1))
+                sampling.presencePenalty = Float(try number("presence_penalty", default: Double(sampling.presencePenalty), range: -2...2))
+                sampling.frequencyPenalty = Float(try number("frequency_penalty", default: 0, range: -2...2))
+            }
+            return sampling
         }
+        let sampling = try resolved(defaults.sampling.mode(thinking: thinking, tools: !definitions.isEmpty))
+        // Thinking takes the thinking set (near-greedy thinking loops), but a call's name and arguments want the tools
+        // set's precision: from the token that opens a call the reply samples with it (the request's own values over both).
+        let inCalls = thinking && !definitions.isEmpty ? try resolved(defaults.sampling.tools) : sampling
         let decoder = JSONDecoder()
         let tuning = try tune(body["origami_tune"], quality: named ?? defaults.quality)
         var resolvedQuality = named ?? defaults.quality
@@ -1665,6 +1686,7 @@ public struct ServingRequest: Sendable {
             systemKey: systemKey(messages), statusMessages: try body["status_messages"].map { try boolean($0, default: false) },
             returnProgress: try boolean(body["return_progress"], default: false), tune: tuning)
         request.responseFormat = responseFormat
+        if inCalls != sampling { request.toolCallSampling = inCalls }
         if body["origami_time_limit"] != nil {
             request.deadline = Date(timeIntervalSinceNow: try number("origami_time_limit", default: 0, range: 0...604_800))
         }
@@ -1850,6 +1872,8 @@ public struct GenerationStatistics: Sendable {
     public var stopSequence: String?
     /// The first reply token a non-exact dial decoded exact because a tool call opened before it (`QualityDial.opensToolCall`).
     public var exactFrom: Int?
+    /// The first reply token sampled with the tools set because a tool call opened before it (`ServingRequest.toolCallSampling`).
+    public var toolSamplingFrom: Int?
     /// How many times `GPURetry` ran the request again after macOS interrupted it, when it did.
     public var gpuRetries: Int?
     /// Request-boundary wall times, never GPU-only rates. Retry results describe

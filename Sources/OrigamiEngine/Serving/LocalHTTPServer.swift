@@ -962,6 +962,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             row["cached_tokens"] = stats.cachedTokens
             row["completion_tokens"] = stats.completionTokens
             if let from = stats.exactFrom { row["exact_from"] = from }
+            if let from = stats.toolSamplingFrom { row["tool_sampling_from"] = from }
             if let retries = stats.gpuRetries { row["gpu_retries"] = retries }
             if let tokens = stats.reasoningTokens { row["reasoning_tokens"] = tokens }
             if let reason = stats.reasoningClosedBy { row["reasoning_closed_by"] = reason }
@@ -1614,7 +1615,11 @@ public final class LocalHTTPServer: @unchecked Sendable {
             record["system_sha256"] = hash
             if configuration.recordRequestTextUnits { units[hash] = text }
         }
-        if !request.tools.isEmpty, let data = try? JSONEncoder().encode(request.tools) {
+        // Sorted keys: Foundation writes a keyed container in no fixed order, so the same tools (and the same first
+        // message, below) hashed differently on every request until 3.3.4.1.
+        let sorted = JSONEncoder()
+        sorted.outputFormatting = .sortedKeys
+        if !request.tools.isEmpty, let data = try? sorted.encode(request.tools) {
             let text = String(decoding: data, as: UTF8.self)
             let hash = RequestRecorder.hash(text)
             record["tools_sha256"] = hash
@@ -1627,7 +1632,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             record["body_sha256"] = hash
             units[hash] = text
         }
-        if let first = request.messages.first(where: { $0["role"] == .string("user") }), let data = try? JSONEncoder().encode(first) {
+        if let first = request.messages.first(where: { $0["role"] == .string("user") }), let data = try? sorted.encode(first) {
             record["session"] = String(RequestRecorder.hash(String(decoding: data, as: UTF8.self)).prefix(12))
         }
         return (record, units)

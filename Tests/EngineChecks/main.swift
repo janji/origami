@@ -770,6 +770,7 @@ let tests: [(String, () throws -> Void)] =
         ("request_validation_tool_history", servingRequestValidationAndToolHistory),
         ("reasoning_tool_stream_fragments", servingReasoningAndNativeToolFragments),
         ("tool_call_grammars_parse", toolCallGrammarsParse),
+        ("tool_call_empty_parameter_stands", toolCallEmptyParameterStands),
         ("family_tool_template_round_trip", familyToolTemplateRoundTrip),
         ("template_continuation_round_trip", templateContinuationRoundTrip),
         ("template_tojson_matches_python", templateToJSONMatchesPython),

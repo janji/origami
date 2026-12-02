@@ -358,9 +358,15 @@ kernel). Open and worth a trace: replies under 400 tokens miss 93 experts a toke
 prompt read displaces them), about 3 s a turn.
 
 **Saved prompts under a supervisor with sub-agents.** Production now keeps 8 conversations (`prompt_cache_entries`;
-3 had the supervisor read 13K tokens again after a reload). Each sub-agent start reads its 2K-token prompt again
-(12–16 s): Pi's tool declarations differ on every spawn (`tools_sha256` changes, `system_sha256` does not) and they
-come first in the prompt, so nothing can be reused. A matter for the harness; `request_texts` shows which text moves.
+3 had the supervisor read 13K tokens again after a reload). Each sub-agent start read its 2K-token prompt again
+(12–16 s). **Fixed in 3.3.4.1; the review's first reading was wrong** (it blamed Pi's tool declarations because
+`tools_sha256` changed on every spawn; that hash was made from JSON with unordered keys and changed on every request).
+The cause, found by the Savior session from the saved token blocks: a system snapshot put off by the next request kept
+its image only weakly and was never written (`PrefixReuseController.persistConversation`). 3.3.4.1 keeps it until
+saved (check `prompt_cache_saves_deferred`), hashes with sorted keys, lets a tool call that ends inside an empty parameter stand
+(`tool_call_empty_parameter_stands`; one such reply ended the supervisor's turn on 2 December), and samples tool calls
+of thinking requests with the tools set (`ServingRequest.toolCallSampling`, the way the dynamic levels decode calls
+exact).
 The supervisor waits 7–12 s for the sub-agent's last save when it resumes (`prior_save_wait`; F7's rule, four times a
 day here).
 

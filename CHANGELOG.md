@@ -4,6 +4,24 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.4.1 (2026-12-02)
+
+Replies change only for requests with thinking and tools, and only inside their tool calls. Saved prompts are read
+again once (the decode loop's files changed, not its arithmetic).
+
+- Fixed: a system prompt's snapshot was lost whenever the next request arrived before it was written, which is every
+  time for an agent's sub-agent. The log said "saving 1792 system", nothing reached the disk, and each new sub-agent
+  read its 2,000-token prompt again (12 to 16 s). A snapshot put off is now kept until it is saved.
+- Fixed: a tool call that ended inside a parameter without a value (`<parameter=wait>`, then the closing tags) was
+  passed on as text, which ended an agent's turn without a word. The call now stands without that parameter, and the
+  app answers the missing argument.
+- Changed: a request with thinking and tools samples its tool calls with the tools values (temperature 0.2, top_p
+  0.9) from the token that opens a call, and keeps the thinking values (1.0, 0.95) before it. Since 3.3.3.1 the whole
+  reply used the thinking values. A request's own values still go over both. The request record says where the
+  switch happened (`tool_sampling_from`).
+- Fixed: `tools_sha256` and `session` in the request records changed on every request, because they were made from
+  JSON with keys in no fixed order.
+
 ## 3.3.4 (2026-12-02)
 
 Replies at temperature 0 are unchanged. Saved prompts carry over.

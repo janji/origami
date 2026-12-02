@@ -16,6 +16,8 @@ public struct GenerationResult: Sendable {
     public var snapshots: [String]? = nil
     /// The first reply token decoded exact because a tool call opened before it (`QualityDial.opensToolCall`).
     public var exactFrom: Int? = nil
+    /// The first reply token sampled with the tool-call set (`ServingRequest.toolCallSampling`), when one opened.
+    public var toolSamplingFrom: Int? = nil
     public var stageSeconds: [String: Double] = [:]
     public var phaseCounters: [String: Double] = [:]
 }
@@ -131,6 +133,7 @@ public final class GenerationDriver {
 
     public func generate(
         prompt: [Int], maximumOutput: Int, seed: UInt64 = 42, parameters: SamplingParameters = .init(),
+        toolCallParameters: SamplingParameters? = nil,
         computeTile: Int = 256, readScope: Int = 256, quality: QualityDial = .exact, preparedState: SequenceState? = nil,
         requestOrdinal: UInt64 = 0, persist: Bool = true, forceTokens: (([Int]) -> [Int]?)? = nil,
         teacherTokens: [Int]? = nil, retry: GPURetry? = nil, gpuKeepAlive: Bool? = nil,
@@ -249,6 +252,9 @@ public final class GenerationDriver {
             }
             progress?.record("prefill_complete", phase: progressPhase, completedPromptTokens: prompt.count)
             var sampler = ReferenceSampler(seed: seed)
+            // `toolCallParameters` from the token that opens a tool call (`ServingRequest.toolCallSampling`).
+            var sampling = parameters
+            var toolSamplingFrom: Int?
             var output = try GeneratedTokenSequence(maximumOutput: maximumOutput)
             var visible = ""
             var finishReason = "length"
@@ -274,9 +280,15 @@ public final class GenerationDriver {
                 while decoded.last == "\u{FFFD}" { decoded.removeLast() }
                 guard let delta = Self.streamDelta(decoded, after: visible) else { throw EngineError("Tokenizer streaming prefix changed") }
                 visible = decoded
-                if exactFrom == nil, !quality.isExact, QualityDial.opensToolCall(token, text: visible, openers: tokenizer.toolCallOpeners) {
-                    exactFrom = output.ids.count
-                    try executor.selectRequestMode(.exact)
+                if QualityDial.opensToolCall(token, text: visible, openers: tokenizer.toolCallOpeners) {
+                    if let toolCallParameters, toolSamplingFrom == nil {
+                        sampling = toolCallParameters
+                        toolSamplingFrom = output.ids.count
+                    }
+                    if exactFrom == nil, !quality.isExact {
+                        exactFrom = output.ids.count
+                        try executor.selectRequestMode(.exact)
+                    }
                 }
                 if savesToolAnchor, toolAnchor.observe(token: token, delta: delta),
                     state.tokenCount >= Self.minimumSavedTokens, let conversation
@@ -342,7 +354,7 @@ public final class GenerationDriver {
                 } else if forced.isEmpty {
                     onLogits?(logits)
                     var sampled = try sampler.next(
-                        logits: constraint?.masked(logits) ?? logits, parameters: parameters, generated: output.generated)
+                        logits: constraint?.masked(logits) ?? logits, parameters: sampling, generated: output.generated)
                     // Teacher forcing: score this step's own pick, then continue from the teacher's token.
                     if let teacherTokens, output.ids.count < teacherTokens.count {
                         teacher?.record(sampled, teacherTokens[output.ids.count], position: output.ids.count, logits: logits)
@@ -384,7 +396,7 @@ public final class GenerationDriver {
                         attempts += 1
                         speculationCounts.attempts += 1
                         let check = try sampler.verify(
-                            draft: draft, logits: verified.logits[0], parameters: parameters, generated: output.generated)  // `token` is already counted
+                            draft: draft, logits: verified.logits[0], parameters: sampling, generated: output.generated)  // `token` is already counted
                         if check.accepted {
                             speculationCounts.accepted += 1
                             pairSeconds = attempts == 1 ? elapsed(started) : 0.8 * pairSeconds + 0.2 * elapsed(started)
@@ -494,6 +506,7 @@ public final class GenerationDriver {
             result.quality = quality
             result.teacher = teacher
             result.exactFrom = exactFrom
+            result.toolSamplingFrom = toolSamplingFrom
             result.snapshots = snapshots.isEmpty ? nil : snapshots.map { "\($0.0.frontier.consumedTokenCount) \($0.1)" }
             if isolatedPrefill, let conversation {
                 conversation.abandon(state, executor: executor)

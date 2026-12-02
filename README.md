@@ -18,12 +18,13 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.3.4 ([what changed](CHANGELOG.md)).
+The current release is 3.3.4.1 ([what changed](CHANGELOG.md)).
 
-![The dashboard's Now tab: the paper crane drawn in characters, the model, its speed with a trace of the last replies, where the last request's time went, where experts were read from, memory, health and the requests](docs/images/dashboard-now.png)
+![The dashboard's Now tab: the paper crane drawn in characters, the model, its writing speed with a bar for each of the last replies, where the last request's time went, where experts were read from, memory, health and the requests](docs/images/dashboard-now.png)
 
-*The dashboard's Now tab for Qwen3.8-Flash-Next on an M2 Pro with 32 GB (Origami 3.3.2). The page is the real one,
-filled from recorded requests of 30 November 2026 rather than one live session. More pictures
+*The dashboard's Now tab for Qwen3.8-Flash-Next on an M2 Pro with 32 GB (Origami 3.3.4.1), in the middle of an agent's
+working day: a 61K-token conversation, every turn reusing its saved prompt. The page is the real one, filled from the
+server's status as recorded on 2 December 2026. More pictures
 [below](#the-dashboard).*
 
 ## What it does
@@ -194,18 +195,18 @@ One request runs at a time; others wait in a queue.
 `origami dashboard` opens it. The **Now** tab is the picture at the top of this page. **Setup** has the context,
 quality, thinking and memory as dials, with this Mac's memory answering each move, and tuning:
 
-![The Setup tab: dials for context, quality, thinking and the memory limit, and tuning for this Mac](docs/images/dashboard-setup.png)
+![The Setup tab: this Mac's memory across the top, dials for context, quality, thinking and the memory limit, and tuning, sampling and presets below](docs/images/dashboard-setup.png)
 
 **Models** loads, adds and removes models, and shows where the experts are read from, each drive's share of the
 reads, and every file Origami keeps:
 
-![The Models tab: three models, the drives, and every file Origami keeps for each model](docs/images/dashboard-models.png)
+![The Models tab: three models, where the experts are read from with each drive's share of the reads, and the drives and files](docs/images/dashboard-models.png)
 
 The fourth tab, **Connect**, has the address and model name an app needs, who can reach Origami, and the log. On a
 Mac that is not set up yet the page offers **Set up this Mac…** (the steps of `origami setup`), and it says when a
-newer release is out. The pictures show Origami 3.3.2's own page on the development Mac, filled from the status and
-request records of real runs on 30 November 2026 instead of a live session; that Mac's network name and its access
-line are left out of them. Every control: [docs/dashboard.md](docs/dashboard.md).
+newer release is out. The pictures show Origami 3.3.4.1's own page on the development Mac, filled from the server's
+status as recorded during real agent work on 2 December 2026 instead of a live session; that Mac's network name, its
+home folder and its access line are replaced in them. Every control: [docs/dashboard.md](docs/dashboard.md).
 
 ## What to expect
 

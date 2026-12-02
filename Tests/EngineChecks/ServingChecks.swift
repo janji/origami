@@ -1893,6 +1893,11 @@ func servingRequestRecords() throws {
     try servingAssert(
         kept == request.httpBody && FileManager.default.fileExists(atPath: unit.path),
         "request_texts did not keep the body and system prompt")
+    // The same request twice is the same session: its hash is made from JSON with sorted keys.
+    let sessions = try String(contentsOf: day, encoding: .utf8).split(separator: "\n").compactMap {
+        (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["session"] as? String
+    }
+    try servingAssert(sessions.count == 2 && Set(sessions).count == 1, "One request sent twice gave two sessions: \(sessions)")
 }
 
 /// `ORIGAMI_KERNEL_PROFILE` through the serving record path (the worker's `LocalHTTPServer` → `HTTPRequestMetrics` →

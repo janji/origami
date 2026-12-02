@@ -39,7 +39,10 @@ public final class PrefixReuseController: @unchecked Sendable {
     /// The save the queue runs now: when it started and how long it may take (under `saveLock`).
     private var running: (started: DispatchTime, bound: Double)?
     /// A captured image is immutable; the queue only reads it. A save put off keeps its image only while the
-    /// conversation does (`later`), so the request it gave way to never runs beside a reader it cannot evict.
+    /// conversation does (`later`), so the request it gave way to never runs beside a reader it cannot evict. A system
+    /// prompt's snapshot is the exception: no newer image stands in for it (until 3.3.4.1 it was lost whenever the next
+    /// request came before it was written, and every sub-agent start read its system prompt again), and it is the start
+    /// of the conversation the request continues, so it is kept until its save has run.
     private final class QueuedSave: @unchecked Sendable {
         var image: ModelCheckpoint?
         weak var later: ModelCheckpoint?
@@ -251,7 +254,7 @@ public final class PrefixReuseController: @unchecked Sendable {
                 finished.saves += 1
                 saveLock.unlock()
             } catch is IOOperationCancelled {
-                (save.later, save.image) = (image, nil)
+                if save.kind != "system" { (save.later, save.image) = (image, nil) }
                 return false
             } catch {
                 saveLock.lock()
