@@ -1053,6 +1053,7 @@ let tests: [(String, () throws -> Void)] =
         ("memory_automatic_ledger_policy", memoryAutomaticAndLedgerPolicy),
         ("memory_explicit_held_level_policy", memoryExplicitHeldLevelPolicy),
         ("memory_held_level_quiet_recovery", memoryHeldLevelQuietRecovery),
+        ("memory_kept_level_caps_regrowth", memoryKeptLevelCapsRegrowth),
         ("memory_limit_advice", memoryLimitAdvice),
         ("memory_deficit_against_learned_target", memoryDeficitAgainstLearnedTarget),
         ("available_memory_counts_speculative_once", availableMemoryCountsSpeculativePagesOnce),

@@ -165,6 +165,10 @@ Repeated prompts, chat follow-ups and a harness's system prompt reuse saved prom
 `usage.prompt_tokens_details.cached_tokens` shows how much.
 
 - Keep dates and other changing text at the end of a system prompt: everything before the first change is reused.
+  Tool declarations come before the system prompt in these models' prompts, so a tool description that changes between
+  sessions (a path, a session id, a time) makes every new session read its whole prompt again.
+- A supervisor with sub-agents holds several conversations at once: raise `prompt_cache_entries` (3 by default, up to
+  8) so the supervisor's saved conversation survives its sub-agents' turns and a reload.
 - Send `"prompt_cache_policy": "no_store"` for one-off requests (titles, summaries), so they do not push out
   useful entries.
 - Tool-call follow-ups can reuse a checkpoint at the first tool-call marker, even when a client rewrites the

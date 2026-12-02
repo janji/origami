@@ -495,7 +495,7 @@ enum Commands {
             drives: [model.directory, storage.packFolder, storage.hotCopyFolder].compactMap { $0 })
         let history = Tuning.memoryHistory(settings)
         // A measured memory limit (`origami tune --memory`): shown, and without memory_limit served with unless stale.
-        nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: tuning.key, history: history)
+        nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: tuning.key)
         let memoryLimit = Tuning.memoryLimit(settings, advice: measuredMemory)
         log(Tuning.memoryLine(settings, advice: measuredMemory))
         // The tier serving `context`: in memory when this Mac has room, the file tier above (the plan's own choice).
@@ -641,7 +641,7 @@ enum Commands {
                     version: version, routingFile: settings.routingFile(model),
                     mtpWeights: settings.mtpWeights, promptCacheEntries: settings.promptCacheEntries,
                     gpuKeepAlive: settings.gpuKeepAlive,
-                    memoryHistory: history, learnsMemory: memoryLimit == nil,
+                    memoryHistory: history, learnsMemory: memoryLimit == nil, keepsMemory: settings.memoryLimit == nil,
                     stage: { deferred.stage = $0 }, log: log)
                 // Names this build in its saved prompts' folder, as the family engines' do: `origami cache` and the
                 // storage map tell this build's folder from another build's by it (`SavedPrompts.whyUnreadable`).
@@ -661,7 +661,7 @@ enum Commands {
                     String(
                         format: "ready in %.0f s: %@ context, memory %@ now (up to %@), %@", Date().timeIntervalSince(started),
                         served % 1024 == 0 ? "\(served / 1024)K" : "\(served)-token",
-                        gigabytes(memory.start), gigabytes(memory.cap),
+                        gigabytes(min(memory.start, loaded.governor.target)), gigabytes(memory.cap),
                         settings.allowFast
                             ? "quality \(settings.display("quality")) unless a request chooses another" : "exact only (allow_fast false)"))
                 return loaded
@@ -788,8 +788,7 @@ enum Commands {
         let tuningModel =
             residentPack.map { OrigamiRuntime.hex(SHA256.hash(data: Data((FamilySupport.key(gguf) + $0.representationIdentity).utf8))) }
             ?? FamilySupport.key(gguf)
-        nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(
-            settings, key: Tuning.key(model: tuningModel, context: context), history: history)
+        nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: Tuning.key(model: tuningModel, context: context))
         let memoryLimit = Tuning.memoryLimit(settings, advice: measuredMemory)
         log(Tuning.memoryLine(settings, advice: measuredMemory))
         let ceiling = min(memoryLimit ?? physical / 10 * 7, hostCeiling)
@@ -970,7 +969,7 @@ enum Commands {
                     cap: ceiling, start: ledger.usableBytes, floor: ledger.availableFloorBytes,
                     minimum: leastBytes),
                 trim: { backend.trimExperts() }, log: log, history: history, learns: learnsMemory,
-                initialSwapouts: initialSwapouts)
+                keeps: settings.memoryLimit == nil, initialSwapouts: initialSwapouts)
         }
         governor?.start()
         var http = LocalHTTPConfiguration()
@@ -1330,7 +1329,7 @@ enum Commands {
         // newest for the configured model and context.
         let live = DashboardState.status(port: UInt16(clamping: settings.port), key: settings.apiKey)
         let running = (live["tuning"] as? [String: Any])?["key"] as? String
-        let measured = Tuning.memoryAdvice(settings, key: running, history: history)
+        let measured = Tuning.memoryAdvice(settings, key: running)
         let line = Tuning.memoryLine(settings, advice: measured)
         // The loaded model's own line when a server answers (it may not be the configured model).
         let auto = (live["memory_learned"] as? [String: Any])?["auto_measure"] as? String ?? Tuning.autoMeasureLine(settings)

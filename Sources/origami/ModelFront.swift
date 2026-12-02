@@ -1596,7 +1596,7 @@ final class ModelFront: @unchecked Sendable {
         let conditions = AutoMeasure.Conditions(
             enabled: fresh.memoryAutoMeasure, limitSet: fresh.memoryLimit != nil,
             jobRunning: jobs.report?["state"] as? String == "running",
-            measurement: runningTuningKey().flatMap { Tuning.memoryAdvice(fresh, key: $0, history: Tuning.memoryHistory(fresh)) },
+            measurement: runningTuningKey().flatMap { Tuning.memoryAdvice(fresh, key: $0) },
             power: DriveSpeed.refusal(),
             lastTry: (Tuning.autoMeasureRecord(fresh)?["date"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) })
         autoMeasure.tick(
@@ -1604,7 +1604,7 @@ final class ModelFront: @unchecked Sendable {
             start: { ended in
                 try startJob(["kind": "tune", "mode": "memory"]) { [jobs, unowned self] state in
                     let after = modelSettings((try? Settings.load(flags: flags)) ?? saved)
-                    let advice = runningTuningKey().flatMap { Tuning.memoryAdvice(after, key: $0, history: Tuning.memoryHistory(after)) }
+                    let advice = runningTuningKey().flatMap { Tuning.memoryAdvice(after, key: $0) }
                     let measured = !(advice?["stale"] is String) ? (advice?["suggested_bytes"] as? NSNumber)?.uint64Value : nil
                     return ended(state, jobs.report?["message"] as? String, measured)
                 }

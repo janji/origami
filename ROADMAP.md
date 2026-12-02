@@ -304,6 +304,66 @@ the least text; hierarchy; the user's workflow first; every action obvious and r
   three-step first run, explanations behind **?** only. Merged and deployed as 3.3.2 on the owner's order, not pushed. Still
   open: Safari and a real phone or iPad.
 
+## 0.18 3.3.4: memory that matches the Mac (owner, 2026-12-02)
+
+A review of production (3.3.3 and 3.3.3.1, 21 hours of Pi traffic: a supervisor with sub-agents, efforts from none to
+xhigh; 557 requests, 321K tokens written) and the owner's order: fix what the review found, at the root.
+
+**What the review measured.** No failed request, GPU or drive error since 3.3.3. First word 2.2 s at the median on a
+restored turn (528 of 557 prompts restored in full). Writing 9.7 tok/s at the median, 84% of all serving time; 38% of
+writing time waits for experts (the cache holds 30% of the model, 17% of lookups miss); 11.7 tok/s under 8K tokens of
+conversation, 9.2 above 70K. New prompt text is read at about 180 tok/s (each sub-agent starts with a 14.8K-token
+document: 80–90 s).
+
+**Memory (built).** The Memory warning was constant because its target was not one this Mac holds: 25.4 GB measured
+while idle in three 35 s trials, while with agents at work other apps hold about 10 GB. Each return to the full budget
+was cut after a median of 12 minutes (two steps of 2.2 GB, 8–12 s apart), and cuts on a third day would have made the
+measurement stale and started every load at the learned 15.7 GB (10.4 against 13.5 tok/s when that happened on
+30 November). Built: the level this Mac kept (`MemoryHistory.kept`: half way between a squeeze's ends, 1 GB higher
+an hour) caps the start and regrowth of a limit the user did not set, and after a cut the budget returns to it within
+a few minutes of quiet (before, it waited at the bottom for 2 GB to spare: 16 minutes at 17.9 GB on 2 December, and
+without end in the test window); cuts no longer make a measurement stale; memory is
+listed under "Slowed by" only under 85% of the limit and 1 GB under the kept level, and "replies wait for the drive"
+at the most memory this Mac kept only from 35% of the writing time (at 20% it showed 93% of the time: the five-reply
+share was 26% at the median, 37% at the 99th percentile). Checks: `memory_kept_level_caps_regrowth`,
+`self_tuning_memory_staleness`, three fixture cases.
+- **A small speed gain, a larger loss avoided.** Writing was 10.4 tok/s at the full budget, 9.4 about 2 GB under it,
+  8.9 at 2.5–4.5 GB under. The kept level buys the minutes after each squeeze (back half way at once), fewer squeezes
+  for the rest of the Mac, and no 15.7 GB start; it costs up to 1 GB for an hour or two after a squeeze, when memory
+  would have been free sooner.
+- **Looked at and left:** the second cut step 8 s after the first (the pressure level was still raised, and 5.3 GB was
+  available after both against a 4.3 GB floor: not proven unneeded); the 1.1 GB of budget no owner reserves and the
+  footprint 0.7–2 GB under the reservations (bounds for memory outside the ledger; using them would only move the
+  point where macOS pushes back on a Mac that is short, as this one is with agents at work).
+
+**Live, 2026-12-02 (test window, the final binary as the launchd job):** two squeezes made with 1.5–3 GB of data macOS
+cannot compress. Cut 24.4 → 21.3 → 20.2 GB; the next load said "starting at 22.5 GB instead of 24.4 GB" and listed
+nothing under Slowed by. A second squeeze cut 22.5 → 19.4 → 18.3 GB; 2 min 46 s after the last cut the budget was
+back at the kept 20.0 GB, with nothing listed again. Saved prompts carried over (the canary check, 10 s). The test's
+four cuts were removed from the history afterwards (backup `memory-history.json.before-3.3.4-test-cleanup-20261202`).
+Not seen live: the kept level rising over hours, and a day of real agent traffic under it.
+
+**Found while deploying: a busy server never writes its saved prompts' canary.** 3.3.3.1 served seven hours of
+back-to-back agent turns without two idle minutes with the model loaded (`PromptCache.canaryIdle`; the gate unloads an
+idle model first), so its folder had no canary and 3.3.4 could not check it and started its own folder: every saved
+conversation would have been read again. Worked around by loading 3.3.3.1 idle for two minutes before the swap. Open:
+write the canary at the first save, or at unload, instead of waiting for an idle spell.
+
+**Engine speed: nothing exact and cheap is left, as sections 0.14 and 0.145 found.** Considered against this traffic:
+the waiting for late experts (the drive's bandwidth is the floor; prediction variants closed in 0.14), a cache warm-up
+at load (the first two replies after a load miss no more than later ones: 80 against 92 a token), the file tier for
+long conversations (it turns off the decode read-ahead), F6 and the learned next-layer correction (each needs a routing
+trace first), P2's dead-row skip (agent turns of 100–1,000 new tokens are bound by reading about 13 GB, not by the
+kernel). Open and worth a trace: replies under 400 tokens miss 93 experts a token against 81 in longer ones (the turn's
+prompt read displaces them), about 3 s a turn.
+
+**Saved prompts under a supervisor with sub-agents.** Production now keeps 8 conversations (`prompt_cache_entries`;
+3 had the supervisor read 13K tokens again after a reload). Each sub-agent start reads its 2K-token prompt again
+(12–16 s): Pi's tool declarations differ on every spawn (`tools_sha256` changes, `system_sha256` does not) and they
+come first in the prompt, so nothing can be reused. A matter for the harness; `request_texts` shows which text moves.
+The supervisor waits 7–12 s for the sub-agent's last save when it resumes (`prior_save_wait`; F7's rule, four times a
+day here).
+
 ## 1. Phase 0: done
 
 H1 and H2 were done on 2026-11-10, H3 on 2026-11-11. H3's screen on the real GLM and DeepSeek (one cold start per variant, replies identical to control everywhere) found no experiment switch that beats the default by 3%: early prefetch, prefetch into allocated slots, arriving-first, read lanes at any worker count, buffered reads, the protected cache, compact shrink, the admission variants, grouped prefill gate/up, Engram overlap and memo are neutral or worse; adaptive prefetch off, warm-after-restore and one prompt slice hurt. They are deleted (S4). Not screened: Qwen's switches, DeepSeek's restore and startup looks, the draft items (parked), and O18, which refuses exact mode. The screen's own findings were fixed and confirmed on the real models the same day (the hedge rule, the restart reply, the second long conversation); what is left of them is parked in section 7 (drive slowdown, GLM resume points). Baselines on 3.1 (short runs, 8 GB copy): first token on a 2,500-token prompt GLM 80 s, DeepSeek 149 s, Qwen 37 s; 200-token decode 0.72, 1.08 and 6.59 tok/s.

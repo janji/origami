@@ -33,6 +33,9 @@ public final class MemoryGovernor: @unchecked Sendable {
     /// This Mac's memory over time (`MemoryHistory`): each check and trim is recorded. `learns`: its learned budget
     /// caps the start and every regrowth (false when the user's memory_limit sets the budget).
     private let history: MemoryHistory?, learns: Bool
+    /// The level this Mac kept lately (`MemoryHistory.kept`) caps the start and every regrowth: true unless the user's
+    /// own memory_limit sets the budget (that one always starts at itself).
+    private let keeps: Bool
     /// The budget's ceiling: the cap, within the ledger's hard limit.
     private let budgetCap: UInt64
     private let pressureCutCount = Atomic<Int>(0)
@@ -44,12 +47,16 @@ public final class MemoryGovernor: @unchecked Sendable {
         let value = lowestCutTo.load(ordering: .relaxed)
         return value == .max ? nil : value
     }
-    /// What the budget climbs to: the cap, in either mode (in automatic mode past a learned start too, more carefully:
-    /// `MemoryGovernorPolicy.pastLearned`). A budget below it is temporarily reduced.
-    public var target: UInt64 { budgetCap }
+    /// What the budget climbs to now: the cap, in either mode (in automatic mode past a learned start too, more carefully:
+    /// `MemoryGovernorPolicy.pastLearned`), or the level this Mac kept lately while that is lower (`kept`). A budget
+    /// below it is temporarily reduced.
+    public var target: UInt64 { min(budgetCap, kept ?? budgetCap) }
+    /// The level macOS left Origami lately, or nil: no recent cut, or the user's memory_limit sets the budget.
+    public var kept: UInt64? { keeps ? history?.kept(cap: budgetCap, ceiling: memory.cap) : nil }
     /// What a cut is counted against (`budgetDeficitGBSeconds`, a request's "memory was cut"): the learned start in
-    /// automatic mode when there is one, else the cap; a budget still growing past its learned start was not cut.
-    private var deficitLevel: UInt64 { learned.map { min($0, budgetCap) } ?? budgetCap }
+    /// automatic mode when there is one, else what the budget climbs to; a budget still growing past its learned start
+    /// was not cut.
+    private var deficitLevel: UInt64 { learned.map { min($0, target) } ?? target }
     private let cutLock = NSLock()
     private var lastCutSaid: (reason: String, at: Date)?
     /// The last cut's reason and time, or nil (none since load), for `/v1/status`.
@@ -82,7 +89,7 @@ public final class MemoryGovernor: @unchecked Sendable {
 
     public init(
         ledger: MemoryLedger, memory: OrigamiMemory, trim: @escaping @Sendable () -> UInt64,
-        log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, learns: Bool = false,
+        log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, learns: Bool = false, keeps: Bool = false,
         initialSwapouts: UInt64? = nil,
         grow: @escaping @Sendable () -> Void = {}
     ) {
@@ -92,6 +99,7 @@ public final class MemoryGovernor: @unchecked Sendable {
         self.log = log
         self.history = history
         self.learns = learns
+        self.keeps = keeps
         self.grow = grow
         let cap = min(memory.cap, ledger.maximumUsableBytes)
         budgetCap = cap
@@ -120,6 +128,15 @@ public final class MemoryGovernor: @unchecked Sendable {
             _ = trim()
             log(
                 "memory: starting at \(OrigamiPlan.gigabytes(start)) instead of \(OrigamiPlan.gigabytes(from)), learned from this Mac's memory use (`memory_limit` sets it instead)"
+            )
+        }
+        if let start = kept, start + gb / 4 < ledger.usableBytes {
+            let from = ledger.usableBytes
+            ledger.setUsable(start)
+            ledger.recordCacheReliefRequest(targetBytes: start)
+            _ = trim()
+            log(
+                "memory: starting at \(OrigamiPlan.gigabytes(start)) instead of \(OrigamiPlan.gigabytes(from)): macOS took memory back above it in the last hours; it rises again by itself, about 1 GB an hour"
             )
         }
         markDeficit()
@@ -181,7 +198,7 @@ public final class MemoryGovernor: @unchecked Sendable {
         history?.observe(fit: MemoryGovernorPolicy.fit(reserved: reserved, available: available, floor: memory.floor))
         let change = policy.step(
             now: ProcessInfo.processInfo.systemUptime, available: available, reserved: reserved,
-            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, learned: learned)
+            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, learned: learned, kept: kept)
         ledger.setOptionalGrowthAllowed(!policy.optionalGrowthInhibited)
         ledger.setOptionalReadsAllowed(!policy.optionalReadsPaused)
         guard let change else {
@@ -207,7 +224,7 @@ public final class MemoryGovernor: @unchecked Sendable {
     package func apply(_ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64) {
         ledger.setUsable(change.target)
         if change.target < usable {
-            history?.trimmed(to: change.target, limit: memory.cap)
+            history?.trimmed(to: change.target, limit: memory.cap, from: usable)
             if change.reason.isPressure {
                 pressureCutCount.add(1, ordering: .relaxed)
                 lowestCutTo.min(change.target, ordering: .relaxed)

@@ -114,7 +114,7 @@ package struct MemoryGovernorPolicy: Sendable {
     package mutating func step(
         now: TimeInterval, available: UInt64, reserved: UInt64, usable: UInt64,
         swapouts: UInt64, pressure: MemoryPressureLevel, footprint: UInt64 = 0,
-        learned: UInt64? = nil
+        learned: UInt64? = nil, kept: UInt64? = nil
     ) -> Decision? {
         // A reset or unavailable counter must not underflow into a fictitious swap burst.
         if swapouts < sampledSwapouts {
@@ -254,6 +254,14 @@ package struct MemoryGovernorPolicy: Sendable {
                 recoveryBackoff -= 1
                 stableSince = now
             }
+        } else if now - stable >= 2 * Self.recoveryInterval, let level = held, usable >= level, let kept, level < min(cap, kept),
+            available >= Self.add(Self.subtract(min(cap, kept), level), floor / 2)
+        {
+            // Quiet this long under the level this Mac kept lately: back to it in one go. That level is already half way
+            // down from where the squeeze began, so it does not wait for 2 GB to spare, only for the squeeze to be over
+            // and for half the floor to stay free after it. A cut that follows lowers the kept level again.
+            held = min(cap, kept)
+            stableSince = now
         } else if now - stable >= 2 * Self.recoveryInterval, let level = held, usable >= level,
             available >= Self.add(floor, 2 * Self.gb)
         {
@@ -265,11 +273,13 @@ package struct MemoryGovernorPolicy: Sendable {
             stableSince = now
         }
 
+        // `kept` (`MemoryHistory.kept`): the level this Mac kept lately, which no regrowth passes; it rises by itself.
+        let top = min(cap, kept ?? cap)
         let grown =
             mode == .explicit
-            ? min(cap, held ?? cap)
+            ? min(top, held ?? cap)
             : min(
-                cap, held ?? .max, learned ?? .max,
+                top, held ?? .max, learned ?? .max,
                 Self.fit(reserved: reserved, available: available, floor: floor, slack: Self.growthSlack))
         // Cache allocation may stop on a transient pressure event before the governor
         // lowers its allowance. Retry that unfinished growth even if the allowance is
@@ -278,7 +288,7 @@ package struct MemoryGovernorPolicy: Sendable {
         // At or past the learned start, with nothing left below it to regain: grow past it, carefully (`pastLearned`).
         if mode == .automatic, let learned, !(grown > usable && grown - usable > Self.gb / 2), Self.add(usable, Self.gb / 4) >= learned {
             return pastLearned(
-                now: now, usable: usable, free: Self.fit(reserved: reserved, available: available, floor: floor, slack: Self.gb))
+                now: now, usable: usable, top: top, free: Self.fit(reserved: reserved, available: available, floor: floor, slack: Self.gb))
         }
         // Explicit targets include the final partial step; automatic retains its existing
         // hysteresis so harmless fluctuations in estimated headroom do not resize caches.
@@ -310,9 +320,9 @@ package struct MemoryGovernorPolicy: Sendable {
     /// is smaller; a cut within `pastLearnedRegret` seconds of such a step doubles the next wait (up to four times), and
     /// `pastLearnedCalm` seconds without a cut restore it. Cuts are taken and recorded as before, so the learned start
     /// stays honest.
-    private mutating func pastLearned(now: TimeInterval, usable: UInt64, free: UInt64) -> Decision? {
+    private mutating func pastLearned(now: TimeInterval, usable: UInt64, top: UInt64, free: UInt64) -> Decision? {
         if pastBackoff > 0, now - lastShrink >= Self.pastLearnedCalm { pastBackoff = 0 }
-        let gap = Self.subtract(cap, usable)
+        let gap = Self.subtract(top, usable)
         let least = min(gap, Self.gb / 2)
         let step = min(Self.pastLearnedStep, max(gap / 2, least), Self.subtract(free, usable))
         guard least > 0, step >= least else {

@@ -163,8 +163,9 @@ memory_result "$tmp/no-model" 1234567 "$now"
 check 0 "measured (another memory size): run \`origami tune --memory\`" "$bin" status
 memory_result "$tmp/no-model" "$(sysctl -n hw.memsize)" 2020-01-01T00:00:00Z
 check 0 "(over 90 days old)" "$bin" status
-# Cuts under the measured limit since it was measured make it stale only on three calendar days or more: 300 in one
-# evening do not. A memory_limit's advice follows the same rule (a limit always starts at itself; no server here).
+# Cuts under the measured limit since it was measured do not make it stale, on however many days (until 3.3.4 three
+# days did): the budget starts at the level this Mac kept instead. A memory_limit's advice still speaks from three
+# calendar days of cuts, not from 300 in one evening (a limit always starts at itself; no server here).
 memory_cuts() { # memory_cuts <seconds ago>...
     { printf '{"identity":"%s %s","buckets":[],"trims":[' "$(sysctl -n hw.model)" "$(sysctl -n hw.memsize)"
       sep=; for ago in "$@"; do printf '%s{"t":%s,"to":20000000000,"limit":22500000000,"model":"%s","context":8192}' "$sep" "$(( $(date +%s) - ago ))" "$tmp/no-model"; sep=,; done
@@ -174,7 +175,7 @@ memory_result "$tmp/no-model" "$(sysctl -n hw.memsize)" "$(date -u -v-5d +%Y-%m-
 memory_cuts $(seq 3600 10 6590)
 check 0 "Memory    automatic, using the measured 22.5 GB" "$bin" status
 memory_cuts 3600 172800 345600
-check 0 "(cut on 3 days since)" "$bin" status
+check 0 "Memory    automatic, using the measured 22.5 GB" "$bin" status
 rm -f "$tmp/data/tuning.json"
 check 0 "could not be held on this Mac (cut 3 times)" "$bin" status --json --memory-limit 22.5GB
 memory_cuts $(seq 3600 10 6590)

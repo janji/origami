@@ -61,6 +61,67 @@
   }
  },
  {
+  "state": "the measured limit, a little under it after a cut: normal, no warning",
+  "status": {
+   "memory": {
+    "available_bytes": 5840519168,
+    "budget_bytes": 22300000000,
+    "budget_mode": "explicit",
+    "cap_bytes": 25400000000,
+    "floor_bytes": 4294967296,
+    "footprint_bytes": 20400000000,
+    "last_cut": {
+     "at": "-40m",
+     "reason": "macOS reports memory pressure"
+    },
+    "recovery_target_bytes": 23000000000,
+    "reserved_bytes": 15860526304,
+    "start_bytes": 21600000000,
+    "target_bytes": 24400000000,
+    "temporarily_reduced": true
+   },
+   "memory_learned": {
+    "applied": false,
+    "auto_measure": "memory: measured automatically while idle: 25.4 GB",
+    "bytes": 14679362304,
+    "cap_bytes": 25400000000,
+    "days": 12.340277777777779,
+    "in_force": "memory: automatic, using the measured 25.4 GB",
+    "limit_advice": {
+     "applied": true,
+     "limit_bytes": null,
+     "measured": "2026-11-22T12:00:00Z",
+     "stale": null,
+     "suggested_bytes": 25400000000,
+     "text": "Chosen: 22.6GB — 7.5 tok/s on a repeat (highest limit this Mac kept); the automatic budget 24.0GB — cut 1 time; automatic mode uses it"
+    },
+    "minimum_bytes": 15679362304,
+    "regrowths": 297,
+    "trims": 131
+   }
+  },
+  "saved_settings": {
+   "memory_limit": {
+    "source": "default",
+    "value": "(fitted to this Mac)"
+   },
+   "memory_auto_measure": {
+    "source": "file",
+    "value": "true"
+   }
+  },
+  "job": null,
+  "words": {
+   "mark": "ok",
+   "title": "Origami uses 20.4 GB of the 25.4 GB it may use.",
+   "text": "Origami measured this limit on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back. Other apps are using memory, so Origami keeps to 22.3 GB for now (macOS took memory back 40 min ago). It tries more by itself, about 1 GB an hour.",
+   "buttons": [
+    "Stop measuring by itself",
+    "Change the limit…"
+   ]
+  }
+ },
+ {
   "state": "your limit, macOS took memory back now, a measurement found more",
   "status": {
    "memory": {

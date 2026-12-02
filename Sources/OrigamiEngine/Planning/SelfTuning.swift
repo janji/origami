@@ -191,12 +191,15 @@ public final class MemoryHistory: @unchecked Sendable {
         /// `context`: what was loaded. Each is nil in files written before it was recorded.
         public var t: Double, to: UInt64, limit: UInt64?
         public var model: String?, context: Int?
-        public init(t: Double, to: UInt64, limit: UInt64? = nil, model: String? = nil, context: Int? = nil) {
+        /// The budget it was cut from (nil in files written before 3.3.4): what `kept` needs.
+        public var from: UInt64?
+        public init(t: Double, to: UInt64, limit: UInt64? = nil, model: String? = nil, context: Int? = nil, from: UInt64? = nil) {
             self.t = t
             self.to = to
             self.limit = limit
             self.model = model
             self.context = context
+            self.from = from
         }
         /// A cut is evidence against `ceiling` only if it happened under it or a lower one; one of unknown ceiling only
         /// in automatic mode (`explicit` false), never against a memory_limit or a measured one. With a `scope` (the
@@ -258,9 +261,10 @@ public final class MemoryHistory: @unchecked Sendable {
             if open == nil { open = Bucket(t: start, fit: fit) } else { open!.fit = min(open!.fit, fit) }
         }
     }
-    public func trimmed(to budget: UInt64, limit: UInt64, now: Date = Date()) {
+    public func trimmed(to budget: UInt64, limit: UInt64, from: UInt64? = nil, now: Date = Date()) {
         lock.withLock {
-            trims.append(Trim(t: now.timeIntervalSince1970, to: budget, limit: limit, model: scope?.model, context: scope?.context))
+            trims.append(
+                Trim(t: now.timeIntervalSince1970, to: budget, limit: limit, model: scope?.model, context: scope?.context, from: from))
             if let fit = open?.fit { open!.fit = min(fit, budget) }
             // Written at once: a server stopped within 10 minutes still remembers its cuts.
             save()
@@ -318,6 +322,33 @@ public final class MemoryHistory: @unchecked Sendable {
         }
     }
 
+    /// `kept`: cuts this close together are one squeeze; the level rises this much an hour after it; in steps of this size.
+    public static let keptEpisode: Double = 60, keptRise: Double = 1e9, keptStep: UInt64 = 500_000_000
+    /// The level this Mac kept lately under `cap`, or nil (no cut still counts): for each squeeze (cuts within
+    /// `keptEpisode` of each other) half way between the budget it began at and the budget it ended at, `keptRise` higher
+    /// for each hour since; the least of them, in steps of `keptStep`. A limit not set by the user starts there and
+    /// regrows to it (`MemoryGovernor.kept`): a level macOS cut is tried again an hour or two later, not a minute later,
+    /// and a squeeze is forgotten within hours. Only cuts that count against `ceiling` (`Trim.counts`; default `cap`), the
+    /// limit in force now, for `scope`, and that record `from`.
+    public static func kept(trims: [Trim], cap: UInt64, ceiling: UInt64? = nil, scope: Scope? = nil, now: Date = Date()) -> UInt64? {
+        let time = now.timeIntervalSince1970
+        var level = Double(cap)
+        var last = -Double.infinity
+        var began: UInt64 = 0
+        for trim in trims.sorted(by: { $0.t < $1.t })
+        where trim.t <= time && trim.counts(against: ceiling ?? cap, explicit: true, scope: scope) {
+            guard let from = trim.from, from > trim.to else { continue }
+            if trim.t - last > keptEpisode { began = from }
+            last = trim.t
+            level = min(level, (Double(max(began, from)) + Double(trim.to)) / 2 + keptRise * (time - trim.t) / 3_600)
+        }
+        let stepped = UInt64(max(0, level)) / keptStep * keptStep
+        return stepped + keptStep <= cap ? stepped : nil
+    }
+    public func kept(cap: UInt64, ceiling: UInt64? = nil, now: Date = Date()) -> UInt64? {
+        lock.withLock { Self.kept(trims: trims, cap: cap, ceiling: ceiling, scope: scope, now: now) }
+    }
+
     /// The calendar days `trims` fell on. Cuts on three days or more are a Mac that cannot hold a limit; more cuts on
     /// fewer days are one bad evening (other jobs at once), which must not change the next two weeks.
     public static func days(_ trims: [Trim]) -> Int {
@@ -344,17 +375,6 @@ public final class MemoryHistory: @unchecked Sendable {
             "text":
                 "memory_limit \(OrigamiPlan.gigabytes(limit)) could not be held on this Mac (cut \(cuts) times); about \(size) is the most it kept: set memory_limit to \(size) (`origami config set memory_limit \(size)`) or remove it to let Origami choose (`origami config unset memory_limit`)",
         ]
-    }
-
-    /// The calendar days with cuts below `limit` under it or a lower ceiling since `date` (within the 14 days kept):
-    /// three or more make a measured limit stale.
-    public func cutDays(below limit: UInt64, since date: Date) -> Int {
-        lock.withLock {
-            Self.days(
-                trims.filter {
-                    $0.t >= date.timeIntervalSince1970 && $0.to < limit && $0.counts(against: limit, explicit: true, scope: scope)
-                })
-        }
     }
 
     public func limitAdvice(limit: UInt64, cap: UInt64, minimum: UInt64) -> [String: Any]? {
@@ -482,10 +502,10 @@ extension SelfTuning {
         return (low + above) / 2 / 100_000_000 * 100_000_000
     }
 
-    /// Why a measured memory limit no longer applies, or nil: another Mac or memory size, another model or context, cut
-    /// on three days or more since (`cutDays`, the rule that makes a memory_limit's advice), or older than `recheckAge`.
+    /// Why a measured memory limit no longer applies, or nil: another Mac or memory size, another model or context, or
+    /// older than `recheckAge`. Cuts do not make it stale: the budget then starts at what this Mac kept (`MemoryHistory.kept`).
     public static func memoryStaleness(
-        saved: [String: Any], current: [String: Any], savedContext: Int?, context: Int?, cutDays: Int, date: Date, now: Date = Date()
+        saved: [String: Any], current: [String: Any], savedContext: Int?, context: Int?, date: Date, now: Date = Date()
     ) -> String? {
         func text(_ value: Any?) -> String { value.map { "\($0)" } ?? "" }
         for (key, reason) in [("mac", "another Mac"), ("memory_bytes", "another memory size"), ("model", "another model")]
@@ -493,7 +513,6 @@ extension SelfTuning {
             return reason
         }
         if let context, savedContext != context { return "another context size" }
-        if cutDays >= 3 { return "cut on \(cutDays) days since" }
         if now.timeIntervalSince(date) > recheckAge { return "over \(Int(recheckAge / 86_400)) days old" }
         return nil
     }

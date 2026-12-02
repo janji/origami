@@ -125,15 +125,17 @@ public enum SlowedBy {
         return ("\(title) is running: \(what)", "Nothing to do: it ends by itself; Cancel on the dashboard stops it.", since)
     }
 
-    /// Whether the memory budget is at least 1 GB under what Origami may use (`memory.target_bytes`: the cap, or your
-    /// limit): the front then names the largest other apps (`memory_holders`).
+    /// Whether the memory budget is short: under 85% of what Origami may use (`memory.target_bytes`: the cap, or your
+    /// limit) and at least 1 GB under what it climbs back to now (`recovery_target_bytes`). The front then names the
+    /// largest other apps (`memory_holders`). A budget a little lower because other apps hold the rest, or resting at
+    /// the level this Mac kept lately, is this Mac's normal state, not a slowdown to report.
     public static func memoryShort(_ s: [String: Any]) -> Bool {
         guard let m = s["memory"] as? [String: Any], let budget = number(m["budget_bytes"]), let may = number(m["target_bytes"])
         else { return false }
-        return may - budget >= 1e9
+        return (number(m["recovery_target_bytes"]) ?? may) - budget >= 1e9 && budget < 0.85 * may
     }
 
-    /// The budget at least 1 GB under what Origami may use, in one of three cases (`MemoryGovernor`): cut below what it
+    /// The budget short (`memoryShort`), in one of three cases (`MemoryGovernor`): cut below what it
     /// climbs back to (`last_cut`, `recovery_target_bytes`), which it regains by itself; started at the budget learned
     /// from this Mac's memory use (`memory_learned`; automatic mode), which it grows past by itself as memory frees; or
     /// started small because little memory was free, which it grows out of too.
@@ -154,7 +156,11 @@ public enum SlowedBy {
         let toLimit =
             "it climbs back to your limit by itself, half the remaining way every 20 s while macOS is not short of memory; no reload needed"
         if let cut, back - budget >= 1e9 {
-            let grows = explicit ? toLimit : "it grows back by itself as memory stays free, a step every 20 to 60 s; no reload needed"
+            // Under the level this Mac kept lately (`MemoryHistory.kept`), the budget returns to that level first.
+            let grows =
+                back + 2.5e8 < may
+                ? "it grows back to \(size(back)) by itself as memory frees, then tries more, about 1 GB an hour; no reload needed"
+                : explicit ? toLimit : "it grows back by itself as memory stays free, a step every 20 to 60 s; no reload needed"
             return (
                 have + ": macOS took memory back" + ((cut["reason"] as? String).map { " because " + SlowReason.cutWhy($0) } ?? ""),
                 apps + "Quit what you do not need: " + grows + ".", cut["at"] as? String
@@ -214,7 +220,9 @@ public enum SlowedBy {
     }
 
     /// Warmed up, at its full memory, and the last replies still waited on drives for a fifth of their writing time or
-    /// more: the conversation uses more of the model than the memory holds. Whether this Mac can keep more.
+    /// more: the conversation uses more of the model than the memory holds. Whether this Mac can keep more. At the most
+    /// memory this Mac kept there is nothing to change, and a model larger than memory always waits some (a quarter of
+    /// the writing time at the median in two days of agent turns on a 32 GB Mac, a third at most): said only from 35%.
     static func memoryFull(_ s: [String: Any]) -> Found? {
         guard finished(s) ?? 1 > 0, !memoryShort(s), let wait = driveWait(s), wait >= 0.2, let m = s["memory"] as? [String: Any],
             let may = number(m["cap_bytes"])
@@ -225,6 +233,7 @@ public enum SlowedBy {
         let advice = (s["memory_learned"] as? [String: Any])?["limit_advice"] as? [String: Any]
         let most = advice?["applied"] as? Bool == true || limitAdvice(s).map { $0.1 <= $0.0 + 5e8 } == true
         if most {
+            guard wait >= 0.35 else { return nil }
             return (
                 text,
                 "Nothing to change: \(size(may)) is the most this Mac kept for Origami without macOS taking memory back, which is slower still."

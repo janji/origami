@@ -41,12 +41,12 @@ the dashboard's server already runs.
 
 - **Now.** What is happening, and the one next action when something is needed.
   - **Slowed by**, shown only while something slows Origami down now, also while a request runs: one line per
-    condition, what and then the fix, the costliest first and settings advice last. Memory 1 GB or more under what Origami may
-    use says why (cut by macOS, started at the budget learned from this Mac's memory use, or started small), names the three
+    condition, what and then the fix, the costliest first and settings advice last. Memory under 85% of what Origami may
+    use (and 1 GB or more under the level it climbs back to) says why (cut by macOS, started at the budget learned from this Mac's memory use, or started small), names the three
     apps that hold the most and that it grows back by itself as memory frees;
     just after Qwen loads, that it is warming up and that the first reply ends it; replies that waited on a drive for a
-    fifth of their writing time or more at full memory, that the conversation uses more of the model than fits and
-    whether this Mac can keep more;
+    fifth of their writing time or more at full memory (a third or more when the limit is already the most this Mac
+    kept), that the conversation uses more of the model than fits and whether this Mac can keep more;
     the others are a drive reading slowly or due for `origami refresh`, gone or not allowed, the hot copy building, without room or failed, heat, Low Power Mode,
     conversation saves paused, a prompt read again (and why), a job, waiting requests, a memory limit this Mac does not
     keep or one under the measured limit, and never tuned. `origami status` prints the same lines; apps read

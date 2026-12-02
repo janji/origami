@@ -258,43 +258,43 @@ func selfTuningMemoryStaleness() throws {
     let now = Date()
     let saved: [String: Any] = ["mac": "Mac14,12", "memory_bytes": 34_359_738_368, "model": "abc"]
     func stale(
-        _ current: [String: Any] = ["mac": "Mac14,12", "memory_bytes": 34_359_738_368], context: Int = 8192, cutDays: Int = 0,
-        age: Double = 0
+        _ current: [String: Any] = ["mac": "Mac14,12", "memory_bytes": 34_359_738_368], context: Int = 8192, age: Double = 0
     )
         -> String?
     {
         SelfTuning.memoryStaleness(
-            saved: saved, current: current, savedContext: 8192, context: context, cutDays: cutDays, date: now.addingTimeInterval(-age),
-            now: now)
+            saved: saved, current: current, savedContext: 8192, context: context, date: now.addingTimeInterval(-age), now: now)
     }
-    try require(stale() == nil && stale(cutDays: 2) == nil && stale(age: 89 * 86_400) == nil, "a current result was stale")
+    try require(stale() == nil && stale(age: 89 * 86_400) == nil, "a current result was stale")
     try require(stale(["mac": "Mac15,1", "memory_bytes": 34_359_738_368]) == "another Mac", "another Mac")
     try require(stale(["mac": "Mac14,12", "memory_bytes": 68_719_476_736]) == "another memory size", "another memory size")
     try require(stale(["mac": "Mac14,12", "model": "def"]) == "another model", "another model")
     try require(stale(context: 32768) == "another context size", "another context")
-    try require(stale(cutDays: 3) == "cut on 3 days since", "cuts on three days")
     try require(stale(age: 91 * 86_400) == "over 90 days old", "age")
 
-    // Only cuts below the measured limit, and after it was measured, count, by calendar day.
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-stale-\(UUID().uuidString)")
+    // Cuts do not make a measured limit stale: the budget starts at what this Mac kept instead. A squeeze (two cuts 8 s
+    // apart, 24.4 → 22.3 → 20.2 GB) leaves half way between its ends, 1 GB higher each hour since, in 0.5 GB steps, and
+    // is forgotten once that reaches the limit; another model's cuts, cuts under a higher limit, and cuts that do not
+    // say where they began, do not count.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-kept-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: folder) }
-    let history = MemoryHistory(file: folder.appendingPathComponent("memory-history.json"), identity: "fixture")
-    let day = 86_400.0
-    let measured = now.addingTimeInterval(-5 * day)
-    // Only cuts under the measured limit or a lower one count, not those under a higher limit. Two days apart: distinct
-    // calendar days in any time zone.
-    for (offset, level, limit) in [(-7 * day, 20, 22.5), (-4 * day, 21, 22.5), (-2 * day, 23, 22.5), (-2 * day, 21, 20), (-30, 19, 30)] {
-        history.trimmed(to: UInt64(level) * gb, limit: UInt64(limit * 1e9), now: now.addingTimeInterval(offset))
-    }
+    let scope = MemoryHistory.Scope(model: "a", context: 8192)
+    let history = MemoryHistory(file: folder.appendingPathComponent("memory-history.json"), identity: "fixture", scope: scope)
+    // As in production: the limit (25.4 GB) is its margin above the budget's cap (24.4 GB), and cuts carry the limit.
+    let cap: UInt64 = 24_400_000_000
+    let limit = cap + gb
+    try require(history.kept(cap: cap, ceiling: limit, now: now) == nil, "a level was kept before any cut")
+    history.trimmed(to: 22_300_000_000, limit: limit, from: cap, now: now.addingTimeInterval(-8))
+    history.trimmed(to: 20_200_000_000, limit: limit, from: 22_300_000_000, now: now)
+    history.trimmed(to: 15 * gb, limit: limit, now: now)
+    history.trimmed(to: 15 * gb, limit: limit + gb, from: cap, now: now)
+    let levels = [0, 0.4, 1.5, 3].map { history.kept(cap: cap, ceiling: limit, now: now.addingTimeInterval($0 * 3_600)) }
     try require(
-        history.cutDays(below: 22_500_000_000, since: measured) == 2,
-        "cuts before the measurement, above it or under a higher limit counted")
-    // 300 cuts in one evening are one day: not stale.
-    let noon = Calendar.current.startOfDay(for: now.addingTimeInterval(-4 * day)).timeIntervalSince1970 + 12 * 3_600
-    for index in 0..<300 { history.trimmed(to: 20 * gb, limit: 22_500_000_000, now: Date(timeIntervalSince1970: noon + Double(index))) }
-    try require(history.cutDays(below: 22_500_000_000, since: measured) == 2, "one evening's cuts counted as more than a day")
-    history.trimmed(to: 20 * gb, limit: 22_500_000_000, now: now)
-    try require(history.cutDays(below: 22_500_000_000, since: measured) == 3, "a third day since was lost")
+        levels == [22 * gb, 22_500_000_000, 23_500_000_000, nil],
+        "the kept level after a squeeze: \(levels.map { $0.map { Double($0) / 1e9 } })")
+    let other = MemoryHistory(
+        file: folder.appendingPathComponent("memory-history.json"), identity: "fixture", scope: .init(model: "b", context: 8192))
+    try require(other.kept(cap: cap, ceiling: limit, now: now) == nil, "another model's cuts set the kept level")
 
     let trials = [
         SelfTuning.MemoryTrial(limit: 22_500_000_000), SelfTuning.MemoryTrial(limit: 24 * gb, excluded: "cut 2 times"),

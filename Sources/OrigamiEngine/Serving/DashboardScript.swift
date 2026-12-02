@@ -579,7 +579,10 @@ enum DashboardScript {
           const inForce = measuredKind && a.applied === true && !!sugg && near(sugg);
           const yours = saved.memory_limit ? /^\d/.test(saved.memory_limit.value || "") : explicit && !inForce;
           const byItself = /measured automatically while idle/.test(ml.auto_measure || "");
-          const lower = m.temporarily_reduced && m.budget_bytes + 5e8 < may;
+          // As `SlowedBy.memoryShort`: a budget a little under the limit is this Mac's normal state, not a warning.
+          const lower = m.temporarily_reduced && m.budget_bytes < 0.85 * (m.target_bytes || may);
+          // Under the limit all the same: after a cut, or resting at the level this Mac kept lately (`MemoryHistory.kept`).
+          const keeps = !lower && (m.temporarily_reduced || (m.recovery_target_bytes || 0) + 2.5e8 < (m.target_bytes || 0));
           const w = { mark: "ok", lines: [], use: 0, measure: "", yours, testing };
           w.title = lower ? "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b>. It may use up to " + gb(may) + " but holds itself to " + gb(m.budget_bytes) + " for now."
             : "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b> of the " + gb(may) + " it may use.";
@@ -601,6 +604,7 @@ enum DashboardScript {
           if (lower && m.last_cut) w.lines.push("macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + ". Origami grows back by itself once memory is free again.");
           else if (lower && m.learned_start_bytes && !explicit) w.lines.push("Origami started at " + gb(m.learned_start_bytes) + ", what this Mac usually had free over the last " + Math.max(1, Math.round(ml.days || 0)) + " days. It grows by itself while memory stays free.");
           else if (lower) w.lines.push(explicit ? "macOS was short of memory when the model loaded, so Origami started lower. It grows back to your limit by itself." : "Little memory was free when the model loaded, so Origami started lower. It grows by itself while memory stays free.");
+          else if (keeps) w.lines.push("Other apps are using memory, so Origami keeps to " + gb(m.budget_bytes) + " for now" + (m.last_cut ? " (macOS took memory back " + ago(m.last_cut.at) + ")" : "") + ". It tries more by itself, about 1 GB an hour.");
           else if (cutAgo < 3600) w.lines.push("macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + ". Origami has grown back since.");
           if (a && !testing) {
             if (!measuredKind && sugg && yours) {

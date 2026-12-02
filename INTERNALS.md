@@ -2818,14 +2818,22 @@ about seven minutes). A cut within 600 s of such a step doubles that wait (`past
 3,600 s without a cut restore it. The history is the worst tenth of two weeks, not now, so growing past it when memory
 is really free is right; the cuts that follow are recorded as before (`MemoryGovernor.apply`), so the learned start
 stays honest. The deficit a request reports ("memory was cut by …") still counts against the learned start, so a
-budget growing past it was not cut; `memory.learned_start_bytes` gives the start. A limit (`memory_limit` or measured)
+budget growing past it was not cut; `memory.learned_start_bytes` gives the start. The user's `memory_limit`
 always starts at itself: history never lowers it, so one evening of pressure (other jobs at once) cannot slow the
 next two weeks. Within a session it keeps its ceiling, the level that held after a cut and the 1 GB raises back up.
+A limit the user did not set (measured or automatic) also follows **the level this Mac kept lately**
+(`MemoryHistory.kept`, `MemoryGovernor.kept`): each squeeze (cuts within 60 s of each other) leaves the level half way
+between the budget it began at and the budget it ended at, which rises 1 GB an hour since, in 0.5 GB steps; the least
+of them caps the start of a load and every regrowth (`MemoryGovernorPolicy.step`'s `kept`), and is what
+`recovery_target_bytes` reports. After a cut the budget returns to that level in one step once 40 s were quiet and
+half the floor stays free after it, without the 2 GB to spare that a raise past it asks for. So a level macOS cut is tried again an hour or two later, not a minute later, a
+squeeze is forgotten within hours, and the dashboard calls the budget short only under 85% of the limit and 1 GB
+under that level (`SlowedBy.memoryShort`).
 Trims are written to the file at once, each with the
 ceiling in force (the limit, measured or automatic cap): a trim counts against a ceiling only if it happened under that
 one or a lower one, so cuts under a higher limit tried earlier never pull a lower one down. Trims from files written
 before the ceiling was recorded count only in automatic mode, never against `memory_limit` or a measured limit. The
-same rule filters the advice's count and a measured limit's staleness.
+same rule filters the advice's count and the kept level.
 `MemoryHistory.limitAdvice` speaks only when the trims below a `memory_limit` fell on three calendar days or more in
 the 14 days (`MemoryHistory.days`; many on fewer days are a bad evening, not this Mac): their 20th percentile, plus
 the limit's margin over its budget, rounded down to 0.1 GB and never above the limit, is the suggestion, in
@@ -2836,9 +2844,9 @@ dashboard's Reset deletes it.
 **The measured limit.** `origami tune --memory` saves `memory@<model>@<context>` in tuning.json. Without
 `memory_limit`, a serving model whose own entry is current (`Tuning.memoryAdvice`) serves with its fastest limit exactly
 as if it were `memory_limit` (the ceiling and start, cut on real pressure, held and probed). It is stale
-(`SelfTuning.memoryStaleness`), shown but not applied, for another Mac, memory size, model or context, after cuts below
-it on three calendar days or more since it was measured (`MemoryHistory.cutDays`, the advice's rule) or past
-`recheckAge` (90 days). `Tuning.memoryLine` says which rule is in force: the startup
+(`SelfTuning.memoryStaleness`), shown but not applied, for another Mac, memory size, model or context, or past
+`recheckAge` (90 days). Cuts below it do not make it stale (until 3.3.4 cuts on three days did, and loads then started
+at the learned budget): the kept level above answers them. `Tuning.memoryLine` says which rule is in force: the startup
 log, `origami status` and `memory_learned.in_force` (the dashboard's memory line).
 
 **Trims during a request.** A trim can arrive at any moment. The rules that keep a request alive:

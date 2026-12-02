@@ -149,8 +149,9 @@ minutes); an hour without a cut restores the minute. Cuts are recorded as always
 
 Without `memory_limit`, a limit measured by `origami tune --memory`
 ([dashboard.md](dashboard.md#the-fastest-memory-limit)) for this model and context on this Mac is used
-as the ceiling and start, until it goes stale: cut on three different days since it was measured (under it or a lower limit), another memory size, or over
-90 days old. The startup log, `origami status` and the dashboard say which is in force ("memory: automatic, using the
+as the ceiling and start, until it goes stale: another memory size, or over 90 days old. When macOS takes memory back
+under it, Origami starts and regrows to the level this Mac kept (half way between where the cut began and ended), and
+tries higher again by itself, about 1 GB an hour. The startup log, `origami status` and the dashboard say which is in force ("memory: automatic, using the
 measured 22.5 GB", "memory: your limit 24.0 GB (ceiling)", or "not measured: run `origami tune --memory`").
 
 With `origami config set memory_auto_measure true` (or **Measure by itself when idle** on the dashboard's Memory line), a

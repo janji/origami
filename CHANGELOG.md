@@ -4,6 +4,27 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.4 (2026-12-02)
+
+Replies at temperature 0 are unchanged. Saved prompts carry over.
+
+- Changed: when macOS takes memory back, Origami now remembers the level this Mac kept: half way between where the
+  cut began and where it ended. A limit you did not set yourself (measured or automatic) starts there at the next load
+  and regrows to it, then tries higher by itself, about 1 GB an hour. Before, each load started at the full limit again
+  and was cut again within minutes on a busy Mac, and after a cut the budget stayed at the bottom until 2 GB more than
+  the floor were free (16 minutes at 17.9 GB in one case seen). It now returns to the kept level within a few minutes
+  of the squeeze ending (2 min 46 s when tested). Your own `memory_limit` still starts at itself.
+- Fixed: cuts on three different days made a measured limit "stale", and every load then started at a far lower
+  learned budget (15.7 GB of 25.4 GB on the development Mac, about a quarter slower) until Origami measured again
+  while idle. Cuts no longer make a measurement stale; the kept level answers them within hours.
+- Changed: the dashboard and `origami status` no longer list memory under "Slowed by" while the budget is within 15%
+  of the limit or resting at the level this Mac kept. Other apps using part of the memory is a working Mac's normal
+  state. The Memory line then says what Origami keeps to and that it tries more by itself. At the most memory this Mac
+  kept, "replies wait for the drive" is listed only from 35% of the writing time (it was 20%, which a model larger
+  than memory passes on almost every reply: 93% of the time in two days of agent turns).
+- Docs: agent harnesses that run a supervisor with sub-agents should raise `prompt_cache_entries` (3 by default, up
+  to 8), so the supervisor's saved conversation survives its sub-agents' turns.
+
 ## 3.3.3.1 (2026-12-02)
 
 Replies at temperature 0 change for requests that declare tools, because their prompt is now the one the model expects.

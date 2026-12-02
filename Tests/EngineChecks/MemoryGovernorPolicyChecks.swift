@@ -493,18 +493,83 @@ func memoryExplicitHeldLevelPolicy() throws {
     let scoped = folder.appendingPathComponent("scoped.json")
     let a = MemoryHistory(file: scoped, identity: "fixture", scope: .init(model: "a", context: 8192))
     for day in 0..<3 { a.trimmed(to: 21 * gb, limit: 29 * gb, now: now.addingTimeInterval(-Double(day) * 2 * 86_400)) }
-    let since = now.addingTimeInterval(-10 * 86_400)
     let b = MemoryHistory(file: scoped, identity: "fixture", scope: .init(model: "b", context: 8192))
     let a32 = MemoryHistory(file: scoped, identity: "fixture", scope: .init(model: "a", context: 32768))
     try memoryPolicyRequire(
-        a.cutDays(below: 29 * gb, since: since) == 3 && b.cutDays(below: 29 * gb, since: since) == 0
-            && a32.cutDays(below: 29 * gb, since: since) == 0 && b.limitAdvice(limit: 29 * gb, cap: 29 * gb, minimum: 0) == nil,
-        "One model's cuts counted for another: \(b.cutDays(below: 29 * gb, since: since))")
+        a.limitAdvice(limit: 29 * gb, cap: 29 * gb, minimum: 0) != nil && b.limitAdvice(limit: 29 * gb, cap: 29 * gb, minimum: 0) == nil
+            && a32.limitAdvice(limit: 29 * gb, cap: 29 * gb, minimum: 0) == nil,
+        "One model's cuts counted for another")
     let unkeyed = MemoryHistory.Trim(t: now.timeIntervalSince1970, to: 21 * gb, limit: 29 * gb)
     let scope = MemoryHistory.Scope(model: "b", context: 8192)
     try memoryPolicyRequire(
         unkeyed.counts(against: 29 * gb, explicit: false, scope: scope) && !unkeyed.counts(against: 29 * gb, explicit: true, scope: scope),
         "A cut of unknown model counts outside automatic mode")
+}
+
+/// The level this Mac kept lately (`MemoryHistory.kept`) caps the start and the regrowth of a limit the user did not
+/// set, and the user's own limit ignores it: after a squeeze from 25 to 21 GB the next load starts at 23 GB, a quiet Mac
+/// with free memory to spare does not pass it, and what the status calls reduced is measured against it.
+func memoryKeptLevelCapsRegrowth() throws {
+    let gb: UInt64 = 1_000_000_000
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-kept-policy-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let history = MemoryHistory(file: folder.appendingPathComponent("memory-history.json"), identity: "fixture")
+    // As in production: the limit (26 GB) is the ledger's margin above the budget's cap (25 GB); cuts carry the limit.
+    history.trimmed(to: 21 * gb, limit: 26 * gb, from: 25 * gb)
+    func started(keeps: Bool) throws -> (MemoryLedger, MemoryGovernor) {
+        let ledger = try MemoryLedger(ceiling: 26 * gb, transientMargin: gb, availableFloor: 4 * gb, budgetMode: .explicit)
+        let governor = MemoryGovernor(
+            ledger: ledger, memory: OrigamiMemory(cap: 26 * gb, start: 25 * gb, floor: 4 * gb, minimum: 8 * gb),
+            trim: { 0 }, log: { _ in }, history: history, keeps: keeps)
+        // The governor's own checks run on this Mac from here on: its swap counter is the Mac's (no `initialSwapouts`).
+        governor.start()
+        return (ledger, governor)
+    }
+    let (kept, keeper) = try started(keeps: true)
+    let (own, owner) = try started(keeps: false)
+    try memoryPolicyRequire(
+        kept.usableBytes == 23 * gb && keeper.target == 23 * gb && own.usableBytes == 25 * gb && owner.target == 25 * gb,
+        "The start after a squeeze: \(kept.usableBytes) (target \(keeper.target)), the user's limit \(own.usableBytes)")
+    var policy = MemoryGovernorPolicy(mode: .explicit, cap: 25 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
+    var usable = 23 * gb
+    for time in stride(from: 0.0, through: 600, by: 1) {
+        if let decision = policy.step(
+            now: time, available: 9 * gb, reserved: usable - gb, usable: usable, swapouts: 0, pressure: .normal, kept: 23 * gb),
+            decision.reason != .growthRetry
+        {
+            usable = decision.target
+        }
+    }
+    try memoryPolicyRequire(usable == 23 * gb, "A quiet Mac grew past the kept level: \(usable)")
+    for time in stride(from: 601.0, through: 700, by: 1) {
+        if let decision = policy.step(
+            now: time, available: 9 * gb, reserved: usable - gb, usable: usable, swapouts: 0, pressure: .normal, kept: 24 * gb),
+            decision.reason != .growthRetry
+        {
+            usable = decision.target
+        }
+    }
+    try memoryPolicyRequire(usable == 24 * gb, "The budget did not follow the kept level up: \(usable)")
+
+    // After a squeeze (two warnings 8 s apart: 24 → 23 → 22 GB) the budget is back at the kept level (23 GB) within two
+    // minutes of quiet with 5 GB free, less than the 2 GB to spare a raise past it asks for; without a kept level it waits.
+    func afterSqueeze(kept: UInt64?) -> UInt64 {
+        var policy = MemoryGovernorPolicy(mode: .explicit, cap: 25 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
+        var usable = 24 * gb
+        for time in stride(from: 0.0, through: 130, by: 1) {
+            let squeezed = time == 1 || time == 9
+            if let decision = policy.step(
+                now: time, available: 5 * gb, reserved: usable, usable: usable, swapouts: 0, pressure: squeezed ? .warning : .normal,
+                kept: time < 9 ? nil : kept),
+                decision.reason != .growthRetry
+            {
+                usable = decision.target
+            }
+        }
+        return usable
+    }
+    let (back, waiting) = (afterSqueeze(kept: 23 * gb), afterSqueeze(kept: nil))
+    try memoryPolicyRequire(back == 23 * gb && waiting == 22 * gb, "After a squeeze: \(back) with a kept level, \(waiting) without")
 }
 
 /// Time below target counts against `target`: automatic mode at a learned budget below the cap, with no cut, has no

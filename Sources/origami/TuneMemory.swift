@@ -385,9 +385,9 @@ extension Tuning {
 
     /// The measured suggestion for `origami status`, `/v1/status` and the dashboard (`limit_advice`, before the unmeasured
     /// one): this model's `memory@<key>` entry (without a key, the newest for the configured model and context), its text
-    /// for the limit set now, and whether it is stale (`SelfTuning.memoryStaleness`, counting the days `history` cut it since) or
+    /// for the limit set now, and whether it is stale (`SelfTuning.memoryStaleness`) or
     /// `applied`: with no memory_limit, a current result is the limit automatic mode serves with.
-    static func memoryAdvice(_ settings: Settings, key: String? = nil, history: MemoryHistory? = nil) -> [String: Any]? {
+    static func memoryAdvice(_ settings: Settings, key: String? = nil) -> [String: Any]? {
         let all = ((try? entries(settings)) ?? nil) ?? [:]
         let entry =
             key.map { all["memory@" + $0] as? [String: Any] }
@@ -403,7 +403,7 @@ extension Tuning {
         let stale = SelfTuning.memoryStaleness(
             saved: entry["identity"] as? [String: Any] ?? [:],
             current: ["mac": macModel, "memory_bytes": ProcessInfo.processInfo.physicalMemory], savedContext: entry["context"] as? Int,
-            context: settings.context, cutDays: best.flatMap { history?.cutDays(below: $0, since: date) } ?? 0, date: date)
+            context: settings.context, date: date)
         let applied = settings.memoryLimit == nil && stale == nil && best != nil
         return [
             "measured": entry["date"] ?? NSNull(), "limit_bytes": settings.memoryLimit.map { $0 as Any } ?? NSNull(),
