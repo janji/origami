@@ -227,17 +227,21 @@ private func httpServe(_ request: BoundedHTTPRequest) throws {
             request: parsed)
         do {
             _ = try writer.open()
-            var deltas: [[String: Any]] = []
             var rest = Substring(text)
             var cut = fuzzHash(Data(text.utf8))
+            // Each delta is framed as it comes and its temporaries freed, as the server does per token: kept until the
+            // end, a 1 MB reply in pieces of 1 to 7 characters held 300 MB and read as a memory finding (CI, 2026-12-02).
+            // Pieces of 1 to 7 characters up to 64 KB of reply, larger in proportion beyond: three families read a 1 MB
+            // reply in under a second instead of over the 2 s that count as a hang.
+            let pieces = 1 + text.utf8.count / 65_536
             while !rest.isEmpty {
-                let size = 1 + Int(cut % 7)
+                let size = pieces * (1 + Int(cut % 7))
                 cut = cut >> 3 | cut << 61
-                deltas += try stream.push(String(rest.prefix(size)))
+                try autoreleasepool { for delta in try stream.push(String(rest.prefix(size))) { _ = try writer.frames(delta) } }
                 rest = rest.dropFirst(size)
             }
             let (last, reason) = try stream.finish(reason: "stop")
-            for delta in deltas + last { _ = try writer.frames(delta) }
+            for delta in last { _ = try writer.frames(delta) }
             let usage = try ServingWire.usage(GenerationStatistics(promptTokens: 3, completionTokens: 2), family: .qwen)
             _ = try writer.close(reason: reason, usage: usage)
             _ = writer.body(message: ["role": "assistant", "content": text], reason: reason, usage: usage)
