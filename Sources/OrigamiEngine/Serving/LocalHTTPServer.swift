@@ -177,7 +177,7 @@ public struct LocalHTTPConfiguration: Sendable {
     /// Receives each finished request's record and its text units (system prompt, tools) by hash, when request
     /// records are on (`request_log`).
     public var recordRequest: (@Sendable ([String: Any], [String: String]) -> Void)? = nil
-    /// Request logs are metrics-only by default; collecting prompt/tool text requires an explicit caller opt-in.
+    /// Request logs are metrics-only by default; `request_texts` keeps each body, system prompt and tool list too.
     public var recordRequestTextUnits = false
     /// Non-secret build/model/configuration identities, attached even when parsing or admission fails.
     public var observationTags: [String: String] = [:]
@@ -1205,7 +1205,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 body["max_tokens"] = body["max_tokens"] ?? 1
                 let request = try ServingRequest.parse(
                     WireTranslation.chatBody(JSONSerialization.data(withJSONObject: body), format: .anthropic, vision: vision),
-                    model: configuration.model, contextTier: backend.status().contextTier, defaults: configuration.defaults,
+                    original: http.body, model: configuration.model, contextTier: backend.status().contextTier,
+                    defaults: configuration.defaults,
                     maximumStructureBytes: configuration.structureBytes)
                 let tokens: Int
                 do { tokens = try counting.promptTokens(request) } catch { throw ServingFailure.promptEncoding(error) }
@@ -1213,7 +1214,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 return
             }
             var parsed = try ServingRequest.parse(
-                WireTranslation.chatBody(http.body, format: format, generate: generate, vision: vision), model: configuration.model,
+                WireTranslation.chatBody(http.body, format: format, generate: generate, vision: vision), original: http.body,
+                model: configuration.model,
                 contextTier: backend.status().contextTier, defaults: configuration.defaults,
                 maximumStructureBytes: configuration.structureBytes)
             wire = WireWriter(
@@ -1617,6 +1619,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
             let hash = RequestRecorder.hash(text)
             record["tools_sha256"] = hash
             if configuration.recordRequestTextUnits { units[hash] = text }
+        }
+        // `request_texts`: the body as the client sent it, so a reply can be replayed from these records alone.
+        if configuration.recordRequestTextUnits {
+            let text = String(decoding: http.body, as: UTF8.self)
+            let hash = RequestRecorder.hash(text)
+            record["body_sha256"] = hash
+            units[hash] = text
         }
         if let first = request.messages.first(where: { $0["role"] == .string("user") }), let data = try? JSONEncoder().encode(first) {
             record["session"] = String(RequestRecorder.hash(String(decoding: data, as: UTF8.self)).prefix(12))

@@ -91,6 +91,8 @@ struct Settings {
     var mtpWeights: URL?
     /// Request records: a folder for one JSON line per request, or nil for none.
     var requestLog: URL?
+    /// `request_texts`: request records also keep each request's whole body, system prompt and tools, once by hash.
+    var requestTexts = false
     /// The key every request to the server must carry, or nil for none (the default).
     var apiKey: String?
     /// `listen lan`: the front listens on every interface (its model servers stay on 127.0.0.1); `local` (false, the
@@ -278,7 +280,11 @@ struct Settings {
         ),
         (
             "request_log",
-            "folder for a JSON line per request (sizes, timings, cache share; system prompts and tools stored once by hash); off unless set"
+            "folder for a JSON line per request (sizes, timings, cache share; texts only as hashes); off unless set"
+        ),
+        (
+            "request_texts",
+            "with request_log: also keep each request's whole body, system prompt and tools under units/, once each by hash, so a reply can be replayed (they hold the conversations; readable by you only, kept 30 days, at most 200 MB): true or false (default false)"
         ),
         (
             "api_key",
@@ -360,6 +366,7 @@ struct Settings {
         case "gpu_keepalive": return gpuKeepAlive.map { "\($0)" } ?? "auto"
         case "speculation": return mtpWeights?.path ?? "off"
         case "request_log": return requestLog?.path ?? "(off)"
+        case "request_texts": return "\(requestTexts)"
         case "api_key": return apiKey == nil ? "(off)" : "(set)"
         case "listen": return listenLAN ? "lan" : "local"
         case "lan_key": return lanOpen ? "off" : lanKey == nil ? "(none)" : "(set)"
@@ -585,6 +592,10 @@ struct Settings {
                 throw CLIError("idle_unload_minutes \"\(text)\" is a number of minutes up to 10080 (7 days), or off")
             }
             settings.idleUnloadMinutes = minutes
+        }
+        if let text = value("request_texts") {
+            guard let flag = parseBool(text) else { throw CLIError("request_texts \"\(text)\" is not true or false") }
+            settings.requestTexts = flag
         }
         if let text = value("status_messages") {
             guard let flag = parseBool(text) else { throw CLIError("status_messages \"\(text)\" is not true or false") }

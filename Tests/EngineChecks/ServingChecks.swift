@@ -818,7 +818,8 @@ func servingSamplingDefaults() throws {
     }
     let modes: [([String: Any], [UInt32])] = [
         ([:], old(0.7, 0.8, 1.5)), (["think": true], old(1, 0.95, 0)), (["tools": servingTestTools()], old(0.2, 0.9, 0)),
-        (["tools": servingTestTools(), "think": true], old(0.2, 0.9, 0)),
+        // Thinking with tools samples as thinking (its think block looped at 0.2: 2026-12-02 bug report).
+        (["tools": servingTestTools(), "think": true], old(1, 0.95, 0)),
     ]
     let qwen = SamplingDefaults.recommended(
         SamplingDefaults.values(generationConfig: ["temperature": 1.0, "top_k": 20, "top_p": 0.95, "do_sample": true]),
@@ -923,22 +924,39 @@ func servingThinkingBudgetAndAnswerRoom() throws {
             && ThinkCloser.limit(maximumTokens: 256, budget: nil) == 128 && ThinkCloser.limit(maximumTokens: 1024, budget: nil) == 512
             && ThinkCloser.limit(maximumTokens: 1, budget: nil) == 0,
         "Answer room arithmetic differs")
+    var token: (Int) -> Int = { 10 + $0 }
     func run(_ closer: ThinkCloser, closeAt: Int? = nil, steps: Int) -> [Int] {
         var output: [Int] = []
         var forced: [Int] = []
         for _ in 0..<steps {
             if forced.isEmpty, let next = closer.next(output) { forced = next }
-            output.append(forced.isEmpty ? (output.count == closeAt ? 9 : 1) : forced.removeFirst())
+            // Thinking that never repeats itself (10, 11, 12…), unless `token` writes it.
+            output.append(forced.isEmpty ? (output.count == closeAt ? 9 : token(output.count)) : forced.removeFirst())
         }
         return output
     }
     let room = ThinkCloser(open: true, maximumTokens: 2048, budget: nil, end: 9, closing: [7, 9])
     let roomOutput = run(room, steps: 1100)
     try servingAssert(
-        Array(roomOutput[1022..<1027]) == [1, 1, 7, 9, 1] && roomOutput.filter { $0 == 9 }.count == 1 && room.closedBy == "answer_room",
+        Array(roomOutput[1022..<1027]) == [1032, 1033, 7, 9, 1036] && roomOutput.filter { $0 == 9 }.count == 1
+            && room.closedBy == "answer_room",
         "Answer room close misplaced")
     let budget = ThinkCloser(open: true, maximumTokens: 2048, budget: 10, end: 9, closing: [7, 9])
-    try servingAssert(Array(run(budget, steps: 14)[9..<13]) == [1, 7, 9, 1] && budget.closedBy == "budget", "Budget close misplaced")
+    try servingAssert(Array(run(budget, steps: 14)[9..<13]) == [19, 7, 9, 22] && budget.closedBy == "budget", "Budget close misplaced")
+    // A block written again word for word closes once 512 tokens repeat: a 300-token cycle from token 100 at 100 + 300 + 512,
+    // a one-token loop at 1 + 512. A cycle that varies, or repeats fewer tokens, thinks on.
+    for (period, from, closesAt) in [(300, 100, 912), (1, 0, 513), (700, 50, 1450)] {
+        token = { $0 < from ? 10 + $0 : 10 + from + ($0 - from) % period }
+        let loop = ThinkCloser(open: true, maximumTokens: 8192, budget: nil, end: 9, closing: [7, 9])
+        let looped = run(loop, steps: 2000)
+        try servingAssert(
+            looped.firstIndex(of: 7) == closesAt && loop.closedBy == "repetition",
+            "Loop of \(period) tokens closed at \(looped.firstIndex(of: 7) ?? -1)")
+    }
+    token = { $0 < 400 ? 10 + $0 % 200 : 10 + $0 }
+    let once = ThinkCloser(open: true, maximumTokens: 8192, budget: nil, end: 9, closing: [7, 9])
+    try servingAssert(!run(once, steps: 2000).contains(7) && once.closedBy == nil, "A 200-token block written twice closed thinking")
+    token = { 10 + $0 }
     let own = ThinkCloser(open: true, maximumTokens: 2048, budget: 10, end: 9, closing: [7, 9])
     try servingAssert(!run(own, closeAt: 5, steps: 30).contains(7) && own.closedBy == nil, "Closed a block the model had closed")
     // A small cap without a budget thinks for its first half, then closes, instead of closing at token 0.
@@ -1539,6 +1557,28 @@ func servingImagePartsAndStructureBound() throws {
         "HTTP allowance \(http.admittedBytes), \(http.largeBodyBytes)")
 }
 
+/// Tool declarations reach the template in the client's key order, as the reference's Python dicts keep it: `type`, then
+/// `function` with `name`, `description`, `parameters`, and the schema as sent (chat and Anthropic wires). Sorted keys
+/// changed the prompt of every agent turn (2026-12-02 bug report: 5,459 tokens where the reference reads 5,472).
+func servingToolKeyOrder() throws {
+    let schema =
+        #"{"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "File"}, "a": {"type": "integer"}}}"#
+    let ordered = try TokenizerStack.orderedJSON(schema)
+    let chat = try ServingRequest.parse(
+        Data(
+            (#"{"messages": [{"role": "user", "content": "Hi"}], "tools": [{"type": "function", "function": {"name": "read", "description": "Read", "parameters": "#
+                + schema + "}}]}").utf8), contextTier: 8192)
+    try servingAssert(
+        chat.tools == [
+            .object(["type": "function", "function": .object(["name": "read", "description": "Read", "parameters": ordered])])
+        ], "Chat tool keys lost the client's order: \(chat.tools)")
+    let body = Data(
+        (#"{"model": "claude", "max_tokens": 9, "messages": [{"role": "user", "content": "Hi"}], "tools": [{"name": "read", "description": "Read", "input_schema": "#
+            + schema + "}]}").utf8)
+    let anthropic = try ServingRequest.parse(WireTranslation.chatBody(body, format: .anthropic), original: body, contextTier: 8192)
+    try servingAssert(anthropic.tools == chat.tools, "Anthropic tool keys lost the client's order: \(anthropic.tools)")
+}
+
 /// Anthropic Messages, OpenAI Responses and Ollama requests become OpenAI chat requests (system text, images, tool
 /// calls and results, tools, tool_choice, limits, thinking), and a reply with thinking, text and a tool call is written
 /// in each format, streamed and whole.
@@ -1834,6 +1874,25 @@ func servingRequestRecords() throws {
             && row["finish"] as? String == "stop" && row["scope"] as? String == "worker" && row["queue_seconds"] != nil
             && !hash.isEmpty && !FileManager.default.fileExists(atPath: unit.path) && permissions == 0o600,
         "Request record: \(row), permissions \(String(describing: permissions))")
+    // `request_texts`: the body as sent and the system prompt, once each by hash, so the request can be sent again.
+    configuration.recordRequestTextUnits = true
+    let keeping = try LocalHTTPServer(configuration: configuration, backend: ServingTestBackend(), ledger: ledger)
+    try keeping.start()
+    defer { _ = keeping.stopAndJoin() }
+    request.url = URL(string: "http://127.0.0.1:\(keeping.boundPort!)/v1/chat/completions")!
+    _ = try servingURL(request, session: session)
+    var kept: Data?
+    for _ in 0..<60 where kept == nil {
+        kept = try String(contentsOf: day, encoding: .utf8).split(separator: "\n").compactMap {
+            ((try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["body_sha256"] as? String).flatMap {
+                FileManager.default.contents(atPath: folder.appendingPathComponent("units/\($0).txt").path)
+            }
+        }.first
+        if kept == nil { Thread.sleep(forTimeInterval: 0.05) }
+    }
+    try servingAssert(
+        kept == request.httpBody && FileManager.default.fileExists(atPath: unit.path),
+        "request_texts did not keep the body and system prompt")
 }
 
 /// `ORIGAMI_KERNEL_PROFILE` through the serving record path (the worker's `LocalHTTPServer` → `HTTPRequestMetrics` →

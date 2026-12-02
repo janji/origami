@@ -62,6 +62,7 @@ SOFTWARE.
 import CoreFoundation
 import CryptoKit
 import Foundation
+import Jinja
 
 /// A JSON value, restricted to what a tool argument can be. Deliberately a
 /// concrete enum and not `Any`: the parser's output is compared in checks, and
@@ -1078,7 +1079,8 @@ public struct ServingDefaults: Sendable {
 public struct ServingRequest: Sendable {
     public let model: String
     public var messages: [[String: TemplateValue]]
-    public let tools: [[String: TemplateValue]]
+    /// Each declared tool as the template prints it (`ServingRequest.templateTools`).
+    public let tools: [Jinja.Value]
     public let definitions: [ToolDefinition]
     public let sampling: SamplingParameters
     public let seed: UInt64?
@@ -1236,8 +1238,9 @@ public struct ServingRequest: Sendable {
         return structure
     }
 
+    /// `original`: the client's body before `WireTranslation` (whose tool schemas keep their key order); nil is `data`.
     public static func parse(
-        _ data: Data, model: String = "qwen3.8-flash-next:4bit", contextTier: Int,
+        _ data: Data, original client: Data? = nil, model: String = "qwen3.8-flash-next:4bit", contextTier: Int,
         defaults: ServingDefaults = ServingDefaults(), maximumStructureBytes: Int = 1_024 * 1_024
     ) throws -> Self {
         guard contextTier > 0 else { throw ServingFailure("Invalid context tier", status: 503) }
@@ -1646,7 +1649,9 @@ public struct ServingRequest: Sendable {
         var request = try Self(
             model: requestedModel,
             messages: decoder.decode([[String: TemplateValue]].self, from: JSONSerialization.data(withJSONObject: messages)),
-            tools: decoder.decode([[String: TemplateValue]].self, from: JSONSerialization.data(withJSONObject: rawTools)),
+            tools: templateTools(
+                decoder.decode([[String: TemplateValue]].self, from: JSONSerialization.data(withJSONObject: rawTools)),
+                original: rawTools.isEmpty ? nil : client ?? data),
             definitions: definitions, sampling: sampling, seed: seed, maximumTokens: completionTokens, contextLimit: contextLimit,
             explicitOutputBudget: budget != nil && budget?.value != -1,
             reasoningEffort: effort, stopSequences: stops.filter { !$0.isEmpty }, stream: boolean(body["stream"], default: false),
@@ -1664,6 +1669,38 @@ public struct ServingRequest: Sendable {
             request.deadline = Date(timeIntervalSinceNow: try number("origami_time_limit", default: 0, range: 0...604_800))
         }
         return request
+    }
+
+    /// The tools as the template prints them with `tojson`: `type`, then `function` with `name`, `description` and
+    /// `parameters`, as OpenAI documents them and clients send them, and each schema's keys in the order of `original`
+    /// (chat and Ollama `function.parameters`, Responses `parameters`, Anthropic `input_schema`), as the reference's Python
+    /// dicts keep them. A Swift dictionary sorts keys: the model then read every tool in an order it was not trained on.
+    static func templateTools(_ tools: [[String: TemplateValue]], original: Data?) throws -> [Jinja.Value] {
+        var schemas: [String: Jinja.Value] = [:]
+        if let original, case .object(let body)? = try? TokenizerStack.orderedJSON(String(decoding: original, as: UTF8.self)),
+            case .array(let declared)? = body["tools"]
+        {
+            for case .object(let tool) in declared {
+                let function = if case .object(let inner)? = tool["function"] { inner } else { tool }
+                if case .string(let name)? = function["name"], schemas[name] == nil,
+                    let schema = function["parameters"] ?? function["input_schema"]
+                {
+                    schemas[name] = schema
+                }
+            }
+        }
+        return try tools.map { tool in
+            guard case .object(let function)? = tool["function"], case .string(let name)? = function["name"] else {
+                return try TokenizerStack.templateTool(tool)
+            }
+            return .object([
+                "type": "function",
+                "function": .object([
+                    "name": .string(name), "description": try Jinja.Value(any: function["description"]?.templateValue),
+                    "parameters": try schemas[name] ?? Jinja.Value(any: function["parameters"]?.templateValue),
+                ]),
+            ])
+        }
     }
 
     /// Most tuner switches remain exact-only. The explicitly approximate local

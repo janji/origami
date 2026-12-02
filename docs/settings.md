@@ -107,6 +107,7 @@ is no repetition penalty, so `repetition_penalty` in a model's files is not read
 | `commands` | `true` | answer `origami <verb>` chat messages |
 | `status_messages` | `false` | show progress of long prompts as thinking lines in streamed replies |
 | `request_log` | off | a folder for one JSON line per request (see [integration.md](integration.md#request-records)) |
+| `request_texts` | `false` | with `request_log`: also keep each request's whole body, system prompt and tools, once by hash, so a reply can be replayed |
 | `stopped` | `false` | set by `origami stop` and `origami start`: while true, the server keeps the dashboard up but loads no model |
 | `update_check` | `true` | look on GitHub for a newer release when the server starts and then at most once a day, and say so on the dashboard and in `origami status` and `origami doctor` ([guide.md](guide.md#updating)). The request goes to GitHub's public releases API with no account and carries only Origami's version (as its User-Agent); a failed or offline check says nothing. Nothing installs by itself. `false` turns it off |
 

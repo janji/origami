@@ -1648,5 +1648,6 @@ case "$out" in *'"qwen" : "qa"'*) echo "ok    the default model is its family's 
 check 0 '"aliases"' env ORIGAMI_MODEL=ga ORIGAMI_DATA_DIR="$ad" ORIGAMI_CONFIG="$ad/config.json" "$bin" model list --json
 printf '{"models":[{"name":"qwen","path":"%s"},{"name":"qc","path":"%s","added":"2026-03-01T00:00:00Z"}]}' "$ad/models/qa" "$ad/models/qd" > "$ad/models.json"
 check 0 "{\"model\": \"qwen\", \"path\": \"$ad/models/qa\"}" ask qwen
-kill "$aliasfront"; wait "$aliasfront" 2>/dev/null
+# `aenv … &` backgrounds a subshell: the server is its child, and outlived every run until 3.3.3.1.
+pkill -P "$aliasfront"; kill "$aliasfront"; wait "$aliasfront" 2>/dev/null
 [ "$failures" -eq 0 ] && echo "cli-checks: all passed" || { echo "cli-checks: $failures failed"; exit 1; }

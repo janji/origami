@@ -844,8 +844,10 @@ its `ensure_ascii`, `indent`, `separators` and `sort_keys`; swift-jinja's own so
 escapes `/` and non-ASCII, so a past call with a list or object argument never rendered as the model wrote it
 (`template_tojson_matches_python` compares the three templates with jinja2's rendering). The server sends a list or
 object argument as the model wrote it, compacted (`ParsedToolCall.texts`), so its keys keep their order on the way
-back. Tool schemas still reach the template with sorted keys (the request body is read with `JSONSerialization`), as
-do arguments sent as objects (the Anthropic and Ollama wires). `commonTokenPrefix` compares token IDs,
+back. Tool declarations print as `type`, then `function` with `name`, `description`, `parameters`, and each schema
+keeps the client's key order (`ServingRequest.templateTools` reads it from the client's own bytes, on every wire;
+`serving_tool_key_order`). Until 3.3.3 they were sorted, which changed every agent prompt (13 tokens in a 5.5K-token Pi
+turn). Arguments sent as objects (the Anthropic and Ollama wires) still reach the template with sorted keys. `commonTokenPrefix` compares token IDs,
 never characters, because BPE boundaries move. `systemBlockEnd` finds where a leading system block ends (for the
 system-prompt cache).
 
@@ -1742,7 +1744,11 @@ reaches the client.
 
 **Thinking budget** (`ThinkCloser`, all three models). When thinking would leave less than max(1024, 15% of `max_tokens`), at most half
 of `max_tokens` rounded up, for the answer, or passes a requested thinking budget, the driver forces the model's own early-exit sentence and `</think>`
-through as tokens, so the reply still ends with an answer (`usage.completion_tokens_details.reasoning_closed_by`).
+through as tokens, so the reply still ends with an answer (`usage.completion_tokens_details.reasoning_closed_by`:
+`answer_room` or `budget`). It does the same, `repetition`, when the block repeats itself word for word: its last 512
+tokens or more equal those just before them at one distance up to 4,096 (a per-distance run count, 4,096 compares a
+token). A model caught in such a loop wrote it until the budget (2026-12-02: 709 s, 41% of 8,215 thinking tokens
+repeated, the single generation slot held throughout).
 
 **JSON mode** (`JSONMode.swift`). `ServingRequest.responseFormat` holds a `JSONGrammar` compiled at parse time from
 `json_object` (any object) or a JSON Schema (unsupported keywords are a 400 naming them; nodes with no finite value
@@ -3589,7 +3595,8 @@ for reading and answered 503; otherwise it gets the 503 itself.
   model's recommendation, read once at start (Qwen: `generation_config.json`, else the GGUF its experts come from;
   GLM and DeepSeek: the GGUF's `general.sampling.temp`, `.top_k`, `.top_p`, `.min_p`, `.penalty_present`), over the
   fallback, which is Qwen's model card: temperature 0.7 without thinking, 1.0 with thinking, 0.2 when tools are
-  declared; top_p 0.8 / 0.95 / 0.9 in the same order; top_k 20; min_p 0; presence_penalty 1.5 for plain chat, else 0.
+  declared and thinking is off (thinking takes its own set with tools too: until 3.3.3 it got 0.2, and its think
+  blocks looped); top_p 0.8 / 0.95 / 0.9 in the same order; top_k 20; min_p 0; presence_penalty 1.5 for plain chat, else 0.
   Qwen's recommendation splits modes, so a single set from its files sets the thinking mode alone (its
   generation_config.json holds exactly the fallback's thinking values, so Qwen's defaults are unchanged bit for bit);
   a GGUF's set applies to every mode. `sampling custom` sets the saved values in every mode over that;
@@ -3963,7 +3970,7 @@ The README labels user-facing switches. The precise statements behind those labe
 | prompt-cache reuse (a saved prompt, a chat's next turn) | NUMERIC (section 9): replies agree until a near tie. |
 | fast mode, `speculation` | NUMERIC. |
 | `reasoning_effort`, thinking budgets and the request's thinking fields | change what is asked, so replies differ by design. |
-| omitted `temperature` | the defaults (0.7, 1.0 with thinking, 0.2 with tools) sample; exactness needs `temperature: 0`. |
+| omitted `temperature` | the defaults (0.7, 1.0 with thinking, 0.2 with tools and no thinking) sample; exactness needs `temperature: 0`. |
 
 ### `engine-checks`
 

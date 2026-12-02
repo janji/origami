@@ -619,6 +619,7 @@ enum Commands {
             let recorder = try RequestRecorder(folder: folder)
             let experts = ExpertVariant.note(model)
             http.recordRequest = { row, units in recorder.record(experts.map { row.merging(["experts": $0]) { $1 } } ?? row, units: units) }
+            http.recordRequestTextUnits = settings.requestTexts
             log("request records in \(folder.path)")
         }
         let httpLedger = try MemoryLedger(ceiling: http.admittedBytes + 2, transientMargin: 1, availableFloor: 1)
@@ -1087,6 +1088,7 @@ enum Commands {
             http.recordRequest = { row, units in
                 recorder.record(expertsNote.map { row.merging(["experts": $0]) { $1 } } ?? row, units: units)
             }
+            http.recordRequestTextUnits = settings.requestTexts
             log("request records in \(folder.path)")
         }
         let httpLedger = try MemoryLedger(ceiling: http.admittedBytes + 2, transientMargin: 1, availableFloor: 1)

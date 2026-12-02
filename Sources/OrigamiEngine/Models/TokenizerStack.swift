@@ -381,11 +381,17 @@ public final class TokenizerStack: Sendable {
 
     /// A tool declaration as the template shows it: its names, descriptions and schema are the client's text like a system
     /// message's, so markers in them stay text too.
-    package static func typedTool(_ value: TemplateValue) -> TemplateValue {
+    package static func typedTool(_ value: Jinja.Value) -> Jinja.Value {
         switch value {
         case .string(let text): return .string(typedText(text))
         case .array(let items): return .array(items.map(typedTool))
-        case .object(let fields): return .object(Dictionary(fields.map { (typedText($0.key), typedTool($0.value)) }) { first, _ in first })
+        case .object(let fields):
+            var typed: OrderedDictionary<ObjectKey, Jinja.Value> = [:]
+            for (key, field) in fields {
+                let name: ObjectKey = if case .string(let text) = key { .string(typedText(text)) } else { key }
+                if typed[name] == nil { typed[name] = typedTool(field) }
+            }
+            return .object(typed)
         default: return value
         }
     }
@@ -400,11 +406,15 @@ public final class TokenizerStack: Sendable {
     public func encodeChat(messages: [[String: TemplateValue]], tools: [[String: TemplateValue]] = [], reasoningEffort: String = "medium")
         throws -> [Int]
     {
-        try encodeNormalized(Self.normalizeMessages(messages), tools: tools, reasoningEffort: reasoningEffort)
+        try encodeNormalized(Self.normalizeMessages(messages), tools: tools.map(Self.templateTool), reasoningEffort: reasoningEffort)
+    }
+    /// A tool as a template value, its keys sorted (`ServingRequest` keeps a client's order instead).
+    public static func templateTool(_ tool: [String: TemplateValue]) throws -> Jinja.Value {
+        try Jinja.Value(any: tool.mapValues(\.templateValue))
     }
     /// `normalized` comes from `normalizeMessages`, once: normalizing again would turn image markers into text.
     public func encodeNormalized(
-        _ normalized: [[String: TemplateValue]], tools: [[String: TemplateValue]] = [], reasoningEffort: String = "medium"
+        _ normalized: [[String: TemplateValue]], tools: [Jinja.Value] = [], reasoningEffort: String = "medium"
     ) throws -> [Int] {
         guard ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(reasoningEffort) else {
             throw EngineError("Unsupported reasoning effort")
@@ -426,7 +436,7 @@ public final class TokenizerStack: Sendable {
                 ["high", "max"].contains(reasoningEffort) && xhigh
                 ? "xhigh" : reasoningEffort == "xhigh" && !xhigh ? "max" : reasoningEffort
         }
-        let tools = tools.map { $0.mapValues(Self.typedTool) }
+        let tools = tools.map(Self.typedTool)
         var ids: [Int]
         do {
             ids = try promptEncoding.encode(normalized, tools: tools, context: context, tokenizer: tokenizer)
@@ -466,7 +476,7 @@ public final class TokenizerStack: Sendable {
     }
     /// Valid JSON as a template value whose objects keep their keys in the text's order. Every string, number and literal
     /// is read as `TemplateValue` reads it, so values are typed as before; only the order is new.
-    static func orderedJSON(_ text: String) throws -> Jinja.Value {
+    package static func orderedJSON(_ text: String) throws -> Jinja.Value {
         let bytes = Array(text.utf8)
         var at = 0
         func peek() -> UInt8 {

@@ -3,8 +3,9 @@ import Foundation
 
 /// Opt-in request records (`request_log`). One JSON line per request in `requests-<day>.jsonl` (wire, client family, sizes, cache
 /// share, timings, how it finished), and each system prompt and tool list once under `units/<sha256>.txt`, so the
-/// prompt a harness really sends can be studied without logging every message. Files are readable by the owner only;
-/// day files older than 30 days go, and units stop being written beyond 200 MB.
+/// prompt a harness really sends can be studied without logging every message (with `request_texts`; also each request's
+/// body). Files are readable by the owner only; day files and units older than 30 days go, and units stop being written
+/// beyond 200 MB.
 public final class RequestRecorder: @unchecked Sendable {
     private let folder: URL, units: URL
     private let lock = NSLock()
@@ -61,9 +62,12 @@ public final class RequestRecorder: @unchecked Sendable {
 
     private func prune() {
         let cutoff = Date().addingTimeInterval(-30 * 86_400)
-        for url in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey]))
-            ?? []
-        where url.lastPathComponent.hasPrefix("requests-") {
+        let fm = FileManager.default
+        let listed = [folder, units].flatMap {
+            (try? fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        }
+        unitBytes = nil
+        for url in listed where url.lastPathComponent.hasPrefix("requests-") || url.pathExtension == "txt" {
             if let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified < cutoff {
                 try? FileManager.default.removeItem(at: url)
             }

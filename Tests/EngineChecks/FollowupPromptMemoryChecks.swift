@@ -28,8 +28,8 @@ func followupAdmittedPromptCacheParity() throws {
             _ messages: [[String: TemplateValue]], tools: [[String: TemplateValue]] = [],
             effort: String = "medium"
         ) throws -> [Int] {
-            let expected = try uncached.encodeNormalized(messages, tools: tools, reasoningEffort: effort)
-            let actual = try cached.encodeNormalized(messages, tools: tools, reasoningEffort: effort)
+            let expected = try uncached.encodeNormalized(messages, tools: tools.map(TokenizerStack.templateTool), reasoningEffort: effort)
+            let actual = try cached.encodeNormalized(messages, tools: tools.map(TokenizerStack.templateTool), reasoningEffort: effort)
             try followupRequire(actual == expected, "Admitted prompt cache changed exact token IDs")
             try followupRequire(ledger.reservedBytes == admitted, "Prompt cache grew its reservation during reuse")
             return actual

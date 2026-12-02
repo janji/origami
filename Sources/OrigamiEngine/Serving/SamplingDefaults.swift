@@ -35,7 +35,9 @@ public struct SamplingDefaults: Sendable, Equatable {
             source: "Origami's defaults")
     }()
 
-    public func mode(thinking: Bool, tools: Bool) -> SamplingParameters { tools ? self.tools : thinking ? self.thinking : plain }
+    /// Thinking takes the thinking set even with tools: near-greedy sampling (the tools set's 0.2) makes a think block
+    /// repeat itself, as Qwen's model card warns.
+    public func mode(thinking: Bool, tools: Bool) -> SamplingParameters { thinking ? self.thinking : tools ? self.tools : plain }
 
     /// These values with `values` (keys of `keys`) set in `modes`.
     public func setting(_ values: [String: Double], modes: [WritableKeyPath<Self, SamplingParameters>]? = nil, source: String) -> Self {

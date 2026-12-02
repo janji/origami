@@ -155,7 +155,8 @@ level once (`reasoning_efforts`):
 
 A request that sends none gets the server's `reasoning_effort` setting (default `none`). When thinking would leave
 less than max(1024, 15% of `max_tokens`) for the answer (capped at half of `max_tokens`), Origami closes the think
-block so the reply still ends with an answer (`usage.completion_tokens_details.reasoning_closed_by` says so).
+block so the reply still ends with an answer (`usage.completion_tokens_details.reasoning_closed_by` says so). It also
+closes a think block that starts repeating itself word for word (`reasoning_closed_by: repetition`).
 `/health` lists every thinking field.
 
 ### Saved prompts
@@ -353,8 +354,11 @@ asks about.
 ## Request records
 
 Off by default. `origami config set request_log ~/origami-requests` writes one JSON line per request (API, client,
-token counts, cache share, timings, how it finished) and each distinct system prompt and tool list once under
-`units/`, readable by you only, kept 30 days. Useful to see what a harness really sends.
+token counts, cache share, timings, how it finished), with the system prompt and tool list only as hashes. Useful to
+see what a harness really sends. `origami config set request_texts true` also keeps each distinct system prompt, tool
+list and whole request body once under `units/` (named by the line's `system_sha256`, `tools_sha256` and
+`body_sha256`), so a bad reply can be sent again exactly. They hold your conversations: readable by you only, kept 30
+days, at most 200 MB.
 
 ## Security
 

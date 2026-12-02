@@ -4,6 +4,23 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.3.1 (2026-12-02)
+
+Replies at temperature 0 change for requests that declare tools, because their prompt is now the one the model expects.
+Other replies are unchanged, except a think block that repeats itself word for word, which now closes.
+
+- Fixed: tools reached the model with their keys sorted alphabetically (`description` before `name`, a schema's
+  `properties` before `type`), not in the order apps send them and the model learned them. Every agent turn read a
+  prompt the model was never trained on (13 tokens differed in a 5,500-token Pi turn). Tools now keep the app's order
+  on every API. Saved prompts that include tools are read again once.
+- Changed: a request with thinking and tools now samples with the thinking values (temperature 1.0, top_p 0.95, the
+  model's recommendation) instead of the values for tools without thinking (0.2, 0.9). Near-greedy thinking looped.
+- New: a think block that repeats itself word for word (512 tokens or more) closes as at a thinking budget, and the
+  reply goes on to its answer (`reasoning_closed_by: repetition`). One such loop had held the server for 12 minutes.
+- New: `request_texts true`, with `request_log`, keeps each request's whole body, system prompt and tools once by hash,
+  so a bad reply can be sent again exactly. The documentation had promised the system prompts and tool lists, but none
+  were kept.
+
 ## 3.3.3 (2026-12-01)
 
 - Fixed: a request that added a large image to a long conversation could fail at once with "Insufficient memory for

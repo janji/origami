@@ -948,6 +948,7 @@ let tests: [(String, () throws -> Void)] =
         ("routing_profile_miss_ranking", routingProfileMissRanking),
         ("serving_image_parts_structure_bound", servingImagePartsAndStructureBound),
         ("serving_wire_translations", servingWireTranslations),
+        ("serving_tool_key_order", servingToolKeyOrder),
         ("serving_wire_endpoints", servingWireEndpoints),
         ("serving_request_records", servingRequestRecords),
         ("serving_kernel_profile_record", servingKernelProfileRecord),

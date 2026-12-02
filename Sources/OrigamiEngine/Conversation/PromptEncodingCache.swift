@@ -58,7 +58,7 @@ final class PromptEncodingCache: @unchecked Sendable {
     }
 
     func encode(
-        _ normalized: [[String: TemplateValue]], tools: [[String: TemplateValue]],
+        _ normalized: [[String: TemplateValue]], tools: [Jinja.Value],
         context additional: [String: any Sendable], tokenizer: any Tokenizers.Tokenizer
     ) throws -> [Int] {
         lock.lock()
@@ -87,7 +87,7 @@ final class PromptEncodingCache: @unchecked Sendable {
         }
         messages = retained
         var context: [String: Jinja.Value] = ["messages": .array(values), "add_generation_prompt": .boolean(true)]
-        if !tools.isEmpty { context["tools"] = try .array(tools.map { try Jinja.Value(any: $0.mapValues(\.templateValue)) }) }
+        if !tools.isEmpty { context["tools"] = .array(tools) }
         for (key, value) in additional { context[key] = try Jinja.Value(any: value) }
         for (key, value) in specials { context[key] = value }
         let rendered = try template.render(context)

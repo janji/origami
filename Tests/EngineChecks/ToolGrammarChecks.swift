@@ -384,19 +384,17 @@ func templateContinuationRoundTrip() throws {
 /// exactly as Python does, and the filter's options match it too. The expected texts and hashes come from jinja2 3.x with
 /// transformers' environment (ImmutableSandboxedEnvironment, trim_blocks, lstrip_blocks, loopcontrols, its `tojson`),
 /// rendering the same messages with `enable_thinking`, `thinking`, `reasoning_effort="medium"` and
-/// `clear_thinking`/`drop_thinking` false. Tool schemas reach the template with sorted keys (the request body is read
-/// with JSONSerialization), so the schema here is written sorted.
+/// `clear_thinking`/`drop_thinking` false. The tool is sent with its keys out of sorted order, and renders in the order sent.
 func templateToJSONMatchesPython() throws {
     let arguments =
         #"{"path": "src/雪.txt", "edits": [{"oldText": "a/b <x> & 'q'", "newText": "ü\n\"z\"\t"}], "line": 12, "ratio": 1.0, "#
         + #""tiny": 1e-05, "flags": {"dry": false, "note": null, "on": true}}"#
     let schema =
-        #"{"description": "Edit a file under src/ (ü)", "name": "edit", "parameters": {"properties": {"edits": {"items": "#
-        + #"{"properties": {"newText": {"type": "string"}, "oldText": {"type": "string"}}, "type": "object"}, "type": "array"}, "#
-        + #""path": {"description": "Like src/a.txt", "type": "string"}}, "required": ["path", "edits"], "type": "object"}}"#
+        #"{"name": "edit", "description": "Edit a file under src/ (ü)", "parameters": {"type": "object", "required": ["path", "edits"], "#
+        + #""properties": {"path": {"type": "string", "description": "Like src/a.txt"}, "edits": {"type": "array", "items": "#
+        + #"{"type": "object", "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}}}}}}}"#
     let body: [String: Any] = [
         "model": "m", "reasoning_effort": "medium",
-        "tools": [["type": "function", "function": try JSONSerialization.jsonObject(with: Data(schema.utf8))]],
         "messages": [
             ["role": "system", "content": "Be brief."], ["role": "user", "content": "Fix it"],
             [
@@ -406,15 +404,17 @@ func templateToJSONMatchesPython() throws {
             ["role": "tool", "tool_call_id": "call_1", "content": "done"], ["role": "user", "content": "Next"],
         ],
     ]
-    let request = try ServingRequest.parse(JSONSerialization.data(withJSONObject: body), contextTier: 8192)
+    let request = try ServingRequest.parse(
+        Data(#"{"tools": [{"type": "function", "function": "#.utf8) + Data(schema.utf8) + Data("}], ".utf8)
+            + JSONSerialization.data(withJSONObject: body).dropFirst(), contextTier: 8192)
     let parts = [
         schema, #"[{"oldText": "a/b <x> & 'q'", "newText": "ü\n\"z\"\t"}]"#, #"{"dry": false, "note": null, "on": true}"#, "1.0",
         "1e-05",
     ]
     for (folder, digest) in [
-        ("qwen3.8-flash-next", "6e89d12c560c30a3e9abb690472dee17bf33618bc3c2161a10ee3a0730cce42e"),
-        ("glm-5.3-flash", "d79ab3c7cb5b4e351b18851a5dbc4c751fe9262d0a6ffb592216ac126228aec1"),
-        ("deepseek-v4.1-flash", "76455cb575297a92e2f354f6c55f0ce868c09c16f29162bb8212cf130605d047"),
+        ("qwen3.8-flash-next", "f219d8478bd34688d3c62709e9306133224cda008c517a4ec15c2ba92c00f159"),
+        ("glm-5.3-flash", "249d3320295e8939aa51f8f6e36ba3c7446080ec9ab3853950dd913766d6b439"),
+        ("deepseek-v4.1-flash", "74b7010725699979e8733a53ceeb4d33bfa5a6b3ed142db572c07544005fb9ca"),
     ] {
         let stack = try tinyFamilyTokenizer(String(contentsOf: CheckFixtures.file("models/\(folder)/chat_template.jinja"), encoding: .utf8))
         let rendered = try stack.decode(ServingPrompt.encode(request, tokenizer: stack))
