@@ -3,7 +3,7 @@
 
 Usage: python3 Tests/engine-checks-report.py engine-checks.json
 Exits 1 on a failed check, a report that did not cover every check, or an unexpected skip. A skip is expected only
-for a missing or unusable GPU or too little free disk (host resources), or for an outside input: a check-only
+for a missing or unusable GPU, too little free disk or too little available memory (host resources), or for an outside input: a check-only
 variable named in docs/switches.md (the section "Variables read only by the checks"). Anything else hides a check.
 """
 import json
@@ -11,7 +11,7 @@ import pathlib
 import re
 import sys
 
-HOST = re.compile(r"needs an Apple-silicon GPU|no Metal|Metal unavailable|TensorOps need Metal 4|GB free disk")
+HOST = re.compile(r"needs an Apple-silicon GPU|no Metal|Metal unavailable|TensorOps need Metal 4|GB free disk|MiB available, under")
 
 
 def outside_inputs(root):
