@@ -13,6 +13,8 @@ package final class ExpertGPUResidency: ExpertSlotObserver {
     private unowned(unsafe) let eviction: ExpertCacheEviction
     private(set) var gpuKeys: MTLBuffer?, gpuSlots: MTLBuffer?
     private var gpuEpoch: UInt32 = 1, gpuHeldLayers: UInt64 = 0
+    /// The cache's geometry when it was made: `gpuKeys` has an entry per key (`ExpertCache.layers * expertsPerLayer`).
+    private let experts = ExpertCache.expertsPerLayer, keys = ExpertCache.layers * ExpertCache.expertsPerLayer
     /// Per class, its slots' table entries: the first one's index and how many there are.
     private var base: [Int] = [0], capacity: [Int] = [0]
     /// The core's classes (`configure`).
@@ -37,7 +39,7 @@ package final class ExpertGPUResidency: ExpertSlotObserver {
 
     package func isHeld(_ slot: Int, key: Int?, sizeClass c: Int) -> Bool {
         guard gpuHeldLayers != 0, gpuPublished[c][slot], let key else { return false }
-        return gpuHeldLayers & (1 << UInt64(key / 512)) != 0
+        return gpuHeldLayers & (1 << UInt64(key / experts)) != 0
     }
     package func didVerify(_ slot: Int, sizeClass c: Int, in slots: ExpertSlotClass) { publishGPU(slot, c, slots) }
     package func willForget(_ key: Int, slot: Int?, sizeClass c: Int) {
@@ -73,9 +75,9 @@ package final class ExpertGPUResidency: ExpertSlotObserver {
     func table(device: MTLDevice, ledger: MemoryLedger) throws -> (keys: MTLBuffer, slots: MTLBuffer) {
         if let gpuKeys, let gpuSlots { return (gpuKeys, gpuSlots) }
         let capacity = capacity.reduce(0, +)
-        let bytes = UInt64(48 * 512 * 8 + capacity * 8)
+        let bytes = UInt64(keys * 8 + capacity * 8)
         let reservation = try ledger.reserve(bytes: bytes, category: "decode-residency-table")
-        guard let keys = device.makeBuffer(length: 48 * 512 * 8, options: .storageModeShared),
+        guard let keys = device.makeBuffer(length: keys * 8, options: .storageModeShared),
             let addresses = device.makeBuffer(length: capacity * 8, options: .storageModeShared)
         else {
             try ledger.release(reservation)
@@ -102,7 +104,7 @@ package final class ExpertGPUResidency: ExpertSlotObserver {
         if gpuEpoch > UInt32.max - 1_000_000, gpuHeldLayers == 0, let gpuKeys {
             // Restart the epochs (after billions of commands, with none queued): every published record becomes epoch 0.
             let entries = gpuKeys.contents().assumingMemoryBound(to: UInt64.self)
-            for i in 0..<(48 * 512) where entries[i] != 0 { entries[i] &= 0xFFFF_FFFF }
+            for i in 0..<keys where entries[i] != 0 { entries[i] &= 0xFFFF_FFFF }
             gpuEpoch = 1
         }
         gpuHeldLayers |= 1 << UInt64(layer)

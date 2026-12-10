@@ -272,7 +272,7 @@ public final class FusedHCDecode {
     /// `mixedBF16` (the fused up/epilogue kernel writes it from the stored mixed value).
     package func encodeRow(
         _ command: MTLCommandBuffer, residualBF16: MTLBuffer, normWeights: MTLBuffer,
-        downWeights: Projection, upWeights: Projection, injectionWeights: MTLBuffer,
+        downWeights: Projection, upWeights: Projection, injectionWeights: MTLBuffer?,
         buffers: RowBuffers, residualFP32: MTLBuffer? = nil, mixedBF16: MTLBuffer? = nil
     ) throws {
         let sizes =
@@ -282,10 +282,10 @@ public final class FusedHCDecode {
         guard !active, all.count == sizes.count,
             zip(all, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(all.map { ObjectIdentifier($0) }).count == all.count,
-            !all.contains(where: { $0 === residualBF16 || $0 === normWeights || $0 === injectionWeights }),
+            !all.contains(where: { $0 === residualBF16 || $0 === normWeights || (injectionWeights != nil && $0 === injectionWeights!) }),
             residualBF16.device.registryID == device.registryID, residualBF16.length >= 10240 * 2,
             normWeights.device.registryID == device.registryID, normWeights.length >= 10240 * 2,
-            injectionWeights.device.registryID == device.registryID, injectionWeights.length >= 4 * 10240 * 4,
+            injectionWeights.map({ $0.device.registryID == device.registryID && $0.length >= 4 * 10240 * 4 }) ?? true,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued
         else {
             throw EngineError("Invalid caller-owned HC row-one region")
@@ -316,10 +316,13 @@ public final class FusedHCDecode {
         try epilogue.encode(
             command, norm: buffers.norm, rawUp: buffers.rawUp, mixed: buffers.mixed,
             captured: buffers.capturedUp, exceptions: buffers.exceptions, rows: 1)
-        try dense.encodeRows(
-            command, input: buffers.norm, weights: injectionWeights, output: buffers.rawInjection,
-            partials: nil, rows: 1, width: 10240, outputs: 4, outputBF16: true)
-        try handoff(command, pipeline: lookupFloat, input: buffers.rawInjection, output: buffers.injection, count: 4, table: injectionTable)
+        if let injectionWeights {
+            try dense.encodeRows(
+                command, input: buffers.norm, weights: injectionWeights, output: buffers.rawInjection,
+                partials: nil, rows: 1, width: 10240, outputs: 4, outputBF16: true)
+            try handoff(
+                command, pipeline: lookupFloat, input: buffers.rawInjection, output: buffers.injection, count: 4, table: injectionTable)
+        }
     }
 
     /// `hc_decode_fusion` row HC: entry (fused narrow + grouped RMS + narrow when `residualFP32` is given, else the
@@ -327,13 +330,14 @@ public final class FusedHCDecode {
     /// + lookup. Every stored word equals the eight-dispatch route's (HCDecodeFusionSelfChecks).
     private func encodeFusedRow(
         _ command: MTLCommandBuffer, residualBF16: MTLBuffer, normWeights: MTLBuffer,
-        downWeights: Projection, upWeights: Projection, injectionWeights: MTLBuffer,
+        downWeights: Projection, upWeights: Projection, injectionWeights: MTLBuffer?,
         buffers: RowBuffers, residualFP32: MTLBuffer?, mixedBF16: MTLBuffer?
     ) throws {
         guard let fusedDown, let fusedUp, let fusedInjection else { throw EngineError("hc_decode_fusion pipelines are unavailable") }
         let all = buffers.all
         for extra in [residualFP32, mixedBF16].compactMap({ $0 }) {
-            guard extra.device.registryID == device.registryID, extra !== residualBF16, extra !== normWeights, extra !== injectionWeights,
+            guard extra.device.registryID == device.registryID, extra !== residualBF16, extra !== normWeights,
+                injectionWeights == nil || extra !== injectionWeights!,
                 !all.contains(where: { $0 === extra }),
                 ![downWeights.words, downWeights.scales, downWeights.biases, upWeights.words, upWeights.scales, upWeights.biases].contains(
                     where: { $0 === extra })
@@ -409,26 +413,28 @@ public final class FusedHCDecode {
             threadsPerThreadgroup: MTLSize(width: 32 * simdGroups, height: 1, depth: 1))
         upEncoder.endEncoding()
 
-        let plan = try dense.executionPlan(rows: 1, width: 10240, outputs: 4)
-        guard plan.kind == .gemv, !plan.matrixIsInput, plan.reductionSIMDGroups == 8 else {
-            throw EngineError("hc_decode_fusion requires the current row-one injection GEMV plan")
+        if let injectionWeights {
+            let plan = try dense.executionPlan(rows: 1, width: 10240, outputs: 4)
+            guard plan.kind == .gemv, !plan.matrixIsInput, plan.reductionSIMDGroups == 8 else {
+                throw EngineError("hc_decode_fusion requires the current row-one injection GEMV plan")
+            }
+            guard let injectionEncoder = command.makeComputeCommandEncoder() else {
+                throw EngineError("HC fused injection encoder allocation failed")
+            }
+            KernelProfile.note(injectionEncoder, bytes: 4 * 10240 * 4)
+            injectionEncoder.setComputePipelineState(fusedInjection)
+            for (index, buffer) in [injectionWeights, buffers.norm, buffers.rawInjection].enumerated() {
+                injectionEncoder.setBuffer(buffer, offset: 0, index: index)
+            }
+            let injectionShape = [UInt32(10240), 4, 1, UInt32(plan.reductionSIMDGroups)]
+            injectionShape.withUnsafeBytes { injectionEncoder.setBytes($0.baseAddress!, length: $0.count, index: 3) }
+            injectionEncoder.setBuffer(buffers.injection, offset: 0, index: 4)
+            injectionEncoder.setBuffer(injectionTable, offset: 0, index: 5)
+            injectionEncoder.dispatchThreadgroups(
+                MTLSize(width: 4, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: plan.reductionSIMDGroups, depth: 1))
+            injectionEncoder.endEncoding()
         }
-        guard let injectionEncoder = command.makeComputeCommandEncoder() else {
-            throw EngineError("HC fused injection encoder allocation failed")
-        }
-        KernelProfile.note(injectionEncoder, bytes: 4 * 10240 * 4)
-        injectionEncoder.setComputePipelineState(fusedInjection)
-        for (index, buffer) in [injectionWeights, buffers.norm, buffers.rawInjection].enumerated() {
-            injectionEncoder.setBuffer(buffer, offset: 0, index: index)
-        }
-        let injectionShape = [UInt32(10240), 4, 1, UInt32(plan.reductionSIMDGroups)]
-        injectionShape.withUnsafeBytes { injectionEncoder.setBytes($0.baseAddress!, length: $0.count, index: 3) }
-        injectionEncoder.setBuffer(buffers.injection, offset: 0, index: 4)
-        injectionEncoder.setBuffer(injectionTable, offset: 0, index: 5)
-        injectionEncoder.dispatchThreadgroups(
-            MTLSize(width: 4, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: plan.reductionSIMDGroups, depth: 1))
-        injectionEncoder.endEncoding()
         decodeFusedRows += 1
         if residualFP32 != nil { decodeFusedEntries += 1 }
         if mixedBF16 != nil { decodeFusedMixedNarrows += 1 }

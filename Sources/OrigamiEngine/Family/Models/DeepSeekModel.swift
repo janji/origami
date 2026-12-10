@@ -43,7 +43,8 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
     }
 
     let layers: [Layer]
-    let embed, output: FamilyWeights.Matrix
+    let embed: FamilyWeights.Rows
+    let output: FamilyWeights.Matrix
     let outputNorm: MTLBuffer
     let eps: Float, hcEps: Float, sinkhorn: Int, swiglu: Float, routedScale: Float, normTopK: Bool
     let heads: Int, headDim: Int, rope: Int, qRank: Int, groups: Int, oRank: Int, window: Int
@@ -115,11 +116,11 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
             for e in engramLayers.indices { plan["engram-rows-\(e)"] = n * (ngram - 1) * engramHeads * engramDim }
             plan["engram-kv"] = c * 5 * h
         }
-        if n == 1, guessesNext {
-            plan["guess-in"] = h
-            plan["guess-pre"] = 4
-            plan["guess-post"] = 4
-            plan["guess-comb"] = 16
+        if guessRows(n) > 0 {
+            plan["guess-in"] = guessRows(n) * h
+            plan["guess-pre"] = guessRows(n) * 4
+            plan["guess-post"] = guessRows(n) * 4
+            plan["guess-comb"] = guessRows(n) * 16
         }
         return plan
     }
@@ -283,7 +284,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
             tables = []
         }
 
-        embed = try weights.matrix("token_embd.weight")
+        embed = try weights.rows("token_embd.weight")
         output = try weights.matrix("output.weight")
         outputNorm = try weights.floatBuffer("output_norm.weight", count: geo.hidden)
         var layers: [Layer] = []
@@ -588,7 +589,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         let embedded = try work("embedded", n * h)
         for (i, token) in tokens.enumerated() {
             guard (0..<embed.outputs).contains(token) else { throw EngineError("Token \(token) is outside the vocabulary") }
-            FamilyWeights.row(embed, token, into: embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h)
+            try weights.row(embed, token, into: embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h)
         }
         let cols = (ngram - 1) * engramHeads
         var engramBuffers: [Int: MTLBuffer] = [:]
@@ -692,6 +693,22 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
                     comb: Ref(try work("guess-comb", 16)))
                 try collapse(Ref(x), pre: Ref(guessPre), out: Ref(guess), rows: 1)
                 try rms(encoder, Ref(guess), after.ffnNorm, Ref(guess), n: h, rows: 1, eps: eps)
+                guessIn = guess
+            } else if guessesAhead(m), l + 1 < through {
+                // A short prompt guesses them the same way for every row, to read them ahead.
+                let after = layers[l + 1]
+                let guess = try work("guess-in", m * h)
+                let (guessPre, guessPost, guessComb) = (
+                    try work("guess-pre", m * 4), try work("guess-post", m * 4), try work("guess-comb", m * 16)
+                )
+                try chunked(m) { at, rows in
+                    let streams = Ref(x, (ffnLo + at) * 4 * h * 4)
+                    try mixes(
+                        after.hcAttn, streams: streams, rows: rows, pre: Ref(guessPre, at * 16), post: Ref(guessPost, at * 16),
+                        comb: Ref(guessComb, at * 64))
+                    try collapse(streams, pre: Ref(guessPre, at * 16), out: Ref(guess, at * h * 4), rows: rows)
+                    try rms(encoder, Ref(guess, at * h * 4), after.ffnNorm, Ref(guess, at * h * 4), n: h, rows: rows, eps: eps)
+                }
                 guessIn = guess
             }
             // Nor does a prompt read ahead into the last layer, which reads only its last row's experts.

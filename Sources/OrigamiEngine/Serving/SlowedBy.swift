@@ -143,7 +143,8 @@ public enum SlowedBy {
         guard memoryShort(s), let m = s["memory"] as? [String: Any], let budget = number(m["budget_bytes"]),
             let may = number(m["target_bytes"])
         else { return nil }
-        let holders = (s["memory_holders"] as? [[String: Any]] ?? []).prefix(3).compactMap { h -> String? in
+        // The two largest: a third made the line too long to read at a glance.
+        let holders = (s["memory_holders"] as? [[String: Any]] ?? []).prefix(2).compactMap { h -> String? in
             guard let name = h["name"] as? String, let bytes = number(h["bytes"]) else { return nil }
             return "\(name) \(size(bytes))"
         }

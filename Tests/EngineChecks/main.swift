@@ -429,6 +429,7 @@ let tests: [(String, () throws -> Void)] =
         ("qsa_exact_kernels_stripe_pv_bytes", QSAExactKernelSelfChecks.stripeExactness),
         ("qsa_exact_kernels_paged_library_bytes", QSAExactKernelSelfChecks.pagedExactness),
         ("fused_sparse_prefill_attention_bounds", FusedSparsePrefillSelfChecks.bounds),
+        ("qsa_tail_rows_near_full_tile", FusedSparsePrefillSelfChecks.tailRows),
         ("compact_attention_layout", CompactAttentionSelfChecks.layoutBounds),
         ("compact_attention_pair_semantics", CompactAttentionSelfChecks.originalPairSemantics),
         ("prefill_qk_pv_reuse_original_and_paged_parity", PrefillAttentionReuseSelfChecks.parity),
@@ -612,6 +613,7 @@ let tests: [(String, () throws -> Void)] =
         ("decode_slab_preparation_preserving_cancellation", decodeSlabPreparationPreservesDemandAndCancellation),
         ("decode_slab_wiring_configuration_reporting", decodeSlabWiringConfigurationAndReporting),
         ("decode_slab_wiring_preserving_counts", decodeSlabWiringPreservesBytesAndCounts),
+        ("qwen_size_classes_wire_fallbacks", qwenSizeClassesWireFallbacks),
         ("prefill_read_ahead_exact_fallback", prefillReadAheadExactFallback),
         ("prefill_read_ahead_cancel_phase_guard", prefillReadAheadCancellationAndPhaseGuard),
         ("prefill_read_ahead_maximum_admission", prefillReadAheadMaximumAdmission),
@@ -884,6 +886,8 @@ let tests: [(String, () throws -> Void)] =
         ("deepseek_engram_bounded_hashes", deepSeekEngramHashesMatchFullHistory),
         ("deepseek_engram_read_bytes_failure", deepSeekEngramReadBytesAndFailure),
         ("family_prompt_read_ahead", familyPromptReadAhead),
+        ("family_glm_short_turn_read_ahead", { try familyShortTurnReadAhead(.glm) }),
+        ("family_deepseek_short_turn_read_ahead", { try familyShortTurnReadAhead(.deepseek) }),
         ("family_command_split", familyCommandSplit),
         ("family_hot_copy", familyHotCopy),
         ("family_read_counters_after_grow", familyReadCountersAfterGrow),
@@ -903,8 +907,6 @@ let tests: [(String, () throws -> Void)] =
         ("permission_subject_name", permissionSubjectName),
         ("hot_copy_automatic_size", hotCopyAutomaticSize),
         ("family_warm_start", familyWarmStart),
-        ("family_resident_pack", familyResidentPackIsExplicitBoundedAndVerified),
-        ("family_resident_pack_plans_glm_trunk", familyResidentPackPlansGLMTrunk),
         ("family_context_file", familyContextFile),
         ("family_state_loan", familyStateLoan),
         ("family_state_resize_admission", familyStateResizeAdmission),
@@ -991,6 +993,9 @@ let tests: [(String, () throws -> Void)] =
         ("prompt_cache_restore_reasons", PrefixReuseSelfChecks.restoreReasons),
         ("prompt_cache_dashboard_edits", PrefixReuseSelfChecks.promptCacheEdits),
         ("prompt_cache_canary_shared_by_builds", PrefixReuseSelfChecks.canarySharedByBuilds),
+        ("prompt_cache_canary_at_stop", PrefixReuseSelfChecks.canaryAtStop),
+        ("prompt_cache_saves_put_off_for_another_conversation", PrefixReuseSelfChecks.savesPutOffForAnotherConversation),
+        ("prompt_cache_frontiers_off_exfat", PrefixReuseSelfChecks.frontiersOffExFAT),
         ("prompt_cache_canary_refused_and_older_folders", PrefixReuseSelfChecks.canaryRefusedAndOlderFolders),
         ("prompt_cache_adopts_earlier_key", PrefixReuseSelfChecks.adoptsEarlierKey),
         ("prompt_cache_canary_opens_for_saves", PrefixReuseSelfChecks.canaryOpensForSaves),
@@ -1135,20 +1140,6 @@ if arguments.first == "--bench-gpu-gap" {
 }
 if arguments.first == "--bench-family-prefill" {
     do { try familyPrefillBench(Array(arguments.dropFirst())) } catch {
-        FileHandle.standardError.write(Data("\(error)\n".utf8))
-        exit(1)
-    }
-    exit(0)
-}
-if arguments.first == "--bench-resident-precision" {
-    do { try residentPrecisionBenchmark(Array(arguments.dropFirst())) } catch {
-        FileHandle.standardError.write(Data("\(error)\n".utf8))
-        exit(1)
-    }
-    exit(0)
-}
-if arguments.first == "--build-resident-precision" {
-    do { try buildResidentPrecisionPack(Array(arguments.dropFirst())) } catch {
         FileHandle.standardError.write(Data("\(error)\n".utf8))
         exit(1)
     }

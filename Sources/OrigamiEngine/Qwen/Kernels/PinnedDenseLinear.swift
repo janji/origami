@@ -31,7 +31,7 @@ public final class PinnedDenseLinear {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let ledger: MemoryLedger
-    private let dot, gemv, splitK, accumulate: [MTLComputePipelineState]
+    private let dot, gemv, gemvFast4, splitK, accumulate: [MTLComputePipelineState]
     /// `dense_splitk_registers`: split-K in one dispatch (`origami_dense_splitk_reg4` / `_reg1`), same bits.
     private let registers: [[MTLComputePipelineState]]?
 
@@ -55,6 +55,7 @@ public final class PinnedDenseLinear {
         }
         dot = try pipelines("origami_dense_dot")
         gemv = try pipelines("origami_dense_mv")
+        gemvFast4 = try pipelines("origami_dense_mv_sg1_r4")
         splitK = try pipelines("origami_dense_splitk")
         accumulate = try pipelines("origami_dense_accumulate")
         registers = splitKRegisters ? [try pipelines("origami_dense_splitk_reg1"), try pipelines("origami_dense_splitk_reg4")] : nil
@@ -251,6 +252,14 @@ public final class PinnedDenseLinear {
                 command, pipeline: accumulate[dtype], buffers: [partials, output], shape: shape,
                 grid: MTLSize(width: (rows * outputs + 255) / 256, height: 1, depth: 1),
                 group: MTLSize(width: 256, height: 1, depth: 1))
+        } else if plan.reductionSIMDGroups == 1 && width % 128 == 0 && outputs % 4 == 0 {
+            let shape = [UInt32(width), UInt32(outputs), UInt32(rows), 1]
+            let rowsPerTG = 16
+            try encode(
+                command, pipeline: gemvFast4[dtype], buffers: [weights, input, output], shape: shape,
+                grid: MTLSize(width: (outputs + rowsPerTG - 1) / rowsPerTG, height: rows, depth: 1),
+                group: MTLSize(width: 32, height: 4, depth: 1), bytes: width * outputs * 4,
+                detail: "\(width)x\(outputs)")
         } else {
             let shape = [UInt32(width), UInt32(outputs), UInt32(rows), UInt32(plan.reductionSIMDGroups)]
             try encode(
@@ -351,6 +360,46 @@ public final class PinnedDenseLinear {
             }
         }
 
+        // Fast bit-exact GEMV when groups == 1, k % 128 == 0, n % 4 == 0 (router 2560->512, index 2560->640):
+        // 4 SIMD groups/TG x 4 output rows/SIMD group (16 rows/TG), float4 activation loads shared across 4 rows,
+        // 0 threadgroup memory, 0 barriers; identical per-lane i=0..3 and shuffle-down reduction order.
+        kernel void origami_dense_mv_sg1_r4(device const float *matrix [[buffer(0)]], device const float *vectors [[buffer(1)]],
+            device float *output [[buffer(2)]], constant uint *shape [[buffer(3)]],
+            uint3 block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+            uint k = shape[0], n = shape[1];
+            uint row0 = (block.x * 4 + sg) * 4;
+            if (row0 >= n) return;
+            device const float *vec = vectors + block.y * k;
+            device const float *m0 = matrix + (row0 + 0) * k;
+            device const float *m1 = matrix + (row0 + 1) * k;
+            device const float *m2 = matrix + (row0 + 2) * k;
+            device const float *m3 = matrix + (row0 + 3) * k;
+            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            for (uint base = lane * 4; base < k; base += 128) {
+                float4 v = *((device const float4 *)(vec + base));
+                float c0 = typed(v.x), c1 = typed(v.y), c2 = typed(v.z), c3 = typed(v.w);
+                float4 w0 = *((device const float4 *)(m0 + base));
+                s0 += typed(w0.x) * c0; s0 += typed(w0.y) * c1; s0 += typed(w0.z) * c2; s0 += typed(w0.w) * c3;
+                float4 w1 = *((device const float4 *)(m1 + base));
+                s1 += typed(w1.x) * c0; s1 += typed(w1.y) * c1; s1 += typed(w1.z) * c2; s1 += typed(w1.w) * c3;
+                float4 w2 = *((device const float4 *)(m2 + base));
+                s2 += typed(w2.x) * c0; s2 += typed(w2.y) * c1; s2 += typed(w2.z) * c2; s2 += typed(w2.w) * c3;
+                float4 w3 = *((device const float4 *)(m3 + base));
+                s3 += typed(w3.x) * c0; s3 += typed(w3.y) * c1; s3 += typed(w3.z) * c2; s3 += typed(w3.w) * c3;
+            }
+            #pragma clang loop unroll(full)
+            for (ushort offset = 16; offset >= 1; offset >>= 1) {
+                s0 += simd_shuffle_down(s0, offset);
+                s1 += simd_shuffle_down(s1, offset);
+                s2 += simd_shuffle_down(s2, offset);
+                s3 += simd_shuffle_down(s3, offset);
+            }
+            if (lane == 0) {
+                device float *dst = output + block.y * n + row0;
+                dst[0] = typed(s0); dst[1] = typed(s1); dst[2] = typed(s2); dst[3] = typed(s3);
+            }
+        }
+
         // One output per threadgroup preserves GEMVKernel's exact four-adjacent-K
         // lane accumulation, descending SIMD shuffles, and ascending BN sum. BM/TM
         // affect only independent output packing in the pinned kernel.
@@ -361,16 +410,29 @@ public final class PinnedDenseLinear {
             uint index = sg * 128 + lane * 4;
             float sum = 0;
             for (uint base = 0; base < k; base += groups * 128) {
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < 4; ++i) {
-                    uint column = base + index + i;
-                    float coefficient = column < k ? typed(vectors[block.y * k + column]) : 0;
-                    float value = column < k ? typed(matrix[block.x * k + column]) : 0;
-                    sum += value * coefficient;
+                if (base + index + 4 <= k) {
+                    float4 cv = *((device const float4 *)(vectors + block.y * k + base + index));
+                    float4 mv = *((device const float4 *)(matrix + block.x * k + base + index));
+                    sum += typed(mv.x) * typed(cv.x);
+                    sum += typed(mv.y) * typed(cv.y);
+                    sum += typed(mv.z) * typed(cv.z);
+                    sum += typed(mv.w) * typed(cv.w);
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0; i < 4; ++i) {
+                        uint column = base + index + i;
+                        float coefficient = column < k ? typed(vectors[block.y * k + column]) : 0;
+                        float value = column < k ? typed(matrix[block.x * k + column]) : 0;
+                        sum += value * coefficient;
+                    }
                 }
             }
             #pragma clang loop unroll(full)
             for (ushort offset = 16; offset >= 1; offset >>= 1) sum += simd_shuffle_down(sum, offset);
+            if (groups == 1) {
+                if (lane == 0) output[block.y * n + block.x] = typed(sum);
+                return;
+            }
             threadgroup float partials[8];
             if (lane == 0) partials[sg] = sum;
             threadgroup_barrier(mem_flags::mem_threadgroup);

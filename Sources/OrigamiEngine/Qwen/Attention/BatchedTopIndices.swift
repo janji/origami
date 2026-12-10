@@ -32,7 +32,7 @@ public final class BatchedTopIndices {
     public static let maximumCount = 512
     private let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let chunkPipeline, mergePipeline, maskPipeline: MTLComputePipelineState
+    private let chunkPipeline, smallTopPipeline, mergePipeline, maskPipeline: MTLComputePipelineState
     private let ledger: MemoryLedger
 
     public init(ledger: MemoryLedger) throws {
@@ -46,12 +46,14 @@ public final class BatchedTopIndices {
         options.mathFloatingPointFunctions = .precise
         let library = try device.makeLibrary(source: Self.source, options: options)
         guard let chunk = library.makeFunction(name: "selection_sorted_chunks"),
+            let smallTop = library.makeFunction(name: "selection_top_small"),
             let merge = library.makeFunction(name: "selection_merge_chunks"),
             let mask = library.makeFunction(name: "selection_mask_columns")
         else {
             throw EngineError("Missing batched selection kernel")
         }
         chunkPipeline = try device.makeComputePipelineState(function: chunk)
+        smallTopPipeline = try device.makeComputePipelineState(function: smallTop)
         mergePipeline = try device.makeComputePipelineState(function: merge)
         maskPipeline = try device.makeComputePipelineState(function: mask)
         guard chunkPipeline.maxTotalThreadsPerThreadgroup >= 256 else {
@@ -201,6 +203,18 @@ public final class BatchedTopIndices {
             Set(spans.map { ObjectIdentifier($0.0) }).count == spans.count,
             let e = command.makeComputeCommandEncoder()
         else { throw EngineError("Invalid encoded selection spans/command") }
+        if columns <= 512, count <= 16 {
+            e.setComputePipelineState(smallTopPipeline)
+            e.setBuffer(scores, offset: 0, index: 0)
+            e.setBuffer(first, offset: 0, index: 1)
+            let shape = [UInt32(columns), UInt32(count)]
+            shape.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 2) }
+            e.dispatchThreadgroups(
+                MTLSize(width: 1, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            e.endEncoding()
+            return first
+        }
         e.setComputePipelineState(chunkPipeline)
         e.setBuffer(scores, offset: 0, index: 0)
         e.setBuffer(first, offset: 0, index: 1)
@@ -284,6 +298,55 @@ public final class BatchedTopIndices {
         // Total order on (key, column): higher key first, then lower column. Columns are unique, so no ties.
         inline bool selection_better(uint2 a, uint2 b) {
             return a.x > b.x || (a.x == b.x && a.y < b.y);
+        }
+        // Register-only 1-SIMD-group top-k for columns <= 512, count <= 16 (covers all 95 Qwen router/pre-route calls/tok):
+        // 0 threadgroup memory, 0 threadgroup_barriers; exact same total order (higher key, then lower column, NaN -> 0).
+        kernel void selection_top_small(device const uint *scoreBits [[buffer(0)]],
+            device uint2 *output [[buffer(1)]], constant uint *shape [[buffer(2)]],
+            uint lane [[thread_index_in_simdgroup]], uint3 group [[threadgroup_position_in_grid]]) {
+            uint columns = shape[0], count = shape[1];
+            uint row = group.y;
+            device const uint *rowPtr = scoreBits + row * columns;
+            uint keys[16];
+            bool alive[16];
+            #pragma clang loop unroll(full)
+            for (uint s = 0; s < 16; ++s) {
+                uint col = s * 32 + lane;
+                if (col < columns) {
+                    keys[s] = selection_key_bits(rowPtr[col]);
+                    alive[s] = true;
+                } else {
+                    keys[s] = 0;
+                    alive[s] = false;
+                }
+            }
+            for (uint rank = 0; rank < count; ++rank) {
+                bool hasBest = false;
+                uint bestKey = 0;
+                uint bestCol = 0xffffffffu;
+                uint bestSlot = 0;
+                #pragma clang loop unroll(full)
+                for (uint s = 0; s < 16; ++s) {
+                    if (alive[s]) {
+                        uint col = s * 32 + lane;
+                        if (!hasBest || keys[s] > bestKey) {
+                            hasBest = true;
+                            bestKey = keys[s];
+                            bestCol = col;
+                            bestSlot = s;
+                        }
+                    }
+                }
+                uint anyAlive = simd_max(hasBest ? 1u : 0u);
+                if (anyAlive == 0u) break;
+                uint candKey = hasBest ? bestKey : 0u;
+                // Only alive lanes participate in the max; if all alive keys are 0 (all NaN), maxKey is 0 and candCol filters alive lanes.
+                uint maxKey = simd_max(candKey);
+                uint candCol = (hasBest && bestKey == maxKey) ? bestCol : 0xffffffffu;
+                uint winCol = simd_min(candCol);
+                if (hasBest && bestCol == winCol) alive[bestSlot] = false;
+                if (lane == 0) output[row * count + rank] = uint2(maxKey, winCol);
+            }
         }
         // One threadgroup (<= 256 threads) per (chunk of <= 1024 columns, row): bitonic sort of
         // uint2(key, column) in 8 KiB of threadgroup memory; writes the chunk's best `count` in order.

@@ -319,7 +319,7 @@ enum Commands {
                     "model", "context", "expert_bits", "memory_limit", "expert_memory", "hot_copy", "context_dir", "quality",
                     "reasoning_effort",
                     "stores", "hot_copy_dir", "models_dirs", "listen", "lan_key", "sampling", "sampling_override",
-                    "memory_auto_measure",
+                    "memory_auto_measure", "prompt_cache_entries",
                 ] + SamplingDefaults.keys
             var stored: [String: Any?] = [:]
             for (key, text) in values.sorted(by: { $0.key < $1.key }) {
@@ -697,7 +697,7 @@ enum Commands {
                 log("the process that started this server is gone; stopping")
                 server.stop()
             }
-            // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`).
+            // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`), else at the stop.
             if let backend = deferred.backend, let cache = backend.promptCache {
                 cache.canaryWhenIdle(idle: backend.hotCopyIdle, blocked: source.keeper?.keepers.contains { $0.building } == true) {
                     try backend.canary(yielding: true)
@@ -711,6 +711,7 @@ enum Commands {
         let loaded = await loader.value
         do { try loaded?.backend.drainSaves() }  // prompt-cache saves still being written
         catch { log("a prompt-cache save did not finish: \(error)") }
+        if let backend = loaded?.backend { backend.promptCache?.canaryAtStop { try backend.canary() } }
         loaded?.backend.flushRouting()
         source.keeper?.stop(waiting: 3)
         withExtendedLifetime(loaded) {}
@@ -726,12 +727,12 @@ enum Commands {
     /// the context and the decode path (`ORIGAMI_FAMILY_GROUPED_DECODE=0`: no check shows the two give the same bits end
     /// to end, so states never cross it).
     static func familyEpoch(
-        _ gguf: GGUFSource, identity: String, resident: String, context: Int, arithmetic: String = ArithmeticDigest.family.value
+        _ gguf: GGUFSource, identity: String, context: Int, arithmetic: String = ArithmeticDigest.family.value
     ) throws -> String {
         let table = gguf.tensors.values.sorted { $0.name < $1.name }.map { "\($0.name):\($0.type):\($0.file):\($0.offset):\($0.length)" }
             .joined(separator: ",")
         let path = FamilyRunner.groupsDecodeExperts ? "" : "|ungrouped-decode"
-        return PromptCanary.epoch(identity + resident + table + "\(context)" + path, arithmetic: arithmetic)
+        return PromptCanary.epoch(identity + table + "\(context)" + path, arithmetic: arithmetic)
     }
 
     static func serveFamily(settings: Settings, flags: [String: [String]], gguf url: URL, parent: pid_t) async throws {
@@ -756,15 +757,7 @@ enum Commands {
         try FamilySupport.prepare(url, into: support)
         let tokenizer = try await TokenizerStack(modelDirectory: support)
         guard let device = MTLCreateSystemDefaultDevice() else { throw CLIError("No Metal device") }
-        let residentPack = try ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_RESIDENT_Q4_PACK"].map {
-            try FamilyResidentPack.open(URL(fileURLWithPath: $0, isDirectory: true), gguf: gguf, geometry: geometry)
-        }
-        let weights = try FamilyWeights(gguf: gguf, device: device, residentPack: residentPack)
-        if let residentPack {
-            log(
-                "EXPERIMENTAL non-exact resident Q4 weights: \(OrigamiPlan.gigabytes(UInt64(residentPack.savedBytes))) fewer payload bytes; answer quality is not validated"
-            )
-        }
+        let weights = try FamilyWeights(gguf: gguf, device: device)
         let context = min(settings.context, geometry.context)
         log(
             "\(geometry.family.displayName) from \(url.path): \(geometry.layers) layers, \(geometry.experts) experts (\(geometry.expertsPerToken) per token)"
@@ -785,9 +778,7 @@ enum Commands {
         // A measured memory limit (`origami tune --memory`, keyed as `Tuning.State` keys it): shown, and without memory_limit
         // served with unless stale.
         let history = Tuning.memoryHistory(settings)
-        let tuningModel =
-            residentPack.map { OrigamiRuntime.hex(SHA256.hash(data: Data((FamilySupport.key(gguf) + $0.representationIdentity).utf8))) }
-            ?? FamilySupport.key(gguf)
+        let tuningModel = FamilySupport.key(gguf)
         nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: Tuning.key(model: tuningModel, context: context))
         let memoryLimit = Tuning.memoryLimit(settings, advice: measuredMemory)
         log(Tuning.memoryLine(settings, advice: measuredMemory))
@@ -917,12 +908,11 @@ enum Commands {
         // Saved prompts in Qwen's prompt cache, one folder per epoch: the engine's arithmetic (shared by the builds whose
         // canary matches, `PromptCanary`), the GGUF (its tokenizer and template included), the effective expert
         // representation and the context. The support files written from the GGUF at each start do not enter it.
-        let pack = residentPack?.representationIdentity ?? ""
-        let keyed = try familyEpoch(gguf, identity: identity, resident: pack, context: context)
+        let keyed = try familyEpoch(gguf, identity: identity, context: context)
         let root = settings.promptCacheRoot.appendingPathComponent(String(keyed.prefix(16)), isDirectory: true)
         // Saves 3.1.8.3 keyed on its single digest are this engine's while its files are unchanged since (`PromptCanary.adopt`).
         let earlier = try [ArithmeticDigest.family.before].compactMap { $0 }.map {
-            (epoch: try familyEpoch(gguf, identity: identity, resident: pack, context: context, arithmetic: $0), model: "")
+            (epoch: try familyEpoch(gguf, identity: identity, context: context, arithmetic: $0), model: "")
         }
         let epoch = PromptCanary.adopt(root, epoch: keyed, model: "", arithmetic: ArithmeticDigest.family.value, from: earlier).epoch
         let cacheLedger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)
@@ -969,7 +959,7 @@ enum Commands {
                     cap: ceiling, start: ledger.usableBytes, floor: ledger.availableFloorBytes,
                     minimum: leastBytes),
                 trim: { backend.trimExperts() }, log: log, history: history, learns: learnsMemory,
-                keeps: settings.memoryLimit == nil, initialSwapouts: initialSwapouts)
+                keeps: settings.memoryLimit == nil, initialSwapouts: initialSwapouts, settles: 120)
         }
         governor?.start()
         var http = LocalHTTPConfiguration()
@@ -1119,7 +1109,7 @@ enum Commands {
                 log("the process that started this server is gone; stopping")
                 server.stop()
             }
-            // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`).
+            // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`), else at the stop.
             cache.canaryWhenIdle(idle: backend.idle, blocked: keeper?.keepers.contains { $0.building } == true) {
                 try backend.canary(yielding: true)
             }
@@ -1128,6 +1118,7 @@ enum Commands {
         log("stopping")
         keeper?.stop(waiting: 3)
         if !server.stopAndJoin() { log("request cleanup or metrics persistence was still pending at shutdown") }
+        cache.canaryAtStop { try backend.canary() }
         withExtendedLifetime((model, governor)) {}
     }
 
@@ -1572,8 +1563,14 @@ enum Commands {
                         $0 + UInt64(max(0, Models.fileSize(parts.folder.appendingPathComponent($1)) ?? 0))
                     }
                 }
-                if let bytes { line += ", " + gigabytes(bytes) }
-                if let experts { line += " + \(gigabytes(experts.bytes)) experts file \(experts.text)" }
+                // A GLM or DeepSeek variant: what it reads, not its base's size.
+                if let read = ExpertVariant.familyBytes(entry) {
+                    line +=
+                        ", \(gigabytes(read)) read (the base's weights other than its experts, and the experts file \(experts?.text ?? "?"))"
+                } else {
+                    if let bytes { line += ", " + gigabytes(bytes) }
+                    if let experts { line += " + \(gigabytes(experts.bytes)) experts file \(experts.text)" }
+                }
                 if let base = entry["base"] as? String { line += ", \(base) with low-bit experts (replies differ from exact)" }
                 let gguf = Models.isGGUF(path)
                 if let moved = relinks.first(where: { $0.setting == "model " + name }) {
@@ -2280,18 +2277,23 @@ enum Commands {
     /// `~/Library/LaunchAgents/<label>.plist` and loaded (`launchctl bootstrap`), or unloaded and deleted. It runs this
     /// binary's `serve` with the setting options given and the `ORIGAMI_*` variables of this shell, logs to
     /// `~/Library/Logs/Origami/<label>.log`, and prints exactly what it wrote; a different plist there is replaced only
-    /// with --yes.
+    /// with --yes. The job's program is the launcher (`Tools/launcher`, built beside this binary), copied once to a fixed
+    /// place and never replaced: macOS ties the Removable Volumes permission to the program's file, so an upgrade of
+    /// origami is not asked about again. `ORIGAMI_TEST_LAUNCHCTL` runs another program in place of launchctl (checks).
     static func service(_ arguments: [String], flags: [String: [String]], yes: Bool) throws {
         let label = flags["label"]?.last ?? "com.origami.serve"
         guard label.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else {
             throw CLIError.usage("A label is letters, digits, '.', '_' and '-', such as com.origami.serve")
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        // HOME first: Foundation's home folder ignores it, and the checks give the command a home of its own.
+        let home =
+            ProcessInfo.processInfo.environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
         let plist = home.appendingPathComponent("Library/LaunchAgents/\(label).plist")
         let domain = "gui/\(getuid())"
         func launchctl(_ arguments: [String]) -> (status: Int32, output: String) {
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ORIGAMI_TEST_LAUNCHCTL"] ?? "/bin/launchctl")
             process.arguments = arguments
             let pipe = Pipe()
             process.standardOutput = pipe
@@ -2304,15 +2306,28 @@ enum Commands {
         switch arguments.first {
         case "install":
             let settings = try Settings.load(flags: flags)
-            guard let binary = Bundle.main.executableURL.map({ $0.resolvingSymlinksInPath().path }) else {
+            guard var binary = Bundle.main.executableURL.map({ $0.resolvingSymlinksInPath().path }) else {
                 throw CLIError("Cannot tell where this origami binary is")
+            }
+            // Installed by Homebrew: the version's folder goes at the next upgrade, its `opt` link stays.
+            if let keg = binary.range(of: "/Cellar/origami/[^/]+/", options: .regularExpression) {
+                binary.replaceSubrange(keg, with: "/opt/origami/")
             }
             let logs = home.appendingPathComponent("Library/Logs/Origami", isDirectory: true)
             let environment = ProcessInfo.processInfo.environment.filter { $0.key.hasPrefix("ORIGAMI_") }
             // Every setting option given is carried into the service's arguments, its folders made absolute the way
             // they read here (launchd starts the service in /).
             let folders: Set = ["model", "data-dir", "context-dir", "hot-copy-dir", "request-log", "speculation", "models-dirs"]
-            var program = [binary, "serve"]
+            // The launcher: the one copied before, else the one built beside this binary copied there; without either,
+            // origami itself is the program (and an upgrade is asked about again).
+            let launcher = home.appendingPathComponent("Library/Application Support/Origami Launcher/origami-launcher")
+            let built = URL(fileURLWithPath: binary).deletingLastPathComponent().appendingPathComponent("origami-launcher")
+            if !FileManager.default.fileExists(atPath: launcher.path), FileManager.default.isExecutableFile(atPath: built.path) {
+                try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.copyItem(at: built, to: launcher)
+            }
+            let launched = FileManager.default.isExecutableFile(atPath: launcher.path)
+            var program = (launched ? [launcher.path] : []) + [binary, "serve"]
             for option in settingOptions {
                 for value in (flags[option] ?? []).suffix(option == "store" ? Int.max : 1) {
                     let key = option.replacingOccurrences(of: "-", with: "_")
@@ -2362,8 +2377,12 @@ enum Commands {
                 + settings.stores.map(\.path)).compactMap { $0 }.filter { $0.hasPrefix("/Volumes/") }
             if !external.isEmpty {
                 print(
-                    "Its files are on an external drive (\(external[0])): macOS may ask once to allow Removable Volumes for origami; "
-                        + "allow it (System Settings › Privacy & Security › Files and Folders), and again after replacing the binary.")
+                    "Its files are on an external drive (\(external[0])): macOS may ask once to allow Removable Volumes for "
+                        + (launched ? "origami-launcher" : "origami")
+                        + "; allow it (System Settings › Privacy & Security › Files and Folders)"
+                        + (launched
+                            ? ". Keep \(launcher.path) where it is: an upgrade of origami is not asked about again."
+                            : ", and again after replacing the binary (no origami-launcher was built beside it)."))
             }
         case "remove":
             let unloaded = launchctl(["bootout", domain + "/" + label])
@@ -2657,12 +2676,35 @@ enum Commands {
     static func verify(flags: [String: [String]], deep: Bool) throws {
         let settings = try Settings.load(flags: flags)
         var failures = 0
-        /// A hot copy (either engine's): every record against its CRC32 (`HotCopy.verify`).
-        func hotCopy(_ folder: URL, identity: String, recordBytes: (Int) -> Int?) {
-            guard let result = OrigamiEngine.HotCopy.verify(folder: folder, identity: identity, recordBytes: recordBytes) else { return }
+        /// A hot copy (either engine's): every record against its CRC32 (`HotCopy.verify`), and with `--deep` against the
+        /// model's own bytes (`source`).
+        func hotCopy(_ folder: URL, identity: String, source: HotCopySource) {
+            guard
+                var result = OrigamiEngine.HotCopy.verify(folder: folder, identity: identity, recordBytes: source.hotCopyRecordBytes)
+            else { return }
+            var compared: Int?
+            if deep, result.problems.isEmpty, let copy = OrigamiEngine.HotCopy.open(folder: folder, identity: identity) {
+                compared = copy.keys.count
+                for key in copy.keys {
+                    guard let count = source.hotCopyRecordBytes(key), let offset = copy.offsets[key] else { continue }
+                    do {
+                        let held = try copy.file.read(offset: offset, length: count)
+                        var model = Data(count: count)
+                        try model.withUnsafeMutableBytes { try source.readHotCopyRecord(key, into: $0.baseAddress!) }
+                        // The server may have swapped this slot meanwhile: a difference counts only if the index still maps it there.
+                        if held != model, OrigamiEngine.HotCopy.open(folder: folder, identity: identity)?.offsets[key] == offset,
+                            try copy.file.read(offset: offset, length: count) != model
+                        {
+                            result.problems.append("record \(key) differs from the model's")
+                        }
+                    } catch { result.problems.append("record \(key): \(error)") }
+                }
+            }
             let unchecked = result.unchecked > 0 ? " (\(result.unchecked) written before checksums, not checked)" : ""
             if result.problems.isEmpty {
-                print("Hot     \(folder.path): \(result.checked) records OK\(unchecked)")
+                print(
+                    "Hot     \(folder.path): "
+                        + (compared.map { "\($0) records equal to the model's" } ?? "\(result.checked) records OK\(unchecked)"))
             } else {
                 failures += result.problems.count
                 print(
@@ -2674,10 +2716,13 @@ enum Commands {
             let gguf = try ExpertVariant.source(url, settings: settings)
             let geometry = try ModelGeometry(gguf: gguf)
             let key = FamilySupport.key(gguf)
-            let bytes = FamilyExperts.recordBytes(gguf, geometry: geometry)
-            hotCopy(
-                FamilySetup.hotFolder(settings, key: key), identity: LocalModelIdentity.familyRepresentation(source: key),
-                recordBytes: { bytes[$0 / geometry.experts] })
+            let source = FamilySetup.RecordSizes(
+                FamilyExperts.recordBytes(gguf, geometry: geometry), experts: geometry.experts, gguf: gguf)
+            // Every place (`hot_copy_dir`, then `hot_copy_more`), as serving opens them.
+            for place in HotCopy.placeSettings(settings) {
+                hotCopy(
+                    FamilySetup.hotFolder(place, key: key), identity: LocalModelIdentity.familyRepresentation(source: key), source: source)
+            }
             if failures > 0 { throw CLIError("verification found \(failures) problem(s)") }
             return
         }
@@ -2703,13 +2748,14 @@ enum Commands {
                 }
             }
         }
-        // The hot copy, then each further copy in the hot-copy format: every record against its CRC32.
-        // shortcut: `--deep` does not compare these records with the checkpoint; add it with R12's adoption.
+        // The hot copy, then each further copy in the hot-copy format: every record against its CRC32, and with `--deep`
+        // against the checkpoint's (or its GGUF's) record.
         let copies =
             [Stores.plan(model: model, settings: settings, found: found).hotCopyFolder].compactMap { $0 }
             + found.filter { $0.further > 0 }.map { $0.folder.appendingPathComponent(PackStore.furtherCopyFolder, isDirectory: true) }
-        for folder in copies {
-            hotCopy(folder, identity: Stores.hotCopyIdentity(model)) { model.hotCopyRecordBytes($0) }
+        if !copies.isEmpty {
+            let source = try PackStore(model: model, integrity: .sha256)
+            for folder in copies { hotCopy(folder, identity: Stores.hotCopyIdentity(model), source: source) }
         }
         if failures > 0 { throw CLIError("verification found \(failures) problem(s)") }
     }

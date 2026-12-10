@@ -87,12 +87,15 @@ public final class MemoryGovernor: @unchecked Sendable {
         }
     }
 
+    /// The uptime from which cuts enter the history (`settles` seconds after the load).
+    private let remembersFrom: TimeInterval
     public init(
         ledger: MemoryLedger, memory: OrigamiMemory, trim: @escaping @Sendable () -> UInt64,
         log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, learns: Bool = false, keeps: Bool = false,
-        initialSwapouts: UInt64? = nil,
+        initialSwapouts: UInt64? = nil, settles: TimeInterval = 0,
         grow: @escaping @Sendable () -> Void = {}
     ) {
+        remembersFrom = ProcessInfo.processInfo.systemUptime + settles
         self.ledger = ledger
         self.memory = memory
         self.trim = trim
@@ -224,7 +227,11 @@ public final class MemoryGovernor: @unchecked Sendable {
     package func apply(_ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64) {
         ledger.setUsable(change.target)
         if change.target < usable {
-            history?.trimmed(to: change.target, limit: memory.cap, from: usable)
+            // A cut while the load settles (`settles`: the cache filling beside the first prompt) is the load's own
+            // squeeze, not the level this Mac keeps.
+            if ProcessInfo.processInfo.systemUptime >= remembersFrom {
+                history?.trimmed(to: change.target, limit: memory.cap, from: usable)
+            }
             if change.reason.isPressure {
                 pressureCutCount.add(1, ordering: .relaxed)
                 lowestCutTo.min(change.target, ordering: .relaxed)

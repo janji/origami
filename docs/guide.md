@@ -46,7 +46,14 @@ DeepSeek are much larger and slow on a 32 GB Mac. Measured figures: the README's
 
 ## Install
 
-There is no prebuilt release yet. Build from source with Xcode or the Command Line Tools, version 26 or 27:
+There is no prebuilt release yet. With [Homebrew](https://brew.sh), one command builds the latest release from
+source (it needs the Command Line Tools or Xcode, version 26 or 27, and takes about 10 minutes):
+
+```sh
+brew install janji/origami/origami
+```
+
+Or build from source yourself with Xcode or the Command Line Tools, version 26 or 27:
 
 ```sh
 git clone https://github.com/janji/origami.git
@@ -71,10 +78,11 @@ origami update              # what is installed, what is available, and the comm
 origami update --check      # ask GitHub now, even if it was asked today
 ```
 
-The commands are those of a build from source: in the folder you cloned (`origami update` names it when the binary
-was built there) `git fetch --tags origin`, `git checkout v<version>` and `swift build -c release`, then restart the
-server (Ctrl-C and `origami serve` again, or `launchctl kickstart -k gui/$(id -u)/com.origami.serve` for the
-service). Origami does not install updates itself yet. `origami config set update_check false` turns the check off.
+Installed with Homebrew, the commands are `brew update` and `brew upgrade origami` (it builds the new release). Built
+from source, they are, in the folder you cloned (`origami update` names it when the binary was built there),
+`git fetch --tags origin`, `git checkout v<version>` and `swift build -c release`. Then restart the server (Ctrl-C and
+`origami serve` again, or `launchctl kickstart -k gui/$(id -u)/com.origami.serve` for the service). Origami does not
+install updates itself yet. `origami config set update_check false` turns the check off.
 
 ## Get a model
 

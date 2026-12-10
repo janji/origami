@@ -675,6 +675,8 @@ struct Settings {
         }
         settings.sources = sources
         settings.unknownKeys = file.keys.filter { !asked.contains($0) }.sorted()
+        // Every command and server reads settings first: from here a hard link does not change a model's identity.
+        LocalModelIdentity.stamps = settings.dataDir.appendingPathComponent("file-stamps.json")
         return settings
     }
 

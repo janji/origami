@@ -109,7 +109,15 @@ into a GitHub issue. It shows the Mac, the memory plan and a short benchmark, wi
 
 ## Install
 
-There is no prebuilt release yet; a signed binary is planned. Build from source:
+There is no prebuilt release yet; a signed binary is planned. With [Homebrew](https://brew.sh), one command builds
+the latest release from source (Command Line Tools or Xcode 26 needed; about 10 minutes), and `brew upgrade origami`
+updates it:
+
+```sh
+brew install janji/origami/origami
+```
+
+Or build from source yourself:
 
 ```sh
 git clone https://github.com/janji/origami.git
@@ -127,7 +135,7 @@ If the build stops with `Could not initialize build system` (reported with the C
 
 **Updating.** Origami looks on GitHub once a day for a newer release and says so on the dashboard and in
 `origami status`; `origami update` prints the commands that update this checkout (fetch the release's tag, check it
-out, build, restart the server). It installs nothing by itself; `origami config set update_check false` turns the check
+out, build, restart the server), or `brew upgrade origami` for Homebrew. It installs nothing by itself; `origami config set update_check false` turns the check
 off ([docs/guide.md](docs/guide.md#updating)).
 
 ## Run

@@ -708,15 +708,94 @@ public final class ReferenceWeights {
         }
     }
 
+    /// Resident GPU weight buffers for the fused decode readout (`model.hyper_connection_mixer` + `lm_head`).
+    package struct DecodeReadoutWeights {
+        let leases: [ResidentTensorLease]
+        let norm: MTLBuffer
+        let down: FusedHCDecode.Projection
+        let up: FusedHCDecode.Projection
+        let lmWords: MTLBuffer
+        let lmScales: MTLBuffer
+        let lmBiases: MTLBuffer
+        let lmOutputs: Int
+    }
+
+    package func acquireDecodeReadoutWeights() throws -> DecodeReadoutWeights? {
+        guard let residentCache else { return nil }
+        let hcBase = "language_model.model.hyper_connection_mixer"
+        let lmBase = "language_model.lm_head"
+        guard store.tensors[lmBase + ".scales"] != nil else { return nil }
+        let names = [
+            hcBase + ".hc_norm.weight", hcBase + ".input_mix_weight_down.weight",
+            hcBase + ".input_mix_weight_down.scales", hcBase + ".input_mix_weight_down.biases",
+            hcBase + ".input_mix_weight_up.weight", hcBase + ".input_mix_weight_up.scales",
+            hcBase + ".input_mix_weight_up.biases",
+            lmBase + ".weight", lmBase + ".scales", lmBase + ".biases",
+        ]
+        guard let leases = try residentCache.acquire(names), leases.count == 10 else { return nil }
+        let g = ModelLayout.group
+        guard leases[0].span.dtype == "BF16", leases[0].span.length == 10240 * 2,
+            leases[1].span.shape == [320, 1280], leases[1].span.dtype == "U32",
+            leases[2].span.shape == [320, 10240 / g], leases[2].span.dtype == "BF16",
+            leases[3].span.shape == [320, 10240 / g], leases[3].span.dtype == "BF16",
+            leases[4].span.shape == [10240, 40], leases[4].span.dtype == "U32",
+            leases[5].span.shape == [10240, 320 / g], leases[5].span.dtype == "BF16",
+            leases[6].span.shape == [10240, 320 / g], leases[6].span.dtype == "BF16",
+            leases[7].span.dtype == "U32", leases[7].span.shape.count == 2, leases[7].span.shape[1] * 8 == 2560,
+            leases[8].span.dtype == "BF16", leases[9].span.dtype == "BF16"
+        else { return nil }
+        return DecodeReadoutWeights(
+            leases: leases, norm: leases[0].buffer,
+            down: .init(words: leases[1].buffer, scales: leases[2].buffer, biases: leases[3].buffer),
+            up: .init(words: leases[4].buffer, scales: leases[5].buffer, biases: leases[6].buffer),
+            lmWords: leases[7].buffer, lmScales: leases[8].buffer, lmBiases: leases[9].buffer,
+            lmOutputs: leases[7].span.shape[0])
+    }
+
+    private let embeddingCacheLock = NSLock()
+    private var embeddingCache: [Int: [Float]] = [:]
+    private var embeddingCacheOrder: [Int] = []
+    private static let embeddingCacheCapacity = 512
+
     public func embedding(_ ids: [Int]) throws -> [Float] {
         guard !ids.isEmpty, ids.allSatisfy({ (0..<248_320).contains($0) }) else { throw EngineError("Invalid embedding token IDs") }
         var rows: [Int: [Float]] = [:]
-        for id in Set(ids) {
+        rows.reserveCapacity(ids.count)
+        let unique = Set(ids)
+        var missing: [Int] = []
+        embeddingCacheLock.lock()
+        for id in unique {
+            if let cached = embeddingCache[id] {
+                rows[id] = cached
+            } else {
+                missing.append(id)
+            }
+        }
+        embeddingCacheLock.unlock()
+        if !missing.isEmpty {
             let base = "model.embed_tokens"
-            let words = Self.array(try data(base + ".weight", row: id, cache: false), UInt32.self)
-            let scales = Self.array(try data(base + ".scales", row: id, cache: false), UInt16.self)
-            let biases = Self.array(try data(base + ".biases", row: id, cache: false), UInt16.self)
-            rows[id] = try Self.dequantizedRow(words: words, scales: scales, biases: biases, groupSize: ModelLayout.group)
+            var loaded: [(Int, [Float])] = []
+            loaded.reserveCapacity(missing.count)
+            for id in missing {
+                let words = Self.array(try data(base + ".weight", row: id, cache: false), UInt32.self)
+                let scales = Self.array(try data(base + ".scales", row: id, cache: false), UInt16.self)
+                let biases = Self.array(try data(base + ".biases", row: id, cache: false), UInt16.self)
+                let row = try Self.dequantizedRow(words: words, scales: scales, biases: biases, groupSize: ModelLayout.group)
+                rows[id] = row
+                loaded.append((id, row))
+            }
+            embeddingCacheLock.lock()
+            for (id, row) in loaded {
+                if embeddingCache[id] == nil {
+                    if embeddingCache.count >= Self.embeddingCacheCapacity, !embeddingCacheOrder.isEmpty {
+                        let evicted = embeddingCacheOrder.removeFirst()
+                        embeddingCache.removeValue(forKey: evicted)
+                    }
+                    embeddingCacheOrder.append(id)
+                }
+                embeddingCache[id] = row
+            }
+            embeddingCacheLock.unlock()
         }
         return ids.flatMap { rows[$0]! }
     }

@@ -1664,6 +1664,8 @@ public struct ServingRequest: Sendable {
         } else if let policy = tuning?.delayedExperts {
             resolvedQuality.delayedExperts = policy
         }
+        // `origami_thinking_only`: the level applies inside the think block only (nothing to scope on exact).
+        if try boolean(body["origami_thinking_only"], default: false), !resolvedQuality.isExact { resolvedQuality.thinkingOnly = true }
         if tuning?.qwenPairProbe == true, (teacher?.count ?? 0) < 2 {
             throw ServingFailure("qwen_pair_probe requires at least two origami_teacher_tokens")
         }
@@ -2131,6 +2133,7 @@ public enum ServingWire {
             var report: [String: Any] = [
                 "positions": teacher.positions, "agreed": teacher.agreed,
                 "first_difference": teacher.firstDifference.map { $0 as Any } ?? NSNull(),
+                "differences": teacher.differences ?? [],
             ]
             if let probabilities = teacher.tokenLogProbabilities {
                 report["token_log_probabilities"] = probabilities.map { $0.map { $0 as Any } ?? NSNull() }

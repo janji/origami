@@ -140,6 +140,21 @@ private func httpRequestMetricsPersistenceChecks() throws {
             && drained["queued_json_bytes"] as? Int == 0 && drained["active_json_bytes"] as? Int == 0, "drain diagnostics did not settle")
     finish(metrics, "later")
     try require(metrics.flush(timeout: 5) && sink.recorded.last == "later", "writer did not resume after an empty burst")
+    // A poll that succeeded, or was answered 503 only because the server is stopped, is seen live but not written; one
+    // refused for another reason is written.
+    finish(metrics, "poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 200])
+    finish(metrics, "health", fields: ["method": "GET", "path": "/health", "http_status": 200])
+    finish(metrics, "refused-poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 503])
+    finish(metrics, "stopped-poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 503, "error_code": "stopped"])
+    finish(metrics, "stopped-health", fields: ["method": "GET", "path": "/health", "http_status": 503, "error_code": "stopped"])
+    finish(metrics, "busy-poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 503, "error_code": "server_busy"])
+    finish(
+        metrics, "stopped-reply", fields: ["method": "POST", "path": "/v1/chat/completions", "http_status": 503, "error_code": "stopped"])
+    try require(
+        metrics.flush(timeout: 5) && sink.recorded.suffix(4) == ["later", "refused-poll", "busy-poll", "stopped-reply"]
+            && (metrics.snapshot["recent"] as? [[String: Any]])?.contains { $0["request_id"] as? String == "stopped-health" } == true,
+        "a successful or stopped poll was written, another refused one or a refused request was not, or the live list lost one: \(sink.recorded)"
+    )
 
     // Byte capacity is independent of record count: one ~3KB row fits, a second does not, with ten count slots.
     let byteSink = BlockedMetricSink()

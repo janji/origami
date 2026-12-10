@@ -205,6 +205,14 @@ func memoryAutomaticAndLedgerPolicy() throws {
     var automatic = MemoryGovernorPolicy(mode: .automatic, cap: 26 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
     let low = automatic.step(now: 0, available: 3 * gb, reserved: 24 * gb, usable: 26 * gb, swapouts: 0, pressure: .normal)
     try memoryPolicyRequire(low?.target == 22_750_000_000 && low?.reason == .available, "Automatic lost its headroom policy")
+    // One 3 MB increment with memory free cuts nothing; a second within the window is a burst and does.
+    var blip = MemoryGovernorPolicy(mode: .automatic, cap: 26 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
+    _ = blip.step(now: 0, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 0, pressure: .normal)
+    let one = blip.step(now: 1, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 3 << 20, pressure: .normal)
+    let two = blip.step(now: 2, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 6 << 20, pressure: .normal)
+    try memoryPolicyRequire(
+        one?.reason != .swap && two?.reason == .swap,
+        "Automatic swap: \(String(describing: one)) then \(String(describing: two))")
     var learned = MemoryGovernorPolicy(mode: .automatic, cap: 26 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
     _ = learned.step(now: 0, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 0, pressure: .normal, learned: 22 * gb)
     try memoryPolicyRequire(

@@ -112,14 +112,29 @@ extension FamilySetup {
     }
 
     /// Record sizes from the GGUF's headers: enough to open a hot copy and rank its records without loading the model.
-    private final class RecordSizes: HotCopySource {
-        let bytes: [Int: Int], experts: Int
-        init(_ bytes: [Int: Int], experts: Int) {
+    /// With `gguf`, a record is read from it as a slot holds it (gate, up and down back to back), for `verify --deep`.
+    final class RecordSizes: HotCopySource {
+        let bytes: [Int: Int], experts: Int, gguf: GGUFSource?
+        init(_ bytes: [Int: Int], experts: Int, gguf: GGUFSource? = nil) {
             self.bytes = bytes
             self.experts = experts
+            self.gguf = gguf
         }
         func hotCopyRecordBytes(_ key: Int) -> Int? { bytes[key / experts] }
-        func readHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) throws { throw CLIError("The model is not loaded") }
+        func readHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) throws {
+            guard let gguf else { throw CLIError("The model is not loaded") }
+            var at = 0
+            for part in ["gate", "up", "down"] {
+                guard let tensor = gguf.tensors["blk.\(key / experts).ffn_\(part)_exps.weight"] else {
+                    throw CLIError("No routed expert \(key % experts) in layer \(key / experts)")
+                }
+                let size = Int(tensor.length) / experts
+                let data = try ExactFile(url: gguf.url(tensor.file), bypassCache: false).read(
+                    offset: tensor.offset + Int64(key % experts * size), length: size)
+                data.copyBytes(to: (into + at).assumingMemoryBound(to: UInt8.self), count: size)
+                at += size
+            }
+        }
     }
 
     /// What `doctor` and `status` say of the GLM or DeepSeek GGUF at `url`, from its headers and Origami's files (no
@@ -163,8 +178,6 @@ extension FamilySetup {
                     more: expertsFile.map { ["experts file: \($0.text)"] + gguf.expertFiles.dropFirst() } ?? gguf.expertFiles))
         }
         // The hot copy: what its folder holds, and whether serving would read it (`HotCopy.place` decides as serving does).
-        // shortcut: without the loaded model this does not know whether every expert fits in memory, so on such a Mac it
-        // says a copy is built where serving says none is needed; pass `resident` once the plan here has the experts' bytes.
         let bytes = FamilyExperts.recordBytes(gguf, geometry: geometry)
         let sizes = RecordSizes(bytes, experts: geometry.experts)
         let folder = hotFolder(settings, key: key)
@@ -172,9 +185,17 @@ extension FamilySetup {
         let copy = OrigamiEngine.HotCopy.open(folder: folder, identity: identity, source: sizes)
         let held = copy.map { "\($0.keys.count) experts (\(Commands.gigabytes(UInt64($0.bytes)))) in \(folder.path)" }
         let routed = bytes.values.reduce(UInt64(0)) { $0 + UInt64($1 * geometry.experts) }
+        // Memory as serving's ledger allows it (memory_limit, else 70% of this Mac's memory), less the other weights.
+        let physical = host?.physicalMemory ?? ProcessInfo.processInfo.physicalMemory
+        let ceiling = min(settings.memoryLimit ?? physical / 10 * 7, host.map(OrigamiPlan.memoryCeiling(host:)) ?? .max)
+        let dense = UInt64(gguf.tensors.values.filter { !$0.name.contains("_exps.") }.reduce(Int64(0)) { $0 + $1.length })
+        // Every routed expert fits in expert memory (`expert_memory`, else what the limit leaves past the other weights): as
+        // serving decides it, no automatic copy. Serving also counts its working buffers and conversation state, a few
+        // hundred MB, so within that of the line the two may differ.
+        let resident = routed > 0 && (settings.expertMemory ?? (ceiling > dense ? ceiling - dense : 0)) >= routed
         var hot: Row
         switch HotCopy.place(
-            settings, model: gguf.expertFiles.first.map { URL(fileURLWithPath: $0) } ?? url, key: key, routed: routed)(
+            settings, model: gguf.expertFiles.first.map { URL(fileURLWithPath: $0) } ?? url, key: key, routed: routed, resident: resident)(
                 {
                     $0.standardizedFileURL == folder.standardizedFileURL ? UInt64(copy?.bytes ?? 0) : 0
                 })
@@ -204,7 +225,7 @@ extension FamilySetup {
         rows.append(hot)
         // Each further place (`hot_copy_more`), one line each, as serving would use it (`HotCopy.places`).
         let places = HotCopy.places(
-            settings, model: gguf.expertFiles.first.map { URL(fileURLWithPath: $0) } ?? url, key: key, routed: routed)
+            settings, model: gguf.expertFiles.first.map { URL(fileURLWithPath: $0) } ?? url, key: key, routed: routed, resident: resident)
         var placeReports: [[String: Any]] = [report["hot_copy"] as? [String: Any] ?? [:]]
         for (index, one) in HotCopy.placeSettings(settings).enumerated().dropFirst() {
             let folder = hotFolder(one, key: key)
@@ -227,10 +248,6 @@ extension FamilySetup {
             placeReports.append(["path": folder.path, "records": copy?.keys.count ?? 0, "bytes": copy?.bytes ?? 0])
         }
         report["hot_copies"] = placeReports
-        // Memory as serving's ledger allows it (memory_limit, else 70% of this Mac's memory), less the other weights.
-        let physical = host?.physicalMemory ?? ProcessInfo.processInfo.physicalMemory
-        let ceiling = min(settings.memoryLimit ?? physical / 10 * 7, host.map(OrigamiPlan.memoryCeiling(host:)) ?? .max)
-        let dense = UInt64(gguf.tensors.values.filter { !$0.name.contains("_exps.") }.reduce(Int64(0)) { $0 + $1.length })
         let floor = physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
         rows.append(
             Row(

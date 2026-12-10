@@ -113,6 +113,7 @@ enum Folders {
                 "hot_copy_dir": settings.hotCopyDir.map { described($0.path) } ?? NSNull(),
                 "context_dir": described(settings.promptCacheRoot.path), "data_dir": settings.dataDir.path,
                 "models_dirs": settings.modelsDirs.map { described($0.path) },
+                "prompt_cache_entries": settings.promptCacheEntries,
             ],
         ]
     }

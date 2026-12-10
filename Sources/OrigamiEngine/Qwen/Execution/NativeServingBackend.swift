@@ -294,11 +294,16 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
         // CPU-only prompt preparation can overlap the preceding immutable save.
         // Drain before touching live model/cache state, keeping retained readers
         // within the existing conversation quota and avoiding competing SSD reads.
-        // A request that continues the conversation from memory puts the saves off until it ends instead (`retire`).
+        // A request that continues the conversation from memory puts the saves off until it ends instead (`retire`),
+        // and so does another conversation that none of them can serve (a supervisor resuming after its sub-agent):
+        // their images stay until written, and its growth waits for them only if it needs their room.
         let savesStarted = ProcessInfo.processInfo.systemUptime
+        let keys = images?.keys ?? []
+        let continuing = !isolated && driver.prefixReuse?.conversation?.continues(prompt, images: keys) == true
         try driver.prefixReuse?.finishSaves(
             cancellation: cancellation,
-            deferring: !isolated && driver.prefixReuse?.conversation?.continues(prompt, images: images?.keys ?? []) == true)
+            deferring: continuing || !isolated && driver.prefixReuse?.savesServe(prompt.map(Int64.init), images: keys) == false,
+            continuing: continuing)
         let savesEnded = ProcessInfo.processInfo.systemUptime
         let state: SequenceState
         let stateStarted = ProcessInfo.processInfo.systemUptime
@@ -338,6 +343,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
         let need = VisionEncoder.weightBytes(model) + working
         let executor = driver.executor
         try Self.withImageRoom(need, ledger: ledger, trim: executor.trimToMemoryBudget, shouldContinue: executor.shouldContinue) {
+            borrowed in
             let reservation = try ledger.reserve(bytes: working, category: "vision-working")
             defer { try? ledger.release(reservation) }
             let started = Date()
@@ -351,15 +357,16 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
             }
             log?(
                 String(
-                    format: "images: %d of %d (%d tokens) encoded in %.1f s", needed.count, decoded.count, tokens,
-                    Date().timeIntervalSince(started)))
+                    format: "images: %d of %d (%d tokens) encoded in %.1f s, %@", needed.count, decoded.count, tokens,
+                    Date().timeIntervalSince(started),
+                    borrowed > 0 ? "\(borrowed / 1_000_000) MB borrowed from the expert cache" : "no room borrowed"))
         }
     }
 
     /// Runs `body` with `need` bytes free in the ledger: what is short is borrowed from the expert cache (`trim`
-    /// releases down to a lowered budget) and the budget is handed back after `body`.
+    /// releases down to a lowered budget) and the budget is handed back after `body`, which gets the bytes released.
     package static func withImageRoom(
-        _ need: UInt64, ledger: MemoryLedger, trim: () -> UInt64, shouldContinue: () -> Bool, _ body: () throws -> Void
+        _ need: UInt64, ledger: MemoryLedger, trim: () -> UInt64, shouldContinue: () -> Bool, _ body: (_ borrowed: UInt64) throws -> Void
     ) throws {
         let budget = ledger.usableBytes
         // Room is needed in the ledger; automatic mode also reserves free-memory headroom.
@@ -394,7 +401,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                         + "\(ledger.maximumUsableBytes) reserved, \(now.physicalFootprint) in use, the expert cache released \(released)",
                     code: "insufficient_memory")
             }
-            try body()
+            try body(released)
         } catch { throw ServingFailure.from(error) }
     }
 
@@ -525,6 +532,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                 teacherTokens: request.teacherTokens, retry: retry, gpuKeepAlive: request.tune?.gpuKeepAlive,
                 isolatedPrefill: request.tune?.qwenPrefillScope != nil || request.teacherTokens != nil,
                 qwenPairProbe: request.tune?.qwenPairProbe == true, constraint: constraint, deadline: request.deadline,
+                thinking: thinking,
                 prepareImages: decoded.isEmpty
                     ? nil : { [owner, decoded, state] offset in try owner.encodeImages(decoded, into: state, from: offset) },
                 onProgress: { [cancellation, prompt, driver] event in

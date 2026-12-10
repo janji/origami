@@ -286,8 +286,9 @@ enum Diagnostics {
         if settings.contextDir != nil, Folders.timed(2, on: prompts.path, { PromptCache.driveKeepsOwnership(prompts) }) == false {
             report(
                 false,
-                "saved prompts: off in \(prompts.path): \(Stores.driveName(prompts.path)) has no file ownership (exFAT or FAT), so every "
-                    + "follow-up reads its whole conversation again; `origami config unset context_dir` keeps them on this Mac's own drive")
+                "saved prompts: off in \(prompts.path): \(Stores.driveName(prompts.path)) has no file ownership (exFAT or FAT), so prompts "
+                    + "are reused only while the model stays loaded, never after a restart; `origami config unset context_dir` keeps them "
+                    + "on this Mac's own drive")
         }
         let server = Commands.serverState(settings)
         print("info  server: " + server)

@@ -8,6 +8,8 @@ let package = Package(
         .library(name: "OrigamiEngine", targets: ["OrigamiEngine"]),
         .executable(name: "origami", targets: ["origami"]),
         .executable(name: "engine-checks", targets: ["EngineChecks"]),
+        // The launchd job's fixed program (`origami service install` copies it once), so an upgrade keeps macOS's permissions.
+        .executable(name: "origami-launcher", targets: ["origami-launcher"]),
     ],
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers.git", exact: "1.3.3"),
@@ -24,6 +26,7 @@ let package = Package(
             ],
             linkerSettings: [.linkedFramework("Metal")]),
         .executableTarget(name: "origami", dependencies: ["OrigamiEngine"]),
+        .executableTarget(name: "origami-launcher", path: "Tools/launcher"),
         // Self-checks and check fixtures that need the engine's package-level internals; only engine-checks links them.
         .target(name: "OrigamiEngineChecks", dependencies: ["OrigamiEngine", "CExactIO"]),
         // A plain executable that prints the checks as JSON, so they build with the Command Line Tools alone (no XCTest or Swift Testing there).

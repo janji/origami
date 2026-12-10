@@ -2675,7 +2675,9 @@ enum DashboardScript {
           const row = (p, act, label) => '<div class="frow"><div>' + place(p) + "</div>" + (act ? '<button type="button" data-act="' + act + '" data-path="' + esc(p.path) + '" aria-label="' + esc(label + " " + p.path) + '">' + label + "</button>" : "") + "</div>";
           const group = (title, hint, rows, add) => '<div class="fgroup"><h3>' + title + '</h3><p class="fhint">' + hint + "</p>" + rows + add + "</div>";
           $("folders").innerHTML =
-            group("Saved prompts and long contexts", "The fastest drive with room is best.", row(f.context_dir), '<button type="button" data-act="context-choose">Choose…</button>') +
+            group("Saved prompts and long contexts", "The fastest drive with room is best.", row(f.context_dir), '<button type="button" data-act="context-choose">Choose…</button>' +
+              (f.prompt_cache_entries ? '<label class="fentries">Conversations kept <select data-act="entries" data-key="entries">' + [3, 4, 5, 6, 7, 8].map((n) => "<option" + (n === f.prompt_cache_entries ? " selected" : "") + ">" + n + "</option>").join("") +
+                '</select><span class="sub">above an 8K context (8K keeps 8); a supervisor with sub-agents needs more</span></label>' : "")) +
             group("Model search", "The Model menu also lists the models found in these folders.", f.models_dirs.map((x) => row(x, "search-remove", "Remove")).join(""),
               '<button type="button" data-act="search-add">Add a folder…</button>') +
             (storesMatter() ? group("Expert folders", "Where Origami may write copies of the experts. It always also uses its data folder.",
@@ -2719,6 +2721,10 @@ enum DashboardScript {
           } catch (error) { note.textContent = "Could not reach Origami."; if (button) failed(button, true); }
           finally { if (button) hold(button, false); }
         }
+        $("folders").addEventListener("change", (event) => {
+          const select = event.target;
+          if (select && select.dataset && select.dataset.act === "entries") saveFolder({ prompt_cache_entries: select.value }, null, "Keeps " + select.value + " conversations.");
+        });
         $("folders").addEventListener("click", (event) => {
           const button = event.target.closest && event.target.closest("button[data-act]");
           if (button) folderAction(button.dataset.act, button.dataset.path, button);
@@ -2827,7 +2833,7 @@ enum DashboardScript {
           const rows = [...models.entries()].map(([model, list]) => {
             const live = list.filter(b => b.state !== "unusable"), dead = list.filter(b => b.state === "unusable");
             const newest = dead.reduce((t, b) => Math.max(t, b.used || 0), 0), kept = sum(live, "kept");
-            return (live.length ? row(model, live.some(b => b.state === "in_use") ? "in use" : "usable by this build",
+            return (live.length ? row(model, live.some(b => b.state === "in_use") ? "in use" : live.every(b => b.unchecked) ? [...new Set(live.map(b => b.unchecked))].join("; ") : "usable by this build",
                 disk(sum(live, "bytes")) + " · " + sum(live, "conversations") + " conversations" + (kept ? " · " + kept + " pinned or named" : "")) : "") +
               (dead.length ? row(model, "unusable: " + [...new Set(dead.map(b => b.reason))].join("; "),
                 disk(sum(dead, "bytes")) + " · " + dead.length + (dead.length === 1 ? " folder" : " folders") + (newest ? " · last used " + ago(newest * 1000) : "")) : "");

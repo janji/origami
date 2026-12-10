@@ -746,11 +746,14 @@ public final class PinnedReductions {
             uint start = row * 10 * hidden + column;
             float parts[8];
             for (uint rank = 0; rank < 8; ++rank) {
-                float product = experts[start + rank * hidden] * weights[row * 10 + rank];
+                float w = weights[row * 10 + rank];
+                float product = (w == 0.0f) ? 0.0f : (experts[start + rank * hidden] * w);
                 parts[rank] = product + 0.0f;
             }
-            float p8 = experts[start + 8 * hidden] * weights[row * 10 + 8];
-            float p9 = experts[start + 9 * hidden] * weights[row * 10 + 9];
+            float w8 = weights[row * 10 + 8];
+            float w9 = weights[row * 10 + 9];
+            float p8 = (w8 == 0.0f) ? 0.0f : (experts[start + 8 * hidden] * w8);
+            float p9 = (w9 == 0.0f) ? 0.0f : (experts[start + 9 * hidden] * w9);
             parts[0] = p8 + parts[0];
             parts[1] = p9 + parts[1];
             float total = parts[0];

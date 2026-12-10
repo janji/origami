@@ -71,6 +71,8 @@ public final class WholeExecutionSchedule {
     /// The second (GDN-only) C256 workspace of `prefill_double_buffer`; admitted on first use.
     private var prefillSecondWorkspace: WholeExecutionWorkspace?
     private var decodeWorkspaces: [WholeExecutionWorkspace] = []
+    private let gdnPool = GDNRecurrentStoragePool(capacity: 4)
+    private var readoutLogits: (buffer: MTLBuffer, reservation: MemoryLedger.Reservation, count: Int)?
     private var inFlight: [MTLCommandBuffer] = []
     /// Pre-encoded decode layers (`decode_preencoded_layers`): each decode layer's experts, reduce and mix are queued behind its attention before
     /// the routing is known; the GPU waits on `expertsEvent` while the host fills the records and grids of two groups
@@ -125,7 +127,7 @@ public final class WholeExecutionSchedule {
         layer = WholeLayerExecution(
             kernels: weights.kernels, dense: helpers.dense, hc: helpers.hc, gdn: gdn,
             qsa: qsaBlock, selector: selector, reductions: reductions, scalars: scalar, injection: injection,
-            ledger: ledger, simdMatrix: weights.simdMatrix, deviceConvolutionTail: decodeTokenPlan)
+            ledger: ledger, simdMatrix: weights.simdMatrix, deviceConvolutionTail: decodeTokenPlan, gdnPool: gdnPool)
         self.ledger = ledger
         self.queue = queue
         self.kernels = weights.kernels
@@ -185,6 +187,8 @@ public final class WholeExecutionSchedule {
         // thrown error. Normal paths join explicitly and expose error counters.
         for command in inFlight { try? command.waitBounded() }
         residencyBuild?.done.wait()
+        gdnPool.drain()
+        if let readout = readoutLogits { try? ledger.release(readout.reservation) }
         try? ledger.release(metadata)
     }
     private func record(_ change: (inout Counts) -> Void) {
@@ -237,9 +241,15 @@ public final class WholeExecutionSchedule {
             }
         }
         started = nil
+        gdnPool.drain()
     }
     package func trim() throws {
         guard started == nil, inFlight.isEmpty else { throw EngineError("Whole schedule cannot trim live readers") }
+        gdnPool.drain()
+        if let readout = readoutLogits {
+            try? ledger.release(readout.reservation)
+            readoutLogits = nil
+        }
         prefillWorkspace = nil
         prefillSecondWorkspace = nil
         pairWorkspace = nil
@@ -365,6 +375,52 @@ public final class WholeExecutionSchedule {
         }
         if let first { throw first }
     }
+    /// Fused decode readout: runs `model.hyper_connection_mixer` (fused HC without injection) and `lm_head`
+    /// in a single command buffer on the main queue using a pre-allocated logits buffer, avoiding two separate
+    /// queues, 10 Metal buffer allocations per token, and a 40 KB residual CPU round-trip. Returns nil if
+    /// an HC numerical exception triggers (caller falls back to the reference readout path).
+    func runDecodeReadout(
+        from last: WholeExecutionWorkspace, weights w: ReferenceWeights.DecodeReadoutWeights, shouldContinue: () -> Bool
+    ) throws -> [Float]? {
+        guard hc.decodeFusion, last.layout.rows == 1 else { return nil }
+        let lmPlan = try kernels.pinnedProjectionPlan(rows: 1, width: 2560, outputs: w.lmOutputs, simdMatrix: simdMatrix)
+        guard lmPlan.partialBytes == 0 else { return nil }
+        let outBuffer: MTLBuffer
+        if let existing = readoutLogits, existing.count == w.lmOutputs {
+            outBuffer = existing.buffer
+        } else {
+            if let existing = readoutLogits {
+                try? ledger.release(existing.reservation)
+                readoutLogits = nil
+            }
+            let page = Int(getpagesize())
+            let bytes = ((w.lmOutputs * 4 + page - 1) / page) * page
+            let reservation = try ledger.reserve(bytes: UInt64(bytes), category: "whole_decode_readout")
+            guard let buf = kernels.device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                try ledger.release(reservation)
+                throw EngineError("Decode readout buffer allocation failed", code: "insufficient_memory")
+            }
+            readoutLogits = (buf, reservation, w.lmOutputs)
+            outBuffer = buf
+        }
+        last.moeHC.exceptions.contents().initializeMemory(as: UInt32.self, repeating: 0, count: 80)
+        return try withExtendedLifetime(w.leases) {
+            let cmd = try self.command("whole-decode-readout")
+            try hc.encodeRow(
+                cmd, residualBF16: last[.residualBF16], normWeights: w.norm,
+                downWeights: w.down, upWeights: w.up, injectionWeights: nil,
+                buffers: last.moeHC, residualFP32: last[.result], mixedBF16: last[.mixedMoEBF16])
+            try kernels.encodePinnedProjection(
+                cmd, input: last[.mixedMoEBF16], words: w.lmWords, scales: w.lmScales, biases: w.lmBiases,
+                output: outBuffer, partials: nil, plan: lmPlan, simdMatrix: simdMatrix)
+            try joined(cmd, shouldContinue: shouldContinue)
+            let flags = last.moeHC.exceptions.contents().assumingMemoryBound(to: UInt32.self)
+            for i in 0..<80 where flags[i] != 0 { return nil }
+            let ptr = outBuffer.contents().assumingMemoryBound(to: Float.self)
+            return Array(UnsafeBufferPointer(start: ptr, count: w.lmOutputs))
+        }
+    }
+
     package func joined(_ command: MTLCommandBuffer, shouldContinue: () -> Bool) throws {
         try submit(command, shouldContinue: shouldContinue)
         try join(command)
@@ -441,7 +497,8 @@ public final class WholeExecutionSchedule {
         let late = expertsValue + 1
         command.encodeWaitForEvent(event, value: late)
         try gathered.encodeDeferredGroup(
-            command, layer: layer, inputBF16: s[.mixedMoEBF16], buffers: s.missingExperts, grids: grids, offset: tile * 48 + 24)
+            command, layer: layer, inputBF16: s[.mixedMoEBF16], buffers: s.missingExperts, grids: grids, offset: tile * 48 + 24,
+            widenInput: false)
         try reductions.encodeWeightedExpertReduce10(
             command, input: s.experts.down, weights: s[.routerWeights], output: s[.routed], tokens: 1)
         try self.layer.encodeMix(command, workspace: s)

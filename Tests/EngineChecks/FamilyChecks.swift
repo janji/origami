@@ -1428,6 +1428,7 @@ func familyPromptReadAhead() throws {
         let weights = try FamilyWeights(gguf: GGUFSource(gguf), device: device)
         let runner = try FamilyRunner(weights: weights, context: 64)
         try require(runner.readAheadRows == 25, "read-ahead starts at \(runner.readAheadRows) rows, not 25")
+        runner.readsShortPromptsAhead = false  // the first wave only (shorter calls: `familyShortTurnReadAhead`)
         runner.experts = try FamilyExperts(weights: weights, budget: UInt64(slots * (212_992 + 114_688)))
         let x = device.makeBuffer(bytes: input, length: input.count * 4, options: .storageModeShared)!
         let outs = [1, 2].map { _ in device.makeBuffer(length: input.count * 4, options: .storageModeShared)! }
@@ -2153,11 +2154,22 @@ func familyStateLoan() throws {
         memcmp(grown.contents(), old.contents(), 4000) == 0
             && UnsafeRawBufferPointer(start: grown.contents() + 4000, count: 8000).allSatisfy { $0 == 0 }
             && memcmp(shrunk.contents(), old.contents(), 2000) == 0, "regrown buffers do not hold the old bytes")
+    // An expert's runs: a slice's rows together; consecutive pieces of more than 8 rows join up to the capacity.
+    func rows(_ counts: [Int]) -> [Int32] { counts.enumerated().flatMap { s, c in (0..<c).map { Int32(s * 2048 + $0) } } }
+    for (counts, capacity, want) in [
+        ([57, 60, 40], 2048, [157]), ([57, 5, 40, 9], 2048, [57, 5, 49]), ([8, 9], 2048, [8, 9]), ([1500, 600, 20], 2048, [1500, 620]),
+        ([3], 3, [3]), ([0, 30], 2048, [30]),
+    ] {
+        let got = FamilyRunner.expertRuns(rows(counts), slice: 2048, capacity: capacity)
+        try require(got == want, "expertRuns(\(counts)) = \(got), not \(want)")
+    }
     // (positions, position, capacity, limit) -> capacity.
     for (positions, position, capacity, limit, want) in [
         (100, 0, 4096, 32768, 4096), (5000, 0, 32768, 32768, 8192), (4097, 4096, 4096, 32768, 8192),
         (8193, 8192, 8192, 10000, 10000), (20000, 10, 4096, 131072, 20480), (4096, 5, 4096, 32768, 4096),
         (10, 0, 64, 64, 64), (300, 0, 4096, 131072, 4096),
+        // A long conversation grows by a step, not to twice its size.
+        (24577, 24576, 24576, 131072, 28672),
     ] {
         let got = FamilyRunner.grownCapacity(for: positions, position: position, holding: capacity, limit: limit)
         try require(got == want, "grownCapacity(\(positions), at \(position), holding \(capacity), limit \(limit)) = \(got), not \(want)")
@@ -2374,6 +2386,7 @@ func familyServingDial() throws {
                 t.positions = 3
                 t.agreed = 2
                 t.firstDifference = 1
+                t.differences = [1]
                 t.tokenLogProbabilities = [0, -100, 0]
                 return t
             }(),
@@ -2413,6 +2426,23 @@ func familyServingDial() throws {
     }
     try require(
         (try run(backend, ["Hi"], ["origami_teacher_tokens": call, "max_tokens": call.count])).exactFrom == nil, "an exact reply switched")
+    // `origami_thinking_only`: the level holds inside the think block and turns exact on the step after `</think>`
+    // (258 here) or after a tool call's opener, whichever comes first; a reply without thinking is exact throughout.
+    let thought = [97, 98, 258, 99, 100]
+    for (teacher, effort, from) in [(thought, "high", 3), (call, "high", 12), (thought, "none", 1)] {
+        stub.forwards = []
+        let t = try run(
+            backend, ["Hi"],
+            [
+                "origami_mode": "fast", "origami_thinking_only": true, "reasoning_effort": effort,
+                "origami_teacher_tokens": teacher, "max_tokens": teacher.count,
+            ])
+        let knobs = stub.forwards.dropFirst().map(\.dial)
+        try require(
+            t.exactFrom == from && knobs.count == teacher.count - 1 && knobs.prefix(from - 1).allSatisfy { $0.signature == "t0.1m-think" }
+                && knobs.dropFirst(from - 1).allSatisfy(\.isExact),
+            "thinking only (\(effort)): exact from \(String(describing: t.exactFrom)), \(knobs.map(\.signature))")
+    }
     // A client that leaves during a decode step: the step finishes (a one-row step never stops mid-way), the request
     // stops before the next token, and the conversation stays: the next turn continues it without a reset.
     let departing = GenerationControl()

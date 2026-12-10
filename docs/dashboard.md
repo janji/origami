@@ -168,6 +168,11 @@ disk shows as unavailable. Files Origami cannot prove it owns are never offered 
   is loaded: a folder a running server holds is never removed. A folder with pinned or named conversations, or whose
   index cannot be read, is named with its own box and goes only when ticked. The result says what was kept and why.
 
+- **Folders Origami uses** sets the folder for saved prompts and long contexts, how many conversations are kept there
+  (**Conversations kept**, `prompt_cache_entries`, 3 to 8; a supervisor with sub-agents needs more than 3), the
+  folders the model search looks in and, for Qwen's 4-bit build, the expert folders. Each applies at the next reload
+  (**Reload now**), the model search at once.
+
 Full and partial expert copies move independently, even when they share a folder. Turning a cache off keeps its
 files for reuse.
 

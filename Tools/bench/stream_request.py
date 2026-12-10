@@ -61,7 +61,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
 
 
-def measure(url, body, directory, timeout, signals=None):
+def measure(url, body, directory, timeout, signals=None, headers=None):
     payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
     write_json(directory / "request.json", body)
     receipt = {
@@ -71,7 +71,7 @@ def measure(url, body, directory, timeout, signals=None):
         "timeout_seconds": timeout,
     }
     request = urllib.request.Request(url, data=payload, headers={
-        "Content-Type": "application/json", "Accept": "text/event-stream",
+        "Content-Type": "application/json", "Accept": "text/event-stream", **(headers or {}),
     })
     frames, text, reasoning = [], [], []
     first, last, done = None, None, False

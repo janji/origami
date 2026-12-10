@@ -814,12 +814,12 @@ public final class ReferenceKernels {
         guard output.device.registryID == device.registryID, output.storageMode == .shared,
             output.length >= (tokens * 6144 + stateCount) * 4
         else { throw EngineError("Invalid encoded GDN output") }
-        // The eight-row kernel loads q and k as float4: its bindings must be 16-byte aligned.
-        let exact = gdnExactKernels && qkvOffsets.allSatisfy { $0 % 16 == 0 }
+        // The eight-row kernel loads q, k and state as float4: its bindings must be 16-byte aligned.
+        let exact = gdnExactKernels && initialOffset % 16 == 0 && qkvOffsets.allSatisfy { $0 % 16 == 0 }
         if gdnExactKernels { if exact { gdnExactRecurrenceTiles += 1 } else { gdnExactRecurrenceFallbacks += 1 } }
-        // Prompt tiles only: the staged kernels load v as float4 too and need 128-thread threadgroups.
+        // Prompt tiles only: the staged kernels load v and state as float4 too and need 128-thread threadgroups.
         let stagedName =
-            !prompt || !qkvOffsets.allSatisfy({ $0 % 16 == 0 })
+            !prompt || initialOffset % 16 != 0 || !qkvOffsets.allSatisfy({ $0 % 16 == 0 })
             ? nil
             : gdnStagedScan && contractUpdates
                 ? GDNExactKernels.stagedScanName : gdnStagedInputs ? GDNExactKernels.stagedRowsName : nil

@@ -231,8 +231,9 @@ public final class SourceExpertLoader: @unchecked Sendable {
         let baseline = min(seconds(original, .internalSSD), external)
         let copied = min(seconds(mirror, .internalSSD), external)
         let multiplier = baseline > 0 && copied.isFinite ? min(1, max(0.125, copied / baseline)) : 1
-        return try (0..<(ModelContract.layers * ModelContract.experts)).map { index in
-            let key = try ExpertKey(layer: index / ModelContract.experts, expert: index % ModelContract.experts)
+        let experts = ExpertCache.expertsPerLayer
+        return try (0..<(ExpertCache.layers * experts)).map { index in
+            let key = try ExpertKey(layer: index / experts, expert: index % experts)
             return hotInternal(key) ? multiplier : 1
         }
     }

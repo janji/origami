@@ -52,8 +52,9 @@ public final class PromptCache {
     /// The folder in use: the epoch's own, or this build's after the epoch's folder refused its canary (`settle`).
     public private(set) var root: URL
     /// Parent of the per-process conversation frontier and context-file folders: `root`, or a private temporary folder
-    /// while another server holds `root` (`shared`), whose start would remove them. That folder goes at exit, or at a
-    /// later start once its process is gone (`temporaryFolder`).
+    /// on the Mac's own drive while another server holds `root` (`shared`), whose start would remove them, or when
+    /// `root`'s drive does not report an open file as unlinked (`keepsUnlinkedFiles`: exFAT, FAT), which those files
+    /// require. That folder goes at exit, or at a later start once its process is gone (`temporaryFolder`).
     public let frontierParent: URL
     /// Another server process holds `root` (its `.lock`): this one reads, writes and removes nothing there, nor in the
     /// data folder's other shared files (the usage counters), which only the folder's owner writes.
@@ -161,7 +162,7 @@ public final class PromptCache {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         shared = !Self.hold(self.root)
         Self.removeStaleTemporaryFolders()
-        frontierParent = shared ? try Self.temporaryFolder() : self.root
+        frontierParent = shared || !Self.keepsUnlinkedFiles(self.root) ? try Self.temporaryFolder() : self.root
         self.minimumFreeBytes = minimumFreeBytes
         self.sameModel = sameModel
         (self.epoch, self.entryBytes, self.ledger, self.capacity, self.build) = (epoch, entryBytes, ledger, capacity, build)
@@ -206,7 +207,7 @@ public final class PromptCache {
             case _ where marker?.canary == nil && !forced:
                 // Saves whose canary their build has not written yet: nothing to check them against.
                 canaryNote =
-                    "the saved prompts in \(self.root.path) have no canary yet (their build writes it while idle), so this build "
+                    "the saved prompts in \(self.root.path) have no canary yet (their build writes it while idle or at its stop), so this build "
                     + "cannot check them and saves its own"
                 try use(PromptCanary.ownFolder(self.root, build: build))
                 if savesOff == nil {
@@ -310,16 +311,16 @@ public final class PromptCache {
     /// critical memory pressure (`critical`; the warning level is this Mac's ordinary state on a busy day, and the probe
     /// reads into the caches the model already has).
     /// `probe` runs as a request any arriving request cancels (it then throws): tried again at the next idle spell. `wait`
-    /// runs it on the caller's thread.
+    /// runs it on the caller's thread. `stopping`: without the idle spell (`canaryAtStop`).
     package func canaryWhenIdle(
         idle: Bool, blocked: Bool, wait: Bool = false, critical: () -> Bool = { MemoryPressureLevel.current() == .critical },
-        probe: @escaping () throws -> String
+        stopping: Bool = false, probe: @escaping () throws -> String
     ) {
         let now = Date()
         let start: Bool = lock.withLock {
             if !idle { quietSince = now }
             guard idle, !blocked, !canaryRunning, !canaryDone, pending == nil, !shared, savesOff == nil, !index.entries.isEmpty,
-                now.timeIntervalSince(quietSince) >= canaryIdle
+                stopping || now.timeIntervalSince(quietSince) >= canaryIdle
             else { return false }
             canaryRunning = true
             return true
@@ -344,13 +345,21 @@ public final class PromptCache {
             if var now = PromptCanary.marker(me.root), now.canary == nil, now.builds == [build] {
                 now.canary = value
                 if PromptCanary.write(now, to: me.root) {
-                    me.log?("saved prompts: this build wrote the folder's canary while idle in \(seconds) s")
+                    me.log?(
+                        "saved prompts: this build wrote the folder's canary \(stopping ? "at its stop" : "while idle") in \(seconds) s")
                 }
             }
             finish(true)
         }
         nonisolated(unsafe) let detached = work  // touches the cache only under its lock
         if wait { work() } else { Thread.detachNewThread { detached() } }
+    }
+
+    /// The same at the server's stop, after its last request and saves: a build that never had an idle spell with
+    /// the model loaded (an agent's back-to-back turns) still leaves the canary the next build checks its saves against.
+    /// Runs on the caller's thread; nothing waits for a reply then, and the conversation in memory is not used again.
+    package func canaryAtStop(probe: @escaping () throws -> String) {
+        canaryWhenIdle(idle: true, blocked: false, wait: true, critical: { false }, stopping: true, probe: probe)
     }
 
     /// Reads the folder's index as this epoch's and applies the start rules (slots, leftovers, other builds' folders).
@@ -940,7 +949,20 @@ public final class PromptCache {
         }
     }
 
-    /// A second server's frontier folder, `<temporary folder>/origami-<UUID>`, held through its `.lock` (flock, taken
+    /// Whether a file made in `folder` and unlinked while open reads as unlinked (`st_nlink` 0), as the conversation's
+    /// frontier and context files check before they are trusted. exFAT and FAT keep reporting the link, so those files
+    /// failed there and nothing was reused, not even within a run.
+    package static func keepsUnlinkedFiles(_ folder: URL) -> Bool {
+        let probe = folder.appendingPathComponent(".unlink-probe-" + UUID().uuidString)
+        let fd = Darwin.open(probe.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return true }  // nothing can be made there: the stores say why when they try
+        defer { Darwin.close(fd) }
+        guard unlink(probe.path) == 0 else { return false }
+        var info = stat()
+        return fstat(fd, &info) == 0 && info.st_nlink == 0
+    }
+
+    /// A frontier folder away from `root` (`frontierParent`), `<temporary folder>/origami-<UUID>`, held through its `.lock` (flock, taken
     /// atomically as the file is created) until the process ends, and removed at exit.
     private static func temporaryFolder() throws -> URL {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-" + UUID().uuidString, isDirectory: true)

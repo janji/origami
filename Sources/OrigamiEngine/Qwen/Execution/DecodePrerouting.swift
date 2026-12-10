@@ -347,7 +347,8 @@ package final class DecodePrerouting {
         guard previous == nil || previous!.isRetired else { throw EngineError("Pre-routing exceeded its two-batch boundary") }
         let workspace = workspaces[slot]
         workspace.clearExceptions()
-        try WholeLayerExecution.encodeHCRow(hc, command, residualBF16: afterAttentionBF16, weights: moeHC, buffers: workspace.hc)
+        try WholeLayerExecution.encodeHCRow(
+            hc, command, residualBF16: afterAttentionBF16, weights: moeHC, buffers: workspace.hc, skipInjection: true)
         try WholeLayerExecution.encodeRouterSelection(
             dense, selector, command, mixed: workspace.hc.mixed, router: router,
             logits: workspace.logits, partial: workspace.partial, pairs: workspace.pairs, rows: 1)

@@ -39,7 +39,8 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
     }
 
     let layers: [Layer]
-    let embed, output: FamilyWeights.Matrix
+    let embed: FamilyWeights.Rows
+    let output: FamilyWeights.Matrix
     let outputNorm: MTLBuffer
     let eps: Float, hcEps: Float, sinkhorn: Int, swiglu: Float, routedScale: Float, normTopK: Bool
     let kdaHeads: Int, kdaDim: Int, lowerBound: Float
@@ -89,11 +90,11 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                 plan["pool-gate"] = (c + pool - 1) * indexDim
             }
         }
-        if n == 1, guessesNext, layers.contains(where: { $0.router != nil }) {
-            plan["guess-in"] = h
-            plan["guess-pre"] = 4
-            plan["guess-post"] = 4
-            plan["guess-comb"] = 16
+        if guessRows(n) > 0, layers.contains(where: { $0.router != nil }) {
+            plan["guess-in"] = guessRows(n) * h
+            plan["guess-pre"] = guessRows(n) * 4
+            plan["guess-post"] = guessRows(n) * 4
+            plan["guess-comb"] = guessRows(n) * 16
         }
         return plan
     }
@@ -138,7 +139,7 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                 "This GLM-5.3-Flash geometry has no kernels: KDA head dim \(kdaDim), \(heads) heads, latent \(kvRank), pool \(pool), "
                     + "rotary dim \(geo.values["qk_rope_head_dim"] ?? 0)", code: "model_incompatible")
         }
-        embed = try weights.matrix("token_embd.weight")
+        embed = try weights.rows("token_embd.weight")
         output = try weights.matrix("output.weight")
         outputNorm = try weights.floatBuffer("output_norm.weight", count: geo.hidden)
         var layers: [Layer] = []
@@ -328,7 +329,7 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
         let embedded = try work("embedded", n * h)
         for (i, token) in tokens.enumerated() {
             guard (0..<embed.outputs).contains(token) else { throw EngineError("Token \(token) is outside the vocabulary") }
-            FamilyWeights.row(embed, token, into: embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h)
+            try weights.row(embed, token, into: embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h)
         }
         do {
             let (grid, group) = grid2(h, n)
@@ -379,6 +380,19 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                         encoder, after.hcFFN, streams: Ref(x), rows: 1, out: Ref(guess),
                         pre: Ref(try work("guess-pre", 4)), post: Ref(try work("guess-post", 4)), comb: Ref(try work("guess-comb", 16)))
                     try rms(encoder, Ref(guess), after.ffnNorm, Ref(guess), n: h, rows: 1, eps: eps)
+                    guessIn = guess
+                } else if guessesAhead(n), let after, after.router != nil {
+                    // A short prompt guesses them the same way for every row, to read them ahead.
+                    let guess = try work("guess-in", n * h)
+                    let (guessPre, guessPost, guessComb) = (
+                        try work("guess-pre", n * 4), try work("guess-post", n * 4), try work("guess-comb", n * 16)
+                    )
+                    try chunked(n) { first, rows in
+                        try hcPre(
+                            encoder, after.hcFFN, streams: Ref(x, first * 4 * h * 4), rows: rows, out: Ref(guess, first * h * 4),
+                            pre: Ref(guessPre, first * 16), post: Ref(guessPost, first * 16), comb: Ref(guessComb, first * 64))
+                        try rms(encoder, Ref(guess, first * h * 4), after.ffnNorm, Ref(guess, first * h * 4), n: h, rows: rows, eps: eps)
+                    }
                     guessIn = guess
                 }
                 // A prompt does not read ahead into the last layer, which reads only its last row's experts.

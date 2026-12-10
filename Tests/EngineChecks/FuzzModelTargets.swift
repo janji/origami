@@ -263,7 +263,6 @@ private func ggufRun(_ input: Data) throws {
     _ = CheckpointConverter.ggufProblem(gguf)
     _ = CheckpointConverter.keepsExpertsNative(gguf)
     if let geometry = try? ModelGeometry(gguf: gguf) {
-        _ = try? FamilyResidentPack.plan(gguf, geometry: geometry)
         for table in gguf.tensors.values where table.name.contains("engram") {
             _ = DeepSeekModel.engramRowBytes(table, dim: geometry.int("engram_head_dim") ?? 0)
         }

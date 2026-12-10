@@ -113,6 +113,12 @@ check(configs() === configsBefore && element("folders-note").textContent === "Or
 run('browse = async () => ({ path: "/Volumes/B/Origami", drive: "B", free_bytes: 2e12 })');
 await run('folderAction("store-add", "", null)'); await settle();
 check(JSON.parse(JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body).stores).join(",") === "/Volumes/A/Origami,/Volumes/B/Origami", "a folder chosen for expert copies joins the stores");
+// How many conversations are kept (`prompt_cache_entries`): shown with the saved prompts' folder, saved as a choice is made.
+run("folderSettings.prompt_cache_entries = 5; showFolders()");
+check(/data-act="entries"[\s\S]*<option selected>5<\/option>/.test(element("folders").innerHTML), "the folders card shows how many conversations are kept");
+await element("folders").listeners.change({ target: { dataset: { act: "entries" }, value: "8" } }); await settle();
+check(JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body).prompt_cache_entries === "8" && /^Keeps 8 conversations\. Origami uses it once it reloads/.test(element("folders-note").textContent),
+  "choosing another count saves prompt_cache_entries and says it applies at the reload");
 
 // Saved prompts: every entry is listed and opens in the dialog; delete asks in the page first; an edited system prompt is
 // saved as a new one that replaces it.
@@ -303,6 +309,10 @@ check(/Hot copy · older \(replaced by newer 2026-11-26\) <span class="tag">unus
   && /Hot copy · from a model no longer registered · ffffffffffff <span class="tag">unused/.test(owned)
   && /older \(replaced by newer 2026-11-26\) <span class="tag">usable by this build<\/span><\/div><div class="file-location">6\.5 GB · 6 conversations/.test(owned) && !/>dddddddddddd </.test(owned),
   "rows of a replaced model name it, marked replaced, an older one its fingerprint, and an unused row what deleting it loses");
+routes["v1/storage"] = { ...named, saved_prompts: [{ ...named.saved_prompts[0], unchecked: "not checked yet: this build's next load with these settings runs the canary first" }] };
+await run("loadStorage()"); await settle();
+check(/older \(replaced by newer 2026-11-26\) <span class="tag">not checked yet: this build&#39;s next load/.test(element("storage").innerHTML),
+  "saved prompts this build has not been checked against say so, not usable by this build");
 routes["v1/storage"] = unnamed; await run("loadStorage()"); await settle();
 check(/ on disk · 7\.0 GB of saved prompts no build can read$/.test(element("storage-total").textContent), "the storage total names unusable saved prompts above 1 GB: " + element("storage-total").textContent);
 routes["v1/storage"] = { ...routes["v1/storage"], saved_prompts: routes["v1/storage"].saved_prompts.slice(0, 1) };

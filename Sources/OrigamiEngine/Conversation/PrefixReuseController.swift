@@ -31,29 +31,42 @@ public final class PrefixReuseController: @unchecked Sendable {
     // Asynchronous writes: prompt-cache saves run on one serial queue after the response has ended. The next
     // request, cache commands and shutdown wait for them first (`finishSaves`, `drainSaves`), so a save never
     // overlaps another request's work and the memory plan is unchanged. A request that continues the conversation
-    // from memory does not wait: it puts them off until it ends (`finishSaves(deferring:)`, `resumeSaves`).
+    // from memory does not wait: it puts them off until it ends (`finishSaves(deferring:)`, `resumeSaves`). Nor does
+    // another conversation that none of them can serve (`savesServe`): its growth waits for them only when it needs the
+    // room their images hold (`finishForRoom`).
     private let saveQueue = DispatchQueue(label: "origami.prompt-cache.saves", qos: .userInitiated)
     private let pendingSaves = DispatchGroup()
     private let saveLock = NSLock()
     private var finished: (saves: UInt64, failures: UInt64) = (0, 0)
     /// The save the queue runs now: when it started and how long it may take (under `saveLock`).
     private var running: (started: DispatchTime, bound: Double)?
-    /// A captured image is immutable; the queue only reads it. A save put off keeps its image only while the
-    /// conversation does (`later`), so the request it gave way to never runs beside a reader it cannot evict. A system
-    /// prompt's snapshot is the exception: no newer image stands in for it (until 3.3.4.1 it was lost whenever the next
-    /// request came before it was written, and every sub-agent start read its system prompt again), and it is the start
-    /// of the conversation the request continues, so it is kept until its save has run.
+    /// A captured image is immutable; the queue only reads it. A save put off by a request that continues its
+    /// conversation keeps its image only while the conversation does (`later`): that request's own images stand in for
+    /// it, and it never runs beside a reader it cannot evict. A system prompt's snapshot is the exception: no newer image
+    /// stands in for it (until 3.3.4.1 it was lost whenever the next request came before it was written, and every
+    /// sub-agent start read its system prompt again), so it is kept until its save has run. So is every image of another
+    /// conversation (`conversation`, the request that queued it): nothing stands in for it, and a growth that needs its
+    /// room waits for its save instead (`finishForRoom`). `image` and `later` change under `saveLock`.
     private final class QueuedSave: @unchecked Sendable {
         var image: ModelCheckpoint?
         weak var later: ModelCheckpoint?
         let kind: String?
-        init(image: ModelCheckpoint, kind: String?) { (self.image, self.kind) = (image, kind) }
+        let conversation: Int
+        init(image: ModelCheckpoint, kind: String?, conversation: Int) {
+            (self.image, self.kind, self.conversation) = (image, kind, conversation)
+        }
     }
     /// Queued work: false when it stopped because saves are put off (`stopped`), to run again from `resumeSaves`.
     private typealias Work = @Sendable (_ stopped: () -> Bool) -> Bool
     /// Saves are put off, and the work waiting for `resumeSaves`, in order (under `saveLock`).
     private var deferring = false
     private var deferred: [(bytes: UInt64, work: Work)] = []
+    /// Saves queued and not yet ended, written or skipped (under `saveLock`).
+    private var queued: [QueuedSave] = []
+    /// The conversation of the requests since the last one that did not continue the conversation in memory (request
+    /// thread), and the one whose put-off saves may give way (`QueuedSave`; under `saveLock`).
+    private var conversationNumber = 0
+    private var givingWay: Int?
 
     /// The last decision's name in `statistics.reasons` / `lastDecision`.
     private enum Reason: String {
@@ -111,6 +124,7 @@ public final class PrefixReuseController: @unchecked Sendable {
         }
         self.conversation = conversation
         self.promptCache = promptCache
+        conversation?.beforeRefusal = { [weak self] in self?.finishForRoom() ?? false }
     }
 
     /// A failed frontier/snapshot save (drive lost, volume full, quota) is counted, reported in one
@@ -152,8 +166,8 @@ public final class PrefixReuseController: @unchecked Sendable {
             record(.liveConversationHit)
             return
         }
-        // Saves this request put off, expecting to continue from memory: the disk is asked after all, so they are written first.
-        try finishSaves()
+        // Saves this request put off that could serve it (expecting to continue from memory): they are written first.
+        if savesServe(requestIDs, images: images) { try finishSaves() }
         guard let promptCache else {
             statistics.misses += 1
             record(.diskUnavailable)
@@ -240,21 +254,22 @@ public final class PrefixReuseController: @unchecked Sendable {
             record(.diskUnavailable)
             return
         }
-        let save = QueuedSave(image: image, kind: kind)
+        let save = QueuedSave(image: image, kind: kind, conversation: conversationNumber)
+        saveLock.withLock { queued.append(save) }
         let tokens = image.frontier.consumedTokenCount
         let bytes = (try? PagedCheckpointFormat.layout(capacity: tokens, tokens: tokens, hasLogits: image.nextLogits != nil).bytes) ?? 0
         // The reply has ended: the saves it put off run before its own.
         resumeSaves()
-        enqueue(bytes: UInt64(bytes)) { [self] stopped in
+        let write: Work = { [self] stopped in
             // Put off earlier, and the conversation dropped the image since: its newer images are saved instead.
-            guard let image = save.image ?? save.later else { return true }
+            guard let image = saveLock.withLock({ save.image ?? save.later }) else { return true }
             do {
                 try promptCache!.write(image, kind: save.kind, shouldContinue: { !stopped() })
                 saveLock.lock()
                 finished.saves += 1
                 saveLock.unlock()
             } catch is IOOperationCancelled {
-                if save.kind != "system" { (save.later, save.image) = (image, nil) }
+                saveLock.withLock { if save.kind != "system", save.conversation == givingWay { (save.later, save.image) = (image, nil) } }
                 return false
             } catch {
                 saveLock.lock()
@@ -262,6 +277,15 @@ public final class PrefixReuseController: @unchecked Sendable {
                 saveLock.unlock()
                 // Paused for disk space: the cache logged that once.
                 if promptCache!.savesPaused == nil { Self.report("durable conversation save failed", error) }
+            }
+            return true
+        }
+        enqueue(bytes: UInt64(bytes)) { [self] stopped in
+            guard autoreleasepool(invoking: { write(stopped) }) else { return false }
+            // Its image goes now, before a waiter for the room it held wakes (`finishForRoom`).
+            saveLock.withLock {
+                queued.removeAll { $0 === save }
+                (save.image, save.later) = (nil, nil)
             }
             return true
         }
@@ -330,10 +354,17 @@ public final class PrefixReuseController: @unchecked Sendable {
         }
     }
     /// The next request's first step, on the thread that owns `statistics`: waits for the saves, then counts them.
-    /// `deferring` (the request continues the conversation from memory, so it needs none of them): the saves are put
-    /// off instead, the running one stopping at its next page, until `resumeSaves`; the wait is only for that stop.
-    package func finishSaves(cancellation: GenerationControl? = nil, deferring: Bool = false) throws {
-        if deferring { saveLock.withLock { self.deferring = true } } else { resumeSaves() }
+    /// `deferring` (the request needs none of them): the saves are put off instead, the running one stopping at its next
+    /// page, until `resumeSaves`; the wait is only for that stop. `continuing` (true unless said): the request continues
+    /// the conversation in memory, whose put-off images then give way to it (`QueuedSave`); false for another
+    /// conversation that no save serves (`savesServe`), which keeps every image until its save has run.
+    package func finishSaves(cancellation: GenerationControl? = nil, deferring: Bool = false, continuing: Bool? = nil) throws {
+        if continuing == false || !deferring && continuing == nil { conversationNumber += 1 }
+        if deferring {
+            saveLock.withLock { (self.deferring, givingWay) = (true, continuing == false ? nil : conversationNumber) }
+        } else {
+            resumeSaves()
+        }
         try waitForSaves(cancellation: cancellation)
         saveLock.lock()
         let done = finished
@@ -342,6 +373,34 @@ public final class PrefixReuseController: @unchecked Sendable {
         statistics.saves &+= done.saves
         statistics.diskSaveFailures &+= done.failures
         if done.failures > 0 { record(.diskSaveFailed) }
+    }
+
+    /// A save not yet written holds a prefix of these tokens and images: a request for them may restore from it.
+    package func savesServe(_ ids: [Int64], images: [ImageKey] = []) -> Bool {
+        saveLock.withLock {
+            queued.contains { save in
+                guard let image = save.image ?? save.later else { return false }
+                let n = image.consumedIDs.count
+                return n <= ids.count && image.consumedIDs.elementsEqual(ids.prefix(n)) && image.images == ImageKey.below(images, n)
+            }
+        }
+    }
+
+    /// The conversation's growth or capture finds no room (`PersistentConversation.beforeRefusal`): saves put off whose
+    /// images it cannot evict (another conversation's, a system snapshot) are written now, so their room is freed instead
+    /// of their state lost. True when it waited for any; one line says how long.
+    private func finishForRoom() -> Bool {
+        guard saveLock.withLock({ queued.contains { $0.image != nil } }) else { return false }
+        let started = DispatchTime.now().uptimeNanoseconds
+        do { try drainSaves() } catch {
+            Self.report("a save the conversation's growth waited for did not finish", error)
+            return false
+        }
+        let line = String(
+            format: "origami: waited %.1f s for earlier saves: this request's growth needed the room their images hold\n",
+            Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9)
+        FileHandle.standardError.write(Data(line.utf8))
+        return true
     }
 
     /// An untrusted manifest of a saved image, used only to pick the expected segments and frontier; the store's

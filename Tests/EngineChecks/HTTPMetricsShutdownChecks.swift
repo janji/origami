@@ -125,9 +125,11 @@ private func httpMetricsBlockedSinkKeepsHealth() throws {
     try metricHTTPRequire(sink.recorded.isEmpty, "blocked sink incorrectly reported a returned call")
     sink.release.signal()
     try metricHTTPRequire(server.stopAndJoin(timeout: 5), "unblocked writer failed to drain on retry")
+    // The health check that succeeded is not written (a poll); the aborted ingress is, and nothing it observed is lost.
     let rows = sink.recorded
-    try metricHTTPRequire(rows.count == 2 && rows.contains { $0["path"] as? String == "/health" }, "shutdown lost ingress/health rows")
-    try metricHTTPRequire(Set(rows.compactMap { $0["request_id"] as? String }).count == 2, "shutdown duplicated lifecycle rows")
+    try metricHTTPRequire(
+        rows.count == 1 && rows[0]["http_status"] as? Int != 200, "shutdown lost the ingress row or wrote the health poll: \(rows)")
+    try metricHTTPRequire(Set(rows.compactMap { $0["request_id"] as? String }).count == rows.count, "shutdown duplicated lifecycle rows")
 }
 
 private func httpMetricsShutdownFinalizesIngress() throws {
@@ -138,9 +140,11 @@ private func httpMetricsShutdownFinalizesIngress() throws {
     defer { close(descriptor) }
     try metricsSend(descriptor, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n")
     var arrivals = 0
+    var polls = 0
     var ingressObserved = false
     for _ in 0..<10 {
         let data = try metricsGET(server.boundPort!, path: "/v1/status")
+        polls += 1
         let report = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         let requests = report["requests"] as? [String: Any] ?? [:]
         let http = requests["http"] as? [String: Any] ?? [:]
@@ -152,5 +156,9 @@ private func httpMetricsShutdownFinalizesIngress() throws {
     }
     try metricHTTPRequire(ingressObserved, "unfinished ingress was never admitted")
     try metricHTTPRequire(server.stopAndJoin(timeout: 5), "shutdown failed to finalize and flush admitted ingress")
-    try metricHTTPRequire(sink.recorded.count == arrivals, "shutdown returned before all observed producers reached persistence")
+    // Every arrival observed is written but the status polls that succeeded, which are not (request records keep no polls).
+    try metricHTTPRequire(
+        sink.recorded.count == arrivals - polls && !sink.recorded.contains { $0["path"] as? String == "/v1/status" },
+        "shutdown returned before all observed producers reached persistence: \(arrivals) arrivals, \(polls) polls, \(sink.recorded.count) rows"
+    )
 }

@@ -284,6 +284,19 @@ enum ExpertVariant {
         return files.compactMap { $0["path"] as? String }
     }
 
+    /// What a GLM or DeepSeek variant (`model add <experts.gguf> --base`) reads, for `model list` and the Models view: its
+    /// base GGUF's weights other than the routed experts, and the routed experts of its experts file; nil for another entry.
+    static func familyBytes(_ entry: [String: Any]) -> UInt64? {
+        guard entry["family"] != nil, let path = entry["path"] as? String, let experts = entry["experts"] as? String,
+            let base = try? GGUFSource(URL(fileURLWithPath: path)),
+            let low = try? GGUFSource(URL(fileURLWithPath: experts), partial: true)
+        else { return nil }
+        func sum(_ gguf: GGUFSource, routed: Bool) -> UInt64 {
+            gguf.tensors.values.filter { $0.name.contains("_exps.") == routed }.reduce(0) { $0 + UInt64(max(0, $1.length)) }
+        }
+        return sum(base, routed: false) + sum(low, routed: true)
+    }
+
     /// A variant's experts file parts as status, doctor, `model list` and the slow-read advice name them: their bytes, the
     /// drive, and "<first part> on <drive>"; nil for none.
     static func filesSummary(_ paths: [String]) -> (bytes: UInt64, drive: String, text: String)? {

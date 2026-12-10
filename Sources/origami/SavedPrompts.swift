@@ -5,8 +5,8 @@ import OrigamiEngine
 /// The saved prompts in `context_dir`, one row per build's folder, as `origami cache` lists them and the dashboard's
 /// storage map shows them: Qwen's `<fingerprint12>-<context>/<epoch16>` (and 1.0.0's entries in `<fingerprint12>-<context>`
 /// itself), the family engines' `<epoch16>`, and a GLM or DeepSeek context left on disk. Each is in use (a running
-/// server holds its `.lock`), usable by this build, or unusable, with the reason; `prune` removes the unusable ones and
-/// never a folder a server holds.
+/// server holds its `.lock`), usable by this build, not checked against this build yet, or unusable, with the reason;
+/// `prune` removes the unusable ones and never a folder a server holds.
 enum SavedPrompts {
     /// The models whose saved prompts may be read: registered or configured Qwen fingerprint12s and GGUF keys, with their
     /// names (`known` false: some model's identity could not be read, so no folder is taken for another model file's).
@@ -22,12 +22,23 @@ enum SavedPrompts {
     }
     enum State: Equatable {
         case inUse, usable
+        /// Kept as usable, but this build has not been checked against its canary yet (`PromptCanary.notCheckedYet`'s words).
+        case unchecked(String)
         case unusable(String)
         var text: String {
             switch self {
             case .inUse: "in use"
             case .usable: "usable by this build"
+            case .unchecked(let words): words
             case .unusable(let reason): "unusable: " + reason
+            }
+        }
+        /// The storage map's `state`: an unchecked folder is usable there, its words in `unchecked`.
+        var code: String {
+            switch self {
+            case .inUse: "in_use"
+            case .usable, .unchecked: "usable"
+            case .unusable: "unusable"
             }
         }
     }
@@ -56,8 +67,9 @@ enum SavedPrompts {
                 "path": path, "label": label, "model": model, "bytes": bytes,
                 "used": used == .distantPast ? NSNull() : used.timeIntervalSince1970, "conversations": conversations,
                 "kept": kept, "unreadable": unreadable,
-                "state": state == .inUse ? "in_use" : state == .usable ? "usable" : "unusable",
+                "state": state.code,
             ]
+            if case .unchecked(let words) = state { row["unchecked"] = words }
             if let context { row["context"] = context }
             if let owner { row["owner"] = owner }
             if case .unusable(let reason) = state { row["reason"] = reason }
@@ -73,6 +85,10 @@ enum SavedPrompts {
         guard PromptCanary.whyUnreadable(folder) != nil else { return nil }
         guard let marker = FamilySetup.epoch(folder) else { return "made by an earlier Origami build" }
         return "made by another Origami build" + ((marker["version"] as? String).map { " (version \($0))" } ?? "")
+    }
+    /// The state of a folder no server holds and no other model owns.
+    static func readable(_ folder: URL) -> State {
+        whyUnreadable(folder).map(State.unusable) ?? PromptCanary.notCheckedYet(folder).map(State.unchecked) ?? .usable
     }
 
     static func builds(_ root: URL, owners: Owners) -> [Build] {
@@ -111,7 +127,7 @@ enum SavedPrompts {
                 for build in children(group) where epoch(build) {
                     let state: State =
                         PromptCache.inUse(build)
-                        ? .inUse : orphan ? .unusable("a model file no model uses") : whyUnreadable(build).map(State.unusable) ?? .usable
+                        ? .inUse : orphan ? .unusable("a model file no model uses") : readable(build)
                     builds.append(
                         make(
                             group, [build], label: name + "/" + build.lastPathComponent, model: model, owner: owner, context: context,
@@ -137,7 +153,7 @@ enum SavedPrompts {
                     PromptCache.inUse(group)
                     ? .inUse
                     : marker != nil && owners.familyKnown && owners.family[key] == nil
-                        ? .unusable("a model file no model uses") : whyUnreadable(group).map(State.unusable) ?? .usable
+                        ? .unusable("a model file no model uses") : readable(group)
                 let label =
                     name
                     + (marker.map {
@@ -204,7 +220,7 @@ enum SavedPrompts {
         var removed = 0
         for build in builds {
             let size = OrigamiPlan.gigabytes(build.bytes)
-            guard build.state != .inUse, all || build.state != .usable else {
+            guard build.state != .inUse, all || build.state.code == "unusable" else {
                 lines.append("Keeps \(build.label)  \(size): \(build.state == .inUse ? "a running server holds it" : build.state.text)")
                 continue
             }

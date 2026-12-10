@@ -56,7 +56,8 @@ public final class SerialExecutor {
     /// The current request's quality dial (exact: the unchanged path) and its late-miss τ (nil unless the dial skips
     /// or substitutes late misses); set only by `selectRequestMode`. See QualityDial and FastLateMissSkip.
     private var requestDial = QualityDial.exact
-    private var delayedStorage: DelayedExpertStorage?
+    /// Delayed experts: one saved input per slot of the policy's schedule (`DelayedExpertSchedule.slots`).
+    private var delayedStorage: [DelayedExpertStorage] = []
     private var delayedRead: ExpertDelayedRead?
     private var delayedStorageAttempted = false
     public private(set) var delayedExpertCounters = DelayedExpertCounters()
@@ -64,7 +65,7 @@ public final class SerialExecutor {
         // Every token's fixed boundary is joined before the forward returns, including cancellation.
         delayedRead?.discard()
         delayedRead = nil
-        delayedStorage = nil
+        delayedStorage = []
         delayedStorageAttempted = false
     }
     private var fastLateMissSkipTau: Double?
@@ -75,7 +76,7 @@ public final class SerialExecutor {
     public func selectRequestMode(_ quality: QualityDial) throws {
         let tau = try FastLateMissSkip.requestTau(quality.validated(), allowedTau: fastOptInTau)
         guard !executingScope else { throw EngineError("Request mode cannot change inside a forward scope", code: "expert_phase_busy") }
-        if quality.delayedExperts != nil, !delayedStorageAttempted {
+        if let policy = quality.delayedExperts, !delayedStorageAttempted {
             delayedStorageAttempted = true
             delayedExpertCounters = .init()
             guard wholeSchedule != nil, expertExecution != nil else {
@@ -83,9 +84,13 @@ public final class SerialExecutor {
             }
             if ledger.optionalGrowthAllowed, let device = MTLCreateSystemDefaultDevice() {
                 do {
-                    delayedStorage = try DelayedExpertStorage(device: device, ledger: ledger, hidden: 2560)
+                    let slots = DelayedExpertSchedule(policy: policy, layers: ModelContract.layers).slots
+                    delayedStorage = try (0..<slots).map { _ in try DelayedExpertStorage(device: device, ledger: ledger, hidden: 2560) }
                     delayedRead = expertExecution!.makeDelayedRead()
-                } catch let error as EngineError where error.code == "insufficient_memory" { delayedExpertCounters.capacityRefusals += 1 }
+                } catch let error as EngineError where error.code == "insufficient_memory" {
+                    delayedStorage = []
+                    delayedExpertCounters.capacityRefusals += 1
+                }
             } else {
                 delayedExpertCounters.capacityRefusals += 1
             }
@@ -1544,9 +1549,13 @@ extension SerialExecutor {
         guard delayPolicy == nil || captureHiddenRows == 0 else {
             throw EngineError("Delayed experts cannot run with speculation", code: "invalid_configuration")
         }
-        let earlyDemand = delayPolicy == nil ? schedule.earlyDemand : nil
-        var delayedSource: (layer: Int, rank: Int, gate: Float, workspace: WholeExecutionWorkspace)?
+        // Delayed experts run the joined path; version 2's `earlyDemand` keeps the early reads and pre-routing.
+        let earlyDemand = (delayPolicy?.earlyDemand ?? true) ? schedule.earlyDemand : nil
+        // Delayed experts (nil: exact and every other level, unchanged): this token's pending contributions.
+        var delayed = delayPolicy.map { DelayedExpertSchedule(policy: $0, layers: maximumLayers) }
         var injectedAt: Int?
+        // Contributions added to the queued next layer's attention; lost if this layer is replayed.
+        var lookaheadInjected: [DelayedExpertSchedule.Contribution] = []
         try schedule.beginScope(decode: true)
         var pending: WholeLayerExecution.Pending?
         var lookahead: WholeLayerExecution.Pending?
@@ -1572,44 +1581,72 @@ extension SerialExecutor {
             try? pending?.discard()
             closePrerouted()
             delayedRead?.discard()
-            delayedSource = nil
+            delayed = nil
             lookahead = nil
             pending = nil
             schedule.endScope()
         }
-        func injectDelayed(_ command: inout MTLCommandBuffer, target: Int, into targetStorage: WholeExecutionWorkspace) throws {
-            guard let source = delayedSource, let read = delayedRead, read.isPending, let storage = delayedStorage else { return }
-            guard source.layer + 1 == target else { throw EngineError("Delayed Qwen contribution crossed its attention deadline") }
+        /// Delayed experts: after `target`'s attention, adds every pending contribution whose read landed or whose bound
+        /// is `target` (waiting for those), each from its own source's saved input and its own gate, oldest source first.
+        /// The target's expert buffers are idle until its own experts run, so they hold the outputs. Returns those added.
+        @discardableResult
+        func injectDelayed(_ command: inout MTLCommandBuffer, target: Int, into targetStorage: WholeExecutionWorkspace) throws
+            -> [DelayedExpertSchedule.Contribution]
+        {
+            guard let read = delayedRead, delayed?.isEmpty == false else { return [] }
+            var landed = 0
+            let due = try delayed!.take(target: target) {
+                guard read.landed(try ExpertKey(layer: $0.source, expert: $0.expert)) else { return false }
+                landed += 1
+                return true
+            }
+            guard !due.isEmpty else { return [] }
+            let began = DispatchTime.now().uptimeNanoseconds
             try schedule.submit(command, shouldContinue: shouldContinue)
             try schedule.join(command)
-            delayedExpertCounters.deadlineJoins += 1
-            try read.consume(shouldContinue: shouldContinue) { record in
-                let work = try schedule.command("delayed-source-expert")
-                do {
-                    try schedule.gathered.encodeReadyGroup(
-                        work, inputBF16: storage.input,
-                        records: [.init(buffer: record.buffer, offset: record.offset)], canonicalRanks: [source.rank],
-                        buffers: source.workspace.experts)
-                    try schedule.submit(work, shouldContinue: shouldContinue)
-                    try schedule.join(work)
-                } catch {
-                    try? schedule.joinAll()
-                    throw error
-                }
-                let expert = source.workspace.experts.down.contents().assumingMemoryBound(to: Float.self) + source.rank * 2560
-                let post = storage.post.contents().assumingMemoryBound(to: Float.self)
-                let streams = targetStorage[.afterAttention].contents().assumingMemoryBound(to: Float.self)
-                for d in 0..<4 {
-                    for j in 0..<2560 {
-                        let delta = LayerArithmetic.round(expert[j] * source.gate)
-                        streams[d * 2560 + j] = LayerArithmetic.round(streams[d * 2560 + j] + LayerArithmetic.round(delta * post[d]))
+            var waited: UInt64 = 0
+            // One joined command per source: the group's descriptors are written on the host at encode time.
+            for group in Dictionary(grouping: due, by: \.source).sorted(by: { $0.key < $1.key }).map(\.value) {
+                let storage = delayedStorage[group[0].slot]
+                let joinStarted = DispatchTime.now().uptimeNanoseconds
+                try read.consume(
+                    try group.map { try ExpertKey(layer: $0.source, expert: $0.expert) }, shouldContinue: shouldContinue
+                ) { records in
+                    waited += DispatchTime.now().uptimeNanoseconds - joinStarted
+                    let work = try schedule.command("delayed-source-expert")
+                    do {
+                        try schedule.gathered.encodeReadyGroup(
+                            work, inputBF16: storage.input, records: records.map { .init(buffer: $0.buffer, offset: $0.offset) },
+                            canonicalRanks: group.map(\.rank), buffers: targetStorage.experts)
+                        try schedule.submit(work, shouldContinue: shouldContinue)
+                        try schedule.join(work)
+                    } catch {
+                        try? schedule.joinAll()
+                        throw error
+                    }
+                    let post = storage.post.contents().assumingMemoryBound(to: Float.self)
+                    let streams = targetStorage[.afterAttention].contents().assumingMemoryBound(to: Float.self)
+                    for contribution in group {
+                        let expert = targetStorage.experts.down.contents().assumingMemoryBound(to: Float.self) + contribution.rank * 2560
+                        for d in 0..<4 {
+                            for j in 0..<2560 {
+                                let delta = LayerArithmetic.round(expert[j] * contribution.gate)
+                                streams[d * 2560 + j] = LayerArithmetic.round(
+                                    streams[d * 2560 + j] + LayerArithmetic.round(delta * post[d]))
+                            }
+                        }
                     }
                 }
             }
-            delayedSource = nil
             injectedAt = target
-            delayedExpertCounters.appliedContributions += 1
+            delayedExpertCounters.appliedContributions += UInt64(due.count)
+            delayedExpertCounters.landedJoins += UInt64(landed)
+            delayedExpertCounters.deadlineJoins += UInt64(due.count - landed)
+            delayedExpertCounters.layersLate += UInt64(due.reduce(0) { $0 + target - $1.source })
+            delayedExpertCounters.deadlineWaitSeconds += Double(waited) / 1e9
+            delayedExpertCounters.injectSeconds += Double(DispatchTime.now().uptimeNanoseconds - began - waited) / 1e9
             command = try schedule.command("whole-decode-after-delayed")
+            return due
         }
         /// Layer `target`'s MoE HC + router over `afterAttentionBF16` (the row of layer target-1), encoded after
         /// every exact-demand signal of `command`. Missing plan weights are counted, never replaced.
@@ -1664,7 +1701,8 @@ extension SerialExecutor {
                 &lookaheadCommand, residual: s[.result], weights: owner,
                 state: state, mirror: mirror, paged: paged, workspace: nextStorage,
                 joinSelection: { try schedule.joinedFileSelection($0, shouldContinue: self.shouldContinue) },
-                afterAttention: delayPolicy == nil ? nil : { command in try injectDelayed(&command, target: next, into: nextStorage) })
+                afterAttention: delayPolicy == nil
+                    ? nil : { command in lookaheadInjected = try injectDelayed(&command, target: next, into: nextStorage) })
             if let early = earlyDemand {
                 // A pre-encoded layer's host issues its own reads when it sees the router signal (spinning, so sooner
                 // than the demand listener would); the joined path stages them on the listener.
@@ -1758,7 +1796,7 @@ extension SerialExecutor {
                         state: state, mirror: mirror, paged: paged, workspace: s,
                         joinSelection: { try schedule.joinedFileSelection($0, shouldContinue: self.shouldContinue) },
                         afterAttention: delayPolicy == nil
-                            ? nil : { command in try injectDelayed(&command, target: layerIndex, into: s) })
+                            ? nil : { command in _ = try injectDelayed(&command, target: layerIndex, into: s) })
                     try stagePrerouting(command, afterAttentionBF16: s[.afterAttentionBF16], target: layerIndex + 1)
                     try schedule.joined(command, shouldContinue: shouldContinue)
                     // Both the encoded and the replay path use this PLE result.
@@ -1843,23 +1881,29 @@ extension SerialExecutor {
                 // own router score.
                 var skipLate: (([Int], Int) throws -> [Int])?
                 var substitute: (([Int]) throws -> [Int: Int])?
-                if let policy = delayPolicy, let storage = delayedStorage, delayedSource == nil, layerIndex > 0,
-                    layerIndex + 1 < maximumLayers, weights.wholeTokenPlanWeights(layer: layerIndex + 1) != nil,
+                lookaheadInjected = []
+                // Delayed experts: late ranks (never the heaviest) leave this layer's sum and join a later attention
+                // boundary, every layer up to their bound able to take them.
+                if delayPolicy != nil, let read = delayedRead, layerIndex > 0, let slot = delayed?.slot(for: layerIndex),
+                    slot < delayedStorage.count, let deadline = delayed?.deadline(for: layerIndex),
+                    (layerIndex + 1...deadline).allSatisfy({ weights.wholeTokenPlanWeights(layer: $0) != nil }),
                     ledger.optionalGrowthAllowed
                 {
                     let originalGates = gates
+                    let storage = delayedStorage[slot]
                     skipLate = { late, capacity in
                         let ranks = Set(late.compactMap { routed.firstIndex(of: $0) })
-                        guard let rank = policy.rank(weights: originalGates, late: ranks, capacity: capacity) else { return [] }
+                        let added = delayed!.admit(
+                            source: layerIndex, late: ranks, weights: originalGates, experts: routed, capacity: capacity - read.unfinished)
+                        guard !added.isEmpty else { return [] }
                         storage.input.contents().copyMemory(from: s[.mixedMoEBF16].contents(), byteCount: 2560 * 2)
                         storage.post.contents().copyMemory(from: s[.hcMInjection].contents(), byteCount: 16)
                         var immediate = originalGates
-                        immediate[rank] = 0
+                        for contribution in added { immediate[contribution.rank] = 0 }
                         try schedule.copy(immediate, to: s[.routerWeights])
-                        delayedSource = (layerIndex, rank, originalGates[rank], s)
-                        self.delayedExpertCounters.deferredExperts += 1
-                        self.delayedExpertCounters.deferredMass += Double(originalGates[rank] / originalGates.reduce(0, +))
-                        return [routed[rank]]
+                        self.delayedExpertCounters.deferredExperts += UInt64(added.count)
+                        self.delayedExpertCounters.deferredMass += added.reduce(0) { $0 + $1.share }
+                        return added.map(\.expert)
                     }
                 }
                 if let tau = fastLateMissSkipTau {
@@ -1892,10 +1936,22 @@ extension SerialExecutor {
                         finish: { ids, records in
                             lateWait(ids)
                             if !signalled {
+                                let weightsPtr = s[.routerWeights].contents().assumingMemoryBound(to: Float.self)
+                                var liveRecords: [GatheredExpertDecode.Record] = []
+                                var liveRanks: [Int] = []
+                                liveRecords.reserveCapacity(ids.count)
+                                liveRanks.reserveCapacity(ids.count)
+                                for (id, record) in zip(ids, records) {
+                                    let rank = routing.ids[0].firstIndex(of: id)!
+                                    if weightsPtr[rank] != 0 {
+                                        liveRecords.append(.init(buffer: record.buffer, offset: record.offset))
+                                        liveRanks.append(rank)
+                                    }
+                                }
                                 try schedule.fillPreencoded(
                                     tile: generation, workspace: s,
-                                    records: records.map { .init(buffer: $0.buffer, offset: $0.offset) },
-                                    ranks: ids.map { routing.ids[0].firstIndex(of: $0)! })
+                                    records: liveRecords,
+                                    ranks: liveRanks)
                             }
                             if !queued { try queueNext() }
                             try schedule.join(experts)
@@ -1953,20 +2009,42 @@ extension SerialExecutor {
                             }
                             try boundary()
                             let command = try schedule.command("whole-decode-experts")
-                            let ranks = ids.map { routing.ids[0].firstIndex(of: $0)! }
-                            let views = records.map { GatheredExpertDecode.Record(buffer: $0.buffer, offset: $0.offset) }
+                            let weightsPtr = s[.routerWeights].contents().assumingMemoryBound(to: Float.self)
+                            var ranks: [Int] = []
+                            var views: [GatheredExpertDecode.Record] = []
+                            ranks.reserveCapacity(ids.count)
+                            views.reserveCapacity(ids.count)
+                            for (id, record) in zip(ids, records) {
+                                let rank = routing.ids[0].firstIndex(of: id)!
+                                if weightsPtr[rank] != 0 {
+                                    ranks.append(rank)
+                                    views.append(GatheredExpertDecode.Record(buffer: record.buffer, offset: record.offset))
+                                }
+                            }
                             if earlyComputed {
-                                try schedule.gathered.encodeReadyGroup(
-                                    command, inputBF16: s[.mixedMoEBF16],
-                                    records: views, canonicalRanks: ranks,
-                                    buffers: earlyDemand == nil ? s.experts : s.missingExperts)
+                                if !views.isEmpty {
+                                    try schedule.gathered.encodeReadyGroup(
+                                        command, inputBF16: s[.mixedMoEBF16],
+                                        records: views, canonicalRanks: ranks,
+                                        buffers: earlyDemand == nil ? s.experts : s.missingExperts)
+                                }
                                 try schedule.reductions.encodeWeightedExpertReduce10(
                                     command, input: s.experts.down,
                                     weights: s[.routerWeights], output: s[.routed], tokens: 1)
-                            } else {
+                            } else if views.count == 10 {
                                 try schedule.gathered.encodeRegion(
                                     command, inputBF16: s[.mixedMoEBF16], weights: s[.routerWeights],
                                     records: views, canonicalRanks: ranks, output: s[.routed], buffers: s.experts)
+                            } else {
+                                // Skipped experts (weight 0) leave fewer than ten: the same kernels as a partial group.
+                                if !views.isEmpty {
+                                    try schedule.gathered.encodeReadyGroup(
+                                        command, inputBF16: s[.mixedMoEBF16],
+                                        records: views, canonicalRanks: ranks, buffers: s.experts)
+                                }
+                                try schedule.reductions.encodeWeightedExpertReduce10(
+                                    command, input: s.experts.down,
+                                    weights: s[.routerWeights], output: s[.routed], tokens: 1)
                             }
                             try schedule.layer.encodeMix(command, workspace: s)
                             let next = layerIndex + 1
@@ -2004,6 +2082,14 @@ extension SerialExecutor {
                 }
                 window.close()
                 if schedule.flagged(s, [.sharedFlags, .combinationFlags, .finalInjectionFlags]) {
+                    // Delayed experts: the replay computes every routed expert of this layer, so its pending ones leave;
+                    // an older source's contribution added to the discarded next attention cannot be added again.
+                    guard lookaheadInjected.allSatisfy({ $0.source == layerIndex }) else {
+                        throw EngineError("Delayed attention requires an unsupported numerical replay", code: "delayed_replay")
+                    }
+                    for gone in delayed?.replayed(source: layerIndex) ?? [] {
+                        delayedRead?.discard(try ExpertKey(layer: gone.source, expert: gone.expert))
+                    }
                     try schedule.joinAll()
                     execution.releaseForGPU(layer: nil)  // the queued next layer (G4: its late group runs empty)
                     stagedDemand?.close()
@@ -2083,7 +2169,9 @@ extension SerialExecutor {
                     }
                 }
             }
-            guard delayedSource == nil, delayedRead?.isPending != true else {
+            delayedExpertCounters.mostPending = max(delayedExpertCounters.mostPending, delayed?.mostPending ?? 0)
+            // Nothing pending leaves the token, so a state saved between tokens never holds half of one.
+            guard delayed?.isEmpty != false, delayedRead?.isPending != true else {
                 throw EngineError("Delayed Qwen contribution escaped its token", code: "delayed_deadline")
             }
             let tailStart = DispatchTime.now().uptimeNanoseconds
@@ -2209,11 +2297,18 @@ extension SerialExecutor {
         if returnLogits {
             do {
                 try weights.enterLayer(nil)
-                let mixed = try math.hyperConnection(
-                    residual: schedule.read(last[.result], count: 10240),
-                    base: "model.hyper_connection_mixer", useCombine: false
-                ).mixed
-                logits = try weights.linear(mixed, name: "lm_head")
+                if let readoutWeights = try weights.acquireDecodeReadoutWeights(),
+                    let fastLogits = try schedule.runDecodeReadout(
+                        from: last, weights: readoutWeights, shouldContinue: shouldContinue)
+                {
+                    logits = fastLogits
+                } else {
+                    let mixed = try math.hyperConnection(
+                        residual: schedule.read(last[.result], count: 10240),
+                        base: "model.hyper_connection_mixer", useCombine: false
+                    ).mixed
+                    logits = try weights.linear(mixed, name: "lm_head")
+                }
             }
         }
         if decodeTokenPlan { try weights.validateWholeTokenPlan() }

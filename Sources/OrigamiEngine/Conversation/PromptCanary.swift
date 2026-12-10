@@ -9,7 +9,7 @@ import Foundation
 /// build not listed runs the probe before any saved prompt is read when the folder holds one (`PromptCache.settle`) and
 /// uses the folder only when its bits are equal; otherwise it saves in its own folder (`ownFolder`). A new or empty folder
 /// lists the build that makes it at once, and that build writes the canary while idle once it saved something
-/// (`PromptCache.canaryWhenIdle`).
+/// (`PromptCache.canaryWhenIdle`), or at its stop (`canaryAtStop`).
 public enum PromptCanary {
     package struct Marker: Codable, Equatable {
         package var arithmetic: String

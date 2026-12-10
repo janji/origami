@@ -169,13 +169,42 @@ def drive(id, path, kind, free, ownership=True):
     return {"id": id, "name": "internal drive" if id == "internal" else id, "path": path, "kind": kind, "free_gb": free, "total_gb": free * 2, "ownership": ownership}
 
 
-def origami(args, data, test_host, extra=None):
+def environment(data, test_host, extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("ORIGAMI_") and k not in ("HF_TOKEN", "HF_HOME", "HF_HUB_CACHE")}
     env.update({"ORIGAMI_DATA_DIR": data, "ORIGAMI_CONFIG": data + "/config.json", "ORIGAMI_PORT": str(extra.pop("port", 1) if extra else 1),
                 "ORIGAMI_TEST_HOST": test_host, "HF_ENDPOINT": "http://127.0.0.1:%d" % hub_port, "HF_HOME": os.path.join(tmp, "hf"), "HOME": tmp})
     env.update(extra or {})
-    run = subprocess.run([binary, "setup"] + args, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
+    return env
+
+
+def origami(args, data, test_host, extra=None):
+    run = subprocess.run([binary, "setup"] + args, env=environment(data, test_host, extra), capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL, timeout=300)
     return run.returncode, run.stdout + run.stderr
+
+
+def on_terminal(args, data, test_host, pick):
+    """`origami setup` on a pseudo-terminal (so it asks): `pick` is typed at "Which one?", Return at every other prompt."""
+    import pty, select
+    master, slave = pty.openpty()
+    proc = subprocess.Popen([binary, "setup"] + args, env=environment(data, test_host), stdin=slave, stdout=slave, stderr=slave)
+    os.close(slave)
+    out, answered, deadline = b"", 0, time.time() + 300
+    while time.time() < deadline:
+        if not select.select([master], [], [], 1)[0]:
+            if proc.poll() is not None: break
+            continue
+        try: chunk = os.read(master, 65536)
+        except OSError: break  # the child closed the terminal
+        if not chunk: break
+        out += chunk
+        tail = out[answered:].decode(errors="replace").rstrip(" ")
+        if tail.endswith("Return for none]:") or tail.endswith("]:"):
+            os.write(master, (pick if tail.endswith("Return for none]:") else "").encode() + b"\n")
+            answered = len(out)
+    os.close(master)
+    if proc.poll() is None: proc.kill()
+    return proc.wait(), out.decode(errors="replace")
 
 
 def plan(data, test_host, extra=None):
@@ -309,6 +338,12 @@ check("It holds 2 builds of this model" in out and "stub/two-GGUF/A/glm-a" in ou
 status, out = origami(base + ["--answer", "glm=custom:stub/two-GGUF/B/glm-b"], os.path.join(tmp, "two"), roomy)
 check(status == 0 and os.path.exists(os.path.join(tmp, "two", "models", "stub--two-GGUF", "glm-b.gguf")) and not os.path.exists(os.path.join(tmp, "two", "models", "stub--two-GGUF", "glm-a.gguf")),
       "custom, one build of that repo: only its files downloaded (exit %d): %s" % (status, out[out.find("Not vetted"):][:600]))
+# On a terminal, the builds are offered by number and the number typed picks one.
+status, out = on_terminal(base + ["--answer", "glm=custom:stub/two-GGUF"], os.path.join(tmp, "two-asked"), roomy, "1")
+check(status == 0 and "Which one? [1-2, Return for none]:" in out
+      and os.path.exists(os.path.join(tmp, "two-asked", "models", "stub--two-GGUF", "glm-a.gguf"))
+      and not os.path.exists(os.path.join(tmp, "two-asked", "models", "stub--two-GGUF", "glm-b.gguf")),
+      "custom, a repo of several builds on a terminal: the number typed picks one (exit %d): %s" % (status, out[out.find("Not vetted"):][:600]))
 
 # A network share is named, never offered as a drive.
 shared = host(32, [drive("internal", internal, "internal", 500), {"id": "macmini", "name": "macmini", "path": os.path.join(tmp, "share"), "kind": "network", "free_gb": 9000, "total_gb": 9000}])

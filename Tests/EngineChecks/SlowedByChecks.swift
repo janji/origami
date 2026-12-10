@@ -68,7 +68,19 @@ func processMemoryNames() throws {
     let helper =
         "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
     guard ProcessMemory.name(path: helper) == "Google Chrome", ProcessMemory.name(path: "/usr/bin/python3") == "python3",
-        ProcessMemory.name(path: "/Users/someone/.local/share/tool/versions/2.1.3") == "tool"
+        ProcessMemory.name(path: "/Users/someone/.local/share/tool/versions/2.1.3") == "tool",
+        // A script interpreter is named by its script, a generic script by its project's folder; code from stdin by itself.
+        ProcessMemory.name(path: "/opt/homebrew/bin/node", arguments: { ["node", "/a/pi-web/dist/bin/../server/sessiond.js"] })
+            == "sessiond (node)",
+        ProcessMemory.name(path: "/opt/homebrew/bin/node", arguments: { ["node", "/Users/a/hekate-app/server.js", "--port", "1"] })
+            == "hekate-app (node)",
+        ProcessMemory.name(path: "/usr/local/bin/python3.14", arguments: { ["python3.14", "-m", "http.server"] })
+            == "http.server (python3.14)",
+        ProcessMemory.name(
+            path: "/opt/homebrew/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python",
+            arguments: { ["Python", "/Users/a/tools/flightline_status.py", "--bind"] }) == "flightline_status (Python)",
+        ProcessMemory.name(path: "/usr/bin/python3", arguments: { ["python3", "-"] }) == "python3",
+        ProcessMemory.arguments(getpid()) == CommandLine.arguments
     else {
         throw EngineError("process memory: app names")
     }

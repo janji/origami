@@ -3,7 +3,7 @@
 (ORIGAMI_TEST_UPDATE_FEED): newer, same, older and four-part versions, a pre-release, a draft, malformed JSON, HTTP 403,
 unreachable and slow answers; the once-a-day cache; `origami update`, `status`, `doctor` and the dashboard's line.
 Never talks to api.github.com. Usage: python3 -B Tests/update-check-checks.py [path/to/origami]"""
-import http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import http.server, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 binary = str(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else '.build/debug/origami').resolve())
 checks = 0
@@ -21,7 +21,7 @@ def free_port():
 installed = subprocess.run([binary, '--version'], stdout=subprocess.PIPE, text=True).stdout.split()[-1]
 major, minor, patch = (int(x) for x in installed.split('.')[:3])
 newer = f'{major}.{minor}.{patch + 8}'  # 3.2.2 -> 3.2.10: compared as numbers, not as text
-four = installed + '.1'
+four = f'{major}.{minor}.{patch}.{int((installed.split(".") + ["0"])[3]) + 1}'  # 3.3.4 -> 3.3.4.1, 3.3.4.1 -> 3.3.4.2
 older = f'{major}.{minor}.{patch - 1}' if patch else f'{major}.{minor - 1}.9'
 NOTES = ('**Replies:** unchanged. Saved prompts of every model are read again once.\r\n\r\n'
          '- **Faster replies** on every model.\r\n- **A fixed crash** when a drive goes.\n  More words.\n'
@@ -81,6 +81,17 @@ with tempfile.TemporaryDirectory(prefix='origami-update-') as temporary:
     if checkout and (pathlib.Path(checkout) / '.git').exists():
         check(f'  cd {checkout}\n' in out, "a binary in a checkout's .build names that checkout")
     check(json.loads(cache.read_text())['version'] == newer, 'the answer is kept in the data folder')
+    # Installed by Homebrew (the binary and its bundles in a keg's libexec): the steps are brew's.
+    keg = root / 'Cellar' / 'origami' / installed / 'libexec'; keg.mkdir(parents=True)
+    for item in [binary] + [str(b) for b in pathlib.Path(binary).parent.glob('*.bundle')]:
+        (shutil.copytree if os.path.isdir(item) else shutil.copy2)(item, keg / os.path.basename(item))
+    out = subprocess.run([str(keg / 'origami'), 'update'], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120).stdout
+    check('  brew upgrade origami\n' in out and 'git checkout' not in out, 'a binary Homebrew installed is updated with brew upgrade')
+    # Its login item names Homebrew's opt link, which an upgrade keeps, not the version's folder (a home and launchctl of its own).
+    fake = root / 'launchctl'; fake.write_text('#!/bin/sh\n[ "$1" = print ] && exit 1\nexit 0\n'); fake.chmod(0o755)
+    out = subprocess.run([str(keg / 'origami'), 'service', 'install', '--label', 't.brew'], env=dict(env, HOME=str(root / 'home'), ORIGAMI_TEST_LAUNCHCTL=str(fake)),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120).stdout
+    check(f'/{root.name}/opt/origami/libexec/origami</string>' in out and '/Cellar/' not in out, 'a Homebrew login item names the opt link: ' + out[-300:])
 
     out, n = asked(lambda: run('update'))
     check(n == 0 and f'Available: {newer}' in out, 'a second update the same day answers from the cache without asking')

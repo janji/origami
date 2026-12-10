@@ -168,7 +168,8 @@ Repeated prompts, chat follow-ups and a harness's system prompt reuse saved prom
   Tool declarations come before the system prompt in these models' prompts, so a tool description that changes between
   sessions (a path, a session id, a time) makes every new session read its whole prompt again.
 - A supervisor with sub-agents holds several conversations at once: raise `prompt_cache_entries` (3 by default, up to
-  8) so the supervisor's saved conversation survives its sub-agents' turns and a reload.
+  8; the dashboard's Conversations kept) so the supervisor's saved conversation survives its sub-agents' turns and a
+  reload.
 - Send `"prompt_cache_policy": "no_store"` for one-off requests (titles, summaries), so they do not push out
   useful entries.
 - Tool-call follow-ups can reuse a checkpoint at the first tool-call marker, even when a client rewrites the
@@ -348,18 +349,21 @@ your launcher); see [troubleshooting.md](troubleshooting.md).
 
 **Keeping that permission across upgrades.** macOS stores the permission for the service's own program, tied to that
 exact file, so a new `origami` binary as the service's program is asked about again. A small fixed launcher avoids
-it: build `Tools/launcher/origami-launcher.c` once (`cc -O2 -o origami-launcher Tools/launcher/origami-launcher.c`),
-keep the built file where it is (never rebuild or move it), and make it the service's program with `origami` as its
-first argument: `ProgramArguments` = `/path/to/origami-launcher`, `/path/to/origami`, `serve`. macOS then asks once,
-for the launcher; an upgrade replaces only `origami`. The launcher starts origami, passes on the signals that stop it
+it: `swift build` builds `origami-launcher` (`Tools/launcher/origami-launcher.c`) beside `origami`, and
+`origami service install` copies it once to `~/Library/Application Support/Origami Launcher/` and makes that copy the
+service's program with `origami` as its first argument: `ProgramArguments` = `…/origami-launcher`, `/path/to/origami`,
+`serve`. Keep that copy where it is (never rebuild, replace or move it; a later install reuses it). macOS then asks
+once, for the launcher; an upgrade replaces only `origami`. Written by hand, the plist takes the same shape. The launcher starts origami, passes on the signals that stop it
 and ends as origami ended, so `KeepAlive` still sees a crash as a crash. Origami's messages name the program macOS
 asks about.
 
 ## Request records
 
 Off by default. `origami config set request_log ~/origami-requests` writes one JSON line per request (API, client,
-token counts, cache share, timings, how it finished), with the system prompt and tool list only as hashes. Useful to
-see what a harness really sends. `origami config set request_texts true` also keeps each distinct system prompt, tool
+token counts, cache share, timings, how it finished), with the system prompt and tool list only as hashes; a
+`/v1/status` or `/health` poll that succeeded, or was answered 503 only because Origami is stopped, is not
+written (any other failed or refused one is). Useful to see what a harness
+really sends. `origami config set request_texts true` also keeps each distinct system prompt, tool
 list and whole request body once under `units/` (named by the line's `system_sha256`, `tools_sha256` and
 `body_sha256`), so a bad reply can be sent again exactly. They hold your conversations: readable by you only, kept 30
 days, at most 200 MB.

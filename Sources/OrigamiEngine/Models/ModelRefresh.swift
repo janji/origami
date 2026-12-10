@@ -4,7 +4,8 @@ import Foundation
 
 /// `origami refresh` (ROADMAP R15): rewrites every weight file of a model in place, so a drive that reads heavily used
 /// blocks slowly stores the same bytes on fresh blocks, then moves what was keyed by the model's old local identity
-/// (`LocalModelIdentity`: the rewrite changes each file's change time) to the new one.
+/// (`LocalModelIdentity`: the rewrite changes each file's change time) to the new one. With `LocalModelIdentity.stamps`
+/// (every command and server) the identity normally stays, and nothing is moved: `rebind` runs only for a changed one.
 ///
 /// Safe to interrupt: every write repeats the bytes just read from that position, so the file holds the same bytes at
 /// every moment. Each file is read and written back (SHA-256 of what was read), flushed with `F_FULLFSYNC`, read again

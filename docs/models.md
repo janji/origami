@@ -16,7 +16,9 @@ Every file linked on this page is published under its publisher's license; the R
 
 A model's identity is its files on this Mac: their path, size and dates, and its tokenizer and chat template files.
 Moving, renaming or rewriting the files, or editing `chat_template.jinja` or `tokenizer*.json`, makes it a new model to
-Origami, whose usage counts, hot copy, tuning and saved prompts start over.
+Origami, whose usage counts, hot copy, tuning and saved prompts start over. A hard link made to a file or removed, or a
+change of its permissions, keeps the identity: Origami keeps the change time it first saw while the file's size and
+modification and creation times stay (`file-stamps.json` in the data folder).
 `origami inspect --family <file, folder or owner/repo>` does the same for GLM and DeepSeek from the file headers
 alone: whether the checkpoint runs, converts or is refused, and why.
 

@@ -75,12 +75,16 @@ func familyStatusCountersDuringRequest() throws {
     let control = GenerationControl()
     let start = backend.telemetrySnapshot.notes["expert_lookups"] as? Int ?? -1
     final class Seen: @unchecked Sendable {
-        var lookups: [Int] = [], phases: [String: Double] = [:]
+        var lookups: [Int] = [], driveBytes: [Double] = [], phases: [String: Double] = [:]
     }
     let observed = Seen()  // written on the request's thread only, read after it returns
     let statistics = try backend.prepare(request, cancellation: control).run { _ in
         let snapshot = backend.telemetrySnapshot
-        if snapshot.boundary == "request" { observed.lookups.append(snapshot.notes["expert_lookups"] as? Int ?? -1) }
+        if snapshot.boundary == "request" {
+            observed.lookups.append(snapshot.notes["expert_lookups"] as? Int ?? -1)
+            let drive = snapshot.notes["model_drive_slow_reads"] as? [String: Any]
+            observed.driveBytes.append((drive?["bytes"] as? NSNumber)?.doubleValue ?? -1)
+        }
         observed.phases = control.progress.phaseCounters
         return true
     }
@@ -89,6 +93,10 @@ func familyStatusCountersDuringRequest() throws {
     try require(
         seen.count > 1 && seen.first! > start && seen.last! > seen.first!,
         "status during the request: \(seen) lookups (\(start) at its start)")
+    // The model drive's tally moves with them (the Drive tile and the slow-reads warning read it during a reply).
+    try require(
+        observed.driveBytes.last ?? -1 > 0 && observed.driveBytes.last! >= observed.driveBytes.first!,
+        "the model drive's reads during the request: \(observed.driveBytes)")
     try require(
         (phases["prefill_expert_lookups"] ?? 0) > 0 && (phases["decode_expert_lookups"] ?? 0) > 0,
         "phase counters during the request: \(phases)")

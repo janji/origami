@@ -163,7 +163,7 @@ final class FamilyStatus: @unchecked Sendable {
     /// Preserve explicit disabled/refused states; an unsupported model's absent notes remain absent.
     /// Never inspect a live model or expose unrelated internal notes on a status-reader thread.
     static func appendObservationNotes(_ notes: [String: Any], to report: inout [String: Any]) {
-        for key in ["prefetch_observations", "resident_precision", "route_trace"] {
+        for key in ["prefetch_observations", "route_trace"] {
             if let value = notes[key] as? [String: Any] { report[key] = value }
         }
     }

@@ -104,7 +104,7 @@ enum HCDecodeFusionKernels {
                 uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                 uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
                 const uint R = shape[0];
-                threadgroup float dots[8 * 640];
+                threadgroup float dots[4 * 640];
                 const uint lo = sg * 512 + lane * 16;
                 float v[16];
                 device const uint4 *xv = (device const uint4 *)(x + lo);
@@ -221,15 +221,17 @@ enum HCDecodeFusionKernels {
                 const uint k = 10240, n = 4, groups = 8;
                 uint index = sg * 128 + lane * 4;
                 float sum = 0;
+                device const float *vecRow = vectors + block.y * k;
+                device const float *matRow = matrix + block.x * k;
                 #pragma clang loop unroll(full)
                 for (uint base = 0; base < k; base += groups * 128) {
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < 4; ++i) {
-                        uint column = base + index + i;
-                        float coefficient = column < k ? typed(vectors[block.y * k + column]) : 0;
-                        float value = column < k ? typed(matrix[block.x * k + column]) : 0;
-                        sum += value * coefficient;
-                    }
+                    uint col = base + index;
+                    float4 cv = *((device const float4 *)(vecRow + col));
+                    float4 mv = *((device const float4 *)(matRow + col));
+                    sum += typed(mv.x) * typed(cv.x);
+                    sum += typed(mv.y) * typed(cv.y);
+                    sum += typed(mv.z) * typed(cv.z);
+                    sum += typed(mv.w) * typed(cv.w);
                 }
                 #pragma clang loop unroll(full)
                 for (ushort offset = 16; offset >= 1; offset >>= 1) sum += simd_shuffle_down(sum, offset);

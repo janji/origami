@@ -2,8 +2,8 @@ import Foundation
 
 /// Qwen's victim choice over the slot core (`ExpertCache`'s policy): CLOCK, in prefill after the nearest passed scan
 /// record, or the reuse-score policy (`ExpertReusePolicy`) in decode with reuse admission, with its 24 transient bypass
-/// slots, and speculative admission with the slot override. Keys are flat (`layer * 512 +
-/// expert`). With several record size classes (`ExpertCache.SizeClasses`) each class has its own slots, bits and
+/// slots, and speculative admission with the slot override. Keys are flat (`layer * experts + expert`, `ExpertCache`'s
+/// geometry). With several record size classes (`ExpertCache.SizeClasses`) each class has its own slots, bits and
 /// transient slots, and a key's victim is always of its own class. Every method runs under the core lock (the core calls
 /// the `ExpertSlotPolicy` requirements; `ExpertCache` takes the lock before the others).
 package final class ExpertCacheEviction: ExpertSlotPolicy {
@@ -13,8 +13,10 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
     /// and filled during prefill and not used by decode since (`prefillScan`).
     private(set) var referenced: [[Bool]] = [[]], bypass: [[Bool]] = [[]], scan: [[Bool]] = [[]]
     private var clockHand = [0]
+    /// The cache's geometry when it was made (`ExpertCache.layers`, `ExpertCache.expertsPerLayer`).
+    private let layers = ExpertCache.layers, experts = ExpertCache.expertsPerLayer
     /// Each layer's size class.
-    private var layerClasses = [Int](repeating: 0, count: 48)
+    private var layerClasses: [Int]
     /// Prefill phase: records it fills are `scan`, and a miss evicts the nearest passed scan record first.
     private var prefillScan = false
     var reuse: ExpertReusePolicy?
@@ -26,10 +28,14 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
     private(set) var reuseBorrowedBypasses: UInt64 = 0
     /// Per layer, the lowest (score, slot) speculative victim (`reuseMinima`), recomputed only once dirty: every layer
     /// when the scores change (each row), one layer when a record of it changes eligibility.
-    private var layerMin = [(index: Int, score: Double)?](repeating: nil, count: 48)
-    private var layerDirty = [Bool](repeating: true, count: 48)
+    private var layerMin: [(index: Int, score: Double)?]
+    private var layerDirty: [Bool]
 
-    init() {}
+    init() {
+        layerClasses = Array(repeating: 0, count: layers)
+        layerMin = Array(repeating: nil, count: layers)
+        layerDirty = Array(repeating: true, count: layers)
+    }
 
     /// Before any slab: the classes `core` has, and each layer's.
     func configure(classes: Int, layerClasses: [Int]) {
@@ -45,7 +51,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
         core.observer.isHeld(index, key: slot.key, sizeClass: c)
     }
     func markDirty(_ layer: Int) { layerDirty[layer] = true }
-    func markAllDirty() { layerDirty = Array(repeating: true, count: 48) }
+    func markAllDirty() { layerDirty = Array(repeating: true, count: layers) }
 
     // MARK: ExpertSlotPolicy
 
@@ -66,11 +72,11 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
     }
     package func didChange(_ slot: Int, key: Int, sizeClass c: Int, to phase: ExpertSlotPhase) {
         if phase == .pinned { referenced[c][slot] = true }
-        layerDirty[key / 512] = true
+        layerDirty[key / experts] = true
     }
     /// Reuse decode: a transient bypass slot goes straight back to free when its last pin retires.
     package func releasesOnLastUnpin(_ slot: Int, sizeClass c: Int) -> Bool { reuseDecode && bypass[c][slot] }
-    package func didForget(_ key: Int) { layerDirty[key / 512] = true }
+    package func didForget(_ key: Int) { layerDirty[key / experts] = true }
     package func didInsertSlab(_ slots: [Int], sizeClass c: Int) {
         for index in slots {
             while referenced[c].count <= index {
@@ -120,7 +126,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
         let lookup = core.lookup
         let all = core.classes[c].slots
         let scan = scan[c]
-        for passed in stride(from: key - 1, through: 0, by: -1) where layerClasses[passed / 512] == c {
+        for passed in stride(from: key - 1, through: 0, by: -1) where layerClasses[passed / experts] == c {
             guard let index = lookup[passed], let slot = all[index], scan[index], slot.pins == 0, !gpuHeld(index, slot, c, core),
                 [.verified, .evictable].contains(slot.phase)
             else { continue }
@@ -152,7 +158,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
                 bypass[c][i] = enabled && i < ExpertReusePolicy.transientSlots
             }
         }
-        layerDirty = Array(repeating: true, count: 48)
+        layerDirty = Array(repeating: true, count: layers)
         reuseDecode = enabled
         reuseVictims.removeAll(keepingCapacity: true)
         reuseVictimsPrepared = nil
@@ -162,13 +168,13 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
         guard reuseDecode, let reuse else { return experts.sorted() }
         reuseVictims.removeAll(keepingCapacity: true)
         reuseVictimsPrepared = nil
-        layerDirty = Array(repeating: true, count: 48)
+        layerDirty = Array(repeating: true, count: layers)
         return try reuse.beginRow(layer: layer, experts: experts)
     }
 
     func setStorageCosts(_ costs: [Double]) {
         guard reuse?.setStorageCosts(costs) == true else { return }
-        layerDirty = Array(repeating: true, count: 48)
+        layerDirty = Array(repeating: true, count: layers)
         reuseVictims.removeAll(keepingCapacity: true)
         reuseVictimsPrepared = nil
     }
@@ -262,7 +268,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
     /// victim, or (reuse admission) the lowest-score record the key's own score beats, or with `overrideScore` the
     /// slot override's cold record (`overridden`); always of the key's class.
     func speculativeVictim(_ key: Int, overrideScore: Bool, _ core: Core) throws -> (index: Int, overridden: Bool)? {
-        let c = layerClasses[key / 512]
+        let c = layerClasses[key / experts]
         let slots = core.classes[c]
         let transient = reuseDecode ? ExpertReusePolicy.transientSlots : 0
         if let i = slots.firstFree(from: transient) {
@@ -299,7 +305,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
     private func reuseMinima(_ key: Int, reuse: ExpertReusePolicy, _ core: Core) -> (
         victim: (index: Int, score: Double)?, cold: (index: Int, score: Double)?
     ) {
-        let c = layerClasses[key / 512]
+        let c = layerClasses[key / experts]
         let lookup = core.lookup
         let all = core.classes[c].slots
         let bypass = bypass[c]
@@ -307,9 +313,9 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
             guard let b else { return true }
             return a.score < b.score || a.score == b.score && a.index < b.index
         }
-        for layer in 0..<48 where layerDirty[layer] && layerClasses[layer] == c {
+        for layer in 0..<layers where layerDirty[layer] && layerClasses[layer] == c {
             var best: (index: Int, score: Double)?
-            for k in (layer * 512)..<((layer + 1) * 512) {
+            for k in (layer * experts)..<((layer + 1) * experts) {
                 guard let i = lookup[k], i >= ExpertReusePolicy.transientSlots, let slot = all[i], let old = slot.key,
                     slot.pins == 0, !bypass[i], !gpuHeld(i, slot, c, core), [.verified, .evictable].contains(slot.phase),
                     !reuse.isProtected(old)
@@ -321,13 +327,13 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
             layerMin[layer] = best
             layerDirty[layer] = false
         }
-        let previous = (key / 512 + 47) % 48
+        let previous = (key / experts + layers - 1) % layers
         var victim: (index: Int, score: Double)?
         var cold: (index: Int, score: Double)?
-        for layer in 0..<48 where layerClasses[layer] == c {
+        for layer in 0..<layers where layerClasses[layer] == c {
             guard let entry = layerMin[layer] else { continue }
             if lower(entry, victim) { victim = entry }
-            if layer != key / 512, layer != previous, lower(entry, cold) { cold = entry }
+            if layer != key / experts, layer != previous, lower(entry, cold) { cold = entry }
         }
         return (victim, cold)
     }
@@ -335,7 +341,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
     /// `cache_victim_index`: the counter and per-layer answers beside a copy of the full scans they replaced (the
     /// speculative one as if `overrideScore`), in `key`'s class. Changes nothing but the minima's refresh; nil when all agree.
     func victimIndexMismatch(_ key: Int, _ core: Core) -> String? {
-        let c = layerClasses[key / 512]
+        let c = layerClasses[key / experts]
         let slots = core.classes[c]
         let transient = ExpertReusePolicy.transientSlots
         let all = slots.slots.firstIndex(where: { $0?.phase == .free })
@@ -345,7 +351,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
                 "free slot \(String(describing: slots.firstFree(from: 0)))/\(String(describing: slots.firstFree(from: transient))) vs \(String(describing: all))/\(String(describing: regular))"
         }
         guard reuseDecode, let reuse else { return nil }
-        let previous = (key / 512 + 47) % 48
+        let previous = (key / experts + layers - 1) % layers
         var victim: (index: Int, score: Double)?
         var cold: (index: Int, score: Double)?
         for i in slots.slots.indices where i >= transient {
@@ -354,7 +360,7 @@ package final class ExpertCacheEviction: ExpertSlotPolicy {
             else { continue }
             let score = reuse.score(old)
             if victim == nil || score < victim!.score { victim = (i, score) }
-            if old / 512 != key / 512, old / 512 != previous, cold == nil || score < cold!.score { cold = (i, score) }
+            if old / experts != key / experts, old / experts != previous, cold == nil || score < cold!.score { cold = (i, score) }
         }
         let indexed = reuseMinima(key, reuse: reuse, core)
         guard indexed.victim?.index == victim?.index, indexed.victim?.score == victim?.score,

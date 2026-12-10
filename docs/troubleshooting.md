@@ -99,8 +99,9 @@ files are done; a server does not start that model until the refresh is finished
 bytes, it stops and names the file, and nothing else changes: the file's bytes may no longer be the model's, so check
 the drive, download that file again and delete `refresh.json` (running the refresh again refuses until then).
 
-Rewriting changes the files' change time, which is part of how Origami recognises a model's files, so afterwards it
-moves the hot copy, further copies, usage counts, tuning and saved prompts to the files' new identity. That is done
+Rewriting changes the files' change time, which is part of how Origami recognises a model's files. Origami keeps the
+change time it first saw while a file's size and modification time stay, so the identity normally stays; where it
+changes all the same (a data folder Origami cannot write in), the refresh moves the hot copy, further copies, usage counts, tuning and saved prompts to the files' new identity. That is done
 only because the bytes were proven unchanged; a file replaced or edited meanwhile is treated as a new model (its copies
 are listed as orphans, its saved prompts are not used). A model with low-bit experts (`model add --base`) depends on its base's files:
 refreshing the base moves the variant's copies and counts too, and `origami refresh --model <variant>` also rewrites

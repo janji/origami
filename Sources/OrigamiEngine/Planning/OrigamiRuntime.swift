@@ -191,7 +191,7 @@ public enum OrigamiRuntime {
         backend.log = log
         let governor = MemoryGovernor(
             ledger: ledger, memory: plan.memory, trim: { backend.trimToMemoryBudget() }, log: log,
-            history: memoryHistory, learns: learnsMemory, keeps: keepsMemory, initialSwapouts: initialSwapouts,
+            history: memoryHistory, learns: learnsMemory, keeps: keepsMemory, initialSwapouts: initialSwapouts, settles: 120,
             grow: { backend.growToMemoryBudget() })
         governor.start()
         try backend.prepareReadiness()

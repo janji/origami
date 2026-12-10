@@ -478,14 +478,15 @@ package final class GGUFExpertKernels {
     /// that layer's). Each record runs the kernels `encodeGroup` runs for it on the same spans, so the bytes are the same.
     func encodeDeferredGroup(
         _ command: MTLCommandBuffer, layer: GGUFExperts.Layer, input: MTLBuffer, records: MTLBuffer, ranks: MTLBuffer,
-        grids: MTLBuffer, offset: Int, floats: MTLBuffer, gate: MTLBuffer, up: MTLBuffer, down: MTLBuffer
+        grids: MTLBuffer, offset: Int, floats: MTLBuffer, gate: MTLBuffer, up: MTLBuffer, down: MTLBuffer,
+        widenInput: Bool = true
     ) throws {
         guard gate.length >= 10 * 640 * 4, up.length >= 10 * 640 * 4, ranks.length >= 40 else {
             throw EngineError("GGUF expert decode buffers are too short")
         }
         guard var e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
         defer { e.endEncoding() }
-        try encodeWiden(e, input, into: floats, count: 2560)
+        if widenInput { try encodeWiden(e, input, into: floats, count: 2560) }
         let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
         if pairs(layer) {
             e = KernelProfile.split(e, command)

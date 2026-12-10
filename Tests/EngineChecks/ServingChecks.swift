@@ -1854,6 +1854,10 @@ func servingRequestRecords() throws {
     request.httpBody = try servingBody([
         "messages": [["role": "system", "content": "House rules"], ["role": "user", "content": "Hi"]], "think": false,
     ])
+    // The dashboard's polls that succeed are not written: the one line below is the reply's.
+    for poll in ["health", "v1/status"] {
+        _ = try servingURL(URLRequest(url: URL(string: "http://127.0.0.1:\(server.boundPort!)/\(poll)")!), session: session)
+    }
     _ = try servingURL(request, session: session)
     // The record is written after the reply is sent.
     var files: [String] = []
@@ -1983,6 +1987,10 @@ func servingKernelProfileRecord() throws {
     let lines = said.lock.withLock { said.lines }
     try servingAssert(lines.isEmpty, "The profiled record was dropped: \(lines)")
     let written = rows.first?["phase_counters"] as? [String: Double] ?? [:]
+    // A finished request's counters are written once, not again as partial ones.
+    try servingAssert(
+        rows.first?["partial_phase_counters"] == nil && rows.first?["partial_stage_seconds"] == nil,
+        "A finished request's record carries its counters twice")
     let prompt = written.keys.filter { $0.hasPrefix("prefill_and_prepare.kernel_seconds.") }
     let reply = written.keys.filter { $0.hasPrefix("generation.kernel_seconds.") }
     try servingAssert(

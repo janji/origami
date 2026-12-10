@@ -40,10 +40,17 @@ public struct TeacherAgreement: Codable, Sendable, Equatable {
     /// Nil entries expose invalid distributions without emitting non-JSON infinities.
     /// Each arm advances its own recurrent state using the same teacher tokens.
     public var tokenLogProbabilities: [Double?]?
+    /// Every position where the request's own pick differed (nil until one does), so agreement can be split by part.
+    public var differences: [Int]?
     public init() {}
     package mutating func record(_ own: Int, _ teacher: Int, position: Int, logits: [Float]? = nil) {
         positions += 1
-        if own == teacher { agreed += 1 } else if firstDifference == nil { firstDifference = position }
+        if own == teacher {
+            agreed += 1
+        } else {
+            firstDifference = firstDifference ?? position
+            differences = (differences ?? []) + [position]
+        }
         if let logits {
             if tokenLogProbabilities == nil { tokenLogProbabilities = [] }
             tokenLogProbabilities!.append(Self.logProbability(teacher, logits: logits))
@@ -138,6 +145,7 @@ public final class GenerationDriver {
         requestOrdinal: UInt64 = 0, persist: Bool = true, forceTokens: (([Int]) -> [Int]?)? = nil,
         teacherTokens: [Int]? = nil, retry: GPURetry? = nil, gpuKeepAlive: Bool? = nil,
         isolatedPrefill: Bool = false, qwenPairProbe: Bool = false, constraint: JSONConstraint? = nil, deadline: Date? = nil,
+        thinking: Bool = false,
         prepareImages: ((Int) throws -> Void)? = nil,
         onProgress: ((GenerationProgress) -> Void)? = nil,
         onSample: ((Int) -> Void)? = nil,
@@ -280,15 +288,17 @@ public final class GenerationDriver {
                 while decoded.last == "\u{FFFD}" { decoded.removeLast() }
                 guard let delta = Self.streamDelta(decoded, after: visible) else { throw EngineError("Tokenizer streaming prefix changed") }
                 visible = decoded
-                if QualityDial.opensToolCall(token, text: visible, openers: tokenizer.toolCallOpeners) {
-                    if let toolCallParameters, toolSamplingFrom == nil {
-                        sampling = toolCallParameters
-                        toolSamplingFrom = output.ids.count
-                    }
-                    if exactFrom == nil, !quality.isExact {
-                        exactFrom = output.ids.count
-                        try executor.selectRequestMode(.exact)
-                    }
+                let opensTool = QualityDial.opensToolCall(token, text: visible, openers: tokenizer.toolCallOpeners)
+                if opensTool, let toolCallParameters, toolSamplingFrom == nil {
+                    sampling = toolCallParameters
+                    toolSamplingFrom = output.ids.count
+                }
+                // A tool call, and with a thinking-only scope the end of thinking, decode exact from the next step.
+                if exactFrom == nil, !quality.isExact,
+                    opensTool || quality.leavesScope(after: token, thinking: thinking, thinkEnd: tokenizer.thinkEnd)
+                {
+                    exactFrom = output.ids.count
+                    try executor.selectRequestMode(.exact)
                 }
                 if savesToolAnchor, toolAnchor.observe(token: token, delta: delta),
                     state.tokenCount >= Self.minimumSavedTokens, let conversation

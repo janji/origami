@@ -82,7 +82,6 @@ package final class FamilyWeights: @unchecked Sendable {
     package let gguf: GGUFSource
     package let geometry: ModelGeometry
     package let device: MTLDevice
-    package let residentPack: FamilyResidentPack?
     private var files: [String: ExactFile] = [:]
     /// The GGUF's drive: its files reopen in place when it leaves and returns (`ModelDrive`).
     package let drive = ModelDrive()
@@ -105,15 +104,10 @@ package final class FamilyWeights: @unchecked Sendable {
         startupAdmission = nil
     }
 
-    package init(gguf: GGUFSource, device: MTLDevice, residentPack: FamilyResidentPack? = nil) throws {
+    package init(gguf: GGUFSource, device: MTLDevice) throws {
         self.gguf = gguf
         geometry = try ModelGeometry(gguf: gguf)
         self.device = device
-        guard residentPack == nil || (residentPack?.sourceIdentity == FamilySupport.key(gguf) && residentPack?.conversion == .targetQ4)
-        else {
-            throw EngineError("Resident pack belongs to a different source model")
-        }
-        self.residentPack = residentPack
     }
 
     package func file(_ name: String) throws -> ExactFile {
@@ -174,21 +168,6 @@ package final class FamilyWeights: @unchecked Sendable {
         guard ModelCompatibility.matrixTypes.contains(tensor.type) else {
             throw EngineError("\(tensor.name) is \(GGUFQuant.name(tensor.type)), which no Origami kernel reads", code: "model_incompatible")
         }
-        if let residentPack, let packed = residentPack.layout(tensor.name) {
-            let length = Int(packed.bytes)
-            try startupAdmission?.reserve(bytes: UInt64(length))
-            var wired = 0
-            guard let buffer = wiredBuffer(device, length: length, wired: &wired) else {
-                throw EngineError("Out of memory loading resident matrix \(tensor.name)", code: "insufficient_memory")
-            }
-            try residentPack.read(tensor.name, into: .init(start: buffer.contents(), count: length))
-            lock.lock()
-            residentBytes += buffer.length
-            wiredBytes += wired
-            lock.unlock()
-            return Matrix(
-                buffer: buffer, offset: 0, type: residentPack.conversion.targetType, width: width, outputs: outputs, name: tensor.name)
-        }
         return Matrix(buffer: try load(tensor), offset: 0, type: tensor.type, width: width, outputs: outputs, name: tensor.name)
     }
 
@@ -247,7 +226,37 @@ package final class FamilyWeights: @unchecked Sendable {
         return try buffer(try floats(tensor))
     }
 
-    /// Dequantizes one row of a resident matrix on the CPU (token embeddings): row `row` of `width` values.
+    /// A matrix only the CPU reads, a row at a time (token embeddings), left in its file: its bytes go to the expert
+    /// slots instead.
+    package struct Rows {
+        package let tensor: GGUFSource.Tensor
+        package let width: Int
+        package let outputs: Int
+        let rowBytes: Int
+    }
+    package func rows(_ name: String) throws -> Rows {
+        let tensor = try require([name], layer: nil)
+        guard let width = tensor.shape.last, width > 0 else { throw EngineError("\(tensor.name) has no shape", code: "model_incompatible") }
+        guard ModelCompatibility.matrixTypes.contains(tensor.type), let (block, bytes) = GGUFQuant.sizes[tensor.type] else {
+            throw EngineError("\(tensor.name) is \(GGUFQuant.name(tensor.type)), which no Origami kernel reads", code: "model_incompatible")
+        }
+        return Rows(tensor: tensor, width: width, outputs: tensor.shape.dropLast().reduce(1, *), rowBytes: width / block * bytes)
+    }
+    /// Row `row` of `rows` as `width` floats: the same bytes dequantized as from a resident matrix.
+    /// shortcut: one small read per token on the calling thread (a 20K-token prompt: 20K reads); batch them if a
+    /// prompt's embedding time shows.
+    package func row(_ rows: Rows, _ row: Int, into out: UnsafeMutablePointer<Float>) throws {
+        let start = ProcessInfo.processInfo.systemUptime
+        let raw = try file(rows.tensor.file).read(offset: rows.tensor.offset + Int64(row * rows.rowBytes), length: rows.rowBytes)
+        raw.withUnsafeBytes { GGUFQuant.dequantize($0.baseAddress!, type: rows.tensor.type, count: rows.width, into: out) }
+        rowReads += 1
+        rowReadSeconds += ProcessInfo.processInfo.systemUptime - start
+    }
+    /// Rows `row` read from the file and their seconds since load (the request's thread only; request records take deltas).
+    package private(set) var rowReads = 0, rowReadSeconds = 0.0
+
+    /// Dequantizes one row of a loaded matrix on the CPU: row `row` of `width` values (the reference the file's rows are
+    /// checked against).
     package static func row(_ matrix: Matrix, _ row: Int, into out: UnsafeMutablePointer<Float>) {
         guard let (block, bytes) = GGUFQuant.sizes[matrix.type] else { return }
         let rowBytes = matrix.width / block * bytes

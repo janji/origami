@@ -3,16 +3,18 @@ import Darwin
 import Foundation
 import Metal
 
-/// One routed expert of one layer (48 layers x 512 experts), flattened to `layer * 512 + expert` for the cache
-/// lookup and the GPU residency table.
+/// One routed expert of one layer (`ExpertCache.layers` x `ExpertCache.expertsPerLayer`: 48 x 512), flattened to
+/// `layer * expertsPerLayer + expert` for the cache lookup and the GPU residency table.
 public struct ExpertKey: Hashable, Sendable {
     public let layer, expert: Int
     public init(layer: Int, expert: Int) throws {
-        guard (0..<48).contains(layer), (0..<512).contains(expert) else { throw EngineError("Invalid expert key") }
+        guard (0..<ExpertCache.layers).contains(layer), (0..<ExpertCache.expertsPerLayer).contains(expert) else {
+            throw EngineError("Invalid expert key")
+        }
         self.layer = layer
         self.expert = expert
     }
-    fileprivate var index: Int { layer * 512 + expert }
+    fileprivate var index: Int { layer * ExpertCache.expertsPerLayer + expert }
 }
 
 /// A generation ticket cannot publish into a recycled slot. A cancelled read
@@ -64,6 +66,18 @@ public final class ExpertBuffer: @unchecked Sendable {
 /// up to three classes (`SizeClasses`), the byte limit split between them by their layers' bytes, so each layer keeps the
 /// same share of records as with one class while the padding of smaller layers' slots holds more records.
 public final class ExpertCache: @unchecked Sendable {
+    /// The layers and expert ids per layer that keys, the cache's tables and the GPU residency table are indexed by: 48
+    /// and 512 for every config `ModelContract.validate` accepts (a pruned GGUF keeps 512 ids). Checks set a smaller
+    /// geometry around a fixture (`useGeometry`) while no runtime is loaded.
+    nonisolated(unsafe) public private(set) static var layers = ModelContract.layers
+    nonisolated(unsafe) public private(set) static var expertsPerLayer = ModelContract.experts
+    /// Checks only: a fixture's geometry; `useGeometry()` restores the contract's.
+    package static func useGeometry(layers: Int = ModelContract.layers, experts: Int = ModelContract.experts) {
+        // At most 64 layers: `ExpertGPUResidency` keeps one bit per layer.
+        precondition((1...64).contains(layers) && (1...ModelContract.experts).contains(experts), "Invalid expert geometry")
+        self.layers = layers
+        expertsPerLayer = experts
+    }
     /// One slot: `PackStore.expertBytes` rounded up to 4 KiB, so an uncached read lands in the slot directly (the 4-bit
     /// records already are; a GGUF's are not). Cache sizes, slabs and memory plans count slots in these bytes.
     public static var slotBytes: Int { ExpertSlotShape.slotBytes(record: PackStore.expertBytes) }
@@ -78,7 +92,7 @@ public final class ExpertCache: @unchecked Sendable {
         }
         /// One class of `PackStore.expertBytes` (the layout's, read when asked).
         public static var one: SizeClasses {
-            SizeClasses(recordBytes: [PackStore.expertBytes], layerClasses: Array(repeating: 0, count: 48))
+            SizeClasses(recordBytes: [PackStore.expertBytes], layerClasses: Array(repeating: 0, count: ExpertCache.layers))
         }
         /// Each class's share of a byte limit: its layers' count times its slot bytes.
         var weights: [UInt64] {
@@ -89,7 +103,7 @@ public final class ExpertCache: @unchecked Sendable {
         /// the records are one size.
         public static func grouping(_ layerBytes: [Int]) -> SizeClasses {
             let sizes = Set(layerBytes).sorted()
-            guard layerBytes.count == 48, sizes.count > 1, let largest = sizes.last else { return .one }
+            guard layerBytes.count == ExpertCache.layers, sizes.count > 1, let largest = sizes.last else { return .one }
             let count = sizes.map { size in layerBytes.filter { $0 == size }.count }
             var best: (padded: Int, ends: [Int]) = (.max, [sizes.count])
             // Class ends (exclusive indices into `sizes`), the last always the largest size.
@@ -295,12 +309,12 @@ public final class ExpertCache: @unchecked Sendable {
         let limits = Self.split(byteLimit, sizes, slotsPerSlab: slotsPerSlab)
         let maxima = Self.split(maximum, sizes, slotsPerSlab: slotsPerSlab)
         let shape = ExpertSlotShape(
-            layers: 48, expertsPerLayer: 512,
+            layers: Self.layers, expertsPerLayer: Self.expertsPerLayer,
             classes: sizes.recordBytes.indices.map { c in
                 let layers = sizes.layerClasses.filter { $0 == c }.count
                 return .init(
                     recordBytes: sizes.slotBytes[c], slotsPerSlab: slotsPerSlab, byteLimit: limits[c], maximumByteLimit: maxima[c],
-                    mandatorySlots: (ConversationPhaseBudget.minimumSlots * layers + 47) / 48,
+                    mandatorySlots: (ConversationPhaseBudget.minimumSlots * layers + Self.layers - 1) / Self.layers,
                     regularFrom: ExpertReusePolicy.transientSlots,
                     category: "expert-slabs")
             }, layerClasses: sizes.layerClasses)
@@ -330,7 +344,7 @@ public final class ExpertCache: @unchecked Sendable {
         let sum = Double(weights.reduce(0, +))
         return sizes.recordBytes.indices.map { c in
             let slab = UInt64(slotsPerSlab * sizes.slotBytes[c])
-            let keys = UInt64(sizes.layerClasses.filter { $0 == c }.count * 512 * sizes.slotBytes[c]) / slab * slab
+            let keys = UInt64(sizes.layerClasses.filter { $0 == c }.count * expertsPerLayer * sizes.slotBytes[c]) / slab * slab
             return min(UInt64(Double(total) * Double(weights[c]) / sum) / slab * slab, keys)
         }
     }
@@ -436,12 +450,13 @@ public final class ExpertCache: @unchecked Sendable {
     /// Read-only resident membership (pre-routing slot-override checks). Never admits
     /// a miss or changes the target reuse history or CLOCK reference bits.
     package func draftResidentExperts(layer: Int) throws -> [Int] {
-        guard (0..<48).contains(layer) else { throw EngineError("Invalid draft layer") }
+        guard (0..<Self.layers).contains(layer) else { throw EngineError("Invalid draft layer") }
         lock.lock()
         defer { lock.unlock() }
         let slots = classes[sizes.layerClasses[layer]]
-        return (0..<512).filter { expert in
-            guard let index = core.lookup[layer * 512 + expert], let slot = slots.slots[index],
+        let experts = Self.expertsPerLayer
+        return (0..<experts).filter { expert in
+            guard let index = core.lookup[layer * experts + expert], let slot = slots.slots[index],
                 slots.slabs[slot.slab] != nil
             else { return false }
             return [.verified, .evictable, .pinned].contains(slot.phase)

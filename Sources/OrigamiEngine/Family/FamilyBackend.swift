@@ -89,6 +89,7 @@ extension FamilyRunner {
             "expert_prefetches": c.prefetches, "expert_prefetch_used": c.prefetchUsed,
         ]
         if let shrank = experts.shrank { notes["expert_cache_shrank"] = shrank }
+        notes["model_drive_slow_reads"] = experts.modelDriveReads.snapshot().report
         return notes
     }
     package func statusNotes() -> [String: Any] {
@@ -124,9 +125,7 @@ extension FamilyRunner {
             "gpu_seconds_by_command_label": t.gpuByCommandLabels, "gpu_time_attribution": "command_buffer_open_label_not_exclusive_phase",
         ]
         notes.merge(readCounterNotes()) { $1 }
-        notes["resident_precision"] = weights.residentPack?.status ?? ["enabled": false]
         notes["prefetch_observations"] = experts.observationNotes
-        notes["model_drive_slow_reads"] = experts.modelDriveReads.snapshot().report
         // Since start: decode's drive activity, guesses per drive, router-to-read times and the split rule's state.
         notes["family_overlap"] = DriveActivity.notes(experts.driveActivity.snapshot).merging(c.overlapTiming) { $1 }
             .merging(experts.splitPlannerNotes) { $1 }.merging(["router_to_demand_max_seconds": c.routerToDemandMaximum]) { $1 }
@@ -141,16 +140,18 @@ extension FamilyRunner {
         guard let overrides,
             overrides.familyPrefetch != nil || overrides.familyPrefetchDepth != nil || overrides.familySpin != nil
                 || overrides.familyPrefillSlices != nil
-                || overrides.familyEarlyDelayedReads != nil
+                || overrides.familyEarlyDelayedReads != nil || overrides.familyShortReadAhead != nil
         else { return nil }
         let saved = (
             guessesNext, experts.guessDepth, FamilyExperts.spins, prefillSlices
         )
         let savedEarlyDelayedReads = earlyDelayedReads
+        let savedShortReadAhead = readsShortPromptsAhead
         if let value = overrides.familyPrefetch { guessesNext = value }
         if let depth = overrides.familyPrefetchDepth { experts.guessDepth = depth < 0 ? nil : depth }
         if let value = overrides.familySpin { FamilyExperts.spins = value }
         if let value = overrides.familyEarlyDelayedReads { earlyDelayedReads = value }
+        if let value = overrides.familyShortReadAhead { readsShortPromptsAhead = value }
         if let value = overrides.familyPrefillSlices { prefillSlices = value }
         return { [self] in
             guessesNext = saved.0
@@ -158,6 +159,7 @@ extension FamilyRunner {
             FamilyExperts.spins = saved.2
             prefillSlices = saved.3
             earlyDelayedReads = savedEarlyDelayedReads
+            readsShortPromptsAhead = savedShortReadAhead
         }
     }
 }
@@ -920,6 +922,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             retry.note(from: reused)
             let setupEnded = ProcessInfo.processInfo.systemUptime
             let beforePrefillIO = (model as? FamilyRunner)?.experts.counters
+            let beforeRows = (model as? FamilyRunner).map { ($0.weights.rowReads, $0.weights.rowReadSeconds) }
             let beforeRefusals = (model as? FamilyRunner)?.experts.ledger?.optionalRefusals
             partialStages[partialStage] = setupEnded - partialStarted
             partialStage = "prefill_and_save"
@@ -1157,12 +1160,18 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     visible = decoded
                     return (delta, toolCalls.observe(token: token, delta: delta))
                 }
+                // A thinking-only scope decodes exact from the end of thinking, as from a tool call's opener.
+                if exactFrom == nil, !request.quality.isExact,
+                    request.quality.leavesScope(after: token, thinking: thinking, thinkEnd: tokenizer.thinkEnd)
+                {
+                    exactFrom = output.count
+                }
                 if openedTool {
                     if let inCalls = request.toolCallSampling {
                         sampling = inCalls
                         toolSamplingFrom = output.count
                     }
-                    if !request.quality.isExact { exactFrom = output.count }
+                    if !request.quality.isExact, exactFrom == nil { exactFrom = output.count }
                     if savesToolAnchor { hostTiming.measure(.toolAnchorCopy) { owner.captureToolAnchor() } }
                 }
                 let shown = hostTiming.measure(.stopFilter) { stops.push(delta) }
@@ -1256,7 +1265,16 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     "decode_prefetch_rejected_queue": Double(end.guessRejectedQueue - prompt.guessRejectedQueue),
                     "decode_prefetch_rejected_deadline": Double(end.guessRejectedDeadline - prompt.guessRejectedDeadline),
                     "decode_prefetch_rejected_pressure": Double(end.guessRejectedPressure - prompt.guessRejectedPressure),
+                    // Prompt read-ahead: a long call's next first wave, a short call's next-router picks (records begun,
+                    // asked for before eviction, asked for while still being read).
+                    "prefill_read_ahead": Double(prompt.readAheads - before.readAheads),
+                    "prefill_read_ahead_used": Double(prompt.readAheadUsed - before.readAheadUsed),
+                    "prefill_read_ahead_late": Double(prompt.readAheadLate - before.readAheadLate),
                 ]
+                if let (reads, seconds) = beforeRows {
+                    statistics.phaseCounters["embedding_row_reads"] = Double(runner.weights.rowReads - reads)
+                    statistics.phaseCounters["embedding_row_read_seconds"] = runner.weights.rowReadSeconds - seconds
+                }
                 statistics.phaseCounters.merge(prompt.reads(since: before, phase: "prefill")) { $1 }
                 if let first = beforeRefusals, let middle = promptRefusals, let last = runner.experts.ledger?.optionalRefusals {
                     for (phase, from, to) in [("prefill", first, middle), ("decode", middle, last)] {

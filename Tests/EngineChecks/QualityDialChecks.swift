@@ -318,6 +318,7 @@ private func qualityDialRequestSurfaces() throws {
     agreement.positions = 3
     agreement.agreed = 2
     agreement.firstDifference = 1
+    agreement.differences = [1]
     stats.teacher = agreement
     let usage = try ServingWire.usage(stats, family: .qwen)
     // DeepSeek runs the fastest knobs as its fast, and says so.
@@ -325,7 +326,9 @@ private func qualityDialRequestSurfaces() throws {
     try require(
         usage["origami_mode"] as? String == "fastest" && deepseek["origami_mode"] as? String == "fast"
             && usage["origami_tokens"] as? [Int] == [7, 8, 9]
-            && (usage["origami_teacher"] as? [String: Any])?["agreed"] as? Int == 2, "Usage does not report the level or teacher result")
+            && (usage["origami_teacher"] as? [String: Any])?["agreed"] as? Int == 2
+            && (usage["origami_teacher"] as? [String: Any])?["differences"] as? [Int] == [1],
+        "Usage does not report the level or teacher result")
     let custom = try ServingWire.usage(
         GenerationStatistics(promptTokens: 5, completionTokens: 3, quality: QualityDial(expertsPerToken: 6)), family: .qwen)
     try require(custom["origami_mode"] as? String == "custom", "A custom dial is not reported as custom")

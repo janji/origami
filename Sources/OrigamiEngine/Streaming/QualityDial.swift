@@ -41,10 +41,13 @@ public struct QualityDial: Codable, Sendable, Equatable {
     public var confidentAbove: Double?
     /// Experimental same-token delayed contributions. Nil preserves every existing mode and timeline.
     public var delayedExperts: DelayedExpertPolicy?
+    /// The other knobs apply only inside the reply's think block: from the step after `</think>` (or from the first
+    /// step of a reply that opens none) the reply decodes exact, as after a tool call's opener (`leavesScope`).
+    public var thinkingOnly: Bool
 
     public init(
         expertsPerToken: Int? = nil, tailSkip: Double? = nil, tailSkipMissesOnly: Bool = false, lateMiss: LateMiss = .wait,
-        confidentAbove: Double? = nil, delayedExperts: DelayedExpertPolicy? = nil
+        confidentAbove: Double? = nil, delayedExperts: DelayedExpertPolicy? = nil, thinkingOnly: Bool = false
     ) {
         self.expertsPerToken = expertsPerToken
         self.tailSkip = tailSkip
@@ -52,6 +55,19 @@ public struct QualityDial: Codable, Sendable, Equatable {
         self.lateMiss = lateMiss
         self.confidentAbove = confidentAbove
         self.delayedExperts = delayedExperts
+        self.thinkingOnly = thinkingOnly
+    }
+    /// Dials written before `thinkingOnly` existed read as before.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            expertsPerToken: try c.decodeIfPresent(Int.self, forKey: .expertsPerToken),
+            tailSkip: try c.decodeIfPresent(Double.self, forKey: .tailSkip),
+            tailSkipMissesOnly: try c.decode(Bool.self, forKey: .tailSkipMissesOnly),
+            lateMiss: try c.decode(LateMiss.self, forKey: .lateMiss),
+            confidentAbove: try c.decodeIfPresent(Double.self, forKey: .confidentAbove),
+            delayedExperts: try c.decodeIfPresent(DelayedExpertPolicy.self, forKey: .delayedExperts),
+            thinkingOnly: try c.decodeIfPresent(Bool.self, forKey: .thinkingOnly) ?? false)
     }
 
     public static let exact = QualityDial()
@@ -111,6 +127,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
         guard let target = Self.runs(family)[name] else { return self }
         var dial = Self.level(target)!
         dial.delayedExperts = delayedExperts
+        dial.thinkingOnly = thinkingOnly
         return dial
     }
     /// The level's name on `family`'s ladder, as users see it (usage, headers, status, logs): DeepSeek's run of the
@@ -127,6 +144,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
     public var name: String {
         var base = self
         base.delayedExperts = nil
+        base.thinkingOnly = false
         return Self.levels.first { $0.dial == base }?.name ?? "custom"
     }
     /// The knobs as `origami config` and /v1/status show them.
@@ -137,6 +155,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
             "confident_above": confidentAbove.map { "\($0)" } ?? "off",
         ]
         if let delayedExperts { values["delayed_experts"] = delayedExperts.signature }
+        if thinkingOnly { values["thinking_only"] = "true" }
         return values
     }
     /// A short stable label of the knobs, for timeline epochs and logs ("k5-t0.05m-skip").
@@ -144,6 +163,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
         [
             expertsPerToken.map { "k\($0)" }, tailSkip.map { "t\($0)" + (tailSkipMissesOnly ? "m" : "") },
             lateMiss == .wait ? nil : lateMiss.rawValue, confidentAbove.map { "c\($0)" }, delayedExperts?.signature,
+            thinkingOnly ? "think" : nil,
         ].compactMap { $0 }.joined(separator: "-")
     }
 
@@ -165,6 +185,11 @@ public struct QualityDial: Codable, Sendable, Equatable {
         // shortcut: a token longer than 64 characters after the marker hides it; no served tokenizer takes this path.
         let tail = text.suffix(64)
         return TokenizerStack.toolCallMarkers.contains { tail.contains($0) }
+    }
+    /// Thinking-only scope: the step after `token` decodes exact because the reply left its think block, `token` being
+    /// `</think>` (`thinkEnd`), or never had one (`thinking` false: true from the first token on).
+    public func leavesScope(after token: Int, thinking: Bool, thinkEnd: Int?) -> Bool {
+        thinkingOnly && (!thinking || thinkEnd == nil || token == thinkEnd)
     }
     /// The largest probability of softmax(logits) (0 when there is no finite logit).
     public static func topProbability(_ logits: [Float]) -> Double {
@@ -194,14 +219,16 @@ public struct QualityDial: Codable, Sendable, Equatable {
             var base = dial
             base.delayedExperts = nil
             base.confidentAbove = nil
+            base.thinkingOnly = false
             guard !base.isExact else {
                 throw EngineError("Delayed contributions require an approximate quality mode", code: "invalid_configuration")
             }
         }
-        // A threshold over knobs that change nothing is exact too.
+        // A threshold or a scope over knobs that change nothing is exact too.
         var knobs = dial
         knobs.confidentAbove = nil
-        if knobs.isExact { dial.confidentAbove = nil }
+        knobs.thinkingOnly = false
+        if knobs.isExact { (dial.confidentAbove, dial.thinkingOnly) = (nil, false) }
         return dial
     }
 

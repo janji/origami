@@ -35,6 +35,14 @@ package class FamilyRunner: @unchecked Sendable {
     /// (`PromptReadRows.minimum`: GLM 246, DeepSeek 439), so `moe` reads that layer's first wave ahead. It changes only
     /// which reads are issued and when, never the output.
     package var readAheadRows: Int { PromptReadRows.minimum(expertsPerToken: g.expertsPerToken, experts: g.experts) }
+    /// Rows the next layer's router is run for beside this layer's (the working memory planned for it): decode's one
+    /// with `guessesNext`, and every row of a prompt call shorter than `readAheadRows`, whose layer union is too far
+    /// from the whole layer to read it blind (`guessesAhead`).
+    func guessRows(_ rows: Int) -> Int { rows == 1 ? (guessesNext ? 1 : 0) : min(rows, readAheadRows - 1) }
+    /// Whether a call of `rows` reads the next layer's experts ahead from that router's picks. Reads only.
+    func guessesAhead(_ rows: Int) -> Bool { readsShortPromptsAhead && rows > 1 && rows < readAheadRows && !generationBlock }
+    /// Off: short prompt calls read nothing ahead, as before 3.3.5 (checks and `origami_tune`'s `family_short_read_ahead`).
+    package var readsShortPromptsAhead = true
     /// Performance cores (`hw.perflevel0`; all cores where it is missing): a prompt's top-k is split over them, as an
     /// efficiency core's share would finish last.
     static let performanceCores: Int = {
@@ -94,7 +102,9 @@ package class FamilyRunner: @unchecked Sendable {
         delayedStorage = nil
         delayedReadSlot = nil
         guard let policy = quality.delayedExperts else { return }
-        _ = try policy.validated()
+        guard try policy.validated().version == 1 else {
+            throw EngineError("Delayed experts version 2 is built for Qwen only", code: "invalid_configuration")
+        }
         guard let ledger, ledger.optionalGrowthAllowed else {
             delayedExpertCounters.capacityRefusals += 1
             return
@@ -567,11 +577,11 @@ package class FamilyRunner: @unchecked Sendable {
     /// `expert_memory`. Set before the state is first allocated.
     var lendsState = false { didSet { stateCapacity = lendsState ? min(contextLimit, Self.stateBase) : contextLimit } }
     /// The positions a state holding `capacity` takes for `positions` at `position`: an empty conversation's is fitted
-    /// (whole `stateBase` steps), a longer one grows to the larger of that and twice its own, so a reply growing past it
-    /// copies its rows a few times, not once a token; never past `limit`.
+    /// (whole `stateBase` steps), and a longer one grows to that too, so a reply growing past it copies its rows once in
+    /// `stateBase` tokens and the expert slots give up one step, not the state's size again; never past `limit`.
     package static func grownCapacity(for positions: Int, position: Int, holding capacity: Int, limit: Int) -> Int {
         let fit = min(limit, max(1, (positions + stateBase - 1) / stateBase) * stateBase)
-        return position == 0 ? fit : positions > capacity ? min(limit, max(fit, 2 * capacity)) : capacity
+        return position == 0 || positions > capacity ? fit : capacity
     }
     /// Makes the per-position state hold `positions` (at most the context), between forward passes. The expert slots
     /// give up the bytes it adds before the buffers take them, and take back what a smaller one frees; the buffers are
@@ -930,10 +940,8 @@ package class FamilyRunner: @unchecked Sendable {
             "exp-gate": r * g.expertWidth, "exp-up": r * g.expertWidth,
             "exp-out": max(r, rows == 1 ? k : 0) * hidden,
         ]
-        if rows == 1 {
-            plan["exp-gu"] = 2 * k * g.expertWidth
-            if guessesNext { plan["router-next"] = g.experts }
-        }
+        if rows == 1 { plan["exp-gu"] = 2 * k * g.expertWidth }
+        if guessRows(rows) > 0 { plan["router-next"] = guessRows(rows) * g.experts }
         return plan
     }
 
@@ -1245,11 +1253,11 @@ package class FamilyRunner: @unchecked Sendable {
     /// of half the slot pool, each wave read while the one before runs. Decode with `next` (the next MoE layer's router)
     /// also runs that router on `next.input` (this layer's input when nil), at the same wait, and starts reading the
     /// experts it picks once this layer's are in (`FamilyExperts.prefetch`): the models pass the next layer's own mix and
-    /// norm of these streams, close to the input it will route, and those reads then overlap this layer's GPU work. A prompt call of `readAheadRows` or more with `next` reads the next layer's first
+    /// norm of these streams, close to the input it will route, and those reads then overlap this layer's GPU work. A shorter prompt call runs it for every row and reads ahead the experts picked (`guessesAhead`), where the longer one reads the wave below. A prompt call of `readAheadRows` or more with `next` reads the next layer's first
     /// wave (experts 0 ..< wave, nearly always all used; an unused one is only a read) once only its own last wave can still run (`FamilyExperts.readAhead`),
-    /// so the drive works through that wave, the next attention and shared expert. A prompt of several slices reads each expert once for all of them, but runs it
-    /// once per `slice` rows its rows fall in, so every call keeps the rows (and so the kernels and bits) one slice's
-    /// pass gave it. `keepRows` (a prompt's last layer, which only the head's last row reads on): only the experts these
+    /// so the drive works through that wave, the next attention and shared expert. A prompt of several slices reads each expert once for all of them, and runs it
+    /// once per `slice` rows its rows fall in, or once over consecutive slices whose pieces all take mul_mm
+    /// (`expertRuns`), so every call keeps the kernels and bits one slice's pass gave its rows. `keepRows` (a prompt's last layer, which only the head's last row reads on): only the experts these
     /// rows pick are read and run, each over all its rows as before, so the kept rows get the same bits and the others
     /// an unspecified sum.
     package func moe(
@@ -1281,14 +1289,30 @@ package class FamilyRunner: @unchecked Sendable {
         if n == 1 { routeTrace?.record(position: position, layer: l, needed: used) }
         observeRouting(
             layer: l, picks: picks, logits: p, used: used, bias: bias, probability: probability, input: input, rows: n,
-            guess: next.flatMap { next in guess.map { ($0, next.bias) } })
+            guess: n == 1 ? next.flatMap { next in guess.map { ($0, next.bias) } } : nil)
         // Verification still computes the same row/expert order. Its unique record demands use generation
         // admission rather than the prompt scan policy, even when several token rows share a record.
         let decodeAccess = n == 1 || generationBlock
         if decodeAccess { experts.observeRoutedDemand(layer: l, needed: used) }
+        // A short prompt: the next layer's experts its rows are guessed to pick, those most rows pick first.
+        var guessedAhead: [Int]?
+        if n > 1, let next, let guess {
+            let q = guess.contents().bindMemory(to: Float.self, capacity: n * e)
+            var rowsPicking = [Int](repeating: 0, count: e)
+            for r in 0..<n {
+                for i in 0..<e { probs[i] = probability(q[r * e + i]) }
+                let picked = FamilyRouting.select(
+                    probs: probs, bias: next.bias, k: g.expertsPerToken, dial: dial, resident: nil, normalize: false, scale: 1,
+                    sum: { $0 })
+                for pick in picked { rowsPicking[pick.expert] += 1 }
+            }
+            guessedAhead = (0..<e).filter { rowsPicking[$0] > 0 }.sorted {
+                rowsPicking[$0] != rowsPicking[$1] ? rowsPicking[$0] > rowsPicking[$1] : $0 < $1
+            }
+        }
         var predictionSent = false
         func prefetchNext() {
-            guard !predictionSent, let next, let guess else { return }
+            guard n == 1, !predictionSent, let next, let guess else { return }
             predictionSent = true
             let q = guess.contents().bindMemory(to: Float.self, capacity: e)
             for i in 0..<e { probs[i] = probability(q[i]) }
@@ -1331,7 +1355,7 @@ package class FamilyRunner: @unchecked Sendable {
         }
         try runExpertWaves(
             layer: l, used: used, wave: wave, rowsOf: rowsOf, weightsOf: weightsOf, rows: n, input: input, output: output,
-            limit: limit, next: next, slice: slice, decodeAccess: decodeAccess, prefetchNext: prefetchNext)
+            limit: limit, next: next, slice: slice, decodeAccess: decodeAccess, guessedAhead: guessedAhead, prefetchNext: prefetchNext)
     }
 
     /// `moe`'s router (and the next layer's guess) and its shared expert, committed in the order `moe` describes.
@@ -1342,9 +1366,18 @@ package class FamilyRunner: @unchecked Sendable {
         let h = hidden
         let e = g.experts
         let logits = try work("router", n * e)
-        let guess = n == 1 && next != nil && guessesNext ? try work("router-next", e) : nil
+        let ahead = next != nil && guessesAhead(n)
+        let guess = next != nil && (n == 1 && guessesNext || ahead) ? try work("router-next", n * e) : nil
         try chunked(n) { first, rows in try mm(encoder, router, Ref(input, first * h * 4), Ref(logits, first * e * 4), rows: rows) }
-        if let next, let guess { try mm(encoder, next.router, Ref(next.input ?? input), Ref(guess), rows: 1) }
+        if let next, let guess {
+            if ahead {
+                try chunked(n) { first, rows in
+                    try mm(encoder, next.router, Ref(next.input ?? input, first * h * 4), Ref(guess, first * e * 4), rows: rows)
+                }
+            } else {
+                try mm(encoder, next.router, Ref(next.input ?? input), Ref(guess), rows: 1)
+            }
+        }
         if Self.overlapsRouting {
             // The shared expert is committed behind the router before the host waits: the GPU runs it while the host wakes,
             // picks the routed experts and reads the missing ones. The same commands in the same order.
@@ -1524,7 +1557,7 @@ package class FamilyRunner: @unchecked Sendable {
     private func runExpertWaves(
         layer l: Int, used: [Int], wave: Int, rowsOf: [[Int32]], weightsOf: [[Float]], rows n: Int, input: MTLBuffer,
         output: MTLBuffer, limit: Float, next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)?,
-        slice: Int, decodeAccess: Bool, prefetchNext: () -> Void
+        slice: Int, decodeAccess: Bool, guessedAhead: [Int]? = nil, prefetchNext: () -> Void
     ) throws {
         let e = g.experts
         step = "layer \(l) experts"
@@ -1583,6 +1616,9 @@ package class FamilyRunner: @unchecked Sendable {
             // Every earlier wave has finished and the last is the last fetch's; nothing else uses the pool until the next layer.
             if nextBatch.isEmpty, let ahead {
                 experts.readAhead(layer: ahead, experts: Array(0..<min(e, max(1, experts.slots(layer: ahead) / 2))))
+            } else if nextBatch.isEmpty, let layer = next?.layer, let guessedAhead {
+                // A shorter prompt: the same, for the experts the next layer's router picked for these rows.
+                experts.readAhead(layer: layer, experts: Array(guessedAhead.prefix(max(1, experts.slots(layer: layer) / 2))))
             }
             // The next wave is read on another thread while this one is encoded and runs: into slots neither wave holds
             // (`keepingLast`), the wave before having finished. Pools hold at least two waves; encode order is unchanged.
@@ -1670,6 +1706,22 @@ package class FamilyRunner: @unchecked Sendable {
     /// up and down each in one dispatch (`encodeRowsBatch`; a run of 8 rows or fewer on its own `mm`, as `mm` runs it), one
     /// SwiGLU, then `scatter_add_ordered` adds every row's runs into it in run order. Each row gets the kernels and the adds
     /// one run at a time gave it, in the same order (`family_expert_runs_match_single`).
+    /// The lengths of one expert's runs over its `rows` (ascending), in row order: a slice's rows go together, and
+    /// consecutive slices' pieces of more than 8 rows each join into one run of at most `capacity` rows (fewer padded
+    /// tiles: mul_mm gives a row the sum its piece's own run gave it, whatever rows run beside it). A piece of 8 rows or
+    /// fewer keeps its own run, and so the kernel it had.
+    package static func expertRuns(_ rows: [Int32], slice: Int, capacity: Int) -> [Int] {
+        var runs: [Int] = []
+        var start = 0
+        var joins = false  // the last run is of pieces of more than 8 rows
+        while start < rows.count {
+            let part = rows[start...].prefix { Int($0) / slice == Int(rows[start]) / slice }.count
+            if joins, part > 8, runs[runs.count - 1] + part <= capacity { runs[runs.count - 1] += part } else { runs.append(part) }
+            joins = part > 8
+            start += part
+        }
+        return runs
+    }
     private func runWave(
         _ batch: [Int], _ slots: [FamilyExperts.Slot], rowsOf: [[Int32]], weightsOf: [[Float]], input: MTLBuffer, output: MTLBuffer,
         rows n: Int, limit: Float, slice: Int
@@ -1679,15 +1731,14 @@ package class FamilyRunner: @unchecked Sendable {
         let ws = try work("exp-ws", total)
         var runs: [(slot: FamilyExperts.Slot, at: Int, count: Int)] = []
         var at = 0
+        let capacity = min(n, slice)  // the rows of exp-x
         for (expert, slot) in zip(batch, slots) {
             let rows = rowsOf[expert]
             let count = rows.count
             rows.withUnsafeBytes { (ids.contents() + at * 4).copyMemory(from: $0.baseAddress!, byteCount: count * 4) }
             weightsOf[expert].withUnsafeBytes { (ws.contents() + at * 4).copyMemory(from: $0.baseAddress!, byteCount: count * 4) }
-            // One run per slice, in row order (the rows ascend).
             var start = 0
-            while start < count {
-                let part = rows[start...].prefix { Int($0) / slice == Int(rows[start]) / slice }.count
+            for part in Self.expertRuns(rows, slice: slice, capacity: capacity) {
                 runs.append((slot, at + start, part))
                 start += part
             }
@@ -1696,7 +1747,6 @@ package class FamilyRunner: @unchecked Sendable {
         // Every group's row order and starts, at their own offsets: the GPU reads them after the whole wave is written.
         let order = try work("exp-add", 3 * total + 4 * runs.count)
         var orderAt = 0
-        let capacity = min(n, slice)  // the rows of exp-x
         let perRow = 3 * Double(hidden) * Double(g.expertWidth)
         var first = 0
         while first < runs.count {

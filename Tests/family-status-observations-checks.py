@@ -155,7 +155,7 @@ def main():
         "projection_sha256": hashlib.sha256(method.encode()).hexdigest(),
         "integration_sha256": hashlib.sha256(integration.encode()).hexdigest(),
         "generated_fixture_sha256": hashlib.sha256(fixture_source.encode()).hexdigest(),
-        "status_paths": ["prefetch_observations", "resident_precision", "route_trace"],
+        "status_paths": ["prefetch_observations", "route_trace"],
     })
     rendered = json.dumps(report, indent=2) + "\n"
     if args.output:

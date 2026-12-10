@@ -194,6 +194,131 @@ package enum PrefixReuseSelfChecks {
         try require(ledger.snapshot().reserved == 0, "Deferred save fixture leaked a reservation")
     }
 
+    /// A prompt image of `ids` in the conversation's arena, its pages there (311 MB for 12,288 tokens), as a reply leaves it.
+    private static func arenaImage(_ conversation: PersistentConversation, _ ledger: MemoryLedger, ids: [Int64]) throws
+        -> ModelCheckpoint
+    {
+        conversation.leaveTimeline(for: ids, images: [])
+        return try autoreleasepool {
+            let state = try SequenceState(
+                inputTokens: ids.count, outputTokens: 1, ledger: ledger, contextLimit: 32768, pageArena: conversation.arena)
+            for layer in 0..<48 {
+                if layer % 4 == 3 {
+                    for _ in stride(from: 0, to: ids.count, by: 256) {
+                        try state.qsa[layer]!.append(
+                            keys: [UInt16](repeating: 1, count: 256 * 512), values: [UInt16](repeating: 2, count: 256 * 512),
+                            pooledKeys: [UInt16](repeating: 3, count: 64 * 128), rawTail: [], tokens: 256)
+                    }
+                } else {
+                    state.gdn[layer]!.offset = ids.count
+                }
+            }
+            state.tokenCount = ids.count
+            state.history = Array(ids.suffix(2))
+            try conversation.committed(
+                ids.map(Int.init), producing: try segments(ids.count), state: state, logits: nil, replay: false)
+            return try conversation.capture(state, prompt: true)
+        }
+    }
+    private static func segments(_ tokens: Int) throws -> [CheckpointSegment] {
+        try PrefillReadSchedule(promptTokens: tokens, computeTile: 256, readScope: 8192)
+            .checkpointSegments(arithmeticEpoch: identity().arithmeticEpoch)
+    }
+
+    /// A supervisor (conversation A, saved earlier) resumes while its sub-agent's (B's) saves are not written yet: A's
+    /// first step puts them off instead of waiting (`finishSaves(deferring:continuing:)` with no save serving A), and they
+    /// are written, restorable, when A ends. A's growth that needs the room B's image holds waits for that save and is
+    /// then admitted; nothing of B is lost. A request continuing A later lets A's own put-off images give way, never B's.
+    /// Each save is held running (`freeBytesForChecks`) as the request arrives, so it is stopped partway.
+    package static func savesPutOffForAnotherConversation() throws {
+        final class Hold: @unchecked Sendable {
+            let started = DispatchSemaphore(value: 0), proceed = DispatchSemaphore(value: 0)
+            private let lock = NSLock()
+            private var armed = false
+            func arm() { lock.withLock { armed = true } }
+            func check() {
+                guard
+                    lock.withLock({ () -> Bool in
+                        defer { armed = false }
+                        return armed
+                    })
+                else { return }
+                started.signal()
+                proceed.wait()
+            }
+        }
+        let ledger = try MemoryLedger(ceiling: 4_000_000_000, transientMargin: 1_000_000)
+        let parent = try folder()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try autoreleasepool {
+            let cache = try PromptCache(
+                root: parent.appendingPathComponent("0123456789abcdef"), epoch: "fixture", entries: 4, systemEntries: 0,
+                entryBytes: PagedCheckpointFormat.layout(capacity: 32768, tokens: 32768, hasLogits: true).bytes * 2,
+                ledger: ledger, capacity: 32768, minimumFreeBytes: 0)
+            let hold = Hold()
+            cache.freeBytesForChecks = {
+                hold.check()
+                return 1 << 40
+            }
+            let controller = try PrefixReuseController(
+                identity: identity(), ledger: ledger,
+                memoryBytes: try ConversationGeometry(context: 32768).conversationBytes, promptCache: cache, conversationContext: 32768)
+            let conversation = controller.conversation!
+            func ids(_ seed: Int) -> [Int64] { (0..<12288).map { Int64(($0 * 7 + seed) % 30_000 + 100) } }
+            let (a, b1, b2, b3) = (Array(ids(1).prefix(600)), ids(2), ids(3), ids(4))
+            try cache.write(image(ledger, ids: a))  // A, saved earlier
+            /// B's reply ends with its image saved on the queue; the request arrives while that save runs.
+            func reply(_ ids: [Int64]) throws {
+                try controller.finishSaves()
+                var image: ModelCheckpoint? = try arenaImage(conversation, ledger, ids: ids)
+                hold.arm()
+                try controller.persistConversation(image!)
+                image = nil
+                guard hold.started.wait(timeout: .now() + 30) == .success else { throw EngineError("The save did not start") }
+            }
+            func arrive(_ prompt: [Int64], continuing: Bool) throws {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { hold.proceed.signal() }
+                let serves = controller.savesServe(prompt)
+                try controller.finishSaves(deferring: continuing || !serves, continuing: continuing)
+                if !continuing { conversation.leaveTimeline(for: prompt, images: []) }
+            }
+            func readable(_ ids: [Int64]) throws -> Bool {
+                try autoreleasepool {
+                    try cache.candidates(for: ids + [7]).first?.store.read(
+                        expectedIdentity: identity(), expectedSegments: segments(ids.count), expectedConsumedIDs: ids
+                    ).consumedIDs == ids
+                }
+            }
+            // A resumes and needs no room of B's: it does not wait, and B's save runs when A ends.
+            try reply(b1)
+            try require(controller.savesServe(b1 + [7]) && !controller.savesServe(a + [7]), "A pending save's prefixes")
+            try arrive(a + [7], continuing: false)
+            try conversation.admitGrowth(tokens: 4096)
+            try require(!cache.contains(b1[...]), "A waited for its sub-agent's save")
+            controller.resumeSaves()  // A ends
+            try controller.finishSaves()
+            try require(try readable(b1), "B's save put off for A was not written, or not restorable")
+            // A's growth needs the room B's unsaved image holds: it waits for that save, then is admitted.
+            try reply(b2)
+            try arrive(a + [8], continuing: false)
+            try require(!cache.contains(b2[...]), "A waited for its sub-agent's save")
+            try conversation.admitGrowth(tokens: 32768)
+            try require(try readable(b2), "B's image was evicted before its save, or the save is not restorable")
+            // B's save resumed at A's end still runs when A's next turn continues A: it is not A's to give way.
+            try controller.finishSaves()
+            try reply(b3)
+            try arrive(a + [9], continuing: false)
+            hold.arm()
+            controller.resumeSaves()  // A ends; B's save runs again
+            guard hold.started.wait(timeout: .now() + 30) == .success else { throw EngineError("The save did not restart") }
+            try arrive(a + [9, 10], continuing: true)
+            try conversation.admitGrowth(tokens: 32768)
+            try controller.finishSaves()
+            try require(try readable(b3), "A request continuing A dropped B's put-off save")
+        }
+        try require(ledger.snapshot().reserved == 0, "Put-off save fixture leaked a reservation")
+    }
+
     /// A saved prompt that does not fit the conversation's arena (or meets a drive error) stays saved for a later
     /// request; one that fails its checks is dropped.
     /// A saved image holding fast decode rows (left by a server that allowed fast) is never reused by an exact request,
@@ -1044,6 +1169,98 @@ package enum PrefixReuseSelfChecks {
                 return canary()
             }
             try require(probes == 1 && PromptCanary.marker(root)?.builds == [a, b, newOS], "A new macOS build did not prove the canary")
+        }
+    }
+
+    /// A context folder on exFAT (a 16 MB disk image made here) does not report an open file as unlinked, which the
+    /// conversation's frontier and context files require (`st_nlink` 0, checked as each is sealed): there they go to a
+    /// private temporary folder on the Mac's own drive, so prompts are reused within a run. On APFS they stay beside the
+    /// saved prompts.
+    package static func frontiersOffExFAT() throws {
+        let parent = try folder()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let image = parent.appendingPathComponent("fat.dmg")
+        let mount = parent.appendingPathComponent("fat", isDirectory: true)
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
+        func hdiutil(_ arguments: [String]) -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            process.arguments = arguments
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return false }
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }
+        guard hdiutil(["create", "-quiet", "-size", "16m", "-fs", "ExFAT", "-volname", "OrigamiFat", image.path]),
+            hdiutil(["attach", "-quiet", "-nobrowse", "-mountpoint", mount.path, image.path])
+        else { throw FixtureUnavailable(description: "no exFAT disk image (hdiutil)") }
+        defer {
+            PromptCache.removeTemporaryFolders()
+            _ = hdiutil(["detach", "-quiet", "-force", mount.path])
+        }
+        try require(
+            !PromptCache.keepsUnlinkedFiles(mount) && PromptCache.keepsUnlinkedFiles(parent)
+                && (try FileManager.default.contentsOfDirectory(atPath: mount.path)).allSatisfy { !$0.hasPrefix(".unlink-probe") },
+            "The unlink probe did not tell exFAT from APFS, or left its file")
+        let ledger = try MemoryLedger(ceiling: 4_000_000_000, transientMargin: 0)
+        let geometry = try ConversationGeometry(context: 8192)
+        for (root, away) in [(mount.appendingPathComponent("prompts"), true), (parent.appendingPathComponent("prompts"), false)] {
+            try autoreleasepool {
+                let cache = try cache(root, ledger)
+                let place = cache.frontierParent.resolvingSymlinksInPath().path
+                try require(
+                    away
+                        ? !place.hasPrefix(mount.resolvingSymlinksInPath().path) && PromptCache.keepsUnlinkedFiles(cache.frontierParent)
+                        : place == cache.root.path,
+                    "Frontier files go to \(place) for a context folder \(away ? "on exFAT" : "on APFS")")
+                let store = try ConversationFrontierStore(
+                    parent: cache.frontierParent, maximumBytes: geometry.frontierDiskBytes, ledger: ledger,
+                    memoryBytes: geometry.frontierMemoryBytes)
+                do { _ = try store.make(offset: 512) } catch { throw EngineError("No frontier file for \(root.path): \(error)") }
+            }
+        }
+    }
+
+    /// A server that is never idle (an agent's back-to-back turns, the idle probe never due) writes its folder's canary
+    /// at its stop (`canaryAtStop`), once, and only with something saved; the next build is checked against it and
+    /// restores the save.
+    package static func canaryAtStop() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let parent = try folder()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let root = parent.appendingPathComponent("0123456789abcdef", isDirectory: true)
+        let ids = (1...600).map(Int64.init)
+        try autoreleasepool {
+            let busy = try canaryCache(root, ledger, build: "build-a")
+            busy.settle(probe: noProbe)
+            var probes = 0
+            let probe = {
+                probes += 1
+                return canary()
+            }
+            busy.canaryAtStop(probe: probe)  // nothing saved yet: nothing to vouch for
+            try busy.write(image(ledger, ids: ids))
+            for idle in [false, true, false, true] {
+                busy.canaryWhenIdle(idle: idle, blocked: false, wait: true, critical: { false }, probe: probe)
+            }
+            try require(probes == 0 && PromptCanary.marker(root)?.canary == nil, "A probe ran before the stop")
+            var lines: [String] = []
+            busy.log = { lines.append($0) }
+            busy.canaryAtStop(probe: probe)
+            busy.canaryAtStop(probe: probe)
+            try require(
+                probes == 1 && PromptCanary.marker(root)?.canary == canary() && lines.contains { $0.contains("canary at its stop") },
+                "The stop wrote no canary, or probed twice (\(probes)): \(lines)")
+        }
+        try autoreleasepool {
+            let next = try canaryCache(root, ledger, build: "build-b")
+            var lines: [String] = []
+            next.log = { lines.append($0) }
+            next.settle { canary() }
+            try require(
+                lines.contains { $0.contains("checked against the folder's canary in") } && next.candidates(for: ids).count == 1,
+                "The next build did not accept the stop's canary: \(lines)")
         }
     }
 

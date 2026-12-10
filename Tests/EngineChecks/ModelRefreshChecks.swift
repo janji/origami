@@ -16,7 +16,64 @@ func modelRefreshChecks() -> [(String, () throws -> Void)] {
         ("model_refresh_refused_while_locked", modelRefreshRefusedWhileLocked),
         ("model_refresh_replaced_file_not_rebound", modelRefreshReplacedFileNotRebound),
         ("model_refresh_variant_rebinds", modelRefreshVariantRebinds),
+        ("local_identity_survives_hard_link", localIdentitySurvivesHardLink),
+        ("local_identity_stamps_set_from_many_threads", localIdentityStampsSetFromManyThreads),
     ]
+}
+
+/// A hard link made to a model file, or removed, keeps the file's identity (`LocalModelIdentity.stamps`): it moves only
+/// the change time. Untouched, the identity is the one earlier builds computed; a change of size or modification time
+/// still makes a new one.
+private func localIdentitySurvivesHardLink() throws {
+    let root = try temporary("hard-link")
+    defer {
+        LocalModelIdentity.stamps = nil
+        try? FileManager.default.removeItem(at: root)
+    }
+    let file = root.appendingPathComponent("model.safetensors")
+    try Data(repeating: 7, count: 4096).write(to: file)
+    LocalModelIdentity.stamps = nil
+    let earlier = LocalModelIdentity.file(file)  // as 3.3.4.1 and before computed it
+    LocalModelIdentity.stamps = root.appendingPathComponent("file-stamps.json")
+    let first = LocalModelIdentity.file(file)
+    guard first == earlier else { throw EngineError("an untouched file's identity differs from the earlier builds' one") }
+    usleep(10_000)
+    let link = root.appendingPathComponent("elsewhere.safetensors")
+    guard Darwin.link(file.path, link.path) == 0 else { throw EngineError("no hard link: \(String(cString: strerror(errno)))") }
+    LocalModelIdentity.stamps = nil
+    guard LocalModelIdentity.file(file) != first else {
+        throw EngineError("the link did not move the change time: the check shows nothing")
+    }
+    LocalModelIdentity.stamps = root.appendingPathComponent("file-stamps.json")
+    guard LocalModelIdentity.file(file) == first else { throw EngineError("a hard link changed the file's identity") }
+    usleep(10_000)
+    guard Darwin.unlink(link.path) == 0, LocalModelIdentity.file(file) == first else {
+        throw EngineError("removing the hard link changed the file's identity")
+    }
+    let handle = try FileHandle(forWritingTo: file)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data([1]))
+    try handle.close()
+    let grown = LocalModelIdentity.file(file)
+    guard grown != first else { throw EngineError("a file grown by a byte kept its identity") }
+    var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: 1_000_000_000, tv_nsec: 0)]
+    guard utimensat(AT_FDCWD, file.path, &times, 0) == 0, LocalModelIdentity.file(file) != grown else {
+        throw EngineError("a file with another modification time kept its identity")
+    }
+}
+
+/// Every settings read sets `LocalModelIdentity.stamps`, and a server reads its settings on several threads at once:
+/// unguarded, that freed a URL twice and crashed the server at its start in about half the runs. Without the lock this
+/// check races the same way, so a crash of the checks process here is that fault.
+private func localIdentityStampsSetFromManyThreads() throws {
+    defer { LocalModelIdentity.stamps = nil }
+    DispatchQueue.concurrentPerform(iterations: 8) { thread in
+        for round in 0..<20_000 {
+            LocalModelIdentity.stamps = URL(fileURLWithPath: "/nonexistent/\(thread)/\(round)/file-stamps.json")
+            _ = LocalModelIdentity.stamps?.path
+        }
+    }
+    guard LocalModelIdentity.stamps?.lastPathComponent == "file-stamps.json" else { throw EngineError("stamps lost its value") }
 }
 
 /// A low-bit variant (its key binds the base's files and its experts file): refreshing the base carries the variant's

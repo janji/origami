@@ -644,8 +644,9 @@ public final class LocalHTTPServer: @unchecked Sendable {
         }
         if let restored = p.restoredTokens { fields["cached_tokens"] = restored }
         if let count = p.generatedTokens { fields["completion_tokens"] = count }
-        if !p.stageSeconds.isEmpty { fields["partial_stage_seconds"] = p.stageSeconds }
-        if !p.phaseCounters.isEmpty { fields["partial_phase_counters"] = p.phaseCounters }
+        // Only where the finished request did not record them whole (`finishRequest`): they were the same, twice.
+        if !p.stageSeconds.isEmpty, !client.lifecycle.has("stage_seconds") { fields["partial_stage_seconds"] = p.stageSeconds }
+        if !p.phaseCounters.isEmpty, !client.lifecycle.has("phase_counters") { fields["partial_phase_counters"] = p.phaseCounters }
         fields.merge(attemptFields(p)) { $1 }
         client.lifecycle.fields(fields)
         httpMetrics.finish(client.lifecycle, outcome: client.control.isCancelled ? "cancelled" : "completed")

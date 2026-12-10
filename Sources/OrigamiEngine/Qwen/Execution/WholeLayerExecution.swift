@@ -12,6 +12,8 @@ package final class WholeLayerExecution {
     private let ledger: MemoryLedger
     private let simdMatrix: Bool
     private let deviceConvolutionTail: Bool
+    /// Reusable pool of warm GDN recurrent buffers for sequential decode layers (drained at scope end).
+    private let gdnPool: GDNRecurrentStoragePool?
     /// The MTP verify step's BF16 copy of a GDN layer's two new rows (reused; queue order serializes its users).
     private var pairTail: MTLBuffer?
 
@@ -19,7 +21,7 @@ package final class WholeLayerExecution {
         kernels: ReferenceKernels, dense: PinnedDenseLinear, hc: FusedHCDecode, gdn: GDNDeviceBlock,
         qsa: QSAExecutionBlock, selector: BatchedTopIndices, reductions: PinnedReductions,
         scalars: WholeExecutionScalars, injection: FusedResidualInjection, ledger: MemoryLedger, simdMatrix: Bool,
-        deviceConvolutionTail: Bool = false
+        deviceConvolutionTail: Bool = false, gdnPool: GDNRecurrentStoragePool? = nil
     ) {
         self.kernels = kernels
         self.dense = dense
@@ -33,6 +35,7 @@ package final class WholeLayerExecution {
         self.ledger = ledger
         self.simdMatrix = simdMatrix
         self.deviceConvolutionTail = deviceConvolutionTail
+        self.gdnPool = gdnPool
     }
     /// A tile's checked top-10 expert IDs per row (rank order) and their probabilities [rows][10].
     struct Routing {
@@ -202,11 +205,11 @@ package final class WholeLayerExecution {
     }
     static func encodeHCRow(
         _ hc: FusedHCDecode, _ command: MTLCommandBuffer, residualBF16: MTLBuffer,
-        weights w: DecodeFrontierWeights.HC, buffers: FusedHCDecode.RowBuffers
+        weights w: DecodeFrontierWeights.HC, buffers: FusedHCDecode.RowBuffers, skipInjection: Bool = false
     ) throws {
         try hc.encodeRow(
             command, residualBF16: residualBF16, normWeights: w.norm,
-            downWeights: w.down, upWeights: w.up, injectionWeights: w.injection, buffers: buffers)
+            downWeights: w.down, upWeights: w.up, injectionWeights: skipInjection ? nil : w.injection, buffers: buffers)
     }
     /// The router over the mixed HC output and its top-ten selection; shared by
     /// the real layer path and decode pre-routing.
@@ -345,7 +348,8 @@ package final class WholeLayerExecution {
             }
             if rows == 1 {
                 let next = try GDNRecurrentStorage(
-                    device: kernels.device, outputCount: 6144, ledger: ledger, retainConvolutionTail: deviceConvolutionTail)
+                    device: kernels.device, outputCount: 6144, ledger: ledger, retainConvolutionTail: deviceConvolutionTail,
+                    pool: gdnPool)
                 nextGDN = next
                 try gdn.encodeRow(
                     command, inputFP32: s[.hcAMixed], inputBF16: s[.mixedAttentionBF16], qkv: gw.qkv, z: gw.z,

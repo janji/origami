@@ -27,7 +27,7 @@ func teacherQualityChecks() -> [(String, () throws -> Void)] {
                 score.record(1, 0, position: 0, logits: [logf(9), 0])
                 score.record(0, 0, position: 1, logits: [.nan, 0])
                 try require(
-                    score.positions == 2 && score.agreed == 1 && score.firstDifference == 0
+                    score.positions == 2 && score.agreed == 1 && score.firstDifference == 0 && score.differences == [0]
                         && score.tokenLogProbabilities?.count == 2 && score.tokenLogProbabilities![1] == nil,
                     "Position alignment or invalid-score reporting differs")
                 let legacy = try JSONDecoder().decode(

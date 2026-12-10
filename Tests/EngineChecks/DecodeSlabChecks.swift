@@ -3,6 +3,19 @@ import Foundation
 import Metal
 import OrigamiEngine
 
+/// The ledger of the checks that prepare slabs. Preparation stops at the ledger's available-memory floor by design
+/// (`ExpertCache.prepareSlabs`), so on a host already near it (another app's model wired in memory) they would prove
+/// nothing and fail: reported as skipped then, with the numbers.
+private func slabLedger() throws -> MemoryLedger {
+    let ledger = try MemoryLedger(ceiling: 16_000_000_000, transientMargin: 1_000_000_000)
+    let available = availableMemoryBytes()
+    guard available >= ledger.availableFloorBytes + 1_073_741_824 else {
+        throw FixtureUnavailable(
+            description: "this Mac has \(available >> 20) MiB available, under the \(ledger.availableFloorBytes >> 20) MiB floor"
+                + " slab preparation keeps plus 1 GiB for the fixture's slabs")
+    }
+    return ledger
+}
 private func warmRequire(_ value: @autoclosure () throws -> Bool, _ message: String) throws {
     guard try value() else { throw EngineError(message) }
 }
@@ -71,7 +84,7 @@ func decodeSlabPreparationConfigurationAndAdmission() throws {
 
 func decodeSlabPreparationPreservesDemandAndCancellation() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("Metal unavailable") }
-    let ledger = try MemoryLedger(ceiling: 16_000_000_000, transientMargin: 1_000_000_000)
+    let ledger = try slabLedger()
     let readers = WarmReaderState()
     try autoreleasepool {
         let config = ExpertExecutionConfiguration(
@@ -165,7 +178,7 @@ func decodeSlabWiringConfigurationAndReporting() throws {
 /// and releasing the cache returns every charged byte.
 func decodeSlabWiringPreservesBytesAndCounts() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("Metal unavailable") }
-    let ledger = try MemoryLedger(ceiling: 16_000_000_000, transientMargin: 1_000_000_000)
+    let ledger = try slabLedger()
     let readers = WarmReaderState()
     try autoreleasepool {
         var config = ExpertExecutionConfiguration(
@@ -216,4 +229,92 @@ func decodeSlabWiringPreservesBytesAndCounts() throws {
     try warmRequire(
         ledger.snapshot().reserved == 0 && readers.value().active == 0,
         "Slab wiring escaped a charged owner or writer")
+}
+
+/// `qwen_size_classes_wire_fallbacks`: 3.1.8.2 stopped production at its first reply: with several slot size classes,
+/// slabs macOS would not lock were counted at the full size, and the wired bytes went below zero
+/// (`ExpertExecution.prepareDecodeSlabs`, fixed in 3.1.8.3). A small expert geometry (12 layers x 16 experts) makes the
+/// classes affordable: GGUF layers of three record sizes (Q2_0, IQ3_S, Q4_0) in three slot classes, slabs prepared and
+/// wired with every lock refused (RLIMIT_MEMLOCK 0), then allowed. No trap; wired bytes are the covered bytes less the
+/// fallback slabs' own; records read back unchanged, with no read and no cache change. The real config's geometry is
+/// the one the expert cache uses by default (48 x 512).
+func qwenSizeClassesWireFallbacks() throws {
+    let config = try Data(contentsOf: CheckFixtures.file("models/mlx-community-4bit/config.json"))
+    try ModelContract.validate(config: config)
+    let root = try JSONSerialization.jsonObject(with: config) as! [String: Any]
+    let text = root["text_config"] as? [String: Any] ?? root
+    try warmRequire(
+        text["num_hidden_layers"] as? Int == 48 && text["num_experts"] as? Int == 512 && ExpertCache.layers == 48
+            && ExpertCache.expertsPerLayer == 512 && ExpertCache.SizeClasses.one.layerClasses.count == 48
+            && GatheredExpertDecode.source.contains("keys[layerEpoch.x * 512 + min(pairs[rank * 2 + 1], 511u)]"),
+        "The real config's expert geometry is not 48 x 512")
+
+    guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("Metal unavailable") }
+    ExpertCache.useGeometry(layers: 12, experts: 16)
+    defer { ExpertCache.useGeometry() }
+    let layout = GGUFExperts(experts: 16, types: (0..<12).map { [[42, 42, 42], [21, 21, 21], [2, 2, 2]][$0 % 3] })
+    ModelLayout.use(.ggufExperts, gguf: layout)
+    defer { ModelLayout.use(.affine4Group64) }
+    let sizes = ExpertCache.SizeClasses.grouping(layout.layers.map(\.bytes))
+    try warmRequire(sizes.recordBytes.count == 3, "The fixture's layers are not three size classes: \(sizes.recordBytes)")
+    // Each class holds one layer of experts, the window and the transient slots (44 records): 48, in whole slabs.
+    let slots = (48 * sizes.slotBytes.reduce(0, +) / ExpertCache.slotBytes + 15) / 8 * 8
+    var limit = rlimit()
+    try warmRequire(getrlimit(RLIMIT_MEMLOCK, &limit) == 0, "RLIMIT_MEMLOCK unreadable")
+    defer { _ = withUnsafePointer(to: limit) { setrlimit(RLIMIT_MEMLOCK, $0) } }
+    @Sendable func pattern(_ key: ExpertKey) -> UInt8 { UInt8(truncatingIfNeeded: key.layer * 16 + key.expert + 1) }
+    let ledger = try slabLedger()
+    let readers = WarmReaderState()
+    try autoreleasepool {
+        var config = ExpertExecutionConfiguration(
+            mode: .slabPackedPreferred, cacheSlots: slots, slotsPerSlab: 8, demandWindow: 4, readConcurrency: 4,
+            preallocateDecodeSlabs: true)
+        config.wireDecodeSlabs = true
+        let engine = try ExpertExecution(device: device, ledger: ledger, configuration: config, packedAvailable: { false }) {
+            key, _, bytes in
+            readers.begin()
+            defer { readers.end() }
+            bytes.initializeMemory(as: UInt8.self, repeating: pattern(key))
+        }
+        try warmRequire(engine.snapshot().cache.sizeClasses?.count == 3, "The cache did not keep three size classes")
+        try engine.beginSequence()
+        let keys = try (0..<3).map { try ExpertKey(layer: $0, expert: 15) }
+        func consume() throws {
+            for key in keys {
+                let window = try engine.makeWindow(layer: key.layer, experts: [key.expert])
+                try window.consume(expert: key.expert) { buffer in
+                    try warmRequire(buffer.bytes.allSatisfy { $0 == pattern(key) }, "Layer \(key.layer)'s record changed")
+                }
+            }
+        }
+        try consume()
+        try engine.beginDecodePhase()
+        let before = engine.snapshot()
+        let calls = readers.value().calls
+        var refused = limit
+        refused.rlim_cur = 0
+        try warmRequire(withUnsafePointer(to: refused) { setrlimit(RLIMIT_MEMLOCK, $0) } == 0, "RLIMIT_MEMLOCK not lowered")
+        try engine.prepareDecodeSlabs(shouldContinue: { true })
+        let fell = engine.snapshot().decodeSlabPreparation!
+        let slabs = engine.snapshot().cache.slabs
+        try warmRequire(
+            fell.lastCoveredBytes > 0 && fell.slabsWired == 0 && fell.wireFallbacks == UInt64(slabs) && fell.lastWiredBytes == 0
+                && engine.snapshot().cache.sizeClasses!.allSatisfy { $0.byteLimit > 0 },
+            "Refused locks were not counted as fallbacks of their own bytes: \(fell), \(slabs) slabs")
+        try warmRequire(withUnsafePointer(to: limit) { setrlimit(RLIMIT_MEMLOCK, $0) } == 0, "RLIMIT_MEMLOCK not restored")
+        try engine.prepareDecodeSlabs(shouldContinue: { true })
+        let wired = engine.snapshot().decodeSlabPreparation!
+        try warmRequire(
+            wired.transitions == 2 && wired.slabsWired == UInt64(slabs) && wired.wireFallbacks == fell.wireFallbacks
+                && wired.lastWiredBytes == wired.lastCoveredBytes && wired.lastCoveredBytes == fell.lastCoveredBytes
+                && wired.pagesWired! * UInt64(getpagesize()) == wired.lastCoveredBytes,
+            "Allowed locks did not wire every slab: \(wired)")
+        try consume()
+        let after = engine.snapshot()
+        try warmRequire(
+            readers.value().calls == calls && after.cache.misses == before.cache.misses && after.cache.evictions == before.cache.evictions,
+            "Slab wiring with fallbacks changed reads or cache policy")
+        try engine.finishSequence()
+    }
+    try warmRequire(ledger.snapshot().reserved == 0 && readers.value().active == 0, "Slab wiring escaped a charged owner or writer")
 }

@@ -46,6 +46,10 @@ public final class PersistentConversation {
     package private(set) var segments: [CheckpointSegment] = []
     package private(set) var logits: [Float]?
     private var counters = Statistics()
+    /// Asked before a growth or capture is refused for room, once every frontier it may evict went: frees what the
+    /// prompt cache's put-off saves still hold (`PrefixReuseController.finishForRoom`); true when it waited for any. A
+    /// scope's frontier drafts do not ask: fewer of them loses nothing.
+    package var beforeRefusal: (() -> Bool)?
 
     /// Serial-owner boundary counter without materializing page/frontier snapshots.
     /// Includes synchronous scope publication and capture retention inside forward.
@@ -296,6 +300,9 @@ public final class PersistentConversation {
         while !fits(), evictRedundant() {
             record("page_growth_eviction")
         }
+        if !fits(), beforeRefusal?() == true {
+            while !fits(), evictRedundant() { record("page_growth_eviction") }
+        }
         guard fits() else {
             record("page_growth_refused")
             throw EngineError("Retained QSA readers prevent admitted conversation growth", code: "conversation_page_quota")
@@ -441,6 +448,9 @@ public final class PersistentConversation {
         frontiers.removeDuplicates(ids: consumedIDs, segments: segments)
         if prompt { protectedPrompt = nil }
         while !fitsFrontiers(bytes: estimate, count: 1, needsDisk: !tool), evictRedundant() {}
+        if !fitsFrontiers(bytes: estimate, count: 1, needsDisk: !tool), beforeRefusal?() == true {
+            while !fitsFrontiers(bytes: estimate, count: 1, needsDisk: !tool), evictRedundant() {}
+        }
         guard fitsFrontiers(bytes: estimate, count: 1, needsDisk: !tool) else {
             record("frontier_capture_refused")
             throw EngineError("Conversation frontier exceeds quota", code: "conversation_frontier_quota")

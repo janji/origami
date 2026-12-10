@@ -319,7 +319,8 @@ enum DashboardStyles {
         .path [data-on]::before, .path [data-on] span { color: var(--sig); }
         .path [data-done] { border-style: solid; color: var(--ink-2); }
         .first .actions { margin-top: 12px; flex-wrap: wrap; }
-        .wizard fieldset { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
+        /* overflow-wrap is inherited: long folder paths in legends, labels and notes wrap at 390 px instead of scrolling sideways. */
+        .wizard fieldset { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; overflow-wrap: anywhere; }
         .wizard legend { padding: 0; font: 600 13px var(--mono); letter-spacing: .06em; color: var(--sig); }
         .wizard label { display: flex; gap: 10px; align-items: baseline; margin: 10px 0 0; cursor: pointer; }
         .wizard label .note, .wizard legend .note { display: block; margin: 2px 0 0; font-weight: 400; font-family: var(--sans); letter-spacing: 0; }
@@ -669,6 +670,7 @@ enum DashboardStyles {
         .fgroup { padding: 14px 0 0; }
         .fgroup h3 { font: 600 13px var(--sans); }
         .fgroup > button { margin-top: 4px; }
+        .fentries { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 10px; font-size: 13.5px; }
         #storage-recovery p { margin: 0 0 12px; color: var(--amber); }
 
         /* Connect an app, and Access: who reaches Origami, the address other devices open, with its QR code */

@@ -35,6 +35,8 @@ public final class HTTPRequestLifecycle: @unchecked Sendable {
         guard !finished else { return }
         values.merge(fields) { $1 }
     }
+    /// Whether a field was set (a finished generation's `phase_counters` make the partial ones redundant).
+    public func has(_ field: String) -> Bool { lock.withLock { values[field] != nil } }
     /// Exactly one caller obtains a row, even when disconnect races worker cleanup.
     public func finish(outcome: String) -> [String: Any]? {
         lock.lock()
@@ -130,7 +132,14 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
         if recent.count > 50 { recent.removeFirst(recent.count - 50) }
         var schedule = false
         var dropped: String?
-        if record != nil {
+        // A poll that succeeded (the dashboard's `/v1/status`, a monitor's `/health`, every few seconds) is seen live but
+        // not written: they were 98% of the lines. So is one answered 503 only because the server is stopped (about 40,000
+        // a day while no model is loaded). Any other failed or refused one is written.
+        let status = row["http_status"] as? Int ?? 0
+        let poll =
+            row["method"] as? String == "GET" && ["/v1/status", "/health"].contains(row["path"] as? String ?? "")
+            && ((200..<300).contains(status) || status == 503 && row["error_code"] as? String == "stopped")
+        if record != nil, !poll {
             if let encoded {
                 if encoded.count > maximumRecordBytes {
                     droppedOversize &+= 1

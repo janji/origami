@@ -26,12 +26,10 @@ enum GDNExactKernels {
             const uint group = tid / 32, row0 = group * 8, hv = row0 / 128, dv0 = row0 % 128;
             const uint tokens = shape[0], kvHead = hv / 3;
             const bool contract = shape[1] != 0;
-            float state[8][4];
+            float4 state[8];
             #pragma clang loop unroll(full)
             for (uint r = 0; r < 8; ++r) {
-                const uint stateBase = (row0 + r) * 128 + lane * 4;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 4; ++j) state[r][j] = initial[stateBase + j];
+                state[r] = *reinterpret_cast<device const float4 *>(initial + (row0 + r) * 128 + lane * 4);
             }
             for (uint t = 0; t < tokens; ++t) {
                 const uint qBase = t * 16 * 128 + kvHead * 128 + lane * 4;
@@ -86,9 +84,7 @@ enum GDNExactKernels {
             }
             #pragma clang loop unroll(full)
             for (uint r = 0; r < 8; ++r) {
-                const uint stateBase = (row0 + r) * 128 + lane * 4;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 4; ++j) out[tokens * 48 * 128 + stateBase + j] = state[r][j];
+                *reinterpret_cast<device float4 *>(out + tokens * 48 * 128 + (row0 + r) * 128 + lane * 4) = state[r];
             }
         }
         """#
@@ -222,12 +218,10 @@ enum GDNExactKernels {
             const uint rowBase = (group * 32) % 128, row0 = group * 32 + sg * 8, hv = row0 / 128, dv0 = row0 % 128;
             const uint tokens = shape[0], kvHead = hv / 3;
             const bool contract = shape[1] != 0;
-            float state[8][4];
+            float4 state[8];
             #pragma clang loop unroll(full)
             for (uint r = 0; r < 8; ++r) {
-                const uint stateBase = (row0 + r) * 128 + lane * 4;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 4; ++j) state[r][j] = initial[stateBase + j];
+                state[r] = *reinterpret_cast<device const float4 *>(initial + (row0 + r) * 128 + lane * 4);
             }
             GDNStaging<32> staging;
             staging.fetch(q, k, v, decay, beta, mask, 0, tokens, kvHead, hv, rowBase, tid);
@@ -297,9 +291,7 @@ enum GDNExactKernels {
             }
             #pragma clang loop unroll(full)
             for (uint r = 0; r < 8; ++r) {
-                const uint stateBase = (row0 + r) * 128 + lane * 4;
-                #pragma clang loop unroll(full)
-                for (uint j = 0; j < 4; ++j) out[tokens * 48 * 128 + stateBase + j] = state[r][j];
+                *reinterpret_cast<device float4 *>(out + tokens * 48 * 128 + (row0 + r) * 128 + lane * 4) = state[r];
             }
         }
 
@@ -317,8 +309,7 @@ enum GDNExactKernels {
             float4 state[4];
             #pragma clang loop unroll(full)
             for (uint c = 0; c < 4; ++c) {
-                const uint at = stateBase + c * 4;
-                state[c] = float4(initial[at], initial[at + 1], initial[at + 2], initial[at + 3]);
+                state[c] = *reinterpret_cast<device const float4 *>(initial + stateBase + c * 4);
             }
             GDNStaging<16> staging;
             staging.fetch(q, k, v, decay, beta, mask, 0, tokens, kvHead, hv, rowBase, tid);

@@ -1,8 +1,9 @@
 import Foundation
 import OrigamiEngine
 
-/// `origami refresh` (ROADMAP R15): rewrites the model's weight files in place (`ModelRefresh.run`) and moves its copies,
-/// usage counts and saved prompts to the identity the files have afterwards. Refused while a server answers on the port
+/// `origami refresh` (ROADMAP R15): rewrites the model's weight files in place (`ModelRefresh.run`). Their identity
+/// normally stays (`LocalModelIdentity.stamps`); where it changes, the model's copies, usage counts and saved prompts are
+/// moved to the identity the files have afterwards. Refused while a server answers on the port
 /// or holds the prompt cache's lock; a server does not start the model while its refresh is unfinished.
 /// `--copy` rewrites the model's hot copies instead (`copies`): nothing is keyed by their bytes, so nothing moves.
 enum Refresh {
@@ -25,7 +26,7 @@ enum Refresh {
                 "This rewrites the \(files.count) weight file\(files.count == 1 ? "" : "s") of \(url.path) (\(OrigamiPlan.gigabytes(bytes))) in place:"
                     + " each byte is read and written back to the same place, then read again and compared (SHA-256), so the drive stores"
                     + " them on fresh blocks. It is safe to stop; run it again to continue. Its copies, usage counts and saved prompts"
-                    + " are moved to the files' new identity afterwards.")
+                    + " stay the model's (moved to the files' new identity, should the rewrite change it).")
             guard Terminal.confirm("Refresh \(url.lastPathComponent)?", yes: yes) else { throw CLIError("Nothing was changed") }
         } else {
             print("Continuing the unfinished refresh of \(url.path)")
@@ -52,7 +53,7 @@ enum Refresh {
         DriveReadLog.rewritten(family ? url.deletingLastPathComponent() : url, data: settings.dataDir)
         forgetSpeed(url, settings: settings)
         // What stayed keyed by the old identity (a copy on a drive not connected) is named as the model before its refresh.
-        if let entry = ModelRegistry.entry(settings.model, settings: settings) {
+        if outcome.old != outcome.new, let entry = ModelRegistry.entry(settings.model, settings: settings) {
             ModelRegistry.retire(
                 entry, replacedBy: entry["name"] as? String, ids: [family ? outcome.old : String(outcome.old.prefix(12))],
                 settings: settings)
@@ -62,7 +63,10 @@ enum Refresh {
         for folder in offline {
             print("  not connected: \(folder.path); copies there keep the old identity and are listed as orphans once it is back")
         }
-        print("Identity \(outcome.old.prefix(12)) → \(outcome.new.prefix(12)). Start the server as usual.")
+        print(
+            outcome.old == outcome.new
+                ? "Identity \(outcome.old.prefix(12)) unchanged: copies, usage counts and saved prompts stay as they are. Start the server as usual."
+                : "Identity \(outcome.old.prefix(12)) → \(outcome.new.prefix(12)). Start the server as usual.")
     }
 
     /// The drive's saved speed was measured on the files as they read before the rewrite, often slowly (the reason to
@@ -148,7 +152,7 @@ enum Refresh {
                 return { key in
                     digests.compactMap {
                         try? Commands.familyEpoch(
-                            gguf, identity: LocalModelIdentity.familyRepresentation(source: key), resident: "", context: context,
+                            gguf, identity: LocalModelIdentity.familyRepresentation(source: key), context: context,
                             arithmetic: $0)
                     }
                 }

@@ -142,6 +142,13 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         check(code == 409 and refusal['changes'][0]['key'] == 'reasoning_effort', 'a change made outside the page (an edit of the settings file) counts too')
         code, _ = call('v1/config', {'quality': 'exact'}, revision)
         check(code == 200, 'a write based on an older revision goes through when none of its keys changed since')
+        code, _ = call('v1/config', {'prompt_cache_entries': '6'})
+        check(code == 200 and json.loads(config.read_text())['prompt_cache_entries'] == 6 and state()['saved_settings']['prompt_cache_entries']['value'] == '6'
+              and call('v1/fs')[1]['settings']['prompt_cache_entries'] == 6, 'the page sets how many conversations are kept, and the folders card reads it back')
+        code, refusal = call('v1/config', {'prompt_cache_entries': '9'})
+        check(code == 400 and 'prompt_cache_entries is 3 to 8' in refusal['error']['message'] and json.loads(config.read_text())['prompt_cache_entries'] == 6,
+              'a count outside 3 to 8 is refused as `origami config set` refuses it')
+        config.write_text(json.dumps({k: v for k, v in json.loads(config.read_text()).items() if k != 'prompt_cache_entries'}))
         revision = state()['revision']
         config.write_text(json.dumps({k: v for k, v in json.loads(config.read_text()).items() if k != 'reasoning_effort'}))
         wired = state()['wired_memory']
@@ -560,6 +567,46 @@ with tempfile.TemporaryDirectory(prefix='origami-restart-') as temporary:
         result = subprocess.run([binary, 'start', '--config', str(config)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         check(result.returncode == 0 and 'The last start failed' in result.stdout and 'not readable yet' in result.stdout and 'Ready: first runs again.' in result.stdout,
               'origami start after a failed start starts the model again and says so: ' + result.stdout.strip())
+    except Exception:
+        log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
+    finally:
+        process.terminate()
+        try: process.wait(timeout=8)
+        except subprocess.TimeoutExpired: process.kill(); process.wait()
+        log.close()
+
+# A model's port taken by another program between the front's choice and the child's listen: the front starts the
+# child again on another port. The stub's first run takes its own port with a second socket, as that program did.
+TAKEN = WORKER.replace("http.server.ThreadingHTTPServer(", """import os, pathlib, socket
+marker = pathlib.Path(os.environ['TAKEN_MARKER'])
+if not marker.exists():
+    marker.write_text(str(port)); other = socket.socket(); other.bind(('127.0.0.1', port))
+    try: socket.socket().bind(('127.0.0.1', port))
+    except OSError as error: print(f'origami: Cannot listen on 127.0.0.1:{port} ({error.strerror}); is another server using it? Pick one with --port.', file=sys.stderr, flush=True); sys.exit(1)
+http.server.ThreadingHTTPServer(""", 1)
+with tempfile.TemporaryDirectory(prefix='origami-taken-') as temporary:
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
+    (model / 'config.json').write_text('{}')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    worker = root / 'worker.py'; worker.write_text(TAKEN); worker.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+    config = root / 'config.json'
+    config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
+    env['ORIGAMI_TEST_WORKER'] = str(worker); env['TAKEN_MARKER'] = str(root / 'taken')
+    log = open(root / 'server.log', 'w+')
+    process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
+    try:
+        for _ in range(200):
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=2) as response: health = json.load(response)
+            except urllib.error.HTTPError as error: health = json.load(error)
+            except (OSError, urllib.error.URLError): health = {}
+            if health.get('status') in ('ready', 'failed'): break
+            time.sleep(.05)
+        check(health.get('status') == 'ready' and (root / 'taken').exists() and 'taken meanwhile; starting it on another' in (root / 'server.log').read_text(),
+              'a model whose port was taken before it listened starts again on another port: ' + repr(health))
     except Exception:
         log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
     finally:
@@ -1178,6 +1225,51 @@ with tempfile.TemporaryDirectory(prefix='origami-prune-') as temporary:
         log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
     finally:
         for lock in locks: lock.close()
+        process.terminate()
+        try: process.wait(timeout=8)
+        except subprocess.TimeoutExpired: process.kill(); process.wait()
+        log.close()
+
+# While stopped, the dashboard's status polls and a monitor's health checks are answered 503 "stopped" every few seconds
+# (about 40,000 lines a day in the front's request records): not written. A request the stop refuses still is.
+with tempfile.TemporaryDirectory(prefix='origami-stopped-polls-') as temporary:
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
+    (model / 'config.json').write_text('{}')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+    config = root / 'config.json'
+    config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'stopped': True, 'models_dirs': '[]', 'port': port,
+                                  'request_log': str(root / 'requests')})); config.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
+    log = open(root / 'server.log', 'w+')
+    process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
+    def ask(path, body=None):
+        request = urllib.request.Request(f'http://127.0.0.1:{port}/{path}', data=body, headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response: return response.status
+        except urllib.error.HTTPError as error: return error.code
+        except (OSError, urllib.error.URLError): return None
+    try:
+        for _ in range(200):
+            if ask('health') == 503: break
+            time.sleep(.05)
+        else: raise AssertionError('the stopped server did not answer')
+        codes = [ask(path) for path in ('v1/status', 'v1/status', 'health')]
+        codes.append(ask('v1/chat/completions', json.dumps({'messages': [{'role': 'user', 'content': 'Hi'}]}).encode()))
+        rows = []
+        for _ in range(100):
+            rows = [json.loads(line) for file in (root / 'requests').rglob('requests-*.jsonl') for line in file.read_text().splitlines()]
+            if rows: break
+            time.sleep(.05)
+        time.sleep(.5)
+        rows = [json.loads(line) for file in (root / 'requests').rglob('requests-*.jsonl') for line in file.read_text().splitlines()]
+        written = [(r.get('method'), r.get('path'), r.get('http_status'), r.get('error_code')) for r in rows]
+        check(codes == [503] * 4 and written == [('POST', '/v1/chat/completions', 503, 'stopped')],
+              'while stopped, status and health polls are not written to the request records, a refused request is: ' + repr(written))
+    except Exception:
+        log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
+    finally:
         process.terminate()
         try: process.wait(timeout=8)
         except subprocess.TimeoutExpired: process.kill(); process.wait()

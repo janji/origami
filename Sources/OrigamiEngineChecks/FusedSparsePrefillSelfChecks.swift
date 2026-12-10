@@ -326,4 +326,100 @@ package enum FusedSparsePrefillSelfChecks {
             reports.append(["case": "paged", "rows": rows, "keys": keys, "bitwise": true])
         }
     }
+
+    /// `prefill_device_tail` in a QSA layer: the ragged last tile's attention runs its r real rows (keys up to offset + r).
+    /// Those rows are NOT bit-equal to the first r rows of the same tile run whole (256 rows, keys up to offset + 256),
+    /// with the same selected keys per row: measured, a few values in a thousand differ by rounding (one row runs the
+    /// decode kernel, about half its values), for the release path (fused sparse) and the grouped one. The check holds
+    /// what is true: two runs give the same bits, and every difference is within 1/32 of its head's range;
+    /// `fusedSparsePrefillShapes` records how many values differ (`tail-rows`).
+    /// The projections run the padded tile like any other (`PrefillDeviceTailSelfChecks`); the index scores, pooling
+    /// and top-512 selection are per-row kernels and not covered here.
+    package static func tailRows() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw EngineError("No Metal device for the QSA tail-row check")
+        }
+        let ledger = try MemoryLedger(ceiling: 1_200_000_000, transientMargin: 1_000_000)
+        try autoreleasepool {
+            let grouped = try PinnedAttention(ledger: ledger, architecture: .medium, batched: true, fusedPrefill: true)
+            grouped.compactPVGrouped = true
+            grouped.qsaExactKernels = true
+            try grouped.prepareExactKernels()
+            let fused = try PinnedAttention(ledger: ledger, architecture: .medium, batched: true, fusedPrefill: true)
+            fused.compactPVGrouped = true
+            fused.qsaExactKernels = true
+            try fused.prepareExactKernels()
+            fused.fusedSparsePrefill = true
+            let lease = try ledger.reserve(bytes: 900_000_000, category: "qsa_tail_rows_fixture")
+            defer { try? ledger.release(lease) }
+            func buffer(_ bytes: Int) throws -> MTLBuffer {
+                guard let b = device.makeBuffer(length: bytes, options: .storageModeShared) else {
+                    throw EngineError("QSA tail-row fixture allocation failed")
+                }
+                return b
+            }
+            let query = try buffer(256 * 6144 * 2)
+            let key = try buffer(maxKeys * 512 * 2)
+            let value = try buffer(maxKeys * 512 * 2)
+            let ids = try buffer(256 * 2051 * 4)
+            let counts = try buffer(256 * 4)
+            let whole = try buffer(256 * 6144 * 4)
+            let tail = try buffer(256 * 6144 * 4)
+            fill(query, count: 256 * 6144, seed: 11, scale: 2)
+            fill(key, count: maxKeys * 512, seed: 13, scale: 2)
+            fill(value, count: maxKeys * 512, seed: 17, scale: 4)
+            func run(_ attention: PinnedAttention, _ positions: [[UInt32]], keys: Int, _ out: MTLBuffer) throws {
+                guard let command = queue.makeCommandBuffer() else { throw EngineError("QSA tail-row command unavailable") }
+                memset(out.contents(), 0xA5, 256 * 6144 * 4)
+                // As the workspace sizes it: one or two rows take the decode kernel's partitions.
+                let plan = try attention.bufferScratchPlan(rows: positions.count, keys: keys)
+                func scratch(_ bytes: Int) throws -> MTLBuffer? { bytes == 0 ? nil : try buffer(bytes) }
+                let ticket = try attention.encodeHostPositions(command, selected: positions, keys: keys, ids: ids, counts: counts)
+                try attention.encodeAttention(
+                    command, query: query, key: key, value: value, positions: ticket, output: out,
+                    scratch: .init(
+                        intermediate: scratch(plan.intermediateBytes), sums: scratch(plan.sumsBytes), maxima: scratch(plan.maximaBytes),
+                        scores: scratch(plan.scoreBytes)))
+                command.commit()
+                command.waitUntilCompleted()
+                guard command.status == .completed else { throw EngineError.gpu("QSA tail-row command failed", command.error) }
+            }
+            // Offsets below and above the indexer's 2,048 keys; tails as `PrefillDeviceTailSelfChecks` takes them.
+            for offset in [1024, 8192 - 256, maxKeys - 256] {
+                let positions = QSAExactKernelSelfChecks.selections(rows: 256, keys: offset + 256, heavy: false, seed: 101)
+                for (name, attention) in [("fused sparse", fused), ("grouped", grouped)] {
+                    try run(attention, positions, keys: offset + 256, whole)
+                    for r in [1, 7, 8, 63, 64, 65, 194, 255] {
+                        try run(attention, Array(positions.prefix(r)), keys: offset + r, tail)
+                        let x = UnsafeBufferPointer(start: whole.contents().assumingMemoryBound(to: Float.self), count: r * 6144)
+                        let y = UnsafeBufferPointer(start: tail.contents().assumingMemoryBound(to: Float.self), count: r * 6144)
+                        let first = Array(UnsafeBufferPointer(start: tail.contents().assumingMemoryBound(to: UInt32.self), count: r * 6144))
+                        try run(attention, Array(positions.prefix(r)), keys: offset + r, tail)
+                        try require(
+                            first
+                                == Array(UnsafeBufferPointer(start: tail.contents().assumingMemoryBound(to: UInt32.self), count: r * 6144)),
+                            "QSA \(name) tail of \(r) rows at offset \(offset) differs between two runs")
+                        // Each (row, head)'s largest difference over that head's largest value in the whole tile.
+                        var differing = 0
+                        var worst = 0.0
+                        for rh in 0..<(r * 24) {
+                            var scale = 1e-30
+                            for d in 0..<256 { scale = max(scale, Double(abs(x[rh * 256 + d]))) }
+                            for d in 0..<256 where x[rh * 256 + d].bitPattern != y[rh * 256 + d].bitPattern {
+                                differing += 1
+                                worst = max(worst, Double(abs(x[rh * 256 + d] - y[rh * 256 + d])) / scale)
+                            }
+                        }
+                        try require(
+                            worst <= 1.0 / 32,
+                            "QSA \(name) tail of \(r) rows at offset \(offset) is \(worst) of a head's range from the whole tile")
+                        reports.append([
+                            "case": "tail-rows", "path": name, "rows": r, "offset": offset, "differingValues": differing,
+                            "values": r * 6144, "maxNormalizedVsWholeTile": worst,
+                        ])
+                    }
+                }
+            }
+        }
+    }
 }

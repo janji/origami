@@ -118,7 +118,7 @@ code that runs the GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs (section 4, Famil
 | `Qwen/Attention` | QSA sparse attention: kernels, indexer, RoPE, selection, paged and file-backed key/value storage | `BatchedTopIndices`, `CompactPrefillReuse`, `CompactSelectedAttention`, `PinnedAttention`, `PinnedIndexer`, `PinnedRoPE`, `PrefillAttentionReuseKernel`, `QSADecodeStorage`, `QSADeviceSelection`, `QSAExactPrefillKernels`, `QSAExecutionBlock`, `QSAExecutionScalars`, `QSAFilePageStore`, `QSAFileStaging`, `QSAFileVector`, `QSAPagedAttentionStorage`, `QSAPages`, `RegisterAttentionKernel` | `PinnedAttention`, `QSAExecutionBlock`, `QSADeviceSelection`, `BatchedTopIndices`, `QSAPageArena`, `QSAPagedStorage`, `QSAImmutablePage`, `QSAFilePageStore`, `QSAFileStaging` |
 | `Qwen/Layers` | Qwen's other layers on the GPU and the host (GDN, hyper-connections, residual injection, PLE), the vision tower and image preprocessing, the MTP head | `DevicePLE`, `FusedGDNPreparation`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `GDNBufferRegion`, `GDNDeviceBlock`, `GDNExactKernels`, `GDNInputProjections`, `GDNRecurrentStorage`, `HCDecodeFusionKernels`, `HCExactFusionKernels`, `MTPHead`, `PromptImages`, `ReferencePLE`, `VisionEncoder` | `GDNDeviceBlock`, `GDNRecurrentStorage`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `DevicePLE`, `ReferencePLE`, `PLEHash`, `PromptImage`, `RoPEPositionMap`, `VisionEncoder`, `MTPHead` |
 | `Qwen/Execution` | Running Qwen: the serial executor, whole-scope prefill and fused decode, early demand and pre-routing, the prefill read-ahead and its policy, reference weights and workspaces, the MTP pair step's schedule, the Qwen serving backend | `DecodeEarlyDemand`, `DecodeFrontierScalars`, `DecodeFrontierWeights`, `DecodePrerouting`, `NativeServingBackend`, `PrefillExpertReadAhead`, `PrefillMoEWorkspace`, `PrefillReadPolicy`, `PrefillReadSchedule`, `PrefillTilePipeline`, `QwenPairSchedule`, `QwenVerifierCostProbe`, `ReferencePhaseWorkspace`, `ReferenceWeights`, `SerialExecutor`, `WholeExecutionScalars`, `WholeExecutionSchedule`, `WholeExecutionWorkspace`, `WholeLayerExecution`, `WholeLayerWeights`, `WholePrefillScope` | `SerialExecutor`, `WholeExecutionSchedule`, `WholeLayerExecution`, `WholePrefillScope`, `DecodeEarlyDemand`, `DecodePrerouting`, `PrefillExpertReadAhead`, `PrefillReadPolicy`, `PrefillMoEWorkspace`, `ReferenceWeights`, `NativeServingBackend`, `ThinkCloser` |
-| `Family` | The family engine: the shared runner, its kernels and routing, the serving backend, saved-state files, tokenizer support, the GLM converter, and opt-in observers | `FamilyBackend`, `FamilyConverter`, `FamilyHostPhaseTiming`, `FamilyKernels`, `FamilyResidentPack`, `FamilyRouteTrace`, `FamilyRouting`, `FamilyRunner`, `FamilyScratchOwnership`, `FamilyStateFile`, `FamilySupport` | `FamilyRunner`, `FamilyModel`, `FamilyServingBackend`, `FamilyKernels`, `FamilyRouting`, `FamilyStateFile`, `FamilySupport`, `FamilyConverter` |
+| `Family` | The family engine: the shared runner, its kernels and routing, the serving backend, saved-state files, tokenizer support, the GLM converter, and opt-in observers | `FamilyBackend`, `FamilyConverter`, `FamilyHostPhaseTiming`, `FamilyKernels`, `FamilyRouteTrace`, `FamilyRouting`, `FamilyRunner`, `FamilyScratchOwnership`, `FamilyStateFile`, `FamilySupport` | `FamilyRunner`, `FamilyModel`, `FamilyServingBackend`, `FamilyKernels`, `FamilyRouting`, `FamilyStateFile`, `FamilySupport`, `FamilyConverter` |
 | `Family/Models` | The forward passes and DeepSeek's Engram reads | `DeepSeekEngramRead`, `DeepSeekModel`, `GLMModel` | `GLMModel`, `DeepSeekModel`, `DeepSeekEngramHash` |
 | `Family/Streaming` | The family engine's resident weights and expert streaming: the expert pools, the hot copy's records (`FamilyHotCopySource`), slab wiring, the guess policy, and opt-in experiments | `FamilyEviction`, `FamilyHedges`, `FamilyHotCopySource`, `FamilyPoolState`, `FamilyPrefetchObservations`, `FamilyPrefetchPolicy`, `FamilySlabStorage`, `FamilyWeights` | `FamilyWeights`, `FamilyExperts`, `FamilySlabStorage`, `FamilyPrefetchPolicy` |
 | `Conversation` | Sequence state, the conversation and its frontiers, checkpoint images and the paged file, the prompt cache (shared by both engines) and prefix reuse | `CheckpointPages`, `ConversationFrontierIndex`, `ConversationFrontierStore`, `ConversationGeometry`, `ConversationScopeCapture`, `ModelCheckpoint`, `PagedCheckpointFormat`, `PagedCheckpointStore`, `PersistentCheckpointStore`, `PersistentConversation`, `PrefixReuseController`, `PromptCache`, `PromptCanary`, `PromptEncodingCache`, `SequenceState`, `State` | `SequenceState`, `QSAState`, `GDNState`, `PersistentConversation`, `ConversationFrontierIndex`, `ConversationFrontierStore`, `ConversationGeometry`, `ModelCheckpoint`, `PagedCheckpointFormat`, `PromptCache`, `PrefixReuseController` |
@@ -162,9 +162,8 @@ read path: `Qwen/Streaming` (slabs, packs, the hot copy and replicas; section 6;
 - Opt-in research code, off unless switched on (bounded, and none of it changes an exact reply unless it says so):
   - family observers: `FamilyRouteTrace` (`ORIGAMI_FAMILY_ROUTE_TRACE=1`), `FamilyHostPhaseTiming` (`ORIGAMI_FAMILY_PHASE_TIMING=1`),
     `FamilyPrefetchObservations` (`ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS=1`);
-  - a non-exact prototype: `FamilyResidentPack` (dense weights requantized, the model's Q8_0 to Q4_K;
-    `ORIGAMI_FAMILY_RESIDENT_Q4_PACK=<folder>`, logged as experimental). The research port of the DSpark draft model
-    for DeepSeek-V4.1 was deleted on 2026-11-18 (drafting is parked);
+  - the non-exact resident Q4 pack (`ORIGAMI_FAMILY_RESIDENT_Q4_PACK`) was deleted in 3.3.5, never made the default;
+    the research port of the DSpark draft model for DeepSeek-V4.1 was deleted on 2026-11-18 (drafting is parked);
   - experiments reached only through `origami_tune` request overrides (`TuneOverrides`, for this Mac's own tools):
     `DelayedExpertContribution` (`delayed_experts`, approximate, Qwen), `QwenVerifierCostProbe` (`qwen_pair_probe`, a local diagnostic).
 - MTP support: `QwenPairSchedule` (refuses a pair step the cache cannot hold) and `PairResidencyBackoff` (how often
@@ -792,8 +791,7 @@ folder is found at its new name and its files re-stamped again), so a stop is fi
 | Qwen saved prompts | `<context_dir>/<fingerprint12>-<context>/<epoch16>`: each image embeds the fingerprint in `CheckpointIdentity` and the epoch under its manifest digests | cannot be re-stamped safely, so after a refresh (every byte read back the same) the folder becomes `<fingerprint12>-<context>` of the new fingerprint and records the old one (`earlier-fingerprints.json`); the server finds the saves by it (`PromptCanary.adopt`) and reads them under the identity they were written with. After a move or Locate: deleted, and said so |
 
 Not re-bound: copies on a drive not connected during the refresh (listed as orphans later; the command names those
-folders), an experimental resident pack (`ORIGAMI_FAMILY_RESIDENT_Q4_PACK`, a folder only the environment names), and
-content receipts (`origami content`, wherever the user wrote them: `content check` reports the change; `content
+folders), and content receipts (`origami content`, wherever the user wrote them: `content check` reports the change; `content
 import` rehashes). Checks: `model_refresh_*` (a synthetic GGUF and a Qwen-shaped folder with a hot copy, counts and a
 saved prompt; interrupted after file 1 of 3 and between rewrite and re-bind; a write fault; a held lock; a file
 replaced between runs).
@@ -3053,7 +3051,7 @@ and slot folders past the last slot are removed. An
 
 **Epoch.** The folder name is 16 hex digits of
 `SHA-256(arithmetic digest, model fingerprint, tokenizer identity, context tier, expert mode, ORIGAMI_EXECUTION text, prefill scope)`
-(GLM and DeepSeek: the arithmetic digest, the hot copy's identity, a resident pack's, the tensor table, the context and
+(GLM and DeepSeek: the arithmetic digest, the hot copy's identity, the tensor table, the context and
 the decode path, `familyEpoch`). The arithmetic digest is the engine's own (`ArithmeticDigest.qwen`, `.qwenGGUF` for
 Qwen with GGUF experts, `.family` for GLM and DeepSeek): a SHA-256 over the sources that can change that engine's saved
 state's or its logits' bits, so builds that change none of them share a folder; until 3.1.4 the executable's SHA-256
@@ -3090,7 +3088,9 @@ listing only it and no canary; the build writes the canary later, while idle (`P
 by the server's own 200 ms loop): once something is saved there, after 120 s without a request, never while a request
 or the warm-up holds the engine, a hot copy is being built or memory is under pressure. That probe runs under the
 engine's lock as a request would, and a request arriving stops it at its next layer step or token (`ServingGate.waiting`
-through the engine's cancellation); it runs again at the next idle spell. A build that finds saves without a canary yet
+through the engine's cancellation); it runs again at the next idle spell. A build that had no such spell (an agent's
+back-to-back turns) writes it at its stop instead, after the last request and save (`canaryAtStop`: SIGTERM, an
+unload, Ctrl-C), so the next build can still check its saves. A build that finds saves without a canary yet
 cannot check them: it saves in its own folder and says so once. Only a folder with saves and a canary that does not
 list the running build keeps the cache closed (no index read, nothing written or removed, saves off) until the runtime
 runs the probe, after the start-up preparation and before routing counts are kept, the warm-up or any request; the log,
@@ -3108,7 +3108,7 @@ nothing of that folder is restored, written or removed, and the build saves in i
 which it goes to directly at its next start. The same executable on a listed folder runs no probe. A probe that throws
 leaves saves off for that run. Cost: Qwen's 600 rows reach nearly every routed expert (up to 68 GB at 4-bit, less what
 memory and the hot copy hold), like reading any 600-token prompt cold; GLM's and DeepSeek's 18 tokens read at most 144
-and 108 records a layer. Checks: `prompt_cache_canary_shared_by_builds`, `prompt_cache_canary_refused_and_older_folders`,
+and 108 records a layer. Checks: `prompt_cache_canary_shared_by_builds`, `prompt_cache_canary_at_stop`, `prompt_cache_canary_refused_and_older_folders`,
 `synthetic_family_canary` (the same bits at three expert budgets and run to run).
 
 Folders this build cannot read (`PromptCanary.whyUnreadable`: another arithmetic, a canary it did not reproduce,
@@ -3237,7 +3237,9 @@ summarisers).
 
 **Safety.** The cache trusts only a folder that this user owns and nobody else can write. On a drive without file
 permissions (exFAT, FAT) or in another user's folder it saves and restores nothing and the runtime says so once at
-start, with the `context_dir` to choose instead; the server still serves, without reuse across restarts. A folder on a
+start, with the `context_dir` to choose instead; the server still serves, without reuse across restarts. Its frontier
+and context files, unlinked while open, go to a private temporary folder on the Mac's own drive when the folder's drive
+does not report them unlinked (exFAT, FAT: `PromptCache.keepsUnlinkedFiles`), so reuse within a run works there. A folder on a
 drive that is not connected is refused at start. Every file and folder is created 0600/0700 with `O_EXCL | O_NOFOLLOW`, and every image
 is verified before it is restored.
 
@@ -4192,30 +4194,27 @@ table has what it measured). Rows marked
 
 ### Measured figures
 
-**Speed against the predecessor** (README, header table; internal SSD plus a Thunderbolt NVMe drive):
+Today's builds on the development Mac (M2 Pro, 32 GB; models on an external drive, hot copies on the internal SSD).
+The 4-bit MLX figures of 2.x (against SlotStream, per drive, release to release) are in the 2.x changelog.
 
-| | Origami | SlotStream 0.2.28 |
-|---|---|---|
-| Decode, 8K / 32K context | 7.5 / 7.4 tok/s | 4.2 / 4.2 tok/s |
-| Prefill (uncached), 8K / 32K | 116 / 132 tok/s | 73 / 29 tok/s |
-| Time to first token, 7.7K-token prompt | 66 s | 106 s |
-| Same prompt again, after a restart | 0.9 s | 17 s |
+**Qwen3.8-Flash-Next, ISTA-DASLab's IQ3_XXS experts, exact, 128K** (3.3.4.1 serving an agent's real traffic on 2–3
+December: 349 replies, 169K tokens written; ROADMAP 0.19):
 
-**Drives** (README, Speed; a 7,678-token prompt, 512 output tokens, greedy, one run each):
+| | Figure |
+|---|---|
+| Writing (median) | 8.9 tok/s before the model drive's files were rewritten (`origami refresh`), 9.9 after |
+| A written token | 109 ms: 45 waiting for experts not yet read, 53 of GPU kernels, 11 of host work (108 misses); after the rewrite 97 ms: 32, 56 and 9 (73 misses) |
+| First word, by new prompt tokens | 2.5 s under 100; 5–6 s for 100–500; 10 s for 500–2K; 21–27 s for 2–8K; 100–115 s from 8K (about 140 tok/s) |
+| Where serving time goes | writing 77%, reading prompts 22% |
 
-| Setup | First token (cold) | Decode (cold) | Decode (cache warm) |
-|---|---|---|---|
-| Internal SSD only (model + hot copy) | 62.8 s | 7.4 tok/s | 7.6 tok/s |
-| Internal SSD + Thunderbolt NVMe pack | 61.8 s | 7.4 tok/s | 7.5 tok/s |
-| Same prompt repeated (prompt cache) | 0.2 s, 0.9 s after a restart | | |
+**Qwen prompt reads from a fresh start** (IQ3_XXS, hot copy on the internal SSD; CHANGELOG 3.3.1), seconds to the first
+token, 3.3.0 → 3.3.1: 15.7 → 8.5 at 1.1K tokens, 16.6 → 10.8 at 1.8K, 26.8 → 19.8 at 3.5K, 45.4 → 37.2 at 6.7K, 100.1 →
+81.7 at 14K. Splash 1.7.3-m1.1 on the same Mac takes 16.8 s at 3.5K and 66.1 s at 14K (3.3.1: 19.8 and 78.9; ROADMAP
+0.19 item 12). Writing in 3.2.2 (CHANGELOG): GPU kernels 58 → 53 ms a token; two same-prompt pairs against 3.2.1,
+9.84 → 10.88 and 9.79 → 9.91 tok/s.
 
-The internal SSD reads at 3.1 GB/s and the hot copy holds the most-used experts, so the second drive adds little here.
-
-**Release to release** (2.x changelog, 2.0.4; 7.7K-token prompt, 512 tokens, two runs each in ABBA order): first token
-69.9 s cold (1.0.0: 69.6 s) and 0.20 s warm (0.19 s); decode 7.28 tok/s cold (7.21) and 6.99 warm (7.01).
-Within 2.0 (2.x changelog, 2.0.4, Changed): decode about 4% faster at 8K from preparing each layer's next attention while the GPU
-computes its experts, and about 6% faster again at 8K and 32K from queued experts; reading the attention index in place
-saves about 3 ms a token after a 25K-token prompt and 32 ms at full 256K (about 2% and 6% of decode).
+The figures below were measured on 2.0.4 with the 4-bit MLX Qwen and not since; they stand until a test window measures
+today's builds.
 
 **Long contexts** (README, Context: what stays in memory; 2.x changelog, 2.0.4):
 
@@ -4260,14 +4259,14 @@ last token instead of 2.1 s since saves run after the reply (2.x changelog, 2.0.
   three squeezed requests failed on 2.0.3 with "All expert slots are reading", none after the fix (2.x changelog, 2.0.4,
   Changed).
 
-**Family engines** (same M2 Pro, 32 GB; models on an external USB4 enclosure). GLM-5.3-Flash Q4_K_XL decodes about
-0.5 tok/s at 8K context. DeepSeek-V4.1-Flash Q4 decodes about 0.55 tok/s in real long-context use (median context
-about 59K tokens; median about 142 s to the first token of a new long prompt). In that workload about 89% of the time
-is generation, and almost all of it waits on expert reads; the GPU is a small share. Of the expert loads, roughly 31%
-were already in memory, 22% came from the hot copy and 47% from the model's drive. The USB4 enclosure was later found
-to throttle to 125 MB/s for 38–74% of the run time, so these figures are lower bounds. A DeepSeek expert record is
-18.8 MB (40 layers × 384 experts, 6 routed per token), and its use is only moderately skewed: the ~1,000 records that
-fit in memory cover about 45% of uses, ~3,500 cover 75% and ~6,350 (about 100 GB) cover 90%.
+**Family engines** (same Mac and traffic, 3.3.4.1, 64K; ROADMAP 0.19). DeepSeek-V4.1-Flash, ISTA-DASLab's IQ2_XXS at
+`dynamic`: 25 replies at 4.8 tok/s; first word 6.5 s under 100 new tokens, 20 s for 100–500, 36 s for 500–2K, 96 s for
+2–8K, about 5 minutes for 27–29K. GLM-5.3-Flash, Unsloth's UD-IQ3_XXS, exact: 8 replies at 1.6–2.4 tok/s; first word
+16–21 s even for 64–850 new tokens, 54–74 s for 3–5K, 206 s for 12K. GLM writes 1.5 tok/s without a hot copy and 2.4
+with one (ROADMAP 0.13 A1). Short turns read at about 3.8 GB/s where long prompts reach 5.6 (ROADMAP 0.19 item 2).
+On the Q4 build of 2.x a DeepSeek expert record was 18.8 MB (40 layers × 384 experts, 6 routed per token), and its use
+only moderately skewed: the ~1,000 records that fit in memory covered about 45% of uses, ~3,500 75% and ~6,350 (about
+100 GB) 90%.
 
 ### Known limits
 

@@ -97,8 +97,9 @@ func familyExpertRunsMatchSingle() throws {
         }
     }
     // mul_mm's rows do not depend on the dispatch they are in: rows of a 9-, 64-, 2,048-, 4,096-row dispatch at any place
-    // equal the same rows of one 8,192-row dispatch. (Runs of 8 rows or fewer take mul_mv, whose sums differ.)
-    for type in [12, 13, 39] {
+    // equal the same rows of one 8,192-row dispatch, for every type (`FamilyRunner.expertRuns` joins pieces of more than
+    // 8 rows on this). (Runs of 8 rows or fewer take mul_mv, whose sums differ.)
+    for type in GGMLMatrixKernels.types.sorted() {
         let (width, outputs) = (512, 200)
         let weights = buffer(randomGGMLBlocks(type, values: width * outputs, &random))
         let input = buffer(floats(8_192 * width))

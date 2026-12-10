@@ -1,7 +1,8 @@
 // Starts the program given as its arguments and waits for it. Under launchd, macOS attributes a child's file access to
 // the service's own program, so the Removable Volumes permission is given once to this launcher instead of to every new
-// origami build. Never rebuild, re-sign or move the built binary: the permission is tied to that exact file at its path.
-// Build once: cc -O2 -o origami-launcher Tools/launcher/origami-launcher.c (docs/integration.md says how to use it).
+// origami build. `swift build` builds it beside origami; `origami service install` copies it once to
+// ~/Library/Application Support/Origami Launcher and makes that copy the job's program. Never rebuild, re-sign or move
+// that copy: the permission is tied to that exact file at its path (docs/integration.md).
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>

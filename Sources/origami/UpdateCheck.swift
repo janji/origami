@@ -145,6 +145,8 @@ enum UpdateCheck {
     /// shortcut: a source checkout only; replace with an installer once releases ship a binary (ROADMAP 0.16).
     static func commands(_ version: String, executable: URL? = Bundle.main.executableURL) -> [String] {
         let path = executable?.resolvingSymlinksInPath().path ?? ""
+        // Installed by Homebrew (Formula/origami.rb): it builds the release from source.
+        if path.contains("/Cellar/origami/") { return ["brew update", "brew upgrade origami"] }
         let root = path.range(of: "/.build/").map { String(path[..<$0.lowerBound]) }
         let checkout = root.flatMap { root in
             ["/.git", "/Package.swift"].allSatisfy { FileManager.default.fileExists(atPath: root + $0) } ? root : nil
@@ -195,7 +197,8 @@ enum UpdateCheck {
         print("Available: \(release.version) (\(release.page))")
         if !release.summary.isEmpty { print("  " + release.summary) }
         if !release.replies.isEmpty { print("  " + release.replies) }
-        print("\nTo update:\n" + commands(release.version).map { "  " + $0 }.joined(separator: "\n"))
-        print(restart + "\n" + limit)
+        let steps = commands(release.version)
+        print("\nTo update:\n" + steps.map { "  " + $0 }.joined(separator: "\n"))
+        print(restart + (steps.first == "brew update" ? "" : "\n" + limit))
     }
 }

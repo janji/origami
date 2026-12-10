@@ -4,6 +4,46 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.5 (2026-12-10)
+
+Replies at temperature 0 are unchanged: the same tokens as 3.3.4.1 on replayed agent turns of Qwen, GLM and DeepSeek. Saved prompts are read again once (the decode files of all three models changed).
+
+- Faster: Qwen writes 2–5% faster on replayed agent turns (8.2–8.4 tok/s against 7.9–8.0 in the same session, two
+  interleaved rounds), with the same tokens. Its recurrent-state buffers are pooled instead of made anew for every
+  layer and token, hot token embedding rows are kept, the final readout is one command buffer, pre-routing no longer
+  computes an injection it throws away, experts a level skips cost no GPU work, and the top-10 selection and the
+  router's matrix-vector kernel run without barriers. An audit's other changes were built, measured on the real
+  models and taken out again (ROADMAP 0.20).
+- Changed: GLM and DeepSeek read ahead for short prompt calls, run an expert's consecutive rows as one run and take
+  token embeddings from the loaded rows. A request can turn the short read-ahead off
+  (`origami_tune.family_short_read_ahead`), and the records count prompt read-ahead and embedding reads.
+- Fixed: a build that never had two idle minutes with the model loaded wrote no canary, so the next build could not
+  keep its saved prompts. The canary is now also written at a stop.
+- Fixed: a supervisor's next request waited for its sub-agent's saves (up to 15 s). Only a request that continues the
+  conversation being saved waits now.
+- Fixed: saved prompts were not reused within a run when the context folder was on an exFAT drive.
+- Fixed: a model whose port was taken between the front choosing it and the model listening now starts again on
+  another port, instead of failing the start.
+- Fixed: a hard link to a model file gave the model another identity (its counts, saved prompts and memory
+  measurement were lost). `origami refresh` says when a rewrite keeps the identity.
+- Fixed: a server could crash at its start while reading its settings on several threads.
+- Changed: the request log no longer holds a line for every status or health poll (they were 98% of its lines), and
+  a finished request carries its counters once.
+- Added: the dashboard sets how many conversations are kept (`prompt_cache_entries`), under Folders Origami uses.
+- Added: a Homebrew formula that builds a release from source (`Formula/origami.rb`), and `origami service install`
+  makes the launcher the login item's program, so an upgrade keeps the Removable Volumes permission.
+- Added: `origami verify --deep` compares hot-copy records with the model's; `doctor` advises on hot copies for GLM
+  and DeepSeek as serving decides; a `--base` variant shows what it reads.
+- Changed: "Slowed by" names a script by its script and two apps on the memory line; saved prompts waiting for their
+  canary say so; the log says how much room an image borrowed from the expert cache; the setup wizard wraps long
+  paths on a phone.
+- Experiments, per request and off by default (docs/switches.md): late experts that join when their read lands
+  (`origami_tune.delayed_experts` version 2, Qwen) and levels only inside thinking (`origami_thinking_only`). On
+  replayed Qwen turns neither meets the quality bar yet, nor do `dynamic`, `fast` and `fastest` there; on DeepSeek and
+  GLM `dynamic` (+41%, +20%) and `fast` (+69%, +43%) do.
+- Removed: the experiment switch `ORIGAMI_FAMILY_RESIDENT_Q4_PACK`.
+- Tools: `Tools/bench` replays recorded agent turns, decodes levels along exact's reply and makes the tables.
+
 ## 3.3.4.1 (2026-12-02)
 
 Replies change only for requests with thinking and tools, and only inside their tool calls. Saved prompts are read

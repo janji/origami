@@ -754,7 +754,9 @@ PY
     head -c 4000 "$tmp/fm/glm.gguf" > "$tmp/fm/cut.gguf"; check 1 "is shorter than its header says" "$bin" inspect "$tmp/fm/cut.gguf"; rm "$tmp/fm/cut.gguf"
     echo "{\"models\": [{\"name\": \"glm\", \"family\": \"glm\", \"path\": \"$tmp/fm/glm.gguf\"}, {\"name\": \"two\", \"family\": \"glm\", \"path\": \"$tmp/fm/two-00001-of-00002.gguf\"}]}" > "$tmp/data/models.json"
     check 0 "ok    model: glm, GLM-5.3-Flash (GGUF" env ORIGAMI_MODEL=glm "$bin" doctor
-    check 0 "ok    hot copy: " env ORIGAMI_MODEL=glm "$bin" doctor
+    # The fixture's experts all fit in expert memory: doctor says no copy is needed, as serving does; with less, it says why none is built.
+    check 0 "ok    hot copy: This Mac keeps every expert in memory" env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY=auto "$bin" doctor
+    check 0 "hot copy: A copy on the model's own drive is disabled by default." env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY=auto ORIGAMI_EXPERT_MEMORY=0.1MB "$bin" doctor
     check 0 "ok    memory: up to " env ORIGAMI_MODEL=glm "$bin" doctor
     check 0 "ok    drive speed: " env ORIGAMI_MODEL=glm "$bin" doctor
     env ORIGAMI_MODEL=glm "$bin" doctor 2>&1 | grep -q "is a GGUF" && { echo "FAIL  doctor sends a family GGUF to conversion"; failures=$((failures + 1)); }
@@ -765,6 +767,14 @@ PY
     echo '{"4": 10, "5": 5}' > "$tmp/data/family/$key/uses.json"
     check 0 "Hot copy  1 experts (0.0 GB) in $tmp/data/family/$key/hot" env ORIGAMI_MODEL=glm "$bin" status
     check 0 "a copy of 0.0 GB would cover 67%" env ORIGAMI_MODEL=glm "$bin" status
+    # verify checks every hot place; --deep compares each record with the GGUF's (zeros here), which a checksum-less copy needs.
+    mkdir -p "$tmp/hm/family-$key/hot"; cp "$tmp/data/family/$key/hot/"* "$tmp/hm/family-$key/hot/"
+    check 0 "Hot     $tmp/hm/family-$key/hot: 1 records equal to the model's" env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY_MORE="$tmp/hm=1GB" "$bin" verify --deep
+    printf '\001' | dd of="$tmp/hm/family-$key/hot/experts.bin" bs=1 seek=100 conv=notrunc 2> /dev/null
+    check 0 "Hot     $tmp/hm/family-$key/hot: 0 records OK (1 written before checksums" env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY_MORE="$tmp/hm=1GB" "$bin" verify
+    check 1 "Hot     $tmp/hm/family-$key/hot: 1 problem(s), first: record 4 differs from the model's" env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY_MORE="$tmp/hm=1GB" "$bin" verify --deep
+    check 1 "Hot     $tmp/data/family/$key/hot: 1 records equal to the model's" env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY_MORE="$tmp/hm=1GB" "$bin" verify --deep
+    rm -rf "$tmp/hm"
     check 1 "fix   model: $tmp/fm/two-00001-of-00002.gguf: Origami cannot read this GGUF: two has 1 of its 2 parts" env ORIGAMI_MODEL=two "$bin" doctor
     # A server on the port: its slow-reads line only when it serves this model.
     echo '{"status": "ready", "model": {"name": "other", "path": "/elsewhere/other.gguf"}}' > "$tmp/fake-status.json"
@@ -855,20 +865,24 @@ PY
     rm -rf "$tmp/data/family/$bkey" "$tmp/data/family/$vk"
     check 0 "glmbase with low-bit experts" "$bin" model list
     check 0 "experts file $tmp/lx/lo.gguf on " "$bin" model list
+    # The Models view counts what the variant reads (its base's other weights, the experts file's experts), not its base's size.
+    vread() { curl -s -m 10 "127.0.0.1:$port_a/v1/models?all" | python3 -c 'import json, sys; print([m["origami"]["bytes"] for m in json.load(sys.stdin)["data"] if m["id"] == "glmlo"])'; }
+    for _ in $(seq 40); do [ "$(vread)" = "[$((3 * 1024 + 6 * 4 * 256 * 84))]" ] && break; sleep 0.25; done
+    check 0 "[$((3 * 1024 + 6 * 4 * 256 * 84))]" vread
     check 0 "low-bit experts file)" env ORIGAMI_MODEL=glmlo "$bin" status
     check 0 "experts file: $tmp/lx/lo.gguf on " env ORIGAMI_MODEL=glmlo "$bin" doctor
     check 0 "low-bit experts from lo.gguf" env ORIGAMI_MODEL=glmlo "$bin" status
     check 0 "replies differ from the exact model" env ORIGAMI_MODEL=glmlo "$bin" doctor
     ORIGAMI_MODEL=glmbase "$bin" status | grep -q "low-bit" && { echo "FAIL  the base shows the variant's experts"; failures=$((failures + 1)); }
     check 1 "blk.1.ffn_gate_exps.weight has shape [8, 256, 256], the base's [4, 256, 256]" "$bin" model add "$tmp/lx/wide.gguf" --base glmbase --name glmwide --yes
-    # `refresh` of the variant rewrites its experts file too (same bytes); of the base, it re-keys the variant: its
-    # usage counts follow its key both times.
+    # `refresh` of the variant rewrites its experts file too (same bytes); of the base, the base's files. A rewrite in
+    # place keeps the identity (`file-stamps.json`), so the variant's key and usage counts stay as they are both times.
     vkey() { ORIGAMI_MODEL=glmlo "$bin" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["key"])'; }
     k1=$(vkey); mkdir -p "$tmp/data/family/$k1"; echo '{"5":3}' > "$tmp/data/family/$k1/uses.json"; sum=$(shasum -a 256 < "$tmp/lx/lo.gguf")
     check 0 "Rewrote 2 files" "$bin" refresh --model glmlo --yes
     k2=$(vkey)
-    [ "$k2" != "$k1" ] && [ -f "$tmp/data/family/$k2/uses.json" ] && [ "$(shasum -a 256 < "$tmp/lx/lo.gguf")" = "$sum" ] \
-        && echo "ok    refreshing the variant rewrites its experts file and moves its counts to its new key" \
+    [ "$k2" = "$k1" ] && [ "$(cat "$tmp/data/family/$k2/uses.json")" = '{"5":3}' ] && [ "$(shasum -a 256 < "$tmp/lx/lo.gguf")" = "$sum" ] \
+        && echo "ok    refreshing the variant rewrites its experts file and keeps its key and counts" \
         || { echo "FAIL  refreshing the variant"; failures=$((failures + 1)); }
     # Its experts file unreadable (here: registered where nothing is), refresh refuses rather than refresh the base alone.
     cp "$tmp/data/models.json" "$tmp/models.kept"
@@ -876,10 +890,10 @@ PY
     check 1 "cannot be read: connect its drive" "$bin" refresh --model glmlo --yes
     cp "$tmp/models.kept" "$tmp/data/models.json"
     [ "$(vkey)" = "$k2" ] || { echo "FAIL  a refused refresh changed the variant's key"; failures=$((failures + 1)); }
-    check 0 "Rewrote 1 file" "$bin" refresh --model glmbase --yes
+    check 0 "unchanged: copies, usage counts and saved prompts stay" "$bin" refresh --model glmbase --yes
     k3=$(vkey)
-    [ "$k3" != "$k2" ] && [ -f "$tmp/data/family/$k3/uses.json" ] && [ ! -e "$tmp/data/family/$k2" ] \
-        && echo "ok    refreshing the base moves the variant's counts to its new key" \
+    [ "$k3" = "$k2" ] && [ "$(cat "$tmp/data/family/$k3/uses.json")" = '{"5":3}' ] \
+        && echo "ok    refreshing the base keeps the variant's key and counts" \
         || { echo "FAIL  refreshing the base leaves the variant's counts behind"; failures=$((failures + 1)); }
     check 0 "glmbase and $tmp/lx/lo.gguf are untouched" "$bin" model remove glmlo
     [ -f "$tmp/lb/base.gguf" ] && [ -f "$tmp/lx/lo.gguf" ] && ! grep -q glmlo "$tmp/data/models.json" \
@@ -952,6 +966,10 @@ if command -v python3 > /dev/null; then
     check 0 "[('0123456789ab-8192', 'saved prompts no build can read (a model file no model uses); safe to delete', True), ('context', 'saved prompts and long contexts', False)]" prompts
     check 0 "0123456789ab-8192/0123456789abcdef  0.0 GB  unusable: a model file no model uses" "$bin" cache
     check 0 "abcdef012345-8192/0123456789abcdef  0.0 GB  usable by this build" "$bin" cache
+    # Another build's folder with this arithmetic and no canary yet is kept, and said to wait for its canary.
+    mkdir -p "$tmp/context/abcdef012345-8192/fedcba9876543210"
+    echo "{${mine%%, \"builds\"*}, \"builds\": [\"another build\"]}" > "$tmp/context/abcdef012345-8192/fedcba9876543210/origami-epoch.json"
+    check 0 "abcdef012345-8192/fedcba9876543210  0.0 GB  not checked yet: the build that saved these has not written their canary" "$bin" cache
     rm -rf "$tmp/context/0123456789ab-8192" "$tmp/context/abcdef012345-8192"
 else echo "skip  saved prompts of another model file (no python3)"; fi
 # A copy Origami 2.x made for m1 is named by that version's fingerprint (config, index and shard sizes): it is said to be so.
@@ -1105,7 +1123,7 @@ if mkdir -p "$tmp/fat" && hdiutil create -quiet -size 64m -fs ExFAT -volname Ori
     fat() { env ORIGAMI_CONFIG="$tmp/fat-config.json" ORIGAMI_DATA_DIR="$tmp/fat/Origami" "$@"; }
     check 0 "/Library/Application Support/Origami/prompt-cache" fat "$bin" config get context_dir
     check 0 "$tmp/fat/own" fat env ORIGAMI_CONTEXT_DIR="$tmp/fat/own" "$bin" config get context_dir
-    check 1 "saved prompts: off in $tmp/fat/own" fat env ORIGAMI_CONTEXT_DIR="$tmp/fat/own" "$bin" doctor
+    check 1 "reused only while the model stays loaded" fat env ORIGAMI_CONTEXT_DIR="$tmp/fat/own" "$bin" doctor
     hdiutil detach -quiet "$tmp/fat"
 else echo "skip  saved prompts with an exFAT data folder (no disk image)"; fi
 check 0 "$tmp/data/prompt-cache" env ORIGAMI_CONFIG="$tmp/fat-config.json" "$bin" config get context_dir
@@ -1549,23 +1567,47 @@ check 1 "Origami cannot write to $tmp/locked: give yourself write access" env OR
 out=$(ORIGAMI_CONFIG="$tmp/locked/config.json" ORIGAMI_DATA_DIR="$tmp/locked" "$bin" config set context 32k 2>&1)
 case "$out" in *NSCocoaErrorDomain*|*"Error Domain"*) echo "FAIL  raw Foundation error: $out"; failures=$((failures + 1)) ;; esac
 chmod 755 "$tmp/locked"
+# The launcher (`Tools/launcher`, built beside origami) passes a stop on to its program and ends as it ended; `service
+# install` copies it once into the home folder and makes it the job's program, origami its first argument (a temporary
+# HOME and a stub launchctl: no job is loaded).
+launcher="$(dirname "$bin")/origami-launcher"
+if [ -x "$launcher" ]; then
+    rm -f "$tmp/started"
+    "$launcher" /bin/sh -c 'trap "exit 3" TERM; touch "$0"; while :; do sleep 0.1; done' "$tmp/started" & lp=$!
+    for _ in $(seq 50); do [ -e "$tmp/started" ] && break; sleep 0.1; done
+    kill -TERM $lp; wait $lp; st=$?
+    [ $st = 3 ] && echo "ok    the launcher passes SIGTERM to its program and exits as it did" || fail "the launcher exited $st after SIGTERM (wanted 3)"
+    lh="$tmp/launcher-home"; mkdir -p "$lh"
+    printf '#!/bin/sh\necho "$@" >> "%s/launchctl.log"\n[ "$1" = print ] && exit 1\nexit 0\n' "$lh" > "$tmp/fake-launchctl"; chmod +x "$tmp/fake-launchctl"
+    copied="$lh/Library/Application Support/Origami Launcher/origami-launcher"
+    check 0 "<array>
+		<string>$copied</string>
+		<string>$(cd "$(dirname "$bin")" && pwd -P)/origami</string>
+		<string>serve</string>" env HOME="$lh" ORIGAMI_TEST_LAUNCHCTL="$tmp/fake-launchctl" "$bin" service install --label t.launcher
+    cmp -s "$launcher" "$copied" && [ -f "$lh/Library/LaunchAgents/t.launcher.plist" ] && grep -q "bootstrap gui/$(id -u) $lh/Library/LaunchAgents/t.launcher.plist" "$lh/launchctl.log" \
+        && echo "ok    service install copies the launcher into the home folder and loads the plist that names it" || fail "service install with the launcher: $(cat "$lh/launchctl.log")"
+    # Installed again (an upgrade): the copy is kept as it is, never replaced.
+    ino=$(stat -f %i "$copied")
+    env HOME="$lh" ORIGAMI_TEST_LAUNCHCTL="$tmp/fake-launchctl" "$bin" service install --label t.launcher --yes > /dev/null 2>&1
+    [ "$(stat -f %i "$copied")" = "$ino" ] && echo "ok    a second install keeps the launcher copied before" || fail "a second install replaced the launcher"
+else fail "no origami-launcher beside $bin (swift build builds it)"; fi
 # `origami service install|remove` with a test label, port and data folder (never the real service's): it prints the plist
 # it wrote, the server answers on its port, a different plist of that label is kept without --yes, remove stops it.
 svc=local.inference.origami-recipe-test
 if launchctl print "gui/$(id -u)" > /dev/null 2>&1 && ! launchctl print "gui/$(id -u)/$svc" > /dev/null 2>&1 \
     && ! curl -s -m 1 127.0.0.1:11977/health > /dev/null 2>&1; then
     # The port and data folder are options: install carries them into the service's arguments (the folder made whole).
-    mkdir -p "$tmp/svc"
-    check 0 "<string>$svc</string>" env ORIGAMI_CONFIG="$tmp/svc/config.json" ORIGAMI_LAN_KEY=svc-lan-key-0123456789 "$bin" service install --label $svc --port 11977 --data-dir "$tmp/svc/../svc"
+    mkdir -p "$tmp/svc"; svch="$tmp/svc-home"  # its own home folder: the plist and the launcher copy stay out of yours
+    check 0 "<string>$svc</string>" env ORIGAMI_CONFIG="$tmp/svc/config.json" ORIGAMI_LAN_KEY=svc-lan-key-0123456789 env HOME="$svch" "$bin" service install --label $svc --port 11977 --data-dir "$tmp/svc/../svc"
     case "$out" in *"<string>serve</string>"*"<string>--port</string>"*"<string>11977</string>"*"<string>--data-dir</string>"*"<string>$tmp/svc</string>"*)
         echo "ok    service install writes the setting options given into the service's arguments" ;;
         *) fail "service install did not carry --port and --data-dir: $out" ;; esac
     # A key from the shell is stored for the service, readable by this user only, and shown as (set).
-    mode=$(stat -f %Lp "$HOME/Library/LaunchAgents/$svc.plist")
+    mode=$(stat -f %Lp "$svch/Library/LaunchAgents/$svc.plist")
     case "$out" in
         *svc-lan-key-0123456789*) fail "service install printed the key from the shell" ;;
         *"<key>ORIGAMI_LAN_KEY</key>"*"<string>(set)</string>"*"only you can read it"*)
-            [ "$mode" = 600 ] && grep -q svc-lan-key-0123456789 "$HOME/Library/LaunchAgents/$svc.plist" \
+            [ "$mode" = 600 ] && grep -q svc-lan-key-0123456789 "$svch/Library/LaunchAgents/$svc.plist" \
                 && echo "ok    service install shows a key from the shell as (set) and writes the plist 0600" \
                 || fail "the service plist is mode $mode or lacks the key" ;;
         *) fail "service install did not show the key as (set): $out" ;;
@@ -1573,15 +1615,15 @@ if launchctl print "gui/$(id -u)" > /dev/null 2>&1 && ! launchctl print "gui/$(i
     up=no; for _ in $(seq 40); do curl -s -m 1 127.0.0.1:11977/health | grep -q status && { up=yes; break; }; sleep 0.5; done
     [ $up = yes ] && echo "ok    the installed service answers on the port its option names" || fail "the installed service does not answer on port 11977"
     # Installed again while it runs: it waits for the old job to go before loading the new one, which answers.
-    check 0 "Loaded: it starts now" env ORIGAMI_CONFIG="$tmp/svc/config.json" ORIGAMI_LAN_KEY=svc-lan-key-0123456789 "$bin" service install --label $svc --port 11977 --data-dir "$tmp/svc/../svc"
+    check 0 "Loaded: it starts now" env ORIGAMI_CONFIG="$tmp/svc/config.json" ORIGAMI_LAN_KEY=svc-lan-key-0123456789 env HOME="$svch" "$bin" service install --label $svc --port 11977 --data-dir "$tmp/svc/../svc"
     up=no; for _ in $(seq 40); do curl -s -m 1 127.0.0.1:11977/health | grep -q status && { up=yes; break; }; sleep 0.5; done
     [ $up = yes ] && echo "ok    a service installed over its running self answers again" || fail "the reinstalled service does not answer on port 11977"
-    check 1 "holds a different service; \`origami service install --yes\` replaces it" env ORIGAMI_DATA_DIR="$tmp/svc2" ORIGAMI_PORT=11977 "$bin" service install --label $svc
-    check 0 "Removed the service $svc" "$bin" service remove --label $svc
+    check 1 "holds a different service; \`origami service install --yes\` replaces it" env ORIGAMI_DATA_DIR="$tmp/svc2" ORIGAMI_PORT=11977 env HOME="$svch" "$bin" service install --label $svc
+    check 0 "Removed the service $svc" env HOME="$svch" "$bin" service remove --label $svc
     sleep 1
     curl -s -m 1 127.0.0.1:11977/health > /dev/null && fail "the removed service still answers"
-    [ -e "$HOME/Library/LaunchAgents/$svc.plist" ] && fail "service remove left its plist"
-    rm -f "$HOME/Library/Logs/Origami/$svc.log"
+    [ -e "$svch/Library/LaunchAgents/$svc.plist" ] && fail "service remove left its plist"
+    rm -f "$svch/Library/Logs/Origami/$svc.log"
 else echo "skip  service install (no login session for launchd, or the test label or port 11977 is in use)"; fi
 # Family aliases (`qwen`, `glm`, `deepseek`): a request by alias is served by the default model of that family, else the
 # one added last, and still after the model behind it is replaced. A stub worker (ORIGAMI_TEST_WORKER) stands in for each

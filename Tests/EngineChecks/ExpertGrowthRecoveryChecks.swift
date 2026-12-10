@@ -126,7 +126,8 @@ func imageRoomIsBorrowedFromExpertCache() throws {
     try demand(ledger.reservedBytes == full, "Fixture must fill the ledger")
     try NativeServingBackend.withImageRoom(
         3 * slab, ledger: ledger, trim: { (try? cache.trimToBudget(minimumBytes: slab)) ?? 0 }, shouldContinue: { true }
-    ) {
+    ) { borrowed in
+        try demand(borrowed > 0, "The image's room was not borrowed from the cache")
         let working = try ledger.reserve(bytes: slab, category: "vision-working")
         defer { try? ledger.release(working) }
         let tower = try ledger.reserve(bytes: 2 * slab, category: "vision-tower")

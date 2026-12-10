@@ -106,6 +106,21 @@ func memoryGrowsPastLearned() throws {
     let trims = history.summary(cap: cap, minimum: 8 * gb, applied: true)["trims"] as? Int
     try pastLearnedRequire(
         trims == 1 && ledger.usableBytes == budget && budget < learned + 2 * gb, "The cut was not recorded: \(trims ?? -1)")
+
+    // The same kind of cut while a load settles (`settles`) is carried out and counted, but stays out of the history.
+    let settling = MemoryHistory(file: folder.appendingPathComponent("settling.json"), identity: "fixture")
+    let fresh = MemoryGovernor(
+        ledger: ledger, memory: OrigamiMemory(cap: cap, start: learned, floor: 4 * gb, minimum: 8 * gb), trim: { 0 }, log: { _ in },
+        history: settling, learns: true, initialSwapouts: 0, settles: 120)
+    ledger.setUsable(learned)
+    var settlePolicy = policy()
+    let settleCut = settlePolicy.step(
+        now: 0, available: plenty(learned), reserved: learned, usable: learned, swapouts: 0, pressure: .warning, learned: learned)
+    if let cut = settleCut { fresh.apply(cut, usable: learned, available: plenty(learned), footprint: 0) }
+    let settled = settling.summary(cap: cap, minimum: 8 * gb, applied: true)["trims"] as? Int
+    try pastLearnedRequire(
+        settleCut.map { $0.target < learned } == true && settled == 0 && fresh.pressureCuts == 1 && ledger.usableBytes == settleCut?.target,
+        "A cut while the load settles: \(String(describing: settleCut)), \(settled ?? -1) recorded, \(fresh.pressureCuts) counted")
 }
 
 private func pastLearnedRequire(_ condition: @autoclosure () -> Bool, _ message: @autoclosure () -> String) throws {

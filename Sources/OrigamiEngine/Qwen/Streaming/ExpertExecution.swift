@@ -1,7 +1,9 @@
 import Foundation
 import Metal
 
-/// Where expert records come from: `legacyOriginal` (no slab cache; refused by `ExpertExecution`) or
+/// Where expert records come from: `legacyOriginal`, the reference path (no slab cache and no `ExpertExecution`:
+/// `SerialExecutor` reads each record from the checkpoint through `ReferenceWeights.expert`, which the cached paths are
+/// checked against; an execution without `expert_mode` runs it), or
 /// `slabPackedPreferred` (slab cache, the pack first when there is one, by the source policy).
 /// Every source yields the same record bytes, so
 /// the mode changes only where reads come from, never arithmetic.
@@ -91,7 +93,7 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
         }
         let slabBytes = UInt64(slotsPerSlab * ExpertCache.slotBytes)
         let slabCount = cacheBytes / slabBytes
-        guard slabCount > 0, slabCount <= UInt64(48 * 512 / slotsPerSlab) else {
+        guard slabCount > 0, slabCount <= UInt64(ExpertCache.layers * ExpertCache.expertsPerLayer / slotsPerSlab) else {
             throw EngineError("Expert cache byte ceiling is outside bounded slab capacity", code: "invalid_configuration")
         }
         self.init(
@@ -153,15 +155,16 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
             throw EngineError("Layer command requires the complete retained prefill producer", code: "invalid_configuration")
         }
         // The governor may shrink the prefill cache to its minimum: one layer plus the demand window must still fit.
+        let layer = ExpertCache.expertsPerLayer
         guard
             !prefillReadAhead
-                || (mode != .legacyOriginal && effectivePrefillCacheSlots >= 512 + demandWindow && demandWindow >= 2
-                    && 512 + demandWindow <= ConversationPhaseBudget.minimumSlots)
+                || (mode != .legacyOriginal && effectivePrefillCacheSlots >= layer + demandWindow && demandWindow >= 2
+                    && layer + demandWindow <= ConversationPhaseBudget.minimumSlots)
         else {
             let minimum = ConversationPhaseBudget.minimumSlots
             throw EngineError(
-                "Read-ahead needs expert_window 2...\(minimum - 512) (one layer plus the window within the \(minimum)-slot "
-                    + "minimum cache) and at least 512 + window prefill cache slots; got window \(demandWindow), \(effectivePrefillCacheSlots) slots",
+                "Read-ahead needs expert_window 2...\(minimum - layer) (one layer plus the window within the \(minimum)-slot "
+                    + "minimum cache) and at least \(layer) + window prefill cache slots; got window \(demandWindow), \(effectivePrefillCacheSlots) slots",
                 code: "invalid_configuration")
         }
         guard !tailReplicas || (mode == .slabPackedPreferred && readConcurrency == 4 && demandWindow == 16) else {
@@ -171,7 +174,7 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
         guard mode == .slabPackedPreferred || (prefillSourcePolicy == .packedPreferred && decodeSourcePolicy == .packedPreferred) else {
             throw EngineError("Adaptive exact-source policy requires slabPackedPreferred mode", code: "invalid_configuration")
         }
-        guard (1...48 * 512).contains(cacheSlots), (1...512).contains(slotsPerSlab),
+        guard (1...ExpertCache.layers * ExpertCache.expertsPerLayer).contains(cacheSlots), (1...512).contains(slotsPerSlab),
             slotsPerSlab <= cacheSlots, cacheSlots % slotsPerSlab == 0,
             (slotsPerSlab...cacheSlots).contains(effectivePrefillCacheSlots),
             effectivePrefillCacheSlots % slotsPerSlab == 0,
@@ -366,7 +369,8 @@ public final class ExpertExecution {
         // bounded pending request references. Scheduler jobs reserve separately.
         let metadata = try ExpertExecutionMetadata(
             ledger: ledger,
-            bytes: UInt64(48 * 512 * MemoryLayout<Int?>.stride + configuration.cacheSlots * 256 + 256 * 1024)
+            bytes: UInt64(
+                ExpertCache.layers * ExpertCache.expertsPerLayer * MemoryLayout<Int?>.stride + configuration.cacheSlots * 256 + 256 * 1024)
                 + configuration.readAheadOwnerBytes + configuration.decodeSlabOwnerBytes)
         self.metadata = metadata
         do {
@@ -377,7 +381,7 @@ public final class ExpertExecution {
                 byteLimit: configuration.prefillCacheBytes, slotsPerSlab: configuration.slotsPerSlab,
                 maximumByteLimit: configuration.cacheBytes, reuseAdmission: configuration.reuseAdmission,
                 sizes: ModelLayout.ggufExperts.map { .grouping($0.layers.map(\.bytes)) } ?? .one,
-                minimumClassRecords: 512 + configuration.demandWindow + ExpertReusePolicy.transientSlots)
+                minimumClassRecords: ExpertCache.expertsPerLayer + configuration.demandWindow + ExpertReusePolicy.transientSlots)
             let demandOutstanding = max(configuration.demandWindow, earlyDemand ? 20 : 0) + fastSkipReserve
             let outstanding = demandOutstanding + (prerouting ? DecodePrerouting.outstandingRecords : 0)
             let lanes = configuration.readConcurrency + (prerouting ? DecodePrerouting.readLanes : 0)
@@ -612,7 +616,7 @@ public final class ExpertExecution {
         }
         var routedOnly = false
         if let rows {
-            guard !adaptivePrefillScope, (1...8192).contains(rows), (1...48).contains(layers) else {
+            guard !adaptivePrefillScope, (1...8192).contains(rows), (1...ExpertCache.layers).contains(layers) else {
                 throw EngineError("Invalid adaptive prefill scope")
             }
             adaptivePrefillScope = true
@@ -628,13 +632,14 @@ public final class ExpertExecution {
             let live = observedBroad && !ledger.optionalReadsAllowed
             let small =
                 observedBroad && !live
-                && min(configuration.effectivePrefillCacheSlots, cache.slotLimit) < 512 + configuration.demandWindow
+                && min(configuration.effectivePrefillCacheSlots, cache.slotLimit) < ExpertCache.expertsPerLayer + configuration.demandWindow
             // A large scope without dense routing behind it reads only what its tiles route, as they route it
             // (`hintPrefillExperts`): the same reads as a selective scope, started a layer's attention earlier.
             let unobserved = rows >= PrefillReadPolicy.minimumBroadRows && !observedBroad
             let pressed = unobserved && !ledger.optionalReadsAllowed
             let tight =
-                unobserved && min(configuration.effectivePrefillCacheSlots, cache.slotLimit) < 512 + configuration.demandWindow
+                unobserved
+                && min(configuration.effectivePrefillCacheSlots, cache.slotLimit) < ExpertCache.expertsPerLayer + configuration.demandWindow
             if (!observedBroad && !unobserved) || live || small || pressed || tight {
                 if live || small && ledger.usableBytes < ledger.maximumUsableBytes { ledger.noteOptionalRefusal(live: live) }
                 prefillScheduling.selectiveScopes += 1
@@ -856,7 +861,9 @@ public final class ExpertExecution {
         guard let generation, activeWindow == nil else {
             throw EngineError("Expert window requires one active sequence and no earlier window")
         }
-        guard (0..<48).contains(layer), experts.count <= 512, !experts.isEmpty else { throw EngineError("Invalid layer demand union") }
+        guard (0..<ExpertCache.layers).contains(layer), experts.count <= ExpertCache.expertsPerLayer, !experts.isEmpty else {
+            throw EngineError("Invalid layer demand union")
+        }
         routing?.record(layer: layer, experts: experts)
         let keys = try Set(experts).sorted().map { try ExpertKey(layer: layer, expert: $0) }
         if adaptivePrefillScope && layer < adaptivePrefillLayers {
@@ -1027,32 +1034,62 @@ public final class ExpertExecution {
 /// demandWindow records may hold pending handoff pins at once. Ordinary
 /// consumption follows expert order; selective prefill explicitly permits ready
 /// groups whose independent canonical destinations are reduced only at the end.
-/// A single reusable request-owned handoff. Retains the source read/slot until its original
-/// expert has consumed it at the next attention boundary. Unlike skipped reads it contributes once.
+/// A reusable request-owned handoff. Retains each source read/slot until its original expert has
+/// consumed it at a later attention boundary. Unlike skipped reads each contributes once.
 package final class ExpertDelayedRead {
     private let owner: ExpertExecution
-    private var request: ExpertLoadRequest?
-    package var isPending: Bool { request != nil }
+    private var requests: [ExpertKey: ExpertLoadRequest] = [:]
+    package var isPending: Bool { !requests.isEmpty }
+    /// Held reads without an outcome yet: each takes one of the skipped-read reserve's records.
+    package var unfinished: Int { requests.values.filter { !owner.loader.readFinished($0) }.count }
     fileprivate init(owner: ExpertExecution) { self.owner = owner }
     fileprivate func adopt(_ request: ExpertLoadRequest) throws {
-        guard self.request == nil else { throw EngineError("Delayed expert slot already occupied") }
-        self.request = request
+        guard requests[request.key] == nil else { throw EngineError("Delayed expert slot already occupied") }
+        requests[request.key] = request
     }
+    /// The read of `key` has an outcome (never blocks).
+    package func landed(_ key: ExpertKey) -> Bool { requests[key].map { owner.loader.readFinished($0) } ?? false }
     package func consume(shouldContinue: () -> Bool, _ body: (ExpertBuffer) throws -> Void) throws {
-        guard let pending = request else { throw EngineError("Delayed expert request is absent") }
-        let lease = try owner.joinAndPin(pending, shouldContinue: shouldContinue)
-        request = nil
-        do { try body(lease.buffer) } catch {
-            try? lease.retireAfterGPUCompletion()
+        guard requests.count == 1, let key = requests.keys.first else { throw EngineError("Delayed expert request is absent") }
+        try consume([key], shouldContinue: shouldContinue) { try body($0[0]) }
+    }
+    /// Joins and pins `keys`' reads (in order), runs `body` over their records, then retires the pins.
+    package func consume(_ keys: [ExpertKey], shouldContinue: () -> Bool, _ body: ([ExpertBuffer]) throws -> Void) throws {
+        guard !keys.isEmpty, Set(keys).count == keys.count, keys.allSatisfy({ requests[$0] != nil }) else {
+            throw EngineError("Delayed expert request is absent")
+        }
+        var leases: [LoadedExpert] = []
+        func retire() throws {
+            var failure: Error?
+            for lease in leases {
+                do { try lease.retireAfterGPUCompletion() } catch { if failure == nil { failure = error } }
+            }
+            leases.removeAll()
+            if let failure { throw failure }
+        }
+        do {
+            for key in keys {
+                leases.append(try owner.joinAndPin(requests[key]!, shouldContinue: shouldContinue))
+                requests[key] = nil
+            }
+            try body(leases.map(\.buffer))
+        } catch {
+            try? retire()
             throw error
         }
-        try lease.retireAfterGPUCompletion()
+        try retire()
     }
-    package func discard() {
-        guard let request else { return }
+    /// Cancels and joins one held read (its contribution is no longer wanted).
+    package func discard(_ key: ExpertKey) {
+        guard let request = requests.removeValue(forKey: key) else { return }
         _ = owner.loader.cancel(request)
         owner.loader.joinDiscarding(request)
-        self.request = nil
+    }
+    package func discard() {
+        let held = Array(requests.values)
+        requests.removeAll()
+        for request in held { _ = owner.loader.cancel(request) }
+        for request in held { owner.loader.joinDiscarding(request) }
     }
     deinit { discard() }
 }
@@ -1379,10 +1416,8 @@ public final class ExpertDemandWindow {
                             throw EngineError("Fast skip must name distinct late records within the read reserve and keep one")
                         }
                         if let delayed, !skipped.isEmpty {
-                            guard skipped.count == 1, substitute == nil else {
-                                throw EngineError("Delayed decode permits one original expert")
-                            }
-                            try delayed.adopt(pending.removeValue(forKey: skipped[0])!)
+                            guard substitute == nil else { throw EngineError("Delayed decode does not substitute") }
+                            for key in skipped { try delayed.adopt(pending.removeValue(forKey: key)!) }
                         } else {
                             owner.detachLateReads(skipped.map { pending.removeValue(forKey: $0)! })
                         }

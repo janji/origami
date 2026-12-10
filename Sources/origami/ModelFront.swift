@@ -115,6 +115,8 @@ final class ModelFront: @unchecked Sendable {
     private var checked: [String: (state: Stores.Availability, bytes: UInt64?, date: Date)] = [:], checking: [String: Date] = [:]
     /// A Qwen folder's bytes read from GGUF files outside it (`Storage.expertsElsewhere`), from its last check.
     private var expertsElsewhere: [String: UInt64] = [:]
+    /// A GLM or DeepSeek variant's bytes read (`ExpertVariant.familyBytes`), by name, from its base GGUF's last check.
+    private var variantBytes: [String: UInt64] = [:]
     /// Each checked model's recommended sampling (`Models.recommendedSampling`), read by its availability check.
     private var recommendations: [String: SamplingDefaults] = [:]
     private var foundCache: (date: Date, models: [[String: Any]], unreadable: [String], partial: String?, known: Set<String>)?,
@@ -206,8 +208,11 @@ final class ModelFront: @unchecked Sendable {
             let target = path ?? chosen.map { "/~.".contains($0.first ?? " ") ? Settings.expand($0) : "locate:" + $0 } ?? "locate:"
             // A GGUF's size comes from its check (no file is touched here); a split one counts its first part only.
             // A folder whose experts are read from a GGUF elsewhere counts what it reads there too (its check reads that).
+            // A GLM or DeepSeek variant counts what it reads (from its base's check), not its base's size.
+            let variant = (entry?["name"] as? String).flatMap { name in lock.withLock { variantBytes[name] } }
             let bytes =
-                (((entry?["manifest"] as? [String: Any])?["bytes"] as? NSNumber)?.uint64Value ?? lock.withLock { checked[target]?.bytes }
+                variant
+                ?? (((entry?["manifest"] as? [String: Any])?["bytes"] as? NSNumber)?.uint64Value ?? lock.withLock { checked[target]?.bytes }
                     ?? 0) + lock.withLock { expertsElsewhere[target] ?? 0 }
             let family = (entry?["family"] as? String).flatMap(ModelFamily.init(rawValue:)) ?? ModelFamily(rawValue: id) ?? .qwen
             return Row(
@@ -473,7 +478,7 @@ final class ModelFront: @unchecked Sendable {
         return row
     }
 
-    private func start(_ id: String) throws -> Child {
+    private func start(_ id: String, attempt: Int = 1) throws -> Child {
         guard !isUnloaded else { throw Self.stoppedFailure }
         do {
             lock.withLock {
@@ -557,6 +562,11 @@ final class ModelFront: @unchecked Sendable {
         } catch {
             // A start that Stop and unload ended (its child terminated) is the stop, not a failure to show.
             guard !isUnloaded else { throw Self.stoppedFailure }
+            // `freePort`'s port was free when asked, but another program took it before the child listened (seen once).
+            if attempt < 3, "\(error)".contains("Address already in use") {
+                log("\(id) could not listen on the port it was given, taken meanwhile; starting it on another")
+                return try start(id, attempt: attempt + 1)
+            }
             let failure = ServingFailure.from(error)
             lock.withLock { self.failure = failure.description }
             log(failure.description)
@@ -1222,6 +1232,7 @@ final class ModelFront: @unchecked Sendable {
                 case "/health", "/v1/health", "/v1/status", "/":
                     var state = stoppedState()
                     markSlowed(&state)
+                    lifecycle.fields(["error_code": Self.stoppedFailure.code])  // such a poll is not written to the records
                     return answer(state, status: 503)
                 default: return reject(Self.stoppedFailure)
                 }
@@ -1986,7 +1997,9 @@ final class ModelFront: @unchecked Sendable {
             // a new one), its model kept `slow` meanwhile, so the label does not fall back to `checking`.
             let abandoned = recheck && checking[target].map { now.timeIntervalSince($0) > 30 } ?? false
             if abandoned { checked[target] = (.slow, last?.bytes, now) }
-            if abandoned || checking[target] == nil && (last == nil || recheck && now.timeIntervalSince(last!.date) > 15) {
+            // A GLM or DeepSeek variant added after its base was checked is checked once more for what it reads.
+            let unsized = row.variantOf != nil && row.family != .qwen && variantBytes[row.id] == nil
+            if abandoned || checking[target] == nil && (last == nil || unsized || recheck && now.timeIntervalSince(last!.date) > 15) {
                 checking[target] = now
                 let settings = loaded.settings
                 Thread.detachNewThread { [self] in
@@ -2013,8 +2026,14 @@ final class ModelFront: @unchecked Sendable {
                     }
                     let recommended = state == .available ? path.map(Models.recommendedSampling) : nil
                     let outside = state == .available ? path.flatMap(Storage.expertsElsewhere)?.bytes : nil
+                    let variants =
+                        state == .available
+                        ? lock.withLock { lastEntries }.filter { $0["path"] as? String == path }.compactMap { entry in
+                            (entry["name"] as? String).flatMap { name in ExpertVariant.familyBytes(entry).map { (name, $0) } }
+                        } : []
                     lock.withLock {
                         if state == .available { expertsElsewhere[target] = outside }
+                        for (name, bytes) in variants { variantBytes[name] = bytes }
                         checked[target] = (state, bytes ?? checked[target]?.bytes, Date())
                         checking[target] = nil
                         if let recommended { recommendations[target] = recommended }

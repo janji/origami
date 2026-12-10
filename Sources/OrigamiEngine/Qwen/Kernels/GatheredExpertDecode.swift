@@ -299,7 +299,7 @@ public final class GatheredExpertDecode {
     static let deferredGridBytes = 24
     func encodeDeferredGroup(
         _ command: MTLCommandBuffer, layer: Int, inputBF16: MTLBuffer, buffers s: RegionBuffers,
-        grids: MTLBuffer, offset: Int
+        grids: MTLBuffer, offset: Int, widenInput: Bool = true
     ) throws {
         guard !active, fits(s, reads: [inputBF16, grids]), offset >= 0, offset + Self.deferredGridBytes <= grids.length,
             (0..<ModelContract.layers).contains(layer),
@@ -310,7 +310,8 @@ public final class GatheredExpertDecode {
         if let gguf = fused.gguf, let layout = ModelLayout.ggufExperts {
             return try gguf.encodeDeferredGroup(
                 command, layer: layout.layers[layer], input: inputBF16, records: s.descriptors, ranks: s.ranks,
-                grids: grids, offset: offset, floats: s.product, gate: s.gate, up: s.up, down: s.down)
+                grids: grids, offset: offset, floats: s.product, gate: s.gate, up: s.up, down: s.down,
+                widenInput: widenInput)
         }
         guard let gate = command.makeComputeCommandEncoder() else { throw EngineError("Deferred product encoder unavailable") }
         KernelProfile.note(gate, bytes: 2 * ModelLayout.experts.bytes(width: 2560, outputs: 640), times: (grids, offset + 4))
@@ -337,8 +338,9 @@ public final class GatheredExpertDecode {
         _ command: MTLCommandBuffer, pairs: MTLBuffer, table: (keys: MTLBuffer, slots: MTLBuffer),
         layer: Int, epoch: UInt32, buffers s: RegionBuffers, grids: MTLBuffer, offset: Int
     ) throws {
-        // The kernel reads keys[layer * 512 + id] and writes ten descriptors (80 bytes) and ten ranks.
-        guard (0..<48).contains(layer), pairs.length >= 80, table.keys.length >= 48 * 512 * 8, s.descriptors.length >= 80,
+        // The kernel reads keys[layer * experts + id] (`ExpertCache`'s geometry), writes ten descriptors (80 bytes) and ten ranks.
+        guard (0..<ExpertCache.layers).contains(layer), pairs.length >= 80,
+            table.keys.length >= ExpertCache.layers * ExpertCache.expertsPerLayer * 8, s.descriptors.length >= 80,
             s.ranks.length >= 40, offset >= 0, offset + Self.deferredGridBytes <= grids.length,
             [pairs, table.keys, table.slots, grids, s.descriptors, s.ranks].allSatisfy({ $0.device.registryID == device.registryID }),
             command.commandQueue.device.registryID == device.registryID,
@@ -648,7 +650,9 @@ public final class GatheredExpertDecode {
 
     // qmv_pinned_reference's scalar/lane arithmetic is unchanged. Only input,
     // weight and output addressing adds the independent expert dimension.
-    static let source = #"""
+    /// The residency table's stride is interpolated (`ExpertCache.expertsPerLayer`): for 512 the text is what it was.
+    package static var source: String {
+        #"""
         // Queued-experts decode: one thread builds a layer's resident group from the router's ranks and the cache's GPU
         // residency table, then writes both dispatch grids at the layer's widths (zero rows when nothing is resident). keys[layer * 512 + id]:
         // slot + 1 in the low 32 bits (0 = absent) and the epoch it was published in; slots[slot]: the record's address.
@@ -658,7 +662,7 @@ public final class GatheredExpertDecode {
             if (tid != 0) return;
             uint n = 0;
             for (uint rank = 0; rank < 10; ++rank) {
-                ulong entry = keys[layerEpoch.x * 512 + min(pairs[rank * 2 + 1], 511u)];
+                ulong entry = keys[layerEpoch.x * \#(ExpertCache.expertsPerLayer) + min(pairs[rank * 2 + 1], \#(ExpertCache.expertsPerLayer - 1)u)];
                 uint slot = uint(entry & 0xffffffffu);
                 if (slot != 0 && uint(entry >> 32) < layerEpoch.y) { records[n] = slots[slot - 1]; ranks[n] = rank; ++n; }
             }
@@ -701,4 +705,5 @@ public final class GatheredExpertDecode {
             if (lane == 0) out[rank*outputs+row] = round_bf16(result);
         }
         """#
+    }
 }

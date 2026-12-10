@@ -140,8 +140,9 @@ package struct MemoryGovernorPolicy: Sendable {
         let fresh = swapouts > observedSwapouts ? swapouts - observedSwapouts : 0
         let overrun = Self.subtract(footprint, hardCeiling)
         let lowAvailable = mode == .automatic && available < floor
+        // One small increment alone is another app's page going out, in either mode: a burst, pressure or an overrun cuts.
         if fresh > 0,
-            mode == .automatic || pressure.isElevated || overrun > 0
+            pressure.isElevated || overrun > 0
                 || swapWindowBytes >= Self.swapBurst || swapWindowSamples >= 2
         {
             pendingSwapRelief = true
