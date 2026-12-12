@@ -41,7 +41,7 @@ public final class PinnedReductions {
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .fast
-        let library = try device.makeLibrary(source: Self.source, options: options)
+        let library = try device.makeLibrary(source: ModelLayout.shape.metalDefines + Self.source, options: options)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else {
                 throw EngineError("Missing pinned reduction kernel: \(name)")
@@ -118,7 +118,7 @@ public final class PinnedReductions {
         output: MTLBuffer, rows: Int, width: Int, groupSize: Int,
         epsilon: Float = 1e-6
     ) throws {
-        guard (1...256).contains(rows), width == 10_240, groupSize == 2560,
+        guard (1...256).contains(rows), width == ModelLayout.shape.wide, groupSize == ModelLayout.shape.hidden,
             epsilon.isFinite, epsilon > 0, command.commandQueue.device.registryID == device.registryID,
             input.device.registryID == device.registryID, weights.device.registryID == device.registryID,
             output.device.registryID == device.registryID,
@@ -146,20 +146,21 @@ public final class PinnedReductions {
     }
 
     /// Compiles the `hc_exact_fusion` HC tile entry (idempotent). The kernel keeps 640 threads per
-    /// 2560-element group (four elements per thread), exactly encodeGroupedRMS's geometry.
+    /// 2560-element group (four elements per thread; hidden / 4 in general), exactly encodeGroupedRMS's geometry.
     func prepareHCFusedEntry() throws {
         guard hcFusedEntryPipeline == nil else { return }
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .fast
-        let library = try device.makeLibrary(source: Self.source + "\n" + HCExactFusionKernels.entrySource, options: options)
+        let library = try device.makeLibrary(
+            source: ModelLayout.shape.metalDefines + Self.source + "\n" + HCExactFusionKernels.entrySource, options: options)
         guard let function = library.makeFunction(name: HCExactFusionKernels.entryName) else {
             throw EngineError("Missing HC fused entry kernel")
         }
         let pipeline = try device.makeComputePipelineState(function: function)
-        guard pipeline.threadExecutionWidth == 32, pipeline.maxTotalThreadsPerThreadgroup >= 640 else {
-            throw EngineError("HC fused entry pipeline cannot hold 640 threads", code: "invalid_configuration")
+        guard pipeline.threadExecutionWidth == 32, pipeline.maxTotalThreadsPerThreadgroup >= ModelLayout.shape.hidden / 4 else {
+            throw EngineError("HC fused entry pipeline cannot hold \(ModelLayout.shape.hidden / 4) threads", code: "invalid_configuration")
         }
         hcFusedEntryPipeline = pipeline
     }
@@ -172,9 +173,9 @@ public final class PinnedReductions {
         _ command: MTLCommandBuffer, residual: MTLBuffer, weights: MTLBuffer, residualBF16: MTLBuffer,
         output: MTLBuffer, outputBF16: MTLBuffer, rows: Int, epsilon: Float = 1e-6
     ) throws {
-        let width = 10_240
-        let groupSize = 2560
-        let threads = 640
+        let width = ModelLayout.shape.wide
+        let groupSize = ModelLayout.shape.hidden
+        let threads = groupSize / 4
         guard let pipeline = hcFusedEntryPipeline else { throw EngineError("HC fused entry was not prepared") }
         let buffers = [residual, weights, residualBF16, output, outputBF16]
         guard (1...256).contains(rows), command.commandQueue.device.registryID == device.registryID,
@@ -182,7 +183,7 @@ public final class PinnedReductions {
             Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
             residual.length >= rows * width * 4, weights.length >= width * 2, residualBF16.length >= rows * width * 2,
             output.length >= rows * width * 4, outputBF16.length >= rows * width * 2,
-            threads <= pipeline.maxTotalThreadsPerThreadgroup, groupSize == 4 * threads
+            threads <= pipeline.maxTotalThreadsPerThreadgroup, threads == min(1024, ((groupSize + 127) / 128) * 32)
         else {
             throw EngineError("Invalid encoded HC fused entry geometry or buffers")
         }
@@ -204,23 +205,24 @@ public final class PinnedReductions {
     }
 
     /// SOURCE PLE multiplies BF16 key/query, then performs a BF16 row sum.
-    /// Each of 640 threads adds four contiguous products with BF16 rounding
+    /// Each of 640 threads (hidden / 4) adds four contiguous products with BF16 rounding
     /// after each addition. Its 20 native BF16 SIMD sums narrow before the
     /// final native BF16 SIMD sum. Row-simple (>=32 rows) and row-looped use
     /// this same per-row arithmetic. Up to 256 tokens, four branches each.
     public func pleDot(key: [Float], query: [Float]) throws -> [Float] {
-        guard !key.isEmpty, key.count == query.count, key.count % 2560 == 0,
-            key.count <= 256 * 4 * 2560
+        let hidden = ModelLayout.shape.hidden
+        guard !key.isEmpty, key.count == query.count, key.count % hidden == 0,
+            key.count <= 256 * 4 * hidden
         else {
             throw EngineError("Invalid pinned PLE dot geometry")
         }
-        guard pleDotPipeline.maxTotalThreadsPerThreadgroup >= 640 else {
+        guard pleDotPipeline.maxTotalThreadsPerThreadgroup >= hidden / 4 else {
             throw EngineError("Pinned PLE dot exceeds this pipeline's thread limit")
         }
         return try autoreleasepool {
             let left = try copyBuffer(key.map(BF16.encode))
             let right = try copyBuffer(query.map(BF16.encode))
-            let count = key.count / 2560
+            let count = key.count / hidden
             let output = try allocate(bytes: count * MemoryLayout<Float>.stride)
             let command = try commandBuffer("pinned-ple-dot")
             let encoder = try computeEncoder(command)
@@ -232,7 +234,7 @@ public final class PinnedReductions {
             encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.stride, index: 3)
             encoder.dispatchThreadgroups(
                 MTLSize(width: count, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 640, height: 1, depth: 1))
+                threadsPerThreadgroup: MTLSize(width: hidden / 4, height: 1, depth: 1))
             encoder.endEncoding()
             try complete(command)
             return read(output, count: count)
@@ -242,10 +244,11 @@ public final class PinnedReductions {
     /// The pleDot dispatch encoded into an owner's command: identical pipeline, 640-thread
     /// rows and BF16 inputs. `rows` counts token-branch rows of 2560 values.
     func encodePLEDot(_ command: MTLCommandBuffer, key: MTLBuffer, query: MTLBuffer, output: MTLBuffer, rows: Int) throws {
-        guard (1...(256 * 4)).contains(rows), pleDotPipeline.maxTotalThreadsPerThreadgroup >= 640,
+        let hidden = ModelLayout.shape.hidden
+        guard (1...(256 * 4)).contains(rows), pleDotPipeline.maxTotalThreadsPerThreadgroup >= hidden / 4,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             [key, query, output].allSatisfy({ $0.device.registryID == device.registryID }),
-            key.length >= rows * 2560 * 2, query.length >= rows * 2560 * 2, output.length >= rows * 4
+            key.length >= rows * hidden * 2, query.length >= rows * hidden * 2, output.length >= rows * 4
         else {
             throw EngineError("Invalid encoded PLE dot geometry or buffers")
         }
@@ -258,7 +261,7 @@ public final class PinnedReductions {
         encoder.setBytes(&rowCount, length: MemoryLayout<UInt32>.stride, index: 3)
         encoder.dispatchThreadgroups(
             MTLSize(width: rows, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 640, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: hidden / 4, height: 1, depth: 1))
         encoder.endEncoding()
     }
 
@@ -300,7 +303,8 @@ public final class PinnedReductions {
     /// The caller joins and validates finite nonnegative weights before use.
     package func encodeRouterSoftmax10(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer) throws {
         guard input.device.registryID == device.registryID, output.device.registryID == device.registryID,
-            input.length >= 40, output.length >= 40, input !== output,
+            input.length >= ModelLayout.shape.expertsPerToken * 4, output.length >= ModelLayout.shape.expertsPerToken * 4,
+            input !== output,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             softmaxPipeline.maxTotalThreadsPerThreadgroup >= 32
         else {
@@ -310,7 +314,7 @@ public final class PinnedReductions {
         encoder.setComputePipelineState(softmaxPipeline)
         encoder.setBuffer(input, offset: 0, index: 0)
         encoder.setBuffer(output, offset: 0, index: 1)
-        let shape: [UInt32] = [10, 0]
+        let shape: [UInt32] = [UInt32(ModelLayout.shape.expertsPerToken), 0]
         shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 2) }
         encoder.dispatchThreadgroups(
             MTLSize(width: 1, height: 1, depth: 1),
@@ -322,7 +326,8 @@ public final class PinnedReductions {
     /// original32-thread group and no host activation boundary.
     package func encodeRouterRows(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer, rows: Int) throws {
         guard (1...256).contains(rows), input.device.registryID == device.registryID, output.device.registryID == device.registryID,
-            input.length >= rows * 40, output.length >= rows * 40, input !== output,
+            input.length >= rows * ModelLayout.shape.expertsPerToken * 4,
+            output.length >= rows * ModelLayout.shape.expertsPerToken * 4, input !== output,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             softmaxPipeline.maxTotalThreadsPerThreadgroup >= 32
         else { throw EngineError("Invalid encoded router tile geometry") }
@@ -330,7 +335,7 @@ public final class PinnedReductions {
         e.setComputePipelineState(softmaxPipeline)
         e.setBuffer(input, offset: 0, index: 0)
         e.setBuffer(output, offset: 0, index: 1)
-        let shape: [UInt32] = [10, 0]
+        let shape: [UInt32] = [UInt32(ModelLayout.shape.expertsPerToken), 0]
         shape.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 2) }
         e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         e.endEncoding()
@@ -339,10 +344,11 @@ public final class PinnedReductions {
     /// Experts are canonical [tokens,10,hidden], weights are FP32 [tokens,10].
     /// SOURCE cached/sweep/workspace paths all materialize that FP32 product and
     /// reduce axis -2. col_reduce_small uses 8 lanes: p0+p8, p1+p9, p2...p7,
-    /// then a sequential reduction of those 8 partials. Final routed output is BF16.
-    public func weightedExpertReduce10(experts: [Float], weights: [Float], hiddenSize: Int = 2560) throws -> [Float] {
+    /// then a sequential reduction of those 8 partials (top-8: p0...p7 alone). Final routed output is BF16.
+    public func weightedExpertReduce10(experts: [Float], weights: [Float], hiddenSize: Int = ModelLayout.shape.hidden) throws -> [Float] {
+        let k = ModelLayout.shape.expertsPerToken
         guard hiddenSize > 0, hiddenSize <= 10_240, !experts.isEmpty,
-            experts.count % (10 * hiddenSize) == 0, experts.count <= Int(UInt32.max),
+            experts.count % (k * hiddenSize) == 0, experts.count <= Int(UInt32.max),
             weights.count == experts.count / hiddenSize
         else {
             throw EngineError("Invalid pinned ten-expert reduction geometry")
@@ -350,7 +356,7 @@ public final class PinnedReductions {
         return try autoreleasepool {
             let input = try copyBuffer(experts)
             return try weightedExpertReduce10(
-                buffer: input, tokens: experts.count / (10 * hiddenSize),
+                buffer: input, tokens: experts.count / (k * hiddenSize),
                 weights: weights, hiddenSize: hiddenSize)
         }
     }
@@ -358,10 +364,13 @@ public final class PinnedReductions {
     /// Direct buffer input preserves the exact existing canonical reduction
     /// pipeline, tree, BF16 boundary and joined output read. The caller retains
     /// the contribution owner until this command has joined.
-    public func weightedExpertReduce10(buffer input: MTLBuffer, tokens: Int, weights: [Float], hiddenSize: Int = 2560) throws -> [Float] {
-        guard (1...10240).contains(hiddenSize), tokens > 0, tokens <= Int(UInt32.max) / (10 * hiddenSize),
-            input.device.registryID == device.registryID, input.length >= tokens * 10 * hiddenSize * 4,
-            weights.count == tokens * 10
+    public func weightedExpertReduce10(
+        buffer input: MTLBuffer, tokens: Int, weights: [Float], hiddenSize: Int = ModelLayout.shape.hidden
+    ) throws -> [Float] {
+        let k = ModelLayout.shape.expertsPerToken
+        guard (1...10240).contains(hiddenSize), tokens > 0, tokens <= Int(UInt32.max) / (k * hiddenSize),
+            input.device.registryID == device.registryID, input.length >= tokens * k * hiddenSize * 4,
+            weights.count == tokens * k
         else { throw EngineError("Invalid direct ten-expert reduction geometry") }
         let count = tokens * hiddenSize
         return try withExtendedLifetime(input) {
@@ -381,11 +390,12 @@ public final class PinnedReductions {
     /// command. GPU readers and all buffers must be joined before scope exit.
     package func encodeWeightedExpertReduce10(
         _ command: MTLCommandBuffer, input: MTLBuffer, weights: MTLBuffer,
-        output: MTLBuffer, tokens: Int, hiddenSize: Int = 2560
+        output: MTLBuffer, tokens: Int, hiddenSize: Int = ModelLayout.shape.hidden
     ) throws {
+        let k = ModelLayout.shape.expertsPerToken
         guard tokens > 0, hiddenSize > 0, hiddenSize <= 10240,
-            tokens <= Int(UInt32.max) / (10 * hiddenSize), input.length >= tokens * 10 * hiddenSize * 4,
-            weights.length >= tokens * 10 * 4, output.length >= tokens * hiddenSize * 4
+            tokens <= Int(UInt32.max) / (k * hiddenSize), input.length >= tokens * k * hiddenSize * 4,
+            weights.length >= tokens * k * 4, output.length >= tokens * hiddenSize * 4
         else {
             throw EngineError("Invalid composed expert reduction geometry")
         }
@@ -407,7 +417,7 @@ public final class PinnedReductions {
     /// explicit precise rsqrt(sum + epsilon), and BF16 normalization. The optional
     /// query scale is first narrowed to BF16, matching MLXArray * Float semantics.
     public func l2Norm128(x: [Float], scale: Float? = nil) throws -> [Float] {
-        guard !x.isEmpty, x.count % 128 == 0, x.count <= 256 * 2048,
+        guard !x.isEmpty, x.count % 128 == 0, x.count <= 256 * ModelLayout.shape.gdnKeyWidth,
             scale == nil || scale!.isFinite
         else {
             throw EngineError("Invalid pinned GDN L2 geometry or scale")
@@ -425,8 +435,9 @@ public final class PinnedReductions {
     /// The baseline first widens BF16 A_log, applies FP32 precise exp and negate,
     /// multiplies the supplied BF16 softplus, then applies FP32 precise exp.
     public func gdnDecay(aLog: [Float], softplus: [Float]) throws -> [Float] {
-        guard aLog.count == 48, !softplus.isEmpty, softplus.count % 48 == 0,
-            softplus.count <= 256 * 48
+        let heads = ModelLayout.shape.gdnValueHeads
+        guard aLog.count == heads, !softplus.isEmpty, softplus.count % heads == 0,
+            softplus.count <= 256 * heads
         else {
             throw EngineError("Invalid pinned GDN decay geometry")
         }
@@ -449,9 +460,10 @@ public final class PinnedReductions {
     public func prepareGDN(query: [Float], keys: [Float], aLog: [Float], softplus: [Float]) throws
         -> (query: [Float], keys: [Float], decay: [Float])
     {
-        guard !query.isEmpty, query.count % 2048 == 0, query.count <= 256 * 2048,
-            keys.count == query.count, aLog.count == 48,
-            softplus.count == query.count / 2048 * 48
+        let (width, heads) = (ModelLayout.shape.gdnKeyWidth, ModelLayout.shape.gdnValueHeads)
+        guard !query.isEmpty, query.count % width == 0, query.count <= 256 * width,
+            keys.count == query.count, aLog.count == heads,
+            softplus.count == query.count / width * heads
         else {
             throw EngineError("Invalid pinned GDN preparation geometry")
         }
@@ -609,7 +621,7 @@ public final class PinnedReductions {
             device const ushort *softplus [[buffer(1)]], device float *output [[buffer(2)]],
             constant uint *shape [[buffer(3)]], uint index [[thread_position_in_grid]]) {
             if (index >= shape[0]) return;
-            float logarithm = from_bf16(aLog[index % 48]);
+            float logarithm = from_bf16(aLog[index % SHAPE_GDN_VALUE_HEADS]);
             float factor = from_bf16(softplus[index]);
             float inner = metal::precise::exp(logarithm);
             float product = -inner * factor;
@@ -671,7 +683,7 @@ public final class PinnedReductions {
             threadgroup bfloat partials[32];
             if (simdGroup == 0) partials[lane] = bfloat(0);
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint start = row * 2560 + tid * 4;
+            uint start = row * SHAPE_HIDDEN + tid * 4;
             bfloat total = bfloat(0);
             for (uint i = 0; i < 4; ++i) {
                 bfloat product = bfloat(as_type<bfloat>(key[start + i]) * as_type<bfloat>(query[start + i]));
@@ -739,23 +751,28 @@ public final class PinnedReductions {
 
         // Ten-expert weighted sum, one thread per output: FP32 products, MLX col_reduce_small order (p0+p8, p1+p9, p2..p7,
         // then a sequential sum of the eight partials), BF16-rounded output. Input [tokens][10][hidden], weights [tokens][10].
+        // Top-8: col_reduce_small's eight lanes hold p0...p7 alone (each + 0), then the same sequential sum.
         kernel void pinned_expert_reduce10(device const float *experts [[buffer(0)]], device const float *weights [[buffer(1)]],
             device float *output [[buffer(2)]], constant uint *shape [[buffer(3)]], uint index [[thread_position_in_grid]]) {
             if (index >= shape[1]) return;
             uint hidden = shape[0], row = index / hidden, column = index % hidden;
-            uint start = row * 10 * hidden + column;
+            uint start = row * SHAPE_TOPK * hidden + column;
             float parts[8];
             for (uint rank = 0; rank < 8; ++rank) {
-                float w = weights[row * 10 + rank];
+                float w = weights[row * SHAPE_TOPK + rank];
                 float product = (w == 0.0f) ? 0.0f : (experts[start + rank * hidden] * w);
                 parts[rank] = product + 0.0f;
             }
-            float w8 = weights[row * 10 + 8];
-            float w9 = weights[row * 10 + 9];
+            #if SHAPE_TOPK == 10
+            float w8 = weights[row * SHAPE_TOPK + 8];
+            float w9 = weights[row * SHAPE_TOPK + 9];
             float p8 = (w8 == 0.0f) ? 0.0f : (experts[start + 8 * hidden] * w8);
             float p9 = (w9 == 0.0f) ? 0.0f : (experts[start + 9 * hidden] * w9);
             parts[0] = p8 + parts[0];
             parts[1] = p9 + parts[1];
+            #elif SHAPE_TOPK != 8
+            #error "pinned_expert_reduce10 is written for 10 or 8 experts per token"
+            #endif
             float total = parts[0];
             for (uint rank = 1; rank < 8; ++rank) total = parts[rank] + total;
             output[index] = round_bf16(total);

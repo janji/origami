@@ -81,11 +81,11 @@ public final class GDNBufferRegion {
     ) throws -> Result {
         guard shouldContinue() else { throw IOOperationCancelled() }
         try state.validate()
-        let tokens = q.count / 2048
-        let stateCount = 48 * 128 * 128
+        let tokens = q.count / dims.gdnKeyWidth
+        let stateCount = dims.gdnStateCount
         let device = kernels.device
-        guard (1...256).contains(tokens), q.count == tokens * 2048, k.count == q.count,
-            v.count == tokens * 6144, z.count == v.count, decay.count == tokens * 48,
+        guard (1...256).contains(tokens), q.count == tokens * dims.gdnKeyWidth, k.count == q.count,
+            v.count == tokens * dims.gdnInner, z.count == v.count, decay.count == tokens * dims.gdnValueHeads,
             beta.count == decay.count, normWeights.count == 128, mask == nil || mask!.count == tokens
         else {
             throw EngineError("Invalid bounded GDN buffer region geometry")

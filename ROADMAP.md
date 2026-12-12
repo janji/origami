@@ -505,6 +505,54 @@ Branch `3.5` (branched from `3.3.5` with item 10 reverted). Targets on this Mac 
 - DeepSeek's `memory_limit` of 25 GB, in its entry and its preset, to automatic: macOS cut it within a minute of every load, 24 of 26 requests ran under a cut, and the kept level (0.18) guards only a limit the user did not set.
 - Hot copies: GLM's is off since 3 December and DeepSeek's is not on the drive. With Qwen's 43 GB there, ~78 GiB free on internal SSD (and 131 GiB after cleaning old runs): a 55–80 GB copy for DeepSeek or GLM unlocks dual-SSD streaming.
 
+## 0.21 3.3.6: no size of the model is fixed in the code; Qwen4-35B-A3B runs (owner, 2026-12-11)
+
+Found while production's model set was changed (Qwen IQ3_XXS, ISTA's Qwen Coder and DeepSeek Coder; GLM dropped). No engine change: `Sources/origami/` and `Models/ModelCompatibility.swift` only, so the arithmetic digest and the saved prompts stay. Causes are read from the code; none is reproduced in a check yet, which is each item's first step.
+
+| # | What goes wrong | Cause (as read) | Fix | Check |
+|---|---|---|---|---|
+| M1 | "Found on this Mac" offers the GGUF a registered Qwen model reads its experts from (the Coder's `…IQ1_M-00001-of-00002.gguf`), as if it were another model to add | `ModelFront.known` holds registered paths and the configured model, not the files a registered folder's `gguf-experts.json` names | add `Storage.expertsElsewhere(folder).files` of every registered Qwen folder to `known` | cli-checks: a stub folder with `gguf-experts.json` beside its GGUF; the search lists neither |
+| M2 | Qwen4-35B-A3B (`qwen4exp`, 40 layers, hidden 2,048, 256 experts, 8 per token) is listed as "Qwen3.8-Flash-Next · converts once"; `model add` would refuse it later ("its geometry differs"), not confirmed by a run | `ModelCompatibility.check` gives `.converts` after `CheckpointConverter.ggufProblem`, which looks at the architecture name, rotations and tensor types, never at the geometry the converter then requires | move the converter's geometry test (layers, hidden size, expert count against `ModelContract.geometry`) into `ggufProblem`, so the search, `/v1/models/check` and `model add` refuse with one sentence | engine-checks: a header with the 35B's dimensions is refused by `check(local:)`; the real sizes still convert |
+| M3 | The storage map calls the hot copy of the model in use "unused" and offers Remove (production's Qwen copy, 43 GB, was removed that way on 2026-12-11 by a clean-up that trusted the flag) | the copy's folder key (`…-30f7d9a99e40`) is not among the fingerprints the map knows for the registered model (its manifest says `b22db66ed634…`), so `gone(model, id)` is true; why the keys differ (standalone folder, an earlier key kept) is to be found | the map takes the key the server itself attaches (`Stores`' store name for the model), and never marks unused a copy a registered model resolves to | engine- or cli-check: a registered Qwen folder with experts elsewhere and a hot copy under the key the server uses; the item is in use and has no Remove |
+| M4 | A split GGUF with a part missing may still be offered (the Coder's table shard was deleted; the list still said "converts once" while a search was running) | not read yet: the list may have been the cached one | look first; if real, the search refuses an incomplete set as `model add` does | with the fix, if any |
+
+**The owner widened it the same evening: "build 3.3.6 and add the machinery to run Qwen4 35B", then "make all hardwired values dynamic", the maximum context and the hot copy's free-space rule included.** So M1–M4 ship in 3.3.6 (M1 and M3 are built, their checks pass), M2 becomes "a shape Origami has no checked kernels for is refused in the search with one sentence", and the Qwen engine takes every dimension from the checkpoint.
+
+**The shape.** `QwenShape` (`Models/QwenShape.swift`) is read from config.json and set with the layout (`ModelLayout.shape`) before anything is sized or compiled. `QwenShape.flash` holds the numbers that were literals; shader text gets them as `#define SHAPE_*`, so for Flash every kernel compiles to the constants it had and the output stays bit for bit (the proof: the bitwise checks, then the same tokens on replayed turns). `ModelContract.layers` (48) and `.experts` (512) stay as the key space (`layer * 512 + expert` in caches, counts, hot copies, packs), so nothing stored for Flash changes; a smaller model uses part of it, as a pruned GGUF already does. A shape runs only when its kernels are checked against the host reference (`QwenShape.verified`: Flash and the 35B); another is refused with the key that differs.
+
+| | Flash | Qwen4-35B-A3B | Where it was fixed |
+|---|---|---|---|
+| layers / hidden | 48 / 2,560 | 40 / 2,048 | loops, every workspace, shader text |
+| experts, per token, width | 512, 10, 640 | 256, 8, 512 | record layout, the top-10 buffers and reduce, tiles |
+| attention heads (per KV head) | 24 (12) | 16 (8) | threadgroup shapes of the prompt-attention kernels |
+| GDN value heads (per key head) | 48 (3) | 32 (2) | `hv / 3`, the 80-group convolution, state layout |
+| hyper-connection low rank | 320 | 256 | the decode up kernel's two-chunk body |
+| n-gram table rows, row bytes | 320,001,536, 100 | 160,003,584, 80 | `ModelContract.pleRows`, stores, packs, the device reader |
+| maximum context | 262,144 | 1,048,576 as declared | `ModelContract.maximumContext` (47 uses) |
+
+Unchanged between the two, so their formats stay: the KV row (2 × 256), the indexer (4 × 128, budget 2,048), the GDN key side (16 × 128), 4 streams, the vocabulary and the tokenizer's tokens and merges.
+
+**Tracks** (side by side in worktrees, after the foundation commit; each keeps Flash bit-identical and adds the host-reference check for the second shape in its files):
+
+| Track | Files | Hard part |
+|---|---|---|
+| L load | `Formats/` (the converter writes config.json from the GGUF's own metadata instead of downloading Flash's; expert shapes; PLE row bytes in stores and packs), `Models/` (`requireTensors`, the search's verdict = M2), `origami/` (record sizes, status) | a 35B GGUF converts and opens |
+| E execution | `Qwen/Execution`, `Qwen/Streaming`, `Conversation/` state layouts, `Memory/`, `Planning/` | literals with two meanings (10,240 = 4 × hidden and the GDN convolution; 640 = expert width and the indexer row; 512 = experts and the KV row; 48 = layers and GDN value heads) |
+| K kernels | `Qwen/Kernels`, `Qwen/Layers` | the low-rank-256 up kernel, the 8-way expert reduce, GDN's value-head ratio |
+| A attention | `Qwen/Attention` | tiles built from 12 heads per KV head and 6 head quads |
+
+**Gates.** Offline: full suite and the arithmetic digest on Flash; a synthetic small-shape check where the kernels allow one. Live, Flash: the same tokens as 3.3.5 on replayed turns. Live, 35B (`~/Models/llm/gguf/qwen4-35b-a3b-unsloth`, internal drive, a test server): it converts, loads and answers; next-token agreement with llama.cpp b12977 on the same file is the quality number, because the conversion re-quantizes its Q5_K–Q8_0 dense weights to 4-bit (D4's known cost) and no claim is made beyond what is measured. Text only: its vision file is separate and the vision encoder's output width is Flash's.
+
+**Also dynamic in 3.3.6.** The maximum context comes from the checkpoint (`max_position_embeddings`), bounded by what the context stores are checked for. The hot copy keeper's reserve (20 GB fixed, `HotCopyKeeper.keepFree`) becomes 5% of the drive, at least 5 GB and at most 20 GB (unchanged on a drive of 400 GB or more), with a setting to state it.
+
+**Result (2026-12-12): built on branch `3.3.6`, every gate passed; deployment and the push wait for the owner.** Five tracks (load, execution, kernels, attention, then the context stores on the owner's "do rebuild the formats"). Full suite on the final build: 862 checks, 0 failed, 4 skipped (reference files not set). Flash and the DeepSeek Coder write the same reasoning and reply as 3.3.5 on every replayed turn (Qwen q00–q03, DeepSeek d00–d01; kit `waves`, stages `a335` and `c336`). The 35B converts in a minute, loads in 6 s and wrote 13–23 tok/s on 14 short prompts (a build was compiling beside it); 8 of 14 greedy replies equal Splash's on the same file, none garbled. The first live run found what the per-kernel checks had not: the template's variable named `call`, and two span guards of the gathered GGUF kernels still counting ten experts. Not run: a real conversation past 262,144 tokens; the paged attention library at 16 heads; GLM (no build on the drive). M4 was a stale list, not a fault. The served context is the checkpoint's up to 1,048,576: past 262,144 a wide build is compiled (four-word softmax mask, 4,096 pages, top-k over 262,144 columns) and the two fused in-memory prompt kernels refuse; up to 262,144 nothing changed.
+
+The owner's word on the 35B (2026-12-12): "mention it as compatible but do not make it an officially supported model": the README and docs/models.md say so, `origami setup` does not offer it, and it is not part of a release's measurements.
+
+Still not in it: `hot_copy_keep` from the dashboard; a word when a request names another model while `list_models` is off.
+
+Release: the full suite once, cli-checks and the dashboard checks, then 3.3.6 by the usual recipe; production's model list is the live test of M1 and M3. Deployment and the push stay the owner's.
+
 ## 1. Phase 0: done
 
 H1 and H2 were done on 2026-11-10, H3 on 2026-11-11. H3's screen on the real GLM and DeepSeek (one cold start per variant, replies identical to control everywhere) found no experiment switch that beats the default by 3%: early prefetch, prefetch into allocated slots, arriving-first, read lanes at any worker count, buffered reads, the protected cache, compact shrink, the admission variants, grouped prefill gate/up, Engram overlap and memo are neutral or worse; adaptive prefetch off, warm-after-restore and one prompt slice hurt. They are deleted (S4). Not screened: Qwen's switches, DeepSeek's restore and startup looks, the draft items (parked), and O18, which refuses exact mode. The screen's own findings were fixed and confirmed on the real models the same day (the hedge rule, the restart reply, the second long conversation); what is left of them is parked in section 7 (drive slowdown, GLM resume points). Baselines on 3.1 (short runs, 8 GB copy): first token on a 2,500-token prompt GLM 80 s, DeepSeek 149 s, Qwen 37 s; 200-token decode 0.72, 1.08 and 6.59 tok/s.

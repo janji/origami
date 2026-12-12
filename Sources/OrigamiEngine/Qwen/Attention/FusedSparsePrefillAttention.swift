@@ -4,8 +4,9 @@
 /// fragment orders and value staging from paged_attention_sgf.h) and the split combine of
 /// `splash_attention_combine_splits` (paged_attention_tile.h), over Origami's K8 union lists and page table.
 /// - Lists: per 8-query group and union K8 tile, the eight rows' 8-bit key masks (two words).
-/// - Attention: one 384-thread group per (key-range split, 8-query group, KV head); 12 SIMD groups own 8 of the
-///   96 fused (query, head) rows each, Q in registers, K read from device, V staged transposed; per step four
+/// - Attention: one group per (key-range split, 8-query group, KV head) of 32 threads per head of the KV head (384 in
+///   Flash); a SIMD group per head owns 8 of the 8 x heads-per-KV fused (query, head) rows (96 in Flash), Q in
+///   registers, K read from device, V staged transposed; per step four
 ///   union tiles (32 keys): QK as 128 FP32 MMAs, scores x 1/16, an online softmax whose running maximum is an
 ///   integer power of two, weights cut to BF16, PV as 128 MMAs; FP32 partial O, maximum exponent and sum.
 /// - Reduce: one thread per output element combines the splits in order, divides once and stores BF16-rounded
@@ -20,13 +21,15 @@ package enum FusedSparsePrefillAttention {
         /// Partials start at byte 0 of the score scratch (over the compact metadata, read before by the lists).
         package let splits, splitTiles, groups, statisticsOffset, masksOffset: Int
     }
-    package static func layout(_ reuse: CompactPrefillReuse.Layout, rows: Int, keys: Int) throws -> Layout {
+    package static func layout(
+        _ reuse: CompactPrefillReuse.Layout, rows: Int, keys: Int, shape: QwenShape = ModelLayout.shape
+    ) throws -> Layout {
         func aligned(_ n: Int) -> Int { (n + 255) / 256 * 256 }
         let groups = (rows + 7) / 8
         let masksBytes = groups * reuse.maximumUnionTiles * 8
         let masksOffset = (reuse.compact.bytes - masksBytes) / 256 * 256
-        let partialBytes = groups * 2 * 96 * 256 * 4
-        let statisticBytes = groups * 2 * 96 * 2 * 4
+        let partialBytes = groups * 2 * shape.tileRows * 256 * 4
+        let statisticBytes = groups * 2 * shape.tileRows * 2 * 4
         var splits = maximumSplits
         while splits > 0 && aligned(splits * partialBytes) + aligned(splits * statisticBytes) > masksOffset { splits -= 1 }
         guard splits > 0, masksOffset >= reuse.compact.probabilitiesOffset else {
@@ -89,9 +92,9 @@ package enum FusedSparsePrefillAttention {
             }
         }
 
-        // Splash q8sgf::sparse_tile for BF16 K/V over a K8 union list. Grid (splits, 8-query groups, KV heads), 384
-        // threads. Lane (fm, fn) of SIMD group sg holds fused rows f = sg * 8 + fn and f + 1 (query f / 12, heads
-        // kv * 12 + f % 12 and the next). Slot s of a step is union tile s: S^T tile s has key tile * 8 + fm in row
+        // Splash q8sgf::sparse_tile for BF16 K/V over a K8 union list. Grid (splits, 8-query groups, KV heads),
+        // SHAPE_TILE_THREADS threads. Lane (fm, fn) of SIMD group sg holds fused rows f = sg * 8 + fn and f + 1 (query
+        // f / SHAPE_HEADS_PER_KV, heads kv * SHAPE_HEADS_PER_KV + f % SHAPE_HEADS_PER_KV and the next). Slot s of a step is union tile s: S^T tile s has key tile * 8 + fm in row
         // fm, and the PV MMA of step s reads that tile's eight keys, so a row's keys always meet the same MMA
         // positions. Split `split` takes the union tiles in [split, split + 1) x shape[6].
         struct origami_fs_scratch {
@@ -123,11 +126,11 @@ package enum FusedSparsePrefillAttention {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint begin = range[0], end = range[1];
             ORIGAMI_FRAG(lane, fm, fn)
-            const uint row = sg * 8 + fn, queryRow = row / 12, query = tileGroup * 8 + queryRow;
+            const uint row = sg * 8 + fn, queryRow = row / SHAPE_HEADS_PER_KV, query = tileGroup * 8 + queryRow;
             const bool active = query < shape[0];
             uint q[4][8];
             {
-                device const ushort *q0 = queries + (min(query, shape[0] - 1) * 24 + kvHead * 12 + row % 12) * 256, *q1 = q0 + 256;
+                device const ushort *q0 = queries + (min(query, shape[0] - 1) * SHAPE_HEADS + kvHead * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV) * 256, *q1 = q0 + 256;
                 #pragma unroll
                 for (uint b = 0; b < 4; ++b)
                     #pragma unroll
@@ -151,7 +154,7 @@ package enum FusedSparsePrefillAttention {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 // V of the step's 32 keys as [dimension][place]; keys past the list or past n are zero.
-                for (uint chunk = tid; chunk < 1024; chunk += 384) {
+                for (uint chunk = tid; chunk < 1024; chunk += SHAPE_TILE_THREADS) {
                     uint token = chunk / 32, first = (chunk % 32) * 8, slot = token / 8, k = token % 8;
                     uint tile = scratch.tiles[slot];
                     uint4 data = uint4(0);
@@ -249,19 +252,19 @@ package enum FusedSparsePrefillAttention {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             uint slot = (split * shape[5] + tileGroup) * 2 + kvHead;
-            device float *target = partials + slot * 96 * 256;
+            device float *target = partials + slot * SHAPE_TILE_ROWS * 256;
             #pragma unroll
             for (uint d = 0; d < 32; ++d) {
                 target[row * 256 + 8 * d + fm] = output[d].x;
                 target[(row + 1) * 256 + 8 * d + fm] = output[d].y;
             }
             if (fm == 0) {
-                device float *stat = statistics + (slot * 96 + row) * 2;
+                device float *stat = statistics + (slot * SHAPE_TILE_ROWS + row) * 2;
                 stat[0] = float(rowMax.x); stat[1] = rowSum.x; stat[2] = float(rowMax.y); stat[3] = rowSum.y;
             }
         }
 
-        // Grid (24 heads, rows), 256 threads: the splits in order, each scaled by 2^(its exponent - the largest),
+        // Grid (heads, rows), 256 threads: the splits in order, each scaled by 2^(its exponent - the largest),
         // one division, BF16-rounded FP32 out. A row with no selected key averages every key with weight
         // BF16(1/n), as the current softmax's uniform default does.
         kernel void origami_fused_sparse_reduce(device const float *partials [[buffer(0)]],
@@ -269,7 +272,7 @@ package enum FusedSparsePrefillAttention {
             ORIGAMI_KV_ARGS values [[buffer(3)]], device float *out [[buffer(4)]], constant uint *shape [[buffer(5)]],
             uint2 group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
             uint head = group.x, query = group.y, n = shape[1], groups = shape[5], splits = shape[7];
-            uint kvHead = head / 12, row = (query % 8) * 12 + head % 12, tileGroup = query / 8;
+            uint kvHead = head / SHAPE_HEADS_PER_KV, row = (query % 8) * SHAPE_HEADS_PER_KV + head % SHAPE_HEADS_PER_KV, tileGroup = query / 8;
             float o = 0.0f, sum = 0.0f;
             if (min(counts[query], origami_compact_max) == 0) {
                 float uniform = round_bf16(1.0f / float(n));
@@ -278,15 +281,15 @@ package enum FusedSparsePrefillAttention {
             } else {
                 float maximum = float(origami_fs_floor);
                 for (uint s = 0; s < splits; ++s)
-                    maximum = max(maximum, statistics[(((s * groups + tileGroup) * 2 + kvHead) * 96 + row) * 2]);
+                    maximum = max(maximum, statistics[(((s * groups + tileGroup) * 2 + kvHead) * SHAPE_TILE_ROWS + row) * 2]);
                 for (uint s = 0; s < splits; ++s) {
-                    uint at = ((s * groups + tileGroup) * 2 + kvHead) * 96 + row;
+                    uint at = ((s * groups + tileGroup) * 2 + kvHead) * SHAPE_TILE_ROWS + row;
                     float weight = origami_fs_pow2(int(statistics[at * 2] - maximum));
                     o += partials[at * 256 + d] * weight;
                     sum += statistics[at * 2 + 1] * weight;
                 }
             }
-            out[(query * 24 + head) * 256 + d] = round_bf16(o / sum);
+            out[(query * SHAPE_HEADS + head) * 256 + d] = round_bf16(o / sum);
         }
         """#
 }

@@ -6,7 +6,9 @@ import Metal
 /// of this architecture (the original release, its fine-tunes, other conversions)
 /// can run if its quantization layout has kernels (`QuantizationScheme`).
 public enum ModelContract {
-    public static let maximumContext = 262_144
+    /// The longest context any shape is served at: what the stores and the wide attention build address
+    /// (`PinnedAttention.maximumContext`). A model's own is `QwenShape.servedContext`.
+    public static let maximumContext = 1_048_576
     public static let layers = 48
     public static let experts = 512
     public static let pleShards = 128
@@ -24,12 +26,38 @@ public enum ModelContract {
         "hc_count": 4, "hc_lowrank": 320, "heads_per_ngram": 8,
     ]
 
+    /// The shape a config's text block describes, when the kernels are checked for it (`QwenShape.verified`). A pruned
+    /// GGUF keeps fewer routed experts than its shape has: the engine keeps every id and never routes the others.
+    public static func shape(text: [String: Any], ggufExperts: Bool) throws -> QwenShape {
+        let given = try QwenShape(text: text)
+        if QwenShape.verified.contains(where: { given.difference(from: $0) == nil }) { return given }
+        if ggufExperts, given.experts >= given.expertsPerToken {
+            for full in QwenShape.verified where full.experts > given.experts {
+                if let widened = try? QwenShape(text: text, expertsOf: full.experts), widened.difference(from: full) == nil {
+                    return widened
+                }
+            }
+        }
+        // Named against the nearest shape: the one with the same hidden size, else Flash.
+        let nearest = QwenShape.verified.first { $0.hidden == given.hidden } ?? .flash
+        throw EngineError(given.difference(from: nearest) ?? "its geometry differs", code: "model_incompatible")
+    }
+    /// The shape of a checkpoint's config.json (`validate` accepts it).
+    public static func shape(config: Data) throws -> QwenShape {
+        let root = (try? JSONSerialization.jsonObject(with: config) as? [String: Any]) ?? [:]
+        let quantization = root["quantization"] as? [String: Any] ?? root["quantization_config"] as? [String: Any]
+        return try shape(
+            text: root["text_config"] as? [String: Any] ?? root, ggufExperts: quantization?["expert_format"] as? String == "gguf")
+    }
+
     /// Checks the architecture and returns the quantization scheme. Throws only for a
     /// checkpoint these kernels cannot run correctly; the message says what differs.
     @discardableResult
     public static func validate(config: Data) throws -> QuantizationScheme {
         func incompatible(_ what: String) -> EngineError {
-            EngineError("This checkpoint is not a supported Qwen3.8-Flash-Next build: \(what)", code: "model_incompatible")
+            EngineError(
+                "This checkpoint is not a supported qwen4exp build (Qwen3.8-Flash-Next, Qwen4-35B-A3B): \(what)", code: "model_incompatible"
+            )
         }
         guard let root = try? JSONSerialization.jsonObject(with: config) as? [String: Any] else {
             throw incompatible("config.json is not JSON")
@@ -39,21 +67,12 @@ public enum ModelContract {
         }
         let text = root["text_config"] as? [String: Any] ?? root
         let quantization = root["quantization"] as? [String: Any] ?? root["quantization_config"] as? [String: Any]
-        for (key, expected) in geometry {
-            guard let value = text[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else {
-                throw incompatible("\(key) is \(text[key] ?? "missing"), expected \(expected)")
-            }
-            // A pruned GGUF keeps fewer routed experts: the engine keeps 512 per layer and never routes the others.
-            if key == "num_experts", quantization?["expert_format"] as? String == "gguf", (10...experts).contains(value.intValue),
-                value.doubleValue == Double(value.intValue)
-            {
-                continue
-            }
-            guard value.doubleValue == Double(expected) else { throw incompatible("\(key) is \(value), expected \(expected)") }
+        let shape: QwenShape
+        do { shape = try Self.shape(text: text, ggufExperts: quantization?["expert_format"] as? String == "gguf") } catch {
+            throw incompatible((error as? EngineError)?.description ?? "\(error)")
         }
-        let expectedLayers = (0..<layers).map { $0 % 4 == 3 ? "full_attention" : "linear_attention" }
         let rope = text["rope_parameters"] as? [String: Any] ?? [:]
-        guard (text["layer_types"] as? [String]).map({ $0 == expectedLayers }) ?? true,
+        guard (text["layer_types"] as? [String]).map({ $0 == shape.layerTypes }) ?? true,
             (text["output_gate_type"] as? String ?? "sigmoid") == "sigmoid",
             (text["partial_rotary_factor"] as? Double ?? 0.25) == 0.25,
             ((rope["rope_theta"] ?? text["rope_theta"]) as? NSNumber)?.doubleValue ?? 10_000_000 == 10_000_000
@@ -62,13 +81,13 @@ public enum ModelContract {
         }
         // Config's PLE layer ID is one-based; the tensors live under zero-based layer 1.
         guard (text["ple_layer_ids"] as? [Int]).map({ $0 == [2] }) ?? true else { throw incompatible("PLE layer differs") }
-        return try scheme(quantization)
+        return try scheme(quantization, layers: shape.layers)
     }
 
     /// Reads the MLX quantization block: 4-bit affine with group 64 or 32 and a 4-bit group-32 PLE
     /// table. Overrides on the matrices kept as floats (`floatModules`) are dequantized at load; any
     /// other override that differs from the global layout needs its own kernels.
-    static func scheme(_ quantization: [String: Any]?) throws -> QuantizationScheme {
+    static func scheme(_ quantization: [String: Any]?, layers: Int = layers) throws -> QuantizationScheme {
         guard let quantization else {
             throw EngineError(
                 "This checkpoint is unquantized; `origami model add <folder>` converts it once to 4-bit", code: "model_incompatible")

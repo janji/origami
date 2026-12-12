@@ -24,12 +24,15 @@ package final class QSAFilePageStore: @unchecked Sendable {
             throw EngineError("Invalid file-KV extent quota")
         }
         let slots = Int(diskBytes / UInt64(pageBytes))
-        // 32 SHA256s, generation, written-byte count, bounded free stack and view count.
-        // 256B/slot additionally admits the page lease/immutable-page objects.
-        let slab = (slots * (1024 + 8 + 4 + 4 + 4) + pageBytes + 16383) / 16384 * 16384
         return Layout(
-            slots: slots, slabBytes: slab,
-            metadataBytes: UInt64(slab + slots * 256 + 131072), diskBytes: diskBytes)
+            slots: slots, slabBytes: slabBytes(slots: slots), metadataBytes: metadataBytes(diskBytes: diskBytes), diskBytes: diskBytes)
+    }
+    // 32 SHA256s, generation, written-byte count, bounded free stack and view count.
+    private static func slabBytes(slots: Int) -> Int { (slots * (1024 + 8 + 4 + 4 + 4) + pageBytes + 16383) / 16384 * 16384 }
+    /// The slab, plus 256 B a slot for the page lease/immutable-page objects.
+    package static func metadataBytes(diskBytes: UInt64) -> UInt64 {
+        let slots = Int(diskBytes / UInt64(pageBytes))
+        return UInt64(slabBytes(slots: slots) + slots * 256 + 131072)
     }
     package struct Snapshot: Codable, Sendable {
         package let diskQuotaBytes, liveBytes, highWaterBytes, writtenBytes, readBytes, metadataBytes: UInt64

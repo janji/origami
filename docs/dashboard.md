@@ -123,7 +123,7 @@ phone width and from the keyboard.
 **Change…** on the hot copy (Models, where the experts are read from) shows a bar graph of the experts' popularity:
 one bar per group of experts in the order the copy takes them (most used at the left), its height the uses per expert
 (a log scale when they span orders of magnitude). Bars inside the size you choose are solid, the rest faint; a dashed
-mark shows what the copy holds now, and what the drive cannot hold (its free space less the 20 GB it keeps) is hatched.
+mark shows what the copy holds now, and what the drive cannot hold (its free space less what it keeps free, `hot_copy_free`) is hatched.
 The slider sets the size in GB or as a share of the experts (**GB** / **% of experts**); two lines follow it: the
 share of expert uses the size covers, and how often the last expert in and the next one left out are used. **Use this**
 saves it as `hot_copy` in GB; **Automatic** and **Off** stay in the menu beside it. Until a thousand tokens are counted

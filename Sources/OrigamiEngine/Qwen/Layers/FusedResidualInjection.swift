@@ -51,7 +51,7 @@ public final class FusedResidualInjection {
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
-        let library = try device.makeLibrary(source: Self.source, options: options)
+        let library = try device.makeLibrary(source: ModelLayout.shape.metalDefines + Self.source, options: options)
         guard let function = library.makeFunction(name: "residual_injection") else {
             throw EngineError("Missing residual injection kernel")
         }
@@ -71,7 +71,7 @@ public final class FusedResidualInjection {
         gates: MTLBuffer, result: MTLBuffer, exceptions: MTLBuffer
     ) throws {
         let buffers = [output, residual, gates, result, exceptions]
-        let sizes = [rows * 2560 * 4, rows * 10240 * 4, rows * 4 * 4, rows * 10240 * 4, 4]
+        let sizes = [rows * dims.hidden * 4, rows * dims.wide * 4, rows * 4 * 4, rows * dims.wide * 4, 4]
         guard (1...256).contains(rows),
             zip(buffers, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
@@ -80,7 +80,7 @@ public final class FusedResidualInjection {
         else { throw EngineError("Invalid residual injection tile buffers") }
         e.setComputePipelineState(pipeline)
         for (i, buffer) in [output, residual, gates, result].enumerated() { e.setBuffer(buffer, offset: 0, index: i) }
-        var count = UInt32(rows * 10240)
+        var count = UInt32(rows * dims.wide)
         e.setBytes(&count, length: 4, index: 4)
         e.setBuffer(exceptions, offset: 0, index: 5)
         e.dispatchThreads(
@@ -98,7 +98,7 @@ public final class FusedResidualInjection {
         gates: MTLBuffer, result: MTLBuffer, exceptions: MTLBuffer
     ) throws {
         let buffers = [output, residual, gates, result, exceptions]
-        let sizes = [2560 * 4, 10240 * 4, 4 * 4, 10240 * 4, 4]
+        let sizes = [dims.hidden * 4, dims.wide * 4, 4 * 4, dims.wide * 4, 4]
         guard zip(buffers, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
@@ -106,11 +106,11 @@ public final class FusedResidualInjection {
         else { throw EngineError("Invalid decode residual injection buffers") }
         encoder.setComputePipelineState(pipeline)
         for (index, buffer) in [output, residual, gates, result].enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
-        var count: UInt32 = 10240
+        var count = UInt32(dims.wide)
         encoder.setBytes(&count, length: 4, index: 4)
         encoder.setBuffer(exceptions, offset: 0, index: 5)
         encoder.dispatchThreads(
-            MTLSize(width: 10240, height: 1, depth: 1),
+            MTLSize(width: dims.wide, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         encoder.endEncoding()
     }
@@ -124,7 +124,7 @@ public final class FusedResidualInjection {
         gate: MTLBuffer, result: MTLBuffer, exceptions: MTLBuffer
     ) throws {
         let buffers = [shared, routedBF16, gate, result, exceptions]
-        let sizes = [2560 * 4, 2560 * 4, 4, 2560 * 4, 4]
+        let sizes = [dims.hidden * 4, dims.hidden * 4, 4, dims.hidden * 4, 4]
         guard zip(buffers, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
@@ -132,11 +132,11 @@ public final class FusedResidualInjection {
         else { throw EngineError("Invalid shared/routed combination buffers") }
         encoder.setComputePipelineState(pipeline)
         for (index, buffer) in [shared, routedBF16, gate, result].enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
-        var count: UInt32 = 2560
+        var count = UInt32(dims.hidden)
         encoder.setBytes(&count, length: 4, index: 4)
         encoder.setBuffer(exceptions, offset: 0, index: 5)
         encoder.dispatchThreads(
-            MTLSize(width: 2560, height: 1, depth: 1),
+            MTLSize(width: dims.hidden, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         encoder.endEncoding()
     }
@@ -145,23 +145,23 @@ public final class FusedResidualInjection {
         output: [Float], residual: [Float], gates: [Float],
         shouldContinue: () -> Bool = { true }
     ) throws -> [Float] {
-        guard !residual.isEmpty, residual.count % 10240 == 0,
-            (1...8192).contains(residual.count / 10240),
-            output.count == residual.count / 4, gates.count == residual.count / 2560
+        guard !residual.isEmpty, residual.count % dims.wide == 0,
+            (1...8192).contains(residual.count / dims.wide),
+            output.count == residual.count / 4, gates.count == residual.count / dims.hidden
         else {
             throw EngineError("Invalid residual injection geometry")
         }
         guard shouldContinue() else { throw IOOperationCancelled() }
-        let rows = residual.count / 10240
+        let rows = residual.count / dims.wide
         var result = [Float]()
         result.reserveCapacity(residual.count)
         for start in stride(from: 0, to: rows, by: 256) {
             try autoreleasepool {
                 guard shouldContinue() else { throw IOOperationCancelled() }
                 let count = min(256, rows - start)
-                let elements = count * 10240
-                let x = try copy(output, range: (start * 2560)..<((start + count) * 2560))
-                let r = try copy(residual, range: (start * 10240)..<((start + count) * 10240))
+                let elements = count * dims.wide
+                let x = try copy(output, range: (start * dims.hidden)..<((start + count) * dims.hidden))
+                let r = try copy(residual, range: (start * dims.wide)..<((start + count) * dims.wide))
                 let g = try copy(gates, range: (start * 4)..<((start + count) * 4))
                 let y = try allocate(bytes: elements * 4)
                 let exceptional = try allocate(bytes: 4)
@@ -194,8 +194,8 @@ public final class FusedResidualInjection {
                     repairedTiles += 1
                     result.append(
                         contentsOf: try Self.reference(
-                            output: Array(output[(start * 2560)..<((start + count) * 2560)]),
-                            residual: Array(residual[(start * 10240)..<((start + count) * 10240)]),
+                            output: Array(output[(start * dims.hidden)..<((start + count) * dims.hidden)]),
+                            residual: Array(residual[(start * dims.wide)..<((start + count) * dims.wide)]),
                             gates: Array(gates[(start * 4)..<((start + count) * 4)])))
                 } else {
                     result.append(contentsOf: UnsafeBufferPointer(start: y.contents().assumingMemoryBound(to: Float.self), count: elements))
@@ -206,17 +206,17 @@ public final class FusedResidualInjection {
     }
 
     public static func reference(output: [Float], residual: [Float], gates: [Float]) throws -> [Float] {
-        let tokens = residual.count / 10240
-        guard !residual.isEmpty, residual.count % 10240 == 0, output.count == tokens * 2560, gates.count == tokens * 4 else {
+        let tokens = residual.count / dims.wide
+        guard !residual.isEmpty, residual.count % dims.wide == 0, output.count == tokens * dims.hidden, gates.count == tokens * 4 else {
             throw EngineError("Invalid hyper injection geometry")
         }
         var result = residual
         for token in 0..<tokens {
             for branch in 0..<4 {
-                for column in 0..<2560 {
-                    let index = token * 10240 + branch * 2560 + column
+                for column in 0..<dims.hidden {
+                    let index = token * dims.wide + branch * dims.hidden + column
                     result[index] = LayerArithmetic.round(
-                        residual[index] + LayerArithmetic.round(output[token * 2560 + column] * gates[token * 4 + branch]))
+                        residual[index] + LayerArithmetic.round(output[token * dims.hidden + column] * gates[token * 4 + branch]))
                 }
             }
         }
@@ -231,7 +231,7 @@ public final class FusedResidualInjection {
         return buffer
     }
     private func allocate(bytes: Int) throws -> MTLBuffer {
-        guard bytes > 0, bytes <= 256 * 10240 * 4 else { throw EngineError("Residual injection tile allocation out of bounds") }
+        guard bytes > 0, bytes <= 256 * dims.wide * 4 else { throw EngineError("Residual injection tile allocation out of bounds") }
         let owner = try ResidualInjectionAllocation(ledger: ledger, bytes: bytes)
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared), UInt64(buffer.allocatedSize) <= owner.bytes else {
             throw EngineError("Residual injection Metal allocation failed or exceeded charge", code: "insufficient_memory")
@@ -256,8 +256,8 @@ public final class FusedResidualInjection {
             device const float *g [[buffer(2)]], device float *y [[buffer(3)]], constant uint &count [[buffer(4)]],
             device atomic_uint &exceptional [[buffer(5)]], uint i [[thread_position_in_grid]]) {
             if (i >= count) return;
-            uint token = i / 10240, branch = (i % 10240) / 2560, column = i % 2560;
-            float a = x[token * 2560 + column], b = g[token * 4 + branch], c = r[i];
+            uint token = i / SHAPE_WIDE, branch = (i % SHAPE_WIDE) / SHAPE_HIDDEN, column = i % SHAPE_HIDDEN;
+            float a = x[token * SHAPE_HIDDEN + column], b = g[token * SHAPE_STREAMS + branch], c = r[i];
             uint ea = (as_type<uint>(a) >> 23) & 255u, eb = (as_type<uint>(b) >> 23) & 255u;
             uint ec = (as_type<uint>(c) >> 23) & 255u;
             // Conservative integer-exponent checks do not themselves flush tiny

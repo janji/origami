@@ -47,8 +47,8 @@ package final class ConversationScopeCapture {
         return Admission(
             offset: offset, timelineCount: end + 1, metadataBytes: metadata,
             // PLE/tails plus 36 page-reference arrays, including growth and
-            // allocator slack at 1024 pages/vector. Payload pages own separate leases.
-            tensorBytes: fileBacked ? QSAPagedStorage.maximumReferenceBytes + 1_048_576 : 130_000_000,
+            // allocator slack at the offset's pages/vector. Payload pages own separate leases.
+            tensorBytes: fileBacked ? QSAPagedStorage.maximumReferenceBytes(tokens: offset) + 1_048_576 : 130_000_000,
             fileMetadataBytes: fileBacked ? 262_144 : 0)
     }
     /// One frontier being assembled: its lease, its recurrent file (file frontiers) and the layers retained so far.
@@ -133,7 +133,7 @@ package final class ConversationScopeCapture {
     }
 
     package func retain(layer: Int, offset: Int, state: SequenceState) throws {
-        guard !published, (0..<48).contains(layer) else { throw EngineError("Invalid staged checkpoint publication") }
+        guard !published, (0..<ModelLayout.shape.layers).contains(layer) else { throw EngineError("Invalid staged checkpoint publication") }
         let started = DispatchTime.now().uptimeNanoseconds
         defer { retentionSeconds += Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9 }
         // The executor offers every tile end; only the admitted frontier offsets have a draft.

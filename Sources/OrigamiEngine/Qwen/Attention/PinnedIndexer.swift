@@ -22,7 +22,12 @@ public final class PinnedIndexer {
     private let dotsKernel, finishKernel, pagedDotsKernel: MTLComputePipelineState
     /// Encodes the page table `origami_indexer_dots_paged` reads; `QSAPooledPageTable` owns one per attention layer.
     package let pooledArguments: MTLArgumentEncoder
-    public init(ledger: MemoryLedger) throws {
+    /// Pages of 64 pooled blocks (256 tokens) the table holds: 1,024, or 4,096 for a context past
+    /// `PinnedAttention.narrowContext`.
+    package let pooledPages: Int
+    /// The most blocks scored at once: a 1,048,576-token context's.
+    public static let maximumBlocks = PinnedAttention.maximumContext / 4
+    public init(ledger: MemoryLedger, context: Int = PinnedAttention.narrowContext) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("Pinned indexer Metal unavailable")
         }
@@ -30,11 +35,12 @@ public final class PinnedIndexer {
         self.device = device
         self.queue = queue
         self.ledger = ledger
+        pooledPages = (context > PinnedAttention.narrowContext ? PinnedAttention.maximumContext : PinnedAttention.narrowContext) / 256
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .fast
-        let library = try device.makeLibrary(source: Self.source, options: options)
+        let library = try device.makeLibrary(source: Self.source(pages: pooledPages), options: options)
         guard let dots = library.makeFunction(name: "origami_indexer_dots"),
             let finish = library.makeFunction(name: "origami_indexer_finish"),
             let paged = library.makeFunction(name: "origami_indexer_dots_paged")
@@ -44,12 +50,20 @@ public final class PinnedIndexer {
         pagedDotsKernel = try device.makeComputePipelineState(function: paged)
         pooledArguments = paged.makeArgumentEncoder(bufferIndex: 1)
     }
-    public static func tileRows(rows: Int, blocks: Int) throws -> Int {
-        guard (1...256).contains(rows), (512...65536).contains(blocks) else { throw EngineError("Invalid pinned indexer geometry") }
+    /// The blocks the narrow table addresses (1,024 pages of 64): every context up to 262,144 tokens.
+    public static let narrowBlocks = PinnedAttention.narrowContext / 4
+    /// The blocks this indexer's table addresses.
+    public var blockLimit: Int { pooledPages * 64 }
+    /// `limit`: the indexer's `blockLimit` (the narrow one's unless given).
+    public static func tileRows(rows: Int, blocks: Int, limit: Int = narrowBlocks) throws -> Int {
+        guard (1...256).contains(rows), (512...min(limit, maximumBlocks)).contains(blocks) else {
+            throw EngineError("Invalid pinned indexer geometry")
+        }
         return min(rows, 2_097_152 / blocks)
     }
     private func allocate(_ bytes: Int) throws -> MTLBuffer {
-        guard bytes > 0, bytes <= 32 * 1024 * 1024 else { throw EngineError("Pinned indexer allocation exceeds32MiB") }
+        // The FP32 pooled keys of the longest context (128 MiB); a stripe's dots stay within 32 MiB (`tileRows`).
+        guard bytes > 0, bytes <= Self.maximumBlocks * 128 * 4 else { throw EngineError("Pinned indexer allocation exceeds 128 MiB") }
         let page = UInt64(getpagesize())
         let charged = (UInt64(bytes) + page - 1) / page * page
         let owner = try PinnedIndexerAllocation(ledger, bytes: charged)
@@ -92,9 +106,9 @@ public final class PinnedIndexer {
         pooledKeys: MTLBuffer? = nil, paged: PagedKeys? = nil, dots: MTLBuffer, output: MTLBuffer,
         outputOffset: Int = 0, rows: Int, blocks: Int
     ) throws {
-        let stripe = try Self.tileRows(rows: rows, blocks: blocks)
+        let stripe = try Self.tileRows(rows: rows, blocks: blocks, limit: blockLimit)
         guard rows <= stripe, (pooledKeys == nil) != (paged == nil), (0...blocks).contains(paged?.oldBlocks ?? 0),
-            (paged?.oldBlocks ?? 0) <= QSAPooledPageTable.maximumPages * 64,
+            (paged?.oldBlocks ?? 0) <= pooledPages * 64,
             command.commandQueue.device.registryID == device.registryID,
             command.status == .notEnqueued
         else {
@@ -172,7 +186,7 @@ public final class PinnedIndexer {
         }
         let rows = query.count / 512
         let blocks = pooledKeys.count / 128
-        let tile = try Self.tileRows(rows: rows, blocks: blocks)
+        let tile = try Self.tileRows(rows: rows, blocks: blocks, limit: blockLimit)
         return try autoreleasepool {
             let q = try copy(query)
             let k = try copy(pooledKeys)
@@ -221,7 +235,8 @@ public final class PinnedIndexer {
             return result
         }
     }
-    static let source = #"""
+    static func source(pages: Int) -> String {
+        #"""
         #include <metal_stdlib>
         #include <metal_simdgroup_matrix>
         using namespace metal;
@@ -242,7 +257,7 @@ public final class PinnedIndexer {
         }
         // The same fragments and K-eight order as origami_indexer_dots. Blocks before old are read in place from the
         // conversation's BF16 pages and widened exactly as the FP32 copy was; this step's blocks come from fresh.
-        struct OrigamiPooledPages { array<device const ushort *, 1024> pages [[id(0)]]; };
+        struct OrigamiPooledPages { array<device const ushort *, \#(pages)> pages [[id(0)]]; };
         kernel void origami_indexer_dots_paged(device const float *q [[buffer(0)]],constant OrigamiPooledPages &pooled [[buffer(1)]],device float *out [[buffer(2)]],constant uint *shape [[buffer(3)]],device const float *fresh [[buffer(4)]],uint2 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
             uint rows=shape[0],blocks=shape[1],old=shape[2],rowBase=group.y*8,blockBase=group.x*8;
             threadgroup float aa[64],bb[64],cc[64];
@@ -266,4 +281,5 @@ public final class PinnedIndexer {
             out[i]=sum/denominator;
         }
         """#
+    }
 }

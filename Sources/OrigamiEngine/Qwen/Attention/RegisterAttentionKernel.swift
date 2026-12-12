@@ -32,7 +32,7 @@ enum RegisterAttentionKernel {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float q[8];
             uint4 partial[8];
-            uint kv = head / 12;
+            uint kv = head / SHAPE_HEADS_PER_KV;
             const ushort4 q0 = *reinterpret_cast<device const ushort4 *>(queries + head * 256 + lane * 8);
             const ushort4 q1 = *reinterpret_cast<device const ushort4 *>(queries + head * 256 + lane * 8 + 4);
             q[0] = 0.0625f * load_bf16(q0.x); q[1] = 0.0625f * load_bf16(q0.y);
@@ -149,7 +149,7 @@ enum RegisterAttentionKernel {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 float q[8];
-                uint kv = head / 12, base = head * partitions;
+                uint kv = head / SHAPE_HEADS_PER_KV, base = head * partitions;
                 const ushort4 q0 = *reinterpret_cast<device const ushort4 *>(queries + head * 256 + lane * 8);
                 const ushort4 q1 = *reinterpret_cast<device const ushort4 *>(queries + head * 256 + lane * 8 + 4);
                 q[0] = 0.0625f * load_bf16(q0.x); q[1] = 0.0625f * load_bf16(q0.y);

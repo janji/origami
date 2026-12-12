@@ -120,8 +120,10 @@ public struct StoreHeader: Codable, Sendable {
             return "record layout differs"
         }
         var seen = Set<Int>()
+        let shape = model.shape
         for (index, record) in records.enumerated() {
-            guard (0..<ModelContract.layers * ModelContract.experts).contains(record.key), seen.insert(record.key).inserted,
+            guard record.key >= 0, record.key / ModelContract.experts < shape.layers, record.key % ModelContract.experts < shape.experts,
+                seen.insert(record.key).inserted,
                 record.offset == Int64(index * stride), record.sha256.count == 64
             else { return "record table is invalid" }
         }
@@ -132,11 +134,11 @@ public struct StoreHeader: Codable, Sendable {
             return Int64(info.st_size)
         }
         guard let payload = length(expertFile), payload >= Int64(records.count * stride) else { return "\(expertFile) is missing or short" }
-        guard kind != .pack || records.count == ModelContract.layers * ModelContract.experts else { return "pack is incomplete" }
+        guard kind != .pack || records.count == shape.layers * shape.experts else { return "pack is incomplete" }
         // Only a pack holds the PLE table.
         guard kind == .pack else { return pleFile == nil ? nil : "record layout differs" }
-        guard let pleFile, pleRowBytes == 100, pleRowCount == ModelContract.pleRows,
-            let ple = length(pleFile), ple == Int64(ModelContract.pleRows * 100)
+        guard let pleFile, pleRowBytes == shape.pleRowBytes, pleRowCount == shape.pleRows,
+            let ple = length(pleFile), ple == Int64(shape.pleRows * shape.pleRowBytes)
         else { return "PLE table is missing or short" }
         return nil
     }

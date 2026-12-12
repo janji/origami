@@ -53,7 +53,7 @@ final class QSADeviceSelection {
         ids: MTLBuffer, counts: MTLBuffer, exceptions: MTLBuffer
     ) throws -> Encoded {
         let rows = positions.count
-        guard (1...256).contains(rows), (rows...ModelContract.maximumContext).contains(keys),
+        guard (1...256).contains(rows), (rows...PinnedAttention.maximumContext).contains(keys),
             positions.allSatisfy({ (0..<keys).contains($0) }), positionsBuffer.storageMode == .shared,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued
         else {

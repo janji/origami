@@ -72,6 +72,10 @@ server's status as recorded on 2 December 2026. More pictures
 Details, conversions and what each format gives you: [docs/models.md](docs/models.md). Each model has its own
 license ([below](#model-licenses)).
 
+**Also compatible, not a supported model:** Qwen4-35B-A3B, a smaller model of Qwen3.8-Flash-Next's architecture, converts
+and runs from 3.3.6 ([models.md](docs/models.md#qwen4-35b-a3b-compatible)). It is not offered by `origami setup` and
+not measured for each release, and it fits in 32 GB of memory whole, where an engine that keeps it there is faster.
+
 ## Will it run on my Mac?
 
 Origami has been run on three Macs so far: an M2 Pro with 32 GB of memory on macOS 26, an M1 MacBook Air with 16 GB on

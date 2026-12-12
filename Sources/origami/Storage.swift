@@ -153,8 +153,12 @@ enum Storage {
             guard let name = entry["name"] as? String, let path = entry["path"] as? String else { continue }
             let manifest = entry["manifest"] as? [String: Any]
             let variant = entry["family"] != nil && entry["experts"] != nil
+            // A Qwen folder's fingerprint as the server computes it now: the one recorded when it was added goes stale
+            // when a file's identity changes (a refresh, a move), and the copies made since are keyed by the new one.
+            let live =
+                entry["family"] == nil && reachable(path) ? try? ModelSource.fingerprint(directory: URL(fileURLWithPath: path)) : nil
             add(
-                name, path: path, family: entry["family"] != nil, fingerprint: manifest?["fingerprint"] as? String, move: "model",
+                name, path: path, family: entry["family"] != nil, fingerprint: live ?? manifest?["fingerprint"] as? String, move: "model",
                 experts: ExpertVariant.expertFiles(entry), listed: !variant)
             // A Qwen variant's folder (`model add --base`) is links to its base's files: moved, it would copy the base.
             if entry["base"] != nil, ExpertVariant.owns(path, settings: settings), items.last?.path == path,

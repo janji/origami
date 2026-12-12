@@ -91,7 +91,7 @@ public struct CheckpointFrontier: Codable, Equatable, Sendable {
     public func validate() throws {
         guard (0...ModelContract.maximumContext).contains(consumedTokenCount), producedTokenCount >= 0,
             producedTokenCount <= consumedTokenCount + (emittedButUnconsumed == nil ? 0 : 1),
-            emittedButUnconsumed == nil || (producedTokenCount > 0 && (0..<248_320).contains(emittedButUnconsumed!))
+            emittedButUnconsumed == nil || (producedTokenCount > 0 && (0..<ModelLayout.shape.vocab).contains(emittedButUnconsumed!))
         else {
             throw EngineError("Invalid consumed/produced checkpoint frontier")
         }
@@ -333,13 +333,14 @@ public final class ModelCheckpoint {
     package func validate() throws {
         try identity.validate()
         try frontier.validate()
+        let s = ModelLayout.shape
         guard consumedIDs.count == frontier.consumedTokenCount,
-            consumedIDs.allSatisfy({ (0..<248_320).contains($0) }),
+            consumedIDs.allSatisfy({ (0..<Int64(s.vocab)).contains($0) }),
             history == Array(([Int64(248_044), 248_044] + consumedIDs).suffix(2)),
-            pleConvolution.count == 9 * 10_240,
-            recurrentFile == nil ? Set(gdn.keys) == Set((0..<48).filter { $0 % 4 != 3 }) : gdn.isEmpty,
-            Set(qsa.keys) == Set((0..<48).filter { $0 % 4 == 3 }),
-            nextLogits == nil || nextLogits!.count == 248_320,
+            pleConvolution.count == 9 * s.wide,
+            recurrentFile == nil ? Set(gdn.keys) == Set((0..<s.layers).filter { $0 % 4 != 3 }) : gdn.isEmpty,
+            Set(qsa.keys) == Set((0..<s.layers).filter { $0 % 4 == 3 }),
+            nextLogits == nil || nextLogits!.count == s.vocab,
             segments.count <= ModelContract.maximumContext
         else { throw EngineError("Incomplete or inconsistent checkpoint image") }
         var end = 0

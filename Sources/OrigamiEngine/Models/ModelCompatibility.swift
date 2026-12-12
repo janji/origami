@@ -162,6 +162,11 @@ public struct CompatibilityReport: Codable, Sendable {
     /// re-quantizes nothing: float weights quantized once, as MLX's or DwarfStar's own conversion does, and
     /// quantized ones kept as stored). `model add` names it and converts only once told to (`--lossy`).
     public var lossy: String? = nil
+    /// The model's own name where it is not the family's: a qwen4exp GGUF of another size than Flash names itself
+    /// (`general.name`, Qwen4-35B-A3B).
+    public var modelName: String? = nil
+    /// What the model is called where its family is shown.
+    public var familyName: String? { modelName ?? family?.displayName }
 }
 
 public enum ModelCompatibility {
@@ -202,9 +207,13 @@ public enum ModelCompatibility {
         }
         if geometry.family == .qwen {
             if let problem = CheckpointConverter.ggufProblem(gguf) { return report(.qwen, geometry, .refused, problem) }
-            return report(
+            // `ggufProblem` has checked the shape.
+            let shape = (try? QwenShape(gguf: gguf)) ?? .flash
+            var converts = report(
                 .qwen, geometry, .converts, "converts once into the 4-bit layout (origami model add)",
-                lossy: CheckpointConverter.ggufLoss(gguf))
+                lossy: CheckpointConverter.ggufLoss(gguf, experts: shape.experts))
+            if case .string(let name)? = gguf.metadata["general.name"], shape.difference(from: .flash) != nil { converts.modelName = name }
+            return converts
         }
         if let problem = familyProblem(gguf, geometry) { return report(geometry.family, geometry, .refused, problem) }
         guard servedFamilies.contains(geometry.family) else {

@@ -53,9 +53,10 @@ unless `--yes` is given.
 | `data_dir` | `~/Library/Application Support/Origami` | settings, usage counts, hot copy, saved prompts and downloads |
 | `stores` | none | extra folders, on any drive, where expert copies may be written (see [Drives and stores](#drives-and-stores)); the data folder is always used too |
 | `context_dir` | `<data_dir>/prompt-cache`; this Mac's own data folder when `data_dir` is on an exFAT or FAT drive | where a context kept on disk and the saved prompts go; the fastest drive with room is best |
-| `hot_copy` | automatic | copy of the most-used experts, as a size (`20GB`) or `off`; presets `save-space` (off), `balanced` (automatic), `fastest` (as large as the drive allows). Automatic starts at the old size (GLM and DeepSeek: 20–40 GB; Qwen: its shipped list, about 18 GB) and, once replies are counted, grows while it still pays: each further tenth of the model's expert bytes must add at least 2% of the expert uses counted. It never leaves less than 20 GB free on the copy's drive and never exceeds the model's experts; a copy already built never shrinks because the counts change or free space dips (falling space only stops it growing); it follows usage by swapping experts in place. On a Mac that keeps every expert in memory once it is read (Qwen from 128 GB) the automatic copy is not built: each expert is read once after a start, so a copy would only shorten those first minutes; a size you set is still built. A size you lower by 10% (at least 1 GB) is written beside the copy in use and attached once complete. A lower size with no room for a compact copy beside the current one shrinks that copy in place (its least-used experts are given back to the drive); `off` only stops using the copy and keeps its files. The dashboard's Models tab (Where experts are read from › Change…) shows what each size would cover and why the automatic size is what it is |
+| `hot_copy` | automatic | copy of the most-used experts, as a size (`20GB`) or `off`; presets `save-space` (off), `balanced` (automatic), `fastest` (as large as the drive allows). Automatic starts at the old size (GLM and DeepSeek: 20–40 GB; Qwen: its shipped list, about 18 GB) and, once replies are counted, grows while it still pays: each further tenth of the model's expert bytes must add at least 2% of the expert uses counted. It never leaves less than `hot_copy_free` free on the copy's drive and never exceeds the model's experts; a copy already built never shrinks because the counts change or free space dips (falling space only stops it growing); it follows usage by swapping experts in place. On a Mac that keeps every expert in memory once it is read (Qwen from 128 GB) the automatic copy is not built: each expert is read once after a start, so a copy would only shorten those first minutes; a size you set is still built. A size you lower by 10% (at least 1 GB) is written beside the copy in use and attached once complete. A lower size with no room for a compact copy beside the current one shrinks that copy in place (its least-used experts are given back to the drive); `off` only stops using the copy and keeps its files. The dashboard's Models tab (Where experts are read from › Change…) shows what each size would cover and why the automatic size is what it is |
 | `hot_copy_dir` | automatic | folder for that copy, on the fastest drive other than the pack's (Qwen: a store on the model drive; GLM and DeepSeek: the data folder) |
-| `hot_copy_more` | none | more places for the hot copy, one per drive: `folder=size` pairs, comma-separated, such as `/Volumes/Fast/Origami/hot-copy=200GB` (a size as `hot_copy` takes it; `auto` when none), or `off`. Stored as a JSON list with each size in bytes. All places share one ranking: the fastest measured drive holds the most-used experts, the next drive the following ones, no expert twice until a place has room left after every expert no faster place holds, which then holds the most-used again (dropped first when its size shrinks). Each keeps 20 GB of its drive free; a second place on one drive is refused. A place whose drive is not connected, not permitted or full is skipped with its reason and used again when it is back. Adding, removing or moving a place applies when the model restarts; a size at once. `origami config set hot_copy_more … --yes` (or `unset … --yes`) also deletes the copy in each place it drops; without `--yes` the copy is kept |
+| `hot_copy_more` | none | more places for the hot copy, one per drive: `folder=size` pairs, comma-separated, such as `/Volumes/Fast/Origami/hot-copy=200GB` (a size as `hot_copy` takes it; `auto` when none), or `off`. Stored as a JSON list with each size in bytes. All places share one ranking: the fastest measured drive holds the most-used experts, the next drive the following ones, no expert twice until a place has room left after every expert no faster place holds, which then holds the most-used again (dropped first when its size shrinks). Each keeps `hot_copy_free` of its drive free; a second place on one drive is refused. A place whose drive is not connected, not permitted or full is skipped with its reason and used again when it is back. Adding, removing or moving a place applies when the model restarts; a size at once. `origami config set hot_copy_more … --yes` (or `unset … --yes`) also deletes the copy in each place it drops; without `--yes` the copy is kept |
+| `hot_copy_free` | automatic | space every hot copy (and each `hot_copy_more` place) leaves free on its drive, as a size (`20GB`). Automatic is 5% of the drive, at least 5 GB and at most 20 GB: 20 GB on a drive of 400 GB or more, 5 GB on one of 100 GB or less. A copy that would leave less stops growing; one already larger is not cut for it |
 | `hot_copy_keep` | false | with a `hot_copy` size set, this model's copy keeps that size while another model is loaded. Off, the hot copies of models not loaded share their drive with the loaded model's: its copy grows to its size (or its automatic size) by taking their least-used experts, the model used longest ago first, each keeping at least the experts that cover half of its own uses; a copy another running server has open is never touched. The copy grows back when its model is loaded again. The dashboard's Change… has it as a checkbox |
 | `models_dirs` | none | more folders the dashboard's model search looks in, comma-separated (the usual download places are always searched) |
 
@@ -63,7 +64,7 @@ unless `--yes` is given.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `context` | `8k` | context length in tokens, up to 262144: `8k`, `32k`, `100000`, `256k`… Coding agents need `32k` or more |
+| `context` | `8k` | context length in tokens, up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 for Qwen4-35B-A3B): `8k`, `32k`, `100000`, `256k`, `1024k`… Coding agents need `32k` or more |
 | `memory_limit` | fitted to this Mac | Origami's total memory ceiling, such as `20GB` (see [Memory](#memory)) |
 | `memory_auto_measure` | `false` | without `memory_limit`: the server measures the fastest limit by itself while idle (see [Memory](#memory)) |
 | `start_on_request` | `false` | after `origami stop` or an idle unload, a request starts the model instead of getting 503 `stopped` ([integration.md](integration.md#stop-and-start)) |
@@ -202,12 +203,15 @@ What memory buys (Qwen 4-bit). Only 32 GB has been run; the other rows come from
 
 ### Context: what stays in memory
 
-`context` can be any length up to 262,144 tokens; a longer request is refused in the client's own wording. Origami
+`context` can be any length up to the model's own: 262,144 tokens for Qwen3.8-Flash-Next, 1,048,576 for a model that
+declares it (Qwen4-35B-A3B). A longer setting is refused when the model loads, in words that name its limit, and a longer
+request in the client's own wording. Origami
 keeps the context's key/value cache in memory up to the size `origami setup`, `origami status` and the dashboard
 show for this Mac. With 32 GB and default settings, all of 256K fits in memory. On a smaller Mac, more memory for
 Origami or low-bit experts leave more room.
 
-A context that does not fit in memory is kept in a file on disk instead, and Origami says so when it starts.
+A context that does not fit in memory is kept in a file on disk instead, and Origami says so when it starts. A context
+longer than 256K is always kept in a file (on the 512K or 1M tier); its speed has not been measured.
 
 Longer contexts write more slowly, and a context kept in a file is much slower than one in memory; reading a full
 256K prompt takes over an hour. The README's [What to expect](../README.md#what-to-expect) gives the measured speeds
@@ -216,6 +220,8 @@ at the default context.
 About the file:
 
 - It needs about 37 GB free on the context drive; a full 256K conversation used up to 52 GB while the server ran.
+  Past 256K the file and the saved conversation grow with the context (for Qwen4-35B-A3B at 1M, roughly 100 GB)
+  (`origami setup` and the dashboard show the figure for your model and context).
 - Follow-ups reuse a read prompt in seconds.
 - Each reply's saved conversation is up to 6.8 GB at 256K; it is written after the reply (40–115 s for a full one;
   a save now clones the previous image and writes only what changed). A message sent sooner waits for it.

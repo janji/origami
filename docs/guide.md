@@ -215,8 +215,8 @@ is automatic and replies are the same with or without it.
 
 - **It follows usage.** Origami counts which experts each model uses. The copy is built while the model serves and
   swaps its least-used experts for more-used ones between requests (at most 1 GB read from the model drive per hour).
-- **Size.** Automatic grows the copy while it still pays and always leaves 20 GB of the drive free. In the dashboard
-  (Models › Where experts are read from › **Change…**) a slider over a graph of the experts' popularity shows what
+- **Size.** Automatic grows the copy while it still pays and always leaves 5% of the drive free (5 to 20 GB;
+  `hot_copy_free` sets it). In the dashboard (Models › Where experts are read from › **Change…**) a slider over a graph of the experts' popularity shows what
   each size covers; switch it between **GB** and **% of experts**. `hot_copy` sets it from the command line
   (`20GB`, `off`, or `auto`).
 - **Several models on one drive.** The loaded model's copy grows by taking the least-used experts of the idle

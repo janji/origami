@@ -19,9 +19,9 @@ enum HotCopy {
     }
 
     /// The copy's place for the GGUF at `model` (`routed`: its routed experts' bytes), from `hot_copy` and
-    /// `hot_copy_dir`. Automatic, it starts at half the routed experts' bytes, at most 40 GB and what leaves 20 GB free, at
+    /// `hot_copy_dir`. Automatic, it starts at half the routed experts' bytes, at most 40 GB and what leaves the drive's reserve free, at
     /// least 20 GB, and grows from the usage counts while the curve pays (`HotCopyCurve.automatic`); by default it is possible only off the model's drive and with room for 20 GB (or the size asked, if smaller)
-    /// that still leaves 20 GB free. A copy already there counts as room (`heldHere`).
+    /// that still leaves the reserve free (`HotCopyKeeper.keepFree`). A copy already there counts as room (`heldHere`).
     /// `resident`: the expert memory holds every routed expert, so an automatic copy is not built (`Place.unneeded`).
     static func place(_ settings: Settings, model: URL, key: String, routed: UInt64, resident: Bool = false) -> (
         _ heldHere: (URL) -> UInt64
@@ -50,7 +50,7 @@ enum HotCopy {
             // What idle models' copies on this drive may give counts as room (`IdleHotCopy`, taken as the copy grows).
             let spare = DiskBudget.shared.spare(on: folder, for: loadedModel)
             let free = volume.free + held + spare
-            let keep = HotCopyKeeper.keepFree
+            let keep = HotCopyKeeper.keepFree(capacity: volume.total)
             // A bounded migration can temporarily hold less than its intended size. Keep its
             // recorded target across restarts without treating unwritten bytes as free capacity.
             let resumed = held > 0 ? OrigamiEngine.HotCopy.open(folder: folder, identity: identity)?.targetBytes ?? held : 0
@@ -72,7 +72,7 @@ enum HotCopy {
     /// Qwen's hot copy place, from `hot_copy` and `hot_copy_dir` as `origami setup` placed its mirror: in this model's
     /// folder of the store `Stores.hotCopyFolder` picks (any drive, the model's included: a copy is one read per expert
     /// instead of nine). Automatic, it starts at the shipped ranking's experts (`StoreBuilder.maximumMirrorRecords`) and
-    /// grows from the usage counts while the curve pays (`HotCopyCurve.automatic`); at least 512 records, leaving `HotCopyKeeper.keepFree` free. A copy already there, and the offline mirror it replaces, count as room.
+    /// grows from the usage counts while the curve pays (`HotCopyCurve.automatic`); at least 512 records, leaving `HotCopyKeeper.keepFree(_:)` free. A copy already there, and the offline mirror it replaces, count as room.
     /// `resident`: this Mac's plan keeps every expert in memory, so an automatic copy is not built (`Place.unneeded`).
     static func qwenPlace(_ settings: Settings, model: ModelSource, resident: Bool = false) -> (_ heldHere: (URL) -> UInt64) ->
         HotCopyKeeper.Place
@@ -104,10 +104,10 @@ enum HotCopy {
             }
             let volume = Stores.volume(folder)
             let held = heldHere(folder) + (legacy.map { StoreBuilder.mirrorBytes(records: $0.records.count, model) } ?? 0)
-            let keep = HotCopyKeeper.keepFree
+            let keep = HotCopyKeeper.keepFree(capacity: volume.total)
             // A record in the copy, padded to 16 KiB (GGUF experts: the average, a layer's records have its own size).
             let whole = model.hotCopyWholeBytes
-            let record = whole / UInt64(ModelContract.layers * (model.ggufExperts?.experts ?? ModelContract.experts))
+            let record = model.hotCopyAverageRecordBytes
             // What idle models' copies on this drive may give counts as room (`IdleHotCopy`, taken as the copy grows).
             let spare = DiskBudget.shared.spare(on: folder, for: loadedModel)
             let room = volume.free + held + spare > keep ? volume.free + held + spare - keep : 0
@@ -291,7 +291,7 @@ enum HotCopy {
             row["rank"] = ranking.firstIndex(of: index) ?? index
             row["cap"] = each[index].hotCopy.map { $0 == 0 ? "off" as Any : $0 as Any } ?? "auto"
             row["free_bytes"] = volume.mounted ? volume.free as Any : NSNull()
-            row["reserve_bytes"] = HotCopyKeeper.keepFree
+            row["reserve_bytes"] = HotCopyKeeper.keepFree(capacity: volume.total)
             row["speed_bytes_per_second"] = Calibrations.speed(settings, bases[index])?.rate(depth: depth) ?? NSNull()
             row["copy_read_share"] = share
             row["duplicates"] = places.duplicates(index)
@@ -364,7 +364,7 @@ enum HotCopy {
         let drive = (row["drive"] as? String).map { $0 == "internal drive" ? "This Mac" : $0 } ?? "its drive"
         row["size_note"] =
             [
-                "free_space": "Automatic size: limited by free space on \(drive) (\(gb(HotCopyKeeper.keepFree)) is kept free).",
+                "free_space": "Automatic size: limited by free space on \(drive) (\(gb(HotCopyKeeper.keepFree(path))) is kept free).",
                 "flat": "Automatic size: the usage curve is flat beyond this.",
                 "whole_set": "Automatic size: all of the model's experts.",
                 "no_counts": "Automatic size: the starting size, until replies are counted.",
@@ -394,10 +394,11 @@ enum HotCopy {
 
     /// The drives the card offers: the data folder's, then each connected writable drive, one row per disk, with its free
     /// bytes, its word (`holds all experts`: `reads`' drive, `goes here`: `current`'s, with `folder`, the place itself;
-    /// `has room` for `need` bytes that leave `keep` free; `too small`) and, with `sizes`, the hot copy sizes that fit.
+    /// `has room` for `need` bytes that leave `keep` free, else the hot copy's reserve on that drive; `too small`) and, with
+    /// `sizes`, the hot copy sizes that fit.
     static func choices(
         _ settings: Settings, reads: URL?, current: URL?, held: UInt64, need: UInt64 = 20_000_000_000,
-        keep: UInt64 = HotCopyKeeper.keepFree, sizes: Bool = true
+        keep given: UInt64? = nil, sizes: Bool = true
     ) -> [[String: Any]] {
         let mounted =
             (FileManager.default.mountedVolumeURLs(
@@ -415,6 +416,7 @@ enum HotCopy {
             let volume = Stores.volume(root)
             guard volume.mounted, disks.insert(volume.disk).inserted else { continue }
             let free = volume.free + (volume.disk == here ? held : 0)
+            let keep = given ?? HotCopyKeeper.keepFree(capacity: volume.total)
             let room = free > keep ? free - keep : 0
             let status =
                 volume.disk == modelDisk && !sameDriveExperiment

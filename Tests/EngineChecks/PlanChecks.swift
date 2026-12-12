@@ -277,8 +277,8 @@ func planFits256K() throws {
     let model = try ModelSource(fixture: root, spans: [:])
     let gib: UInt64 = 1 << 30
     let gb: UInt64 = 1_000_000_000
-    let context = ConversationGeometry.maximumFileContext
-    func make(_ size: UInt64, disk: UInt64 = 100_000_000_000, context: Int = ConversationGeometry.maximumFileContext, file: Bool = true)
+    let context = ConversationGeometry.minimumFileContext
+    func make(_ size: UInt64, disk: UInt64 = 100_000_000_000, context: Int = ConversationGeometry.minimumFileContext, file: Bool = true)
         throws -> OrigamiPlan
     {
         let ram = size * gib
@@ -465,4 +465,67 @@ func planExpertMemoryAndCeiling() throws {
     try require(
         OrigamiPlan.contextMemoryBytes(context: 8192) < OrigamiPlan.contextMemoryBytes(context: 32_768)
             && OrigamiPlan.contextMemoryBytes(context: 100_000) > 1 << 30, "Context memory by tier")
+}
+
+/// A context past 256K: Flash refuses one in words that name its own 262,144, the 35B (which declares 1,048,576) plans
+/// it on the 512K or 1M file tier with the disk its file and saves need (and refuses with that figure when the drive
+/// lacks it), and the 256K tier's geometry, quotas and checkpoint format are what they were. No model needed.
+func planContextPast256K() throws {
+    func require(_ value: Bool, _ message: @autoclosure () -> String) throws { if !value { throw EngineError(message()) } }
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-plan-wide-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer {
+        try? FileManager.default.removeItem(at: root)
+        ModelLayout.use(.affine4Group64)
+    }
+    let gib: UInt64 = 1 << 30
+    let host = OrigamiHost(physicalMemory: 64 * gib, workingSet: 48 * gib, gpuName: "simulated 64 GB", bfloatMatrices: true)
+    func make(_ model: ModelSource, _ context: Int, disk: UInt64 = 400_000_000_000) throws -> OrigamiPlan {
+        try OrigamiPlan.make(
+            model: model, host: host, context: context, promptCache: root, availableNow: 64 * gib, footprintNow: 0, availableDisk: disk,
+            pressureNow: .normal)
+    }
+    // Flash: 256K and the geometry, quotas and format it had.
+    let flash = try ModelSource(fixture: root, spans: [:])
+    ModelLayout.use(flash)
+    let file = try ConversationGeometry(context: 262_144)
+    try require(
+        file.fileDiskBytes == 2 * 262_144 * 24_576 + 33 * 24 * 262_144 && file.durableDiskBytes == 14_000_000_000
+            && file.aggregateDiskLimit == 64 * gib && file.maximumFrontiers == 359 && file.conversationBytes == 2_900_000_000
+            && file.stagingBytes == gib
+            && (try PagedCheckpointFormat.layout(capacity: 262_144, tokens: 0, hasLogits: true)).sections[0]
+                .offset == 16 << 20,
+        "The 256K file tier's geometry moved")
+    do {
+        _ = try make(flash, 262_145)
+        throw EngineError("Flash planned 262,145 tokens")
+    } catch let error as EngineError where error.code == "invalid_configuration" {
+        try require(error.description.contains("262144 tokens (256K)"), "Flash's refusal does not name its own context: \(error)")
+    }
+    // The 35B: 1M and 512K in a file, the disk they need, and the refusal when it is missing.
+    let a3b = try ModelSource(fixture: root, spans: [:], shape: .a3b35)
+    for (requested, tier) in [(1_048_576, 1_048_576), (300_000, 524_288)] {
+        let plan = try make(a3b, requested)
+        let configuration = plan.configuration
+        let geometry = try ConversationGeometry(context: tier)
+        try require(
+            configuration.contextLimit == tier && configuration.fileBackedContext && !configuration.fusedSelectedPrefillAttention
+                && !configuration.registerQSADecode && configuration.prefixDiskBytes == geometry.durableDiskBytes
+                && geometry.fileDiskBytes == 2 * UInt64(tier) * 10 * 2048 + 33 * 20 * 262_144
+                && (try PagedCheckpointFormat.layout(capacity: tier, tokens: 0, hasLogits: true)).sections[0].offset == 64 << 20,
+            "The 35B at \(requested) tokens: tier \(configuration.contextLimit), file \(configuration.fileBackedContext)")
+        let needed = try OrigamiPlan.fileDiskNeeded(context: tier)
+        do {
+            _ = try make(a3b, requested, disk: needed - 1)
+            throw EngineError("The 35B planned \(requested) tokens without the disk")
+        } catch let error as EngineError where error.code == "insufficient_disk" {
+            try require(error.description.contains(OrigamiPlan.gigabytes(needed)), "The disk refusal does not say what it needs: \(error)")
+        }
+    }
+    let wide = OrigamiPlan.contextPlan(
+        model: a3b, host: host, context: 1_048_576, promptCache: root, availableNow: 64 * gib, footprintNow: 0)
+    try require(
+        wide.served == 1_048_576 && wide.tier == 1_048_576 && wide.limit == 1_048_576 && wide.paged
+            && (wide.note ?? "").contains(String(format: "about %.0f GB free", Double(wide.diskNeeded) / 1e9)),
+        "The 35B's 1M context plan: \(wide.report)")
 }

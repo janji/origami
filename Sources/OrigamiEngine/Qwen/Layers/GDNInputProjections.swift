@@ -71,32 +71,32 @@ public final class GDNInputProjections {
         shouldContinue: () -> Bool = { true }
     ) throws -> Result {
         guard shouldContinue() else { throw IOOperationCancelled() }
-        let rows = x.count / 2560
+        let rows = x.count / dims.hidden
         let device = kernels.device
-        guard (1...256).contains(rows), x.count == rows * 2560 else {
+        guard (1...256).contains(rows), x.count == rows * dims.hidden else {
             throw EngineError("GDN input composition requires 1...256 fixed-width rows")
         }
         func valid(_ buffer: MTLBuffer, bytes: Int) -> Bool {
             buffer.device.registryID == device.registryID && buffer.storageMode == .shared && buffer.length >= bytes
         }
-        for (projection, outputs) in [(qkv, 10240), (z, 6144)] {
-            guard valid(projection.words, bytes: outputs * 2560 / 8 * 4),
-                valid(projection.scales, bytes: outputs * 2560 / 64 * 2),
-                valid(projection.biases, bytes: outputs * 2560 / 64 * 2)
+        for (projection, outputs) in [(qkv, dims.gdnConv), (z, dims.gdnInner)] {
+            guard valid(projection.words, bytes: outputs * dims.hidden / 8 * 4),
+                valid(projection.scales, bytes: outputs * dims.hidden / 64 * 2),
+                valid(projection.biases, bytes: outputs * dims.hidden / 64 * 2)
             else {
                 throw EngineError("GDN resident affine4 buffers differ from the fixed checkpoint")
             }
         }
-        guard valid(b, bytes: 48 * 2560 * 4), valid(a, bytes: 48 * 2560 * 4) else {
+        guard valid(b, bytes: dims.gdnValueHeads * dims.hidden * 4), valid(a, bytes: dims.gdnValueHeads * dims.hidden * 4) else {
             throw EngineError("GDN resident dense buffers differ from the fixed checkpoint")
         }
-        let qkvPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
-        let zPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 6144, simdMatrix: simdMatrix)
-        let densePlan = try PinnedDenseLinear.plan(rows: rows, width: 2560, outputs: 48)
-        let denseBytes = densePlan.kind == .splitK ? rows * 48 * densePlan.splitKPartitions * 4 : 0
+        let qkvPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnConv, simdMatrix: simdMatrix)
+        let zPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnInner, simdMatrix: simdMatrix)
+        let densePlan = try PinnedDenseLinear.plan(rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads)
+        let denseBytes = densePlan.kind == .splitK ? rows * dims.gdnValueHeads * densePlan.splitKPartitions * 4 : 0
         let sizes = [
-            x.count * 2, x.count * 4, rows * 10240 * 4, rows * 6144 * 4,
-            rows * 48 * 4, rows * 48 * 4, qkvPlan.partialBytes, zPlan.partialBytes, denseBytes, denseBytes,
+            x.count * 2, x.count * 4, rows * dims.gdnConv * 4, rows * dims.gdnInner * 4,
+            rows * dims.gdnValueHeads * 4, rows * dims.gdnValueHeads * 4, qkvPlan.partialBytes, zPlan.partialBytes, denseBytes, denseBytes,
         ]
         func charged(_ bytes: Int) -> UInt64 { UInt64((bytes + 16_383) / 16_384 * 16_384) }
         // Admit the entire Metal region before allocating any part. Host input
@@ -134,10 +134,10 @@ public final class GDNInputProjections {
                     biases: z.biases, output: buffers[3]!, partials: buffers[7], plan: zPlan, simdMatrix: simdMatrix)
                 try dense.encodeRows(
                     command, input: fp32, weights: b, output: buffers[4]!, partials: buffers[8],
-                    rows: rows, width: 2560, outputs: 48, outputBF16: true)
+                    rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads, outputBF16: true)
                 try dense.encodeRows(
                     command, input: fp32, weights: a, output: buffers[5]!, partials: buffers[9],
-                    rows: rows, width: 2560, outputs: 48, outputBF16: true)
+                    rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads, outputBF16: true)
                 guard shouldContinue() else { throw IOOperationCancelled() }
                 submittedCommands += 1
                 submittedRows += UInt64(rows)
@@ -161,8 +161,8 @@ public final class GDNInputProjections {
                     Array(UnsafeBufferPointer(start: buffers[index]!.contents().assumingMemoryBound(to: Float.self), count: count))
                 }
                 return Result(
-                    qkv: values(2, rows * 10240), z: values(3, rows * 6144),
-                    b: values(4, rows * 48), a: values(5, rows * 48))
+                    qkv: values(2, rows * dims.gdnConv), z: values(3, rows * dims.gdnInner),
+                    b: values(4, rows * dims.gdnValueHeads), a: values(5, rows * dims.gdnValueHeads))
             }
         }
     }

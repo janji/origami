@@ -202,3 +202,17 @@ func replyTextMatchesWholeDecode() throws {
         "name": "reply_text", "tokens": ids.count, "whole_decode_seconds": wholeSeconds, "reply_text_seconds": replySeconds,
     ])
 }
+
+/// A template variable named `call` is renamed where swift-jinja would read the `call` statement, and nowhere else.
+func tokenizerTemplateCallAsName() throws {
+    let template =
+        "{%- for call in m.get('tool_calls') or [] -%}{{ call.id ~ ' may call \\' call' }}{%- endfor -%}"
+        + "{% call wrap(x.call) %}call {{ recall }}{%- endcall %}"
+    let expected =
+        "{%- for _call in m.get('tool_calls') or [] -%}{{ _call.id ~ ' may call \\' call' }}{%- endfor -%}"
+        + "{% call wrap(x.call) %}call {{ recall }}{%- endcall %}"
+    let renamed = TokenizerStack.callAsName(template)
+    guard renamed == expected else { throw EngineError("template call rename: \(renamed)") }
+    let plain = "{% if a %}{{ 'call' }}{% endif %} call {# call #}"
+    guard TokenizerStack.callAsName(plain) == plain else { throw EngineError("a template without the name changed") }
+}

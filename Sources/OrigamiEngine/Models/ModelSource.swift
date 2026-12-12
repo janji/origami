@@ -80,6 +80,8 @@ public struct ModelSource: Sendable {
     /// file identity and change times. Copies/moves deliberately invalidate reuse; this is not a content checksum.
     public let fingerprint: String
     public let quantization: QuantizationScheme
+    /// The model's dimensions, from its config.json.
+    public let shape: QwenShape
     /// The GGUF the routed experts are read from (`gguf-experts`), or nil.
     public let ggufExperts: GGUFExperts?
     /// Bytes of one expert record as this checkpoint stores it (the GGUF layout's slot for `gguf-experts`).
@@ -87,12 +89,15 @@ public struct ModelSource: Sendable {
     /// What the routed experts are read from: the GGUF holding them, else the checkpoint's folder.
     public var expertsLocation: URL { ggufExperts?.files.first.map { URL(fileURLWithPath: $0.path) } ?? directory }
     /// Expert record `key` (layer * 512 + expert) as a hot copy holds it: the record, for GGUF experts without the cache
-    /// slot's padding (its layer's own bytes; a slot is the largest layer's). Nil for a key the model does not have.
+    /// slot's padding (its layer's own bytes; a slot is the largest layer's). Nil for a key the model does not have (a
+    /// layer or expert past its shape's, or a pruned GGUF's).
     package func hotCopyRecordBytes(_ key: Int) -> Int? {
-        guard (0..<(ModelContract.layers * ModelContract.experts)).contains(key) else { return nil }
-        guard let gguf = ggufExperts else { return quantization.expertRecordBytes }
-        return key % ModelContract.experts < gguf.experts ? gguf.layers[key / ModelContract.experts].bytes : nil
+        guard key >= 0, key / ModelContract.experts < shape.layers, key % ModelContract.experts < ggufExperts?.experts ?? shape.experts
+        else { return nil }
+        return ggufExperts?.layers[key / ModelContract.experts].bytes ?? quantization.expertRecordBytes
     }
+    /// The average record of `hotCopyWholeBytes` (GGUF experts: a layer's records have its own size).
+    package var hotCopyAverageRecordBytes: UInt64 { hotCopyWholeBytes / UInt64(shape.layers * (ggufExperts?.experts ?? shape.experts)) }
     /// A hot copy of every routed expert: each record padded to 16 KiB, as a copy stores it.
     package var hotCopyWholeBytes: UInt64 {
         (0..<(ModelContract.layers * ModelContract.experts)).reduce(0) {
@@ -142,6 +147,7 @@ public struct ModelSource: Sendable {
         }
         let config = try Data(contentsOf: configURL)
         quantization = try ModelContract.validate(config: config)
+        shape = try ModelContract.shape(config: config)
         (globalFormat, moduleFormats) = ModelContract.formats(config: config)
 
         // Sharded checkpoints have an index; single-file ones have one model.safetensors.
@@ -189,7 +195,7 @@ public struct ModelSource: Sendable {
                     "\(GGUFExperts.file) is missing from \(directory.path); add the GGUF again with `origami model add`",
                     code: "model_incomplete")
             }
-            let experts = try GGUFExperts(manifest: data)
+            let experts = try GGUFExperts(manifest: data, shape: shape)
             let root = (try? JSONSerialization.jsonObject(with: config)) as? [String: Any] ?? [:]
             guard ((root["text_config"] as? [String: Any] ?? root)["num_experts"] as? Int) == experts.experts else {
                 throw EngineError(
@@ -201,7 +207,7 @@ public struct ModelSource: Sendable {
         } else {
             ggufExperts = nil
         }
-        try Self.requireTensors(tensors, scheme: quantization)
+        try Self.requireTensors(tensors, scheme: quantization, shape: shape)
         zeroCentredNorms = try Self.storesZeroCentredNorms(tensors, directory: directory)
 
         fingerprint = Self.fingerprint(
@@ -262,7 +268,10 @@ public struct ModelSource: Sendable {
         let manifest =
             try ModelContract.validate(config: config) == .ggufExperts
             ? try Data(contentsOf: directory.appendingPathComponent(GGUFExperts.file)) : Data()
-        let externalFiles = manifest.isEmpty ? [] : try GGUFExperts(manifest: manifest).files.map { URL(fileURLWithPath: $0.path) }
+        let externalFiles =
+            manifest.isEmpty
+            ? []
+            : try GGUFExperts(manifest: manifest, shape: ModelContract.shape(config: config)).files.map { URL(fileURLWithPath: $0.path) }
         var sizes: [String: UInt64] = [:]
         for shard in shards {
             guard !shard.contains("/"), !shard.hasPrefix(".") else {
@@ -282,7 +291,7 @@ public struct ModelSource: Sendable {
     /// Check fixture: explicit spans over small files, without config or geometry checks.
     package init(
         fixture directory: URL, spans: [String: Any], fingerprint: String = String(repeating: "0", count: 64),
-        formats: [String: AffineFormat] = [:], zeroCentredNorms: Bool = false, gguf: GGUFExperts? = nil
+        formats: [String: AffineFormat] = [:], zeroCentredNorms: Bool = false, gguf: GGUFExperts? = nil, shape: QwenShape = .flash
     ) throws {
         let tensors = try JSONDecoder().decode([String: TensorSpan].self, from: JSONSerialization.data(withJSONObject: spans))
         var sizes: [String: UInt64] = [:]
@@ -298,6 +307,7 @@ public struct ModelSource: Sendable {
         shardModified = modified
         self.fingerprint = fingerprint
         quantization = gguf == nil ? .affine4Group64 : .ggufExperts
+        self.shape = shape
         ggufExperts = gguf
         globalFormat = AffineFormat(bits: 4, group: 64)
         moduleFormats = formats
@@ -416,36 +426,34 @@ public struct ModelSource: Sendable {
         return spans
     }
 
-    /// The tensors the expert and PLE readers address by computed name must exist with the scheme's geometry.
-    /// Everything else is checked when it is first loaded.
-    static func requireTensors(_ tensors: [String: TensorSpan], scheme: QuantizationScheme) throws {
+    /// The tensors the expert and PLE readers address by computed name must exist with the scheme's and the shape's
+    /// geometry. Everything else is checked when it is first loaded.
+    static func requireTensors(_ tensors: [String: TensorSpan], scheme: QuantizationScheme, shape: QwenShape) throws {
         // GGUF experts are not checkpoint tensors (`GGUFExperts` checks their banks).
-        var record = scheme == .ggufExperts ? scheme.expertRecordBytes : 0
-        for layer in 0..<ModelContract.layers where scheme != .ggufExperts {
+        let expected = 3 * scheme.experts.bytes(width: shape.hidden, outputs: shape.expertWidth)
+        var record = scheme == .ggufExperts ? expected : 0
+        for layer in 0..<shape.layers where scheme != .ggufExperts {
             var layerBytes = 0
             for projection in ["gate", "up", "down"] {
                 for part in scheme.expertParts {
                     let name = "language_model.model.layers.\(layer).mlp.switch_mlp.\(projection)_proj.\(part)"
-                    guard let span = tensors[name], span.shape.first == ModelContract.experts,
-                        span.length % Int64(ModelContract.experts) == 0
-                    else {
+                    guard let span = tensors[name], span.shape.first == shape.experts, span.length % Int64(shape.experts) == 0 else {
                         throw EngineError("Checkpoint lacks expert bank \(name)", code: "model_incompatible")
                     }
-                    layerBytes += Int(span.length) / ModelContract.experts
+                    layerBytes += Int(span.length) / shape.experts
                 }
             }
             if layer == 0 { record = layerBytes }
             guard layerBytes == record else { throw EngineError("Expert layout differs between layers", code: "model_incompatible") }
         }
-        guard record == scheme.expertRecordBytes else {
-            throw EngineError(
-                "Expert records are \(record) bytes; \(scheme.rawValue) expects \(scheme.expertRecordBytes)", code: "model_incompatible")
+        guard record == expected else {
+            throw EngineError("Expert records are \(record) bytes; \(scheme.rawValue) expects \(expected)", code: "model_incompatible")
         }
-        for shard in 0..<ModelContract.pleShards {
-            for (part, bytes) in [("weight", 80), ("scales", 10), ("biases", 10)] {
+        for shard in 0..<shape.pleShards {
+            for (part, bytes) in shape.pleRowParts {
                 let name = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shard_\(shard).\(part)"
-                guard let span = tensors[name], span.shape.first == ModelContract.pleRowsPerShard,
-                    span.length == Int64(ModelContract.pleRowsPerShard * bytes)
+                guard let span = tensors[name], span.shape.first == shape.pleRowsPerShard,
+                    span.length == Int64(shape.pleRowsPerShard * bytes)
                 else {
                     throw EngineError("Checkpoint lacks PLE table \(name) in the expected layout", code: "model_incompatible")
                 }

@@ -48,7 +48,7 @@ enum QSAExactPrefillKernels {
 
         #define ORIGAMI_PV_EPILOGUE \
             for (uint f = 0; f < F; ++f) if (fm < rows) for (uint j = 0; j < 2; ++j) \
-                out[((rowBase + fm / 4) * 24 + head + fm % 4) * 256 + column + f * 8 + fn + j] = round_bf16(c[f].thread_elements()[j]);
+                out[((rowBase + fm / 4) * SHAPE_HEADS + head + fm % 4) * 256 + column + f * 8 + fn + j] = round_bf16(c[f].thread_elements()[j]);
 
         // 8K path: direct PV over the dense probability stripe (control: origami_pv_full_width; same unit rows, the
         // partial BK=16 tail first, then the aligned prefix, the same zero-tile skip per 8x8 probability tile).
@@ -66,8 +66,8 @@ enum QSAExactPrefillKernels {
             uint sg [[simdgroup_index_in_threadgroup]]) { \
             constexpr uint F = FRAGS; \
             uint n = shape[1], unit = shape[3] + group.y; \
-            uint rowBase = (unit / 6) * 2, rows = min(2u, shape[0] - rowBase) * 4; \
-            uint head = (unit % 6) * 4, kv = head / 12, column = sg * (F * 8); \
+            uint rowBase = (unit / SHAPE_HEAD_QUADS) * 2, rows = min(2u, shape[0] - rowBase) * 4; \
+            uint head = (unit % SHAPE_HEAD_QUADS) * 4, kv = head / SHAPE_HEADS_PER_KV, column = sg * (F * 8); \
             probabilities += group.y * 8 * n; \
             ORIGAMI_FRAG(lane, fm, fn) \
             simdgroup_float8x8 a, b, c[F]; \
@@ -103,27 +103,27 @@ enum QSAExactPrefillKernels {
         // the K bits widened), same compact stores, same path counters. 14,912 bytes of threadgroup memory.
         #define ORIGAMI_QK_STAGE_LOAD(D) \
             for (uint k = 0; k < 4; ++k) { \
-                uint i = tid + k * 384, row = i / 16, col = i % 16; \
-                uint query = queryBase + row / 12, head = kv * 12 + row % 12; \
-                qa[k] = query < shape[0] ? store_bf16(0.0625f * load_bf16(queries[(query * 24 + head) * 256 + (D) + col])) : ushort(0); \
+                uint i = tid + k * SHAPE_TILE_THREADS, row = i / 16, col = i % 16; \
+                uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV; \
+                qa[k] = query < shape[0] ? store_bf16(0.0625f * load_bf16(queries[(query * SHAPE_HEADS + head) * 256 + (D) + col])) : ushort(0); \
             } \
-            for (uint k = 0; k < 6; ++k) { \
-                uint i = tid + k * 384; \
+            for (uint k = 0; k < SHAPE_TILE_K_LOADS; ++k) { \
+                uint i = tid + k * SHAPE_TILE_THREADS; \
                 if (i < 2048) { \
                     uint row = i / 128, key = selectedTiles[(i % 128) / 8] * 8 + i % 8; \
                     qb[k] = key < n ? origami_key_bits(keys, key * 512 + kv * 256 + (D) + row) : ushort(0); \
                 } \
             }
         #define ORIGAMI_QK_STAGE_STORE(BUF) \
-            for (uint k = 0; k < 4; ++k) as[BUF][tid + k * 384] = qa[k]; \
-            for (uint k = 0; k < 6; ++k) { uint i = tid + k * 384; if (i < 2048) bs[BUF][i] = qb[k]; }
+            for (uint k = 0; k < 4; ++k) as[BUF][tid + k * SHAPE_TILE_THREADS] = qa[k]; \
+            for (uint k = 0; k < SHAPE_TILE_K_LOADS; ++k) { uint i = tid + k * SHAPE_TILE_THREADS; if (i < 2048) bs[BUF][i] = qb[k]; }
 
         #define ORIGAMI_QK_DBUF_BODY \
-            threadgroup ushort as[2][96 * 16], bs[2][16 * 128]; \
+            threadgroup ushort as[2][SHAPE_TILE_ROWS * 16], bs[2][16 * 128]; \
             ORIGAMI_FRAG(lane, fm, fn) \
             simdgroup_float8x8 a, b, c[16]; \
             for (uint f = 0; f < 16; ++f) c[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
-            ushort qa[4], qb[6]; \
+            ushort qa[4], qb[SHAPE_TILE_K_LOADS]; \
             ORIGAMI_QK_STAGE_LOAD(0) \
             ORIGAMI_QK_STAGE_STORE(0) \
             threadgroup_barrier(mem_flags::mem_threadgroup); \
@@ -181,13 +181,13 @@ enum QSAExactPrefillKernels {
             for (uint f = 0; f < 16; ++f) {
                 if (f >= tileCount) continue;
                 uint row = sg * 8 + fm;
-                uint query = queryBase + row / 12, head = kv * 12 + row % 12;
-                uint mapping = mappings[(row / 12) * 16 + f], mask = mapping >> 12;
+                uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV;
+                uint mapping = mappings[(row / SHAPE_HEADS_PER_KV) * 16 + f], mask = mapping >> 12;
                 for (uint j = 0; j < 2; ++j) {
                     uint column = f * 8 + fn + j, key = selectedTiles[f] * 8 + column % 8;
                     if (query < shape[0] && key < n && (mask & (1u << (column % 8)))) {
                         uint at = (mapping & 4095u) + popcount(mask & ((1u << (column % 8)) - 1u));
-                        scores[(query * 24 + head) * origami_compact_max + at] = store_bf16(c[f].thread_elements()[j]);
+                        scores[(query * SHAPE_HEADS + head) * origami_compact_max + at] = store_bf16(c[f].thread_elements()[j]);
                     }
                 }
             }
@@ -233,7 +233,7 @@ enum QSAExactPrefillKernels {
                     if ((KEY) + col < n) { \
                         uint at = fullDomain ? origami_compact_find(ids + q * shape[2], min(counts[q], origami_compact_max), (KEY) + col) \
                             : ((mask & (1u << col)) != 0 ? (mapping & 4095u) + popcount(mask & ((1u << col) - 1u)) : origami_compact_max); \
-                        float p = load_bf16(at < origami_compact_max ? probabilities[(q * 24 + h) * origami_compact_max + at] : defaults[q * 24 + h]); \
+                        float p = load_bf16(at < origami_compact_max ? probabilities[(q * SHAPE_HEADS + h) * origami_compact_max + at] : defaults[q * SHAPE_HEADS + h]); \
                         if (j == 0) A0 = p; else A1 = p; \
                     } \
                 } \
@@ -248,8 +248,8 @@ enum QSAExactPrefillKernels {
             uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) { \
             constexpr uint F = FRAGS; \
-            uint n = shape[1], unit = group.y, rowBase = (unit / 6) * 2; \
-            uint rows = min(2u, shape[0] - rowBase) * 4, head = (unit % 6) * 4, kv = head / 12; \
+            uint n = shape[1], unit = group.y, rowBase = (unit / SHAPE_HEAD_QUADS) * 2; \
+            uint rows = min(2u, shape[0] - rowBase) * 4, head = (unit % SHAPE_HEAD_QUADS) * 4, kv = head / SHAPE_HEADS_PER_KV; \
             uint column = sg * (F * 8); \
             device const uint *meta0 = metadata + rowBase * origami_compact_stride; \
             device const uint *meta1 = metadata + min(rowBase + 1, shape[0] - 1) * origami_compact_stride; \
@@ -262,7 +262,7 @@ enum QSAExactPrefillKernels {
             while (tail1 > 0 && tiles1[tail1 - 1] * 8 >= alignedKeys) --tail1; \
             bool fullDomain = false; \
             for (uint row = 0; row < rows; ++row) \
-                fullDomain |= load_bf16(defaults[(rowBase + row / 4) * 24 + head + row % 4]) != 0.0f; \
+                fullDomain |= load_bf16(defaults[(rowBase + row / 4) * SHAPE_HEADS + head + row % 4]) != 0.0f; \
             ORIGAMI_FRAG(lane, fm, fn) \
             simdgroup_float8x8 a, b, c[F]; \
             for (uint f = 0; f < F; ++f) c[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \

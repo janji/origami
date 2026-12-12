@@ -1955,10 +1955,13 @@ final class ModelFront: @unchecked Sendable {
         return (cache.models, nil)
     }
 
-    /// The paths registered or configured, which the search leaves out.
-    private static func known(_ settings: Settings) -> [String] {
-        ((try? ModelRegistry.entries(settings)) ?? []).compactMap { $0["path"] as? String }
+    /// The paths registered or configured, which the search leaves out, and the GGUFs a registered Qwen folder reads its
+    /// routed experts from (`gguf-experts.json`): those are that model's files, not another model to add.
+    static func known(_ settings: Settings) -> [String] {
+        let paths =
+            ((try? ModelRegistry.entries(settings)) ?? []).compactMap { $0["path"] as? String }
             + [settings.model.map(Settings.expand)].compactMap { $0 }
+        return paths + paths.flatMap { Storage.expertsElsewhere($0)?.files ?? [] }
     }
 
     /// One model search; the drives it could not read keep the models a search found there before.
@@ -2115,7 +2118,7 @@ final class ModelFront: @unchecked Sendable {
         return out.merging([
             "name": source.contains("/") && !source.hasPrefix("/") && !source.hasPrefix("~")
                 ? source : Models.displayName(URL(fileURLWithPath: Settings.expand(source))),
-            "family": report.family!.displayName, "bytes": report.totalBytes, "verdict": report.verdict.rawValue,
+            "family": report.familyName!, "bytes": report.totalBytes, "verdict": report.verdict.rawValue,
             "reason": report.reason, "needs_bytes": needs, "fits": drive.free >= needs,
             // A conversion that quantizes weights a second time, in `model add`'s words; the page asks before the add.
             "lossy": ModelCompatibility.lossLine(report) ?? NSNull(),

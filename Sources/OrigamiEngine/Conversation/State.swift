@@ -1,9 +1,9 @@
 import Foundation
 import Metal
 
-/// Chronological state of one GDN layer: the FP32 recurrent state [48 value heads][128][128] and the BF16
-/// convolution tail (the last 3 rows of 10,240 channels), either in host arrays or published into a resident
-/// Metal buffer (`GDNRecurrentStorage`). The recurrence never passes through BF16. `offset` is the token count.
+/// Chronological state of one GDN layer: the FP32 recurrent state [value heads][128][128] and the BF16
+/// convolution tail (the last 3 rows of the convolution's channels; 48 heads and 10,240 channels for Flash), either in
+/// host arrays or published into a resident Metal buffer (`GDNRecurrentStorage`). The recurrence never passes through BF16. `offset` is the token count.
 public struct GDNState: Sendable {
     public package(set) var offset: Int
     private var hostRecurrent: [Float]
@@ -29,9 +29,9 @@ public struct GDNState: Sendable {
 
     public init() {
         offset = 0
-        hostRecurrent = .init(repeating: 0, count: 48 * 128 * 128)
+        hostRecurrent = .init(repeating: 0, count: ModelLayout.shape.gdnStateValues)
         recurrentStorage = nil
-        hostConvolutionTail = .init(repeating: 0, count: 3 * 10240)
+        hostConvolutionTail = .init(repeating: 0, count: 3 * ModelLayout.shape.gdnConv)
         convolutionStorage = nil
     }
 
@@ -45,12 +45,12 @@ public struct GDNState: Sendable {
     }
 
     public func validate() throws {
-        guard (0...ModelContract.maximumContext).contains(offset), recurrentCount == 48 * 128 * 128,
-            convolutionCount == 3 * 10240
+        guard (0...ModelContract.maximumContext).contains(offset), recurrentCount == ModelLayout.shape.gdnStateValues,
+            convolutionCount == 3 * ModelLayout.shape.gdnConv
         else { throw EngineError("Invalid GDN continuation state") }
     }
 
-    var convolutionCount: Int { convolutionStorage == nil ? hostConvolutionTail.count : 3 * 10240 }
+    var convolutionCount: Int { convolutionStorage == nil ? hostConvolutionTail.count : 3 * ModelLayout.shape.gdnConv }
     package mutating func publishConvolution(_ storage: GDNRecurrentStorage) {
         precondition(storage.convolutionByteOffset != nil)
         convolutionStorage = storage

@@ -19,16 +19,22 @@ package final class QSAPageArena: @unchecked Sendable {
     private var reservations: [(token: MemoryLedger.Reservation, bytes: UInt64)] = []
     package let maximumBytes: UInt64
     package let fileStore: QSAFilePageStore?
+    /// The context the file staging frame is built for (`QSAFileStaging`).
+    private let stagingTokens: Int
     private var fileStaging: QSAFileStaging?
     private let lock = NSLock()
     private var used: UInt64 = 0, highWater: UInt64 = 0, copies: UInt64 = 0, allocations: UInt64 = 0, refusals: UInt64 = 0
     private var held: UInt64 = 0
 
-    package init(ledger: MemoryLedger, maximumBytes: UInt64, fileStore: QSAFilePageStore? = nil) throws {
+    package init(
+        ledger: MemoryLedger, maximumBytes: UInt64, fileStore: QSAFilePageStore? = nil,
+        stagingTokens: Int = PinnedAttention.narrowContext
+    ) throws {
         guard maximumBytes > 0 else { throw EngineError("Empty QSA page arena") }
         self.ledger = ledger
         self.maximumBytes = maximumBytes
         self.fileStore = fileStore
+        self.stagingTokens = stagingTokens
         try reserve(maximumBytes)
     }
     deinit { for piece in reservations { try? ledger.release(piece.token) } }
@@ -104,7 +110,7 @@ package final class QSAPageArena: @unchecked Sendable {
             guard fileStaging.deviceID == device.registryID else { throw EngineError("File-KV staging belongs to another GPU") }
             return fileStaging
         }
-        let value = try QSAFileStaging(device: device, ledger: ledger, store: fileStore)
+        let value = try QSAFileStaging(device: device, ledger: ledger, store: fileStore, capacityTokens: stagingTokens)
         fileStaging = value
         return value
     }
@@ -377,8 +383,11 @@ package enum QSAKeyPages: Sendable {
 /// pooled index (64 blocks x 128 BF16 per page), all charged to one arena.
 package struct QSAPagedStorage: Sendable {
     // All 36 vectors at 1024 pages, geometric Array growth, allocator slack and
-    // headers. Payload mappings/page objects retain their independent owners.
-    package static let maximumReferenceBytes: UInt64 = 2 * 1024 * 1024
+    // headers, for each 262,144 tokens of `tokens`. Payload mappings/page objects
+    // retain their independent owners.
+    package static func maximumReferenceBytes(tokens: Int) -> UInt64 {
+        2 * 1024 * 1024 * UInt64((max(tokens, 1) + PinnedAttention.narrowContext - 1) / PinnedAttention.narrowContext)
+    }
     package let arena: QSAPageArena
     package var keys, values: QSAKeyPages
     package var pooled: QSAPagedVector

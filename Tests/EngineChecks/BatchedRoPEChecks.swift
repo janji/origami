@@ -23,7 +23,7 @@ func batchedRoPERejectsGeometryAndDefaultsOff() throws {
     let kernels = try ReferenceKernels()
     let cases: [([Float], Int, Int, [Int])] = [
         ([], 128, 1, []), ([1], 128, 1, [0]),
-        ([Float](repeating: 0, count: 128), 128, 1, [-1]), ([Float](repeating: 0, count: 128), 128, 1, [262144]),
+        ([Float](repeating: 0, count: 128), 128, 1, [-1]), ([Float](repeating: 0, count: 128), 128, 1, [1_048_576]),
         ([Float](repeating: 0, count: 257 * 128), 128, 1, Array(0..<257)),
         ([Float](repeating: 0, count: 64), 64, 1, [0]), ([Float](repeating: 0, count: 3 * 128), 128, 3, [0]),
     ]

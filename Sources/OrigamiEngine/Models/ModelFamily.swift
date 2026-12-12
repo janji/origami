@@ -266,7 +266,7 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
         expertWidth = try need("moe_intermediate_size")
         hyperConnections = Int(values[family == .qwen ? "hc_count" : "hc_mult"] ?? 1)
         mtpLayers = Int(values["num_nextn_predict_layers"] ?? 0)
-        context = Int(values["max_position_embeddings"] ?? Double(ModelContract.maximumContext))
+        context = Int(values["max_position_embeddings"] ?? Double(QwenShape.flash.maximumContext))
         guard expertsPerToken <= experts else { throw Self.incompatible(family, "\(expertsPerToken) experts per token of \(experts)") }
         switch family {
         case .qwen:
@@ -329,6 +329,13 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
             "num_experts_per_tok": ["expert_used_count"], "moe_intermediate_size": ["expert_feed_forward_length"],
             "num_attention_heads": ["attention.head_count"], "hc_count": ["hyper_connection.count"],
             "max_position_embeddings": ["context_length"], "num_nextn_predict_layers": ["nextn_predict_layers"],
+            "shared_expert_intermediate_size": ["expert_shared_feed_forward_length"],
+            "num_key_value_heads": ["attention.head_count_kv"], "head_dim": ["attention.key_length"],
+            "linear_num_key_heads": ["ssm.group_count"], "linear_num_value_heads": ["ssm.time_step_rank"],
+            "linear_key_head_dim": ["ssm.state_size"], "linear_conv_kernel_dim": ["ssm.conv_kernel"],
+            "indexer_n_heads": ["attention.indexer.head_count"], "indexer_head_dim": ["attention.indexer.key_length"],
+            "indexer_budget": ["attention.indexer.top_k"], "hc_lowrank": ["hyper_connection.low_rank"],
+            "heads_per_ngram": ["ple.heads_per_ngram"],
         ],
         .glm: [
             "hidden_size": ["embedding_length"], "vocab_size": ["vocab_size"], "n_routed_experts": ["expert_count"],

@@ -4,7 +4,7 @@ import Foundation
 /// One joined batch of known FIFO misses. Cache and model state remain caller-owned.
 /// Host PLE path (`ReferencePLE` with known rows): replays the caller's row-cache FIFO over one tile
 /// (at most 256 tokens x 16 rows) to list exactly the rows it will miss, reads them with up to eight
-/// workers into one payload (100 bytes per row, miss order), and hands them back in that order. The
+/// workers into one payload (`PLERowPrefetch.rowBytes` per row, miss order), and hands them back in that order. The
 /// bytes are the store's rows; only their timing changes (BITWISE). The fixed admission covers the
 /// workers' stack bound plus the largest payload.
 package final class KnownPLERows: @unchecked Sendable {
@@ -19,8 +19,8 @@ package final class KnownPLERows: @unchecked Sendable {
     private var cursor = 0
 
     package init(ids: [[Int]], fifo: [Int], next: Int, ledger: MemoryLedger) throws {
-        guard !ids.isEmpty, ids.count <= 256, ids.allSatisfy({ $0.count == 16 }),
-            ids.joined().allSatisfy({ (0..<320_001_536).contains($0) }),
+        guard !ids.isEmpty, ids.count <= 256, ids.allSatisfy({ $0.count == PLERowPrefetch.rowsPerToken }),
+            ids.joined().allSatisfy({ (0..<ModelLayout.shape.pleRows).contains($0) }),
             (1...4096).contains(fifo.count), fifo.indices.contains(next)
         else {
             throw EngineError("Known PLE batch exceeds admitted geometry")
@@ -31,7 +31,7 @@ package final class KnownPLERows: @unchecked Sendable {
         var ring = fifo
         var position = next
         var missing = [Int]()
-        missing.reserveCapacity(ids.count * 16)
+        missing.reserveCapacity(ids.count * PLERowPrefetch.rowsPerToken)
         for index in ids.joined() where !resident.contains(index) {
             missing.append(index)
             if ring[position] >= 0 { resident.remove(ring[position]) }
@@ -40,7 +40,7 @@ package final class KnownPLERows: @unchecked Sendable {
             position = (position + 1) % ring.count
         }
         indices = missing
-        payload = .allocate(byteCount: max(1, missing.count) * 100, alignment: 16)
+        payload = .allocate(byteCount: max(1, missing.count) * PLERowPrefetch.rowBytes, alignment: 16)
     }
 
     deinit {
@@ -78,7 +78,10 @@ package final class KnownPLERows: @unchecked Sendable {
                     for slot in stride(from: worker, to: indices.count, by: 8) {
                         if shouldStop() { break }
                         try autoreleasepool {
-                            try read(indices[slot], UnsafeMutableRawBufferPointer(start: payload.advanced(by: slot * 100), count: 100))
+                            try read(
+                                indices[slot],
+                                UnsafeMutableRawBufferPointer(
+                                    start: payload.advanced(by: slot * PLERowPrefetch.rowBytes), count: PLERowPrefetch.rowBytes))
                         }
                     }
                 } catch { fail(error) }
@@ -99,7 +102,7 @@ package final class KnownPLERows: @unchecked Sendable {
             throw EngineError("Known PLE replay differs from original FIFO misses")
         }
         defer { cursor += 1 }
-        return Data(bytes: payload.advanced(by: cursor * 100), count: 100)
+        return Data(bytes: payload.advanced(by: cursor * PLERowPrefetch.rowBytes), count: PLERowPrefetch.rowBytes)
     }
 
     package func finishConsumption() throws {

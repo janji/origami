@@ -16,7 +16,7 @@ public struct RuntimeConfiguration: Sendable {
     public var contextLimit = 32_768
     /// The 262,144 tier with every key/value page in memory instead of a file (planned where the Mac has room).
     public var contextInMemory = false
-    public var fileBackedContext: Bool { contextLimit == ConversationGeometry.maximumFileContext && !contextInMemory }
+    public var fileBackedContext: Bool { contextLimit >= ConversationGeometry.minimumFileContext && !contextInMemory }
     public var computeTile = 256
     public var readScope = 256
     public var pinnedRMS = false
@@ -357,7 +357,7 @@ public struct RuntimeConfiguration: Sendable {
         result.contextLimit = try integer(object, "context_limit", result.contextLimit)
         if let value = object["context_in_memory"] {
             guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID(),
-                !number.boolValue || result.contextLimit == ConversationGeometry.maximumFileContext
+                !number.boolValue || result.contextLimit == ConversationGeometry.minimumFileContext
             else {
                 throw EngineError("context_in_memory is a boolean for the 262,144 context", code: "invalid_configuration")
             }
@@ -394,8 +394,12 @@ public struct RuntimeConfiguration: Sendable {
                 }
                 result.prefixDirectory = URL(fileURLWithPath: directory, isDirectory: true)
             }
-            // 9 GB covers the 256K in-memory conversation (its pages and the 1.1 GB the other tiers also get).
-            guard result.prefixMemoryBytes <= 9_000_000_000, result.prefixDiskBytes <= 16_000_000_000,
+            // 9 GB covers the 256K in-memory conversation (its pages and the 1.1 GB the other tiers also get); a file tier
+            // past 256K saves up to its own durable quota.
+            let durable =
+                result.contextLimit > ConversationGeometry.minimumFileContext && ConversationGeometry.contexts.contains(result.contextLimit)
+                ? try ConversationGeometry(context: result.contextLimit).durableDiskBytes : 0
+            guard result.prefixMemoryBytes <= 9_000_000_000, result.prefixDiskBytes <= max(16_000_000_000, durable),
                 result.prefixDirectory == nil || (result.prefixMemoryBytes > 0 && result.prefixDiskBytes > 0)
             else {
                 throw EngineError("Prefix cache exceeds its bounded configuration")
@@ -661,7 +665,7 @@ public struct RuntimeConfiguration: Sendable {
             }
             result.readIntegrity = integrity
         }
-        guard (2...ModelContract.maximumContext).contains(result.contextLimit),
+        guard (2...ModelLayout.shape.servedContext).contains(result.contextLimit),
             (1...256).contains(result.computeTile),
             result.readScope >= result.computeTile, result.readScope <= 8192, result.readScope % result.computeTile == 0,
             result.residentBytes <= 4_000_000_000, result.denseResidentBytes <= 600_000_000, result.processCeiling > result.transientMargin
@@ -928,10 +932,10 @@ public struct RuntimeConfiguration: Sendable {
                 throw EngineError("Conversation simultaneous owners exceed their complete envelope", code: "insufficient_memory")
             }
             let aggregate =
-                (geometry.fileBacked ? ConversationGeometry.fileDiskBytes : 0) + result.prefixDiskBytes
+                (geometry.fileBacked ? geometry.fileDiskBytes : 0) + result.prefixDiskBytes
                 + result.conversationFrontierDiskBytes
             let spill = UInt64(try integer(quotas, "spill_bytes", 0))
-            guard aggregate <= spill, spill <= ConversationGeometry.aggregateDiskLimit,
+            guard aggregate <= spill, spill <= geometry.aggregateDiskLimit,
                 UInt64(try integer(quotas, "snapshot_bytes", 0)) >= result.prefixDiskBytes
             else {
                 throw EngineError("Conversation storage omits simultaneous owners", code: "invalid_configuration")
@@ -947,8 +951,8 @@ public struct RuntimeConfiguration: Sendable {
         }
         if result.wholeExecutionSchedule && result.fileBackedContext {
             guard result.persistentConversation, result.prefixDirectory != nil,
-                result.prefixDiskBytes == ConversationGeometry.durableDiskBytes,
-                result.conversationFrontierDiskBytes == conversationGeometry?.frontierDiskBytes,
+                let geometry = conversationGeometry, result.prefixDiskBytes == geometry.durableDiskBytes,
+                result.conversationFrontierDiskBytes == geometry.frontierDiskBytes,
                 let quotas = object["quotas"] as? [String: Any]
             else {
                 throw EngineError(
@@ -956,8 +960,8 @@ public struct RuntimeConfiguration: Sendable {
             }
             let snapshot = UInt64(try integer(quotas, "snapshot_bytes", 0))
             let spill = UInt64(try integer(quotas, "spill_bytes", 0))
-            let aggregate = ConversationGeometry.fileDiskBytes + result.prefixDiskBytes + result.conversationFrontierDiskBytes
-            guard snapshot >= result.prefixDiskBytes, spill >= aggregate, spill <= ConversationGeometry.aggregateDiskLimit else {
+            let aggregate = geometry.fileDiskBytes + result.prefixDiskBytes + result.conversationFrontierDiskBytes
+            guard snapshot >= result.prefixDiskBytes, spill >= aggregate, spill <= geometry.aggregateDiskLimit else {
                 throw EngineError("262K snapshot/spill quotas omit simultaneous runtime owners", code: "invalid_configuration")
             }
         }

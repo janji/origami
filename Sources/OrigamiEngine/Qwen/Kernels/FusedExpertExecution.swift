@@ -312,7 +312,7 @@ public final class FusedExpertExecution {
         let recordOffset: Int
         let groupedExpert, simdMatrix: Bool
         var gathered: GatheredInput? = nil
-        var rows: Int { gathered?.slots.count ?? input.count / 2560 }
+        var rows: Int { gathered?.slots.count ?? input.count / ModelLayout.shape.hidden }
     }
     private struct PreparedJob {
         let rows: Int
@@ -411,7 +411,10 @@ public final class FusedExpertExecution {
     /// allowance: metadata, one C256 scratch set, the full 8192 x 10 map and 512 pins.
     package static let layerCommandOwnerBytes: UInt64 = 10_620_928
     /// One more page-rounded C256 scratch set (input, gate, up, product, output) per extra wave slot.
-    package static let layerWaveScratchBytes: UInt64 = 256 * 2560 * 2 + 2 * 256 * 640 * 4 + 256 * 640 * 2 + 256 * 2560 * 4
+    package static var layerWaveScratchBytes: UInt64 {
+        let (hidden, width) = (UInt64(ModelLayout.shape.hidden), UInt64(ModelLayout.shape.expertWidth))
+        return 256 * hidden * 2 + 2 * 256 * width * 4 + 256 * width * 2 + 256 * hidden * 4
+    }
     package private(set) var layerWaveCommands: UInt64 = 0
     /// The layer command's buffer limit (`CommandBudget`). An expert tile row (gate, up and down, 3 x 2,560 x 640
     /// multiply-adds) counts `rowWork` `mm` multiply-adds by time, a row of an ungrouped tail (one QMV a row) `qmvRowWork`:
@@ -462,7 +465,7 @@ public final class FusedExpertExecution {
                     func scratch(_ bytes: Int) throws -> MTLBuffer {
                         try Self.allocate(device: device, ledger: ledger, bytes: bytes, category: "fused-expert-layer-workspace")
                     }
-                    let map = try scratch(workspace.tokens * 10 * 4)
+                    let map = try scratch(workspace.tokens * topK * 4)
                     let tiles = try workspace.beginLayer(
                         experts: experts, selectedRows: selectedRows, map: map,
                         ungroupedTailStart: ungroupedTailStart, partial: partial)
@@ -497,9 +500,9 @@ public final class FusedExpertExecution {
                                 let rows = min(256, end - lower)
                                 let mapOffset = mapRow * 4
                                 let gateSchedule = try QuantizedSchedule(
-                                    rows: grouped ? rows : 1, width: 2560, outputs: 640, groupedExpert: grouped)
+                                    rows: grouped ? rows : 1, width: hidden, outputs: expertWidth, groupedExpert: grouped)
                                 let downSchedule = try QuantizedSchedule(
-                                    rows: grouped ? rows : 1, width: 640, outputs: 2560, groupedExpert: grouped)
+                                    rows: grouped ? rows : 1, width: expertWidth, outputs: hidden, groupedExpert: grouped)
                                 guard gateSchedule.splitK == 1, downSchedule.splitK == 1 else {
                                     throw EngineError("Layer command changed projection partitioning")
                                 }
@@ -516,7 +519,7 @@ public final class FusedExpertExecution {
                             }
                         }
                     }
-                    guard partial || mapRow + workspace.staleSlots == workspace.tokens * 10, encodedTiles == tiles else {
+                    guard partial || mapRow + workspace.staleSlots == workspace.tokens * topK, encodedTiles == tiles else {
                         throw EngineError("Layer command dispatch coverage differs from its immutable map")
                     }
                     // Waves (`expert_layer_waves`): each stage is encoded for up to `waves` expert tiles, each with its own scratch
@@ -529,8 +532,9 @@ public final class FusedExpertExecution {
                     let sets = try (0..<(gguf == nil ? min(waves, max(1, jobs.count)) : 1)).map { _ in
                         let rows = max(256, runRows)
                         return Scratch(
-                            input: try scratch(rows * 2560 * 2), gate: try scratch(rows * 640 * 4), up: try scratch(rows * 640 * 4),
-                            product: try scratch(256 * 640 * 2), output: try scratch(rows * 2560 * 4))
+                            input: try scratch(rows * hidden * 2), gate: try scratch(rows * expertWidth * 4),
+                            up: try scratch(rows * expertWidth * 4),
+                            product: try scratch(256 * expertWidth * 2), output: try scratch(rows * hidden * 4))
                     }
                     // Buffers of at most `commandBudget.limit` (`CommandBudget`), cut between waves: a wave ends in a
                     // full barrier, and a buffer boundary orders as one, so every tile computes as in one buffer. Only
@@ -656,7 +660,8 @@ public final class FusedExpertExecution {
                             if fused.contains(false) {
                                 for ((job, s), fused) in zip(wave, fused) where !fused {
                                     try encodeProduct(
-                                        command, gate: s.gate, up: s.up, product: s.product, count: job.rows * 640, encoder: encoder)
+                                        command, gate: s.gate, up: s.up, product: s.product, count: job.rows * expertWidth, encoder: encoder
+                                    )
                                 }
                                 encoder.memoryBarrier(scope: .buffers)
                             }
@@ -713,7 +718,7 @@ public final class FusedExpertExecution {
                     // joined; uncommitted/failed work never publishes coverage.
                     guard shouldContinue() else { throw IOOperationCancelled() }
                     if let tail = ungroupedTailStart, !partial {
-                        guard tailRows + workspace.staleSlots(from: tail) == (workspace.tokens - tail) * 10, tailTiles <= 512 else {
+                        guard tailRows + workspace.staleSlots(from: tail) == (workspace.tokens - tail) * topK, tailTiles <= 512 else {
                             throw EngineError("Mixed tail did not preserve its complete QMV coverage")
                         }
                         mixedTailCommands += 1
@@ -736,7 +741,7 @@ public final class FusedExpertExecution {
         guard (1...8).contains(jobs.count) else { throw EngineError("Expert command batch must contain one to eight jobs") }
         for job in jobs {
             guard (1...256).contains(job.rows),
-                job.gathered != nil ? job.input.isEmpty : (!job.input.isEmpty && job.input.count % 2560 == 0),
+                job.gathered != nil ? job.input.isEmpty : (!job.input.isEmpty && job.input.count % hidden == 0),
                 job.weights.device.registryID == device.registryID, job.recordOffset >= 0, job.recordOffset % 4 == 0,
                 job.recordOffset <= job.weights.length,
                 ModelLayout.smallestExpertRecordBytes <= job.weights.length - job.recordOffset
@@ -748,7 +753,7 @@ public final class FusedExpertExecution {
         let metadata = try FusedExpertAllocation(
             ledger: ledger, bytes: UInt64(4096 + jobs.count * 1024),
             category: "fused-expert-batch-metadata")
-        let pool = jobs.contains { !$0.groupedExpert && $0.input.count == 2560 } ? scratchPool : nil
+        let pool = jobs.contains { !$0.groupedExpert && $0.input.count == hidden } ? scratchPool : nil
         try withExtendedLifetime(metadata) {
             try withScratchScope(pool) { scratch in
                 try autoreleasepool {
@@ -759,7 +764,7 @@ public final class FusedExpertExecution {
                     var prepared: [PreparedJob] = []
                     prepared.reserveCapacity(jobs.count)
                     for job in jobs {
-                        let jobScratch = !job.groupedExpert && job.input.count == 2560 ? scratch : nil
+                        let jobScratch = !job.groupedExpert && job.input.count == hidden ? scratch : nil
                         prepared.append(try encodeJob(job, command: command, scratch: jobScratch))
                     }
                     // No work is submitted before every allocation and encoder has
@@ -788,13 +793,13 @@ public final class FusedExpertExecution {
                     guard shouldContinue() else { throw IOOperationCancelled() }
                     for (index, item) in prepared.enumerated() {
                         if let capture {
-                            capture(index, "gate", Self.floats(item.gate, count: item.rows * 640))
-                            capture(index, "up", Self.floats(item.up, count: item.rows * 640))
+                            capture(index, "gate", Self.floats(item.gate, count: item.rows * expertWidth))
+                            capture(index, "up", Self.floats(item.up, count: item.rows * expertWidth))
                             let bits = item.product.contents().assumingMemoryBound(to: UInt16.self)
-                            capture(index, "product", (0..<(item.rows * 640)).map { BF16.decode(bits[$0]) })
+                            capture(index, "product", (0..<(item.rows * expertWidth)).map { BF16.decode(bits[$0]) })
                         }
                         if jobs[index].gathered == nil {
-                            try consumeOutput(index, Self.floats(item.output, count: item.rows * 2560))
+                            try consumeOutput(index, Self.floats(item.output, count: item.rows * hidden))
                         }
                     }
                 }
@@ -806,7 +811,7 @@ public final class FusedExpertExecution {
         let rows = job.rows
         if let gguf, let layout = ModelLayout.ggufExperts {
             // BF16 rows as the affine path stages them, then f32 throughout (`product` is `gate`, holding the f32 product).
-            let input = try workspace(bytes: rows * 2560 * 2, scratch: scratch)
+            let input = try workspace(bytes: rows * hidden * 2, scratch: scratch)
             let gatherMap: MTLBuffer?
             if let gathered = job.gathered {
                 let map = try gathered.workspace.mapBuffer(gathered.slots)
@@ -817,9 +822,9 @@ public final class FusedExpertExecution {
                 for index in job.input.indices { inputBits[index] = BF16.encode(job.input[index]) }
                 gatherMap = nil
             }
-            let gate = try workspace(bytes: rows * 640 * 4, scratch: scratch)
-            let up = try workspace(bytes: rows * 640 * 4, scratch: scratch)
-            let output = try workspace(bytes: rows * 2560 * 4, scratch: scratch)
+            let gate = try workspace(bytes: rows * expertWidth * 4, scratch: scratch)
+            let up = try workspace(bytes: rows * expertWidth * 4, scratch: scratch)
+            let output = try workspace(bytes: rows * hidden * 4, scratch: scratch)
             guard let encoder = command.makeComputeCommandEncoder() else {
                 throw EngineError("GGUF expert encoder allocation failed", code: "insufficient_memory")
             }
@@ -838,15 +843,15 @@ public final class FusedExpertExecution {
             return PreparedJob(rows: rows, input: input, gate: gate, up: up, product: gate, output: output, gatherMap: gatherMap)
         }
         let gateSchedule = try QuantizedSchedule(
-            rows: job.groupedExpert ? rows : 1, width: 2560, outputs: 640,
+            rows: job.groupedExpert ? rows : 1, width: hidden, outputs: expertWidth,
             groupedExpert: job.groupedExpert)
         let downSchedule = try QuantizedSchedule(
-            rows: job.groupedExpert ? rows : 1, width: 640, outputs: 2560,
+            rows: job.groupedExpert ? rows : 1, width: expertWidth, outputs: hidden,
             groupedExpert: job.groupedExpert)
         guard gateSchedule.splitK == 1, downSchedule.splitK == 1 else {
             throw EngineError("Fused experts require cached QMV or grouped no-split QMM")
         }
-        let input = try workspace(bytes: rows * 2560 * 2, scratch: scratch)
+        let input = try workspace(bytes: rows * hidden * 2, scratch: scratch)
         let gatherMap: MTLBuffer?
         if let gathered = job.gathered {
             let map = try gathered.workspace.mapBuffer(gathered.slots)
@@ -857,17 +862,17 @@ public final class FusedExpertExecution {
             for index in job.input.indices { inputBits[index] = BF16.encode(job.input[index]) }
             gatherMap = nil
         }
-        let gate = try workspace(bytes: rows * 640 * 4, scratch: scratch)
-        let up = try workspace(bytes: rows * 640 * 4, scratch: scratch)
-        let product = try workspace(bytes: rows * 640 * 2, scratch: scratch)
-        let output = try workspace(bytes: rows * 2560 * 4, scratch: scratch)
+        let gate = try workspace(bytes: rows * expertWidth * 4, scratch: scratch)
+        let up = try workspace(bytes: rows * expertWidth * 4, scratch: scratch)
+        let product = try workspace(bytes: rows * expertWidth * 2, scratch: scratch)
+        let output = try workspace(bytes: rows * hidden * 4, scratch: scratch)
         try encodeProjection(
             command, input: input, weights: job.weights, offset: job.recordOffset, kind: .gate,
             rows: rows, schedule: gateSchedule, simdMatrix: job.simdMatrix, output: gate)
         try encodeProjection(
             command, input: input, weights: job.weights, offset: job.recordOffset, kind: .up,
             rows: rows, schedule: gateSchedule, simdMatrix: job.simdMatrix, output: up)
-        try encodeProduct(command, gate: gate, up: up, product: product, count: rows * 640)
+        try encodeProduct(command, gate: gate, up: up, product: product, count: rows * expertWidth)
         try encodeProjection(
             command, input: product, weights: job.weights, offset: job.recordOffset, kind: .down,
             rows: rows, schedule: downSchedule, simdMatrix: job.simdMatrix, output: output)
@@ -876,6 +881,11 @@ public final class FusedExpertExecution {
         }
         return PreparedJob(rows: rows, input: input, gate: gate, up: up, product: product, output: output, gatherMap: gatherMap)
     }
+
+    /// The hidden width, a routed expert's inner width and the experts a token uses (Flash: 2560, 640, 10).
+    private var hidden: Int { ModelLayout.shape.hidden }
+    private var expertWidth: Int { ModelLayout.shape.expertWidth }
+    private var topK: Int { ModelLayout.shape.expertsPerToken }
 
     /// Immutable table shared by the explicitly selected wider decode region.
     /// Its existing allocation owner/charge stays alive with this helper.
@@ -907,7 +917,7 @@ public final class FusedExpertExecution {
     /// `encodeGateUpProduct` can take both and the product in one dispatch.
     private func fusesGateUp(rows: Int, schedule: QuantizedSchedule, simdMatrix: Bool) -> Bool {
         gateUpPipeline != nil && simdMatrix && schedule.kind == "qmm_grouped_expert_no_split" && schedule.splitK == 1
-            && schedule.partitionSize == 2560
+            && schedule.partitionSize == hidden
             && rows >= groupedBM32MinRows && !(groupedMMAMinRows > 0 && rows >= groupedMMAMinRows)
     }
     /// Gate, up and the SiLU-table product of a grouped tile (BITWISE: the prefetch BM32 projections and
@@ -918,7 +928,7 @@ public final class FusedExpertExecution {
     ) throws {
         guard let gateUpPipeline, (offset + ExpertProjection.gate.weightOffset) % 8 == 0,
             (offset + ExpertProjection.up.weightOffset) % 8 == 0,
-            product.length >= rows * 640 * 2
+            product.length >= rows * expertWidth * 2
         else {
             throw EngineError("Invalid grouped gate/up geometry")
         }
@@ -930,13 +940,15 @@ public final class FusedExpertExecution {
             encoder.setBuffer(weights, offset: offset + kind.biasOffset, index: base + 2)
         }
         let shape = [
-            2560, 640, rows, ModelLayout.experts.group, schedule.splitK, schedule.partitionSize, schedule.valuesPerLane, schedule.laneCount,
+            hidden, expertWidth, rows, ModelLayout.experts.group, schedule.splitK, schedule.partitionSize, schedule.valuesPerLane,
+            schedule.laneCount,
         ].map(UInt32.init)
         shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 4) }
         encoder.setBuffer(product, offset: 0, index: 5)
         encoder.setBuffer(silu, offset: 0, index: 9)
         encoder.dispatchThreadgroups(
-            MTLSize(width: 640 / 32, height: (rows + 31) / 32, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
+            MTLSize(width: expertWidth / 32, height: (rows + 31) / 32, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
         groupedTiledJobRows16[min(rows, 256) / 16] += 1
         gateUpFusedTiles += 1
         groupedBM32EncodedProjections += 2
@@ -953,7 +965,9 @@ public final class FusedExpertExecution {
         let matrix = schedule.kind.hasPrefix("qmm")
         let useSIMD = matrix && simdMatrix
         let shareRows = !matrix && rows > 1
-        guard !shareRows || (schedule.laneCount == 32 && schedule.splitK == 1 && schedule.valuesPerLane == (kind == .down ? 8 : 16)) else {
+        // The one-row schedule's lanes: 16 values a lane at whole 512-wide steps (Flash: gate and up), else 8 (Flash: down).
+        guard !shareRows || (schedule.laneCount == 32 && schedule.splitK == 1 && schedule.valuesPerLane == (kind.width % 512 == 0 ? 16 : 8))
+        else {
             throw EngineError("Shared-weight expert QMV changed the one-row arithmetic schedule")
         }
         let useTiled = useSIMD && groupedTiled && schedule.kind == "qmm_grouped_expert_no_split"

@@ -67,6 +67,7 @@ public struct PromptImages: Sendable {
     package private(set) var features: [[Float]]
     package init(map: RoPEPositionMap, digests: [String]) throws {
         guard digests.count == map.images.count else { throw EngineError("Image digests do not match the images") }
+        if !map.images.isEmpty { try VisionEncoder.requireShape() }
         self.map = map
         keys = zip(map.images, digests).map { ImageKey(start: $0.start, digest: $1) }
         features = Array(repeating: [], count: map.images.count)
@@ -76,18 +77,21 @@ public struct PromptImages: Sendable {
         map.images.indices.filter { map.images[$0].start + map.images[$0].count > offset && features[$0].isEmpty }
     }
     package mutating func setFeatures(_ values: [Float], image: Int) throws {
-        guard values.count == map.images[image].count * 2560 else { throw EngineError("Image features do not match the image tokens") }
+        guard values.count == map.images[image].count * VisionEncoder.output else {
+            throw EngineError("Image features do not match the image tokens")
+        }
         features[image] = values
     }
     /// Replaces the embeddings of the image tokens in a scope of tokens starting at prompt index `start`.
     package func inject(into embeddings: inout [Float], start: Int) throws {
-        let end = start + embeddings.count / 2560
+        let width = VisionEncoder.output
+        let end = start + embeddings.count / width
         for (index, image) in map.images.enumerated() where image.start < end && image.start + image.count > start {
-            guard features[index].count == image.count * 2560 else { throw EngineError("An image was read before it was encoded") }
+            guard features[index].count == image.count * width else { throw EngineError("An image was read before it was encoded") }
             for token in max(start, image.start)..<min(end, image.start + image.count) {
                 let row = token - start
-                let source = (token - image.start) * 2560
-                embeddings.replaceSubrange((row * 2560)..<((row + 1) * 2560), with: features[index][source..<(source + 2560)])
+                let source = (token - image.start) * width
+                embeddings.replaceSubrange((row * width)..<((row + 1) * width), with: features[index][source..<(source + width)])
             }
         }
     }

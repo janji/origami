@@ -78,7 +78,7 @@ package final class GDNRecurrentStorage: @unchecked Sendable {
     package let buffer: MTLBuffer
     package let byteOffset: Int
     let convolutionByteOffset: Int?
-    let count = 48 * 128 * 128
+    let count = dims.gdnStateCount
     package let allocationBytes: UInt64
     private let outputCount: Int
     private let retainConvolutionTail: Bool
@@ -90,7 +90,7 @@ package final class GDNRecurrentStorage: @unchecked Sendable {
         device: MTLDevice, outputCount: Int, ledger: MemoryLedger, retainConvolutionTail: Bool = false,
         pool: GDNRecurrentStoragePool? = nil
     ) throws {
-        guard outputCount > 0, outputCount <= 4096 * 6144 else {
+        guard outputCount > 0, outputCount <= 2 * dims.gdnKeyWidth * dims.gdnInner else {
             throw EngineError("Invalid resident GDN output extent")
         }
         self.outputCount = outputCount
@@ -101,7 +101,7 @@ package final class GDNRecurrentStorage: @unchecked Sendable {
         // padding and the small recurrent output retained in the same buffer.
         convolutionByteOffset = retainConvolutionTail ? byteOffset + count * 4 : nil
         let page = Int(getpagesize())
-        let requested = byteOffset + count * 4 + (retainConvolutionTail ? 3 * 10240 * 2 : 0)
+        let requested = byteOffset + count * 4 + (retainConvolutionTail ? dims.gdnTailCount * 2 : 0)
         let bytes = ((requested + page - 1) / page) * page
         guard bytes <= device.maxBufferLength else { throw EngineError("Resident GDN exceeds Metal buffer limit") }
         if let pooled = pool?.take(
@@ -141,7 +141,7 @@ package final class GDNRecurrentStorage: @unchecked Sendable {
     package func withConvolutionBytes<Result>(_ body: (UnsafeRawBufferPointer) throws -> Result) rethrows -> Result {
         precondition(convolutionByteOffset != nil)
         return try withExtendedLifetime(self) {
-            try body(UnsafeRawBufferPointer(start: buffer.contents().advanced(by: convolutionByteOffset!), count: 3 * 10240 * 2))
+            try body(UnsafeRawBufferPointer(start: buffer.contents().advanced(by: convolutionByteOffset!), count: dims.gdnTailCount * 2))
         }
     }
     func array() -> [Float] {

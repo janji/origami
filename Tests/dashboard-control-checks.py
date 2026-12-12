@@ -421,6 +421,19 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
               'its Delete names the files that go and the experts file another model reads, which stays: ' + repr(plan))
         job({'kind': 'delete', 'path': str(standalone)})
         check(not standalone.exists() and not mine_gguf.exists() and theirs_gguf.exists(), 'and deletes those, keeping that one')
+        # The GGUF a registered folder reads its experts from is that model's file: the search for models on this Mac
+        # lists it while no model reads it, and no longer once one does.
+        read_gguf = outside / 'read.gguf'; lowbit_gguf(read_gguf, 8, 4)
+        call('v1/config', {'models_dirs': json.dumps([str(outside)])})
+        def found_read():
+            for _ in range(20):  # a search under way answers with the last one
+                code, body = call('v1/models/found?fresh')
+                if not body.get('searching'): break
+                time.sleep(.5)
+            return any(m['path'] == str(read_gguf) for m in body['models'])
+        check(found_read(), 'a GGUF no model reads is found on this Mac')
+        (reader / 'gguf-experts.json').write_text(experts_manifest([theirs_gguf, read_gguf]))
+        check(not found_read(), 'a GGUF a registered model reads its experts from is not offered as a model to add')
         shutil.rmtree(reader); shutil.rmtree(outside); registry.write_bytes(kept_models)
         # A replaced model's files say whose they are: a row of no registered model names it by its last name, marked
         # replaced, with the date; a file older than that record by its fingerprint; unlisting a model keeps its name.

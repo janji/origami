@@ -668,7 +668,7 @@ public final class ReferenceKernels {
         _ command: MTLCommandBuffer, input: MTLBuffer, weights: MTLBuffer,
         output: MTLBuffer, groups: Int, width: Int
     ) throws {
-        guard pinnedRMS, [128, 256].contains(width), (1...(256 * 24)).contains(groups),
+        guard pinnedRMS, [128, 256].contains(width), (1...(256 * ModelLayout.shape.heads)).contains(groups),
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             input !== weights, input !== output, weights !== output
         else { throw EngineError("Invalid QSA RMS geometry/command") }
@@ -721,7 +721,8 @@ public final class ReferenceKernels {
     /// Independent chronological rows, with the exact scalar path's host
     /// trigonometric table and BF16 arithmetic. Only dispatch/addressing change.
     public func ropeBatch(x: [Float], width: Int, heads: Int, positions: [Int], dimensions: Int = 64) throws -> [Float] {
-        guard [128, 256].contains(width), [1, 2, 4, 24].contains(heads),
+        let shape = ModelLayout.shape
+        guard [128, 256].contains(width), [1, shape.kvHeads, shape.indexerHeads, shape.heads].contains(heads),
             (1...256).contains(positions.count), dimensions == 64,
             x.count == positions.count * heads * width,
             positions.allSatisfy({ (0..<ModelContract.maximumContext).contains($0) })
@@ -750,7 +751,7 @@ public final class ReferenceKernels {
     }
 
     public func topIndices(scores: [Float], count: Int) throws -> [UInt32] {
-        guard !scores.isEmpty, scores.count <= 65_536, count >= 1, count <= min(scores.count, 512) else {
+        guard !scores.isEmpty, scores.count <= PinnedIndexer.maximumBlocks, count >= 1, count <= min(scores.count, 512) else {
             throw EngineError("Invalid selection domain")
         }
         let output = try run(
@@ -793,15 +794,15 @@ public final class ReferenceKernels {
         _ command: MTLCommandBuffer, inputs: [MTLBuffer], initialOffset: Int,
         output: MTLBuffer, tokens: Int, contractUpdates: Bool, qkvOffsets: [Int] = [0, 0, 0], prompt: Bool = false
     ) throws {
-        let stateCount = 48 * 128 * 128
+        let stateCount = ModelLayout.shape.gdnValueHeads * 128 * 128
         guard (1...256).contains(tokens), inputs.count == 7, qkvOffsets.count == 3, qkvOffsets.allSatisfy({ $0 >= 0 && $0 % 4 == 0 }),
             initialOffset >= 0, initialOffset % 4 == 0
         else {
             throw EngineError("Invalid encoded GDN recurrence geometry")
         }
         let sizes = [
-            tokens * 2048 * 4, tokens * 2048 * 4, tokens * 6144 * 4,
-            tokens * 48 * 4, tokens * 48 * 4, stateCount * 4, tokens * 4,
+            tokens * ModelLayout.shape.gdnKeyWidth * 4, tokens * ModelLayout.shape.gdnKeyWidth * 4, tokens * ModelLayout.shape.gdnInner * 4,
+            tokens * ModelLayout.shape.gdnValueHeads * 4, tokens * ModelLayout.shape.gdnValueHeads * 4, stateCount * 4, tokens * 4,
         ]
         for (index, buffer) in inputs.enumerated() {
             let offset = index < 3 ? qkvOffsets[index] : (index == 5 ? initialOffset : 0)
@@ -812,7 +813,7 @@ public final class ReferenceKernels {
             }
         }
         guard output.device.registryID == device.registryID, output.storageMode == .shared,
-            output.length >= (tokens * 6144 + stateCount) * 4
+            output.length >= (tokens * ModelLayout.shape.gdnInner + stateCount) * 4
         else { throw EngineError("Invalid encoded GDN output") }
         // The eight-row kernel loads q, k and state as float4: its bindings must be 16-byte aligned.
         let exact = gdnExactKernels && initialOffset % 16 == 0 && qkvOffsets.allSatisfy { $0 % 16 == 0 }
@@ -842,7 +843,9 @@ public final class ReferenceKernels {
         // 32 value rows (staged rows8) or 16 (staged scan).
         if staged {
             encoder.dispatchThreadgroups(
-                MTLSize(width: stagedName == GDNExactKernels.stagedScanName ? 384 : 192, height: 1, depth: 1),
+                MTLSize(
+                    width: stagedName == GDNExactKernels.stagedScanName
+                        ? ModelLayout.shape.gdnValueHeads * 8 : ModelLayout.shape.gdnValueHeads * 4, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else {
             encoder.dispatchThreads(
@@ -859,7 +862,9 @@ public final class ReferenceKernels {
         output: MTLBuffer, tokens: Int
     ) throws {
         guard pinnedRMS, (1...256).contains(tokens) else { throw EngineError("GDN region requires pinned RMS128") }
-        for (buffer, bytes) in [(input, tokens * 6144 * 4), (weights, 128 * 4), (output, tokens * 6144 * 4)] {
+        for (buffer, bytes) in [
+            (input, tokens * ModelLayout.shape.gdnInner * 4), (weights, 128 * 4), (output, tokens * ModelLayout.shape.gdnInner * 4),
+        ] {
             guard buffer.device.registryID == device.registryID, buffer.storageMode == .shared, buffer.length >= bytes else {
                 throw EngineError("Invalid encoded GDN RMS buffer")
             }
@@ -877,7 +882,7 @@ public final class ReferenceKernels {
         encoder.setBytes(&epsilon, length: 4, index: 3)
         encoder.setBuffer(output, offset: 0, index: 4)
         encoder.dispatchThreadgroups(
-            MTLSize(width: tokens * 48, height: 1, depth: 1),
+            MTLSize(width: tokens * ModelLayout.shape.gdnValueHeads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
     }
@@ -886,14 +891,14 @@ public final class ReferenceKernels {
         q: [Float], k: [Float], v: [Float], decay: [Float], beta: [Float],
         state: [Float], mask: [UInt32]? = nil, contractUpdates: Bool = true
     ) throws -> (output: [Float], state: [Float]) {
-        let keyRow = 16 * 128
-        let valueRow = 48 * 128
-        let stateCount = 48 * 128 * 128
+        let keyRow = ModelLayout.shape.gdnKeyWidth
+        let valueRow = ModelLayout.shape.gdnInner
+        let stateCount = ModelLayout.shape.gdnValueHeads * 128 * 128
         guard !q.isEmpty, q.count % keyRow == 0, q.count / keyRow <= 4096 else {
             throw EngineError("Invalid fixed-shape GDN query geometry")
         }
         let tokens = q.count / keyRow
-        guard k.count == q.count, v.count == tokens * valueRow, decay.count == tokens * 48,
+        guard k.count == q.count, v.count == tokens * valueRow, decay.count == tokens * ModelLayout.shape.gdnValueHeads,
             beta.count == decay.count, state.count == stateCount, mask == nil || mask!.count == tokens
         else {
             throw EngineError("Invalid fixed-shape GDN state geometry")
@@ -937,14 +942,14 @@ public final class ReferenceKernels {
         return result.sorted()
     }
 
-    /// One D256 query, GQA-12. Scores and BF16 probabilities are bounded to one query.
+    /// One D256 query, GQA-12 (the shape's heads per KV head). Scores and BF16 probabilities are bounded to one query.
     /// This reproduces the unfused arithmetic boundaries, not an MLX reduction tree.
     public func attention(
         query: [Float], keys: [Float], values: [Float], kvLength: Int,
         position: Int, selectedPositions: [UInt32]? = nil
     ) throws -> [Float] {
         guard kvLength > 0, kvLength <= ModelContract.maximumContext, position >= 0, position < kvLength,
-            query.count == 24 * 256, keys.count == 2 * kvLength * 256, values.count == keys.count
+            query.count == ModelLayout.shape.heads * 256, keys.count == 2 * kvLength * 256, values.count == keys.count
         else {
             throw EngineError("Invalid fixed-shape QSA attention inputs")
         }
@@ -962,7 +967,7 @@ public final class ReferenceKernels {
             inputs: [
                 buffer(query), buffer(keys), buffer(values),
                 buffer(ids), buffer([UInt32(kvLength), UInt32(positions.count)]),
-            ], count: query.count, threads: 24)
+            ], count: query.count, threads: ModelLayout.shape.heads)
         return floats(output, count: query.count)
     }
 
@@ -1295,8 +1300,8 @@ public final class ReferenceKernels {
                 float state[4];
                 for (uint j = 0; j < 4; ++j) state[j] = initial[stateBase+j];
                 for (uint t = 0; t < tokens; ++t) {
-                    uint qBase = t * 16 * 128 + (hv / 3) * 128 + lane * 4;
-                    uint valueIndex = t * 48 * 128 + hv * 128 + dv;
+                    uint qBase = t * SHAPE_GDN_KEY_HEADS * 128 + (hv / SHAPE_GDN_VALUES_PER_KEY) * 128 + lane * 4;
+                    uint valueIndex = t * SHAPE_GDN_VALUE_HEADS * 128 + hv * 128 + dv;
                     if (mask[t]) {
                         float memory = 0.0f;
                         {
@@ -1304,7 +1309,7 @@ public final class ReferenceKernels {
                             #pragma clang fp contract(off)
                             float compensation = 0.0f;
                             for (uint j = 0; j < 4; ++j) {
-                                state[j] = state[j] * decay[t*48+hv];
+                                state[j] = state[j] * decay[t*SHAPE_GDN_VALUE_HEADS+hv];
                                 float product = state[j] * k[qBase+j];
                                 float corrected = product - compensation;
                                 float next = memory + corrected;
@@ -1313,7 +1318,7 @@ public final class ReferenceKernels {
                             }
                         }
                         memory = simd_sum(memory);
-                        float delta = (v[valueIndex] - memory) * beta[t*48+hv];
+                        float delta = (v[valueIndex] - memory) * beta[t*SHAPE_GDN_VALUE_HEADS+hv];
                         float value = 0.0f;
                         for (uint j = 0; j < 4; ++j) {
                             state[j] = shape[1] ? fma(k[qBase+j], delta, state[j]) : state[j] + k[qBase+j] * delta;
@@ -1323,7 +1328,7 @@ public final class ReferenceKernels {
                         if (lane == 0) out[valueIndex] = round_bf16(value);
                     } else if (lane == 0) { out[valueIndex] = 0.0f; }
                 }
-                for (uint j = 0; j < 4; ++j) out[tokens*48*128+stateBase+j] = state[j];
+                for (uint j = 0; j < 4; ++j) out[tokens*SHAPE_GDN_VALUE_HEADS*128+stateBase+j] = state[j];
             }
             // indexer_scores_reference: one thread per pooled key block; the sum over four query heads of relu(q . k) in
             // FP32 K order (a NaN dot passes through), divided by sqrt(128).
@@ -1344,7 +1349,7 @@ public final class ReferenceKernels {
             kernel void attention_reference(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
                 device const float *v [[buffer(2)]], device const uint *ids [[buffer(3)]], constant uint *shape [[buffer(4)]],
                 device float *out [[buffer(5)]], uint head [[thread_position_in_grid]]) {
-                uint n = shape[0], selected = shape[1], kv = head / 12;
+                uint n = shape[0], selected = shape[1], kv = head / SHAPE_HEADS_PER_KV;
                 float probabilities[2051];
                 if (selected == 0) {
                     float p = round_bf16(1.0f / float(n));

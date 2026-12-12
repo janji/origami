@@ -17,19 +17,24 @@ public enum ModelLayout {
     /// The GGUF expert layout (`gguf-experts`), or nil: its records are what the cache holds, and the expert paths compute
     /// them with ggml's kernels (`GGUFExpertKernels`).
     nonisolated(unsafe) public private(set) static var ggufExperts: GGUFExperts?
-    /// Routed experts per layer: 512, or fewer for a pruned GGUF, whose other router columns are never selected.
-    public static var routedExperts: Int { ggufExperts?.experts ?? ModelContract.experts }
+    /// The dimensions of the model served (`QwenShape`): Flash's until a checkpoint of another shape is used.
+    nonisolated(unsafe) public private(set) static var shape = QwenShape.flash
+    /// Routed experts per layer: the shape's, or fewer for a pruned GGUF, whose other router columns are never selected.
+    public static var routedExperts: Int { ggufExperts?.experts ?? shape.experts }
 
     /// Set by `OrigamiRuntime.load`: its kernels, caches and record offsets are built for this layout.
     nonisolated(unsafe) private static var serving = false
 
     /// Global: a server plans only with its own layout. `serving` fixes the layout for the life of the process; changing
     /// it afterwards is a programming error and stops the process (checks that switch layouts run without a runtime).
-    public static func use(_ scheme: QuantizationScheme, gguf: GGUFExperts? = nil, serving fix: Bool = false) {
+    public static func use(
+        _ scheme: QuantizationScheme, gguf: GGUFExperts? = nil, shape new: QwenShape = .flash, serving fix: Bool = false
+    ) {
         let format = scheme.experts
         defer { if fix { serving = true } }
-        guard group != scheme.group || experts != format || ggufExperts != gguf else { return }
+        guard group != scheme.group || experts != format || ggufExperts != gguf || shape != new else { return }
         precondition(!serving, "The model layout cannot change once a runtime has loaded")
+        shape = new
         group = scheme.group
         experts = format
         ggufExperts = gguf
@@ -38,7 +43,7 @@ public enum ModelLayout {
     }
     /// The layout of `model` (its GGUF experts included).
     public static func use(_ model: ModelSource, serving fix: Bool = false) {
-        use(model.quantization, gguf: model.ggufExperts, serving: fix)
+        use(model.quantization, gguf: model.ggufExperts, shape: model.shape, serving: fix)
     }
 
     /// Prepended to Metal sources that read the quantized dense matrices (4-bit, `group`).
@@ -48,8 +53,9 @@ public enum ModelLayout {
 
     private static func defines(bits: Int, group: Int, fp4: Bool) -> String {
         "#define QBITS \(bits)\n#define QGROUP \(group)\n#define QFP4 \(fp4 ? 1 : 0)\n"
-            + "#define QPROJ_CODES \(experts.codeBytes(width: 2560, outputs: 640))\n"
-            + "#define QPROJ_META \(experts.scaleBytes(width: 2560, outputs: 640))\n#define QPROJ_BYTES \(experts.bytes(width: 2560, outputs: 640))\n"
+            + "#define QPROJ_CODES \(experts.codeBytes(width: shape.hidden, outputs: shape.expertWidth))\n"
+            + "#define QPROJ_META \(experts.scaleBytes(width: shape.hidden, outputs: shape.expertWidth))\n#define QPROJ_BYTES \(experts.bytes(width: shape.hidden, outputs: shape.expertWidth))\n"
+            + shape.metalDefines
                 + #"""
                 // One quantized weight is QVAL(code) * QSCALE(scales, biases, group index) + QBIAS(biases, group index).
                 // NVFP4: E2M1 codes, an E4M3 scale byte per group and the matrix's float32 global scale where the biases

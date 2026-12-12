@@ -383,7 +383,8 @@ public final class WholeExecutionSchedule {
         from last: WholeExecutionWorkspace, weights w: ReferenceWeights.DecodeReadoutWeights, shouldContinue: () -> Bool
     ) throws -> [Float]? {
         guard hc.decodeFusion, last.layout.rows == 1 else { return nil }
-        let lmPlan = try kernels.pinnedProjectionPlan(rows: 1, width: 2560, outputs: w.lmOutputs, simdMatrix: simdMatrix)
+        let lmPlan = try kernels.pinnedProjectionPlan(
+            rows: 1, width: ModelLayout.shape.hidden, outputs: w.lmOutputs, simdMatrix: simdMatrix)
         guard lmPlan.partialBytes == 0 else { return nil }
         let outBuffer: MTLBuffer
         if let existing = readoutLogits, existing.count == w.lmOutputs {
@@ -403,7 +404,7 @@ public final class WholeExecutionSchedule {
             readoutLogits = (buf, reservation, w.lmOutputs)
             outBuffer = buf
         }
-        last.moeHC.exceptions.contents().initializeMemory(as: UInt32.self, repeating: 0, count: 80)
+        last.moeHC.exceptions.contents().initializeMemory(as: UInt32.self, repeating: 0, count: ModelLayout.shape.hidden / 32)
         return try withExtendedLifetime(w.leases) {
             let cmd = try self.command("whole-decode-readout")
             try hc.encodeRow(
@@ -415,7 +416,7 @@ public final class WholeExecutionSchedule {
                 output: outBuffer, partials: nil, plan: lmPlan, simdMatrix: simdMatrix)
             try joined(cmd, shouldContinue: shouldContinue)
             let flags = last.moeHC.exceptions.contents().assumingMemoryBound(to: UInt32.self)
-            for i in 0..<80 where flags[i] != 0 { return nil }
+            for i in 0..<ModelLayout.shape.hidden / 32 where flags[i] != 0 { return nil }
             let ptr = outBuffer.contents().assumingMemoryBound(to: Float.self)
             return Array(UnsafeBufferPointer(start: ptr, count: w.lmOutputs))
         }

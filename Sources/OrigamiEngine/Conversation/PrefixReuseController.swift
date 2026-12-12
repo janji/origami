@@ -85,8 +85,8 @@ public final class PrefixReuseController: @unchecked Sendable {
         self.identity = identity
         self.ledger = ledger
         self.memoryBytes = memoryBytes
-        // The 262,144 tier keeps its pages in a file unless it was planned in memory.
-        let fileBacked = conversationFileBacked ?? (conversationContext == ConversationGeometry.maximumFileContext)
+        // The tiers from 262,144 keep their pages in a file; 262,144 itself unless it was planned in memory.
+        let fileBacked = conversationFileBacked ?? ((conversationContext ?? 0) >= ConversationGeometry.minimumFileContext)
         if fileBacked, let conversationContext {
             guard promptCache != nil,
                 frontierDiskBytes == (try ConversationGeometry(context: conversationContext, fileBacked: true).frontierDiskBytes)

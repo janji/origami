@@ -148,7 +148,7 @@ public enum OrigamiRuntime {
             entries: PromptCache.regularEntries(context: runtime.contextLimit, entries: promptCacheEntries),
             entryBytes: runtime.prefixDiskBytes, ledger: ledger, capacity: runtime.contextLimit,
             // A context kept in a file grows on the same drive: saves leave it room too.
-            minimumFreeBytes: 10_000_000_000 + (geometry.fileBacked ? ConversationGeometry.fileDiskBytes : 0),
+            minimumFreeBytes: 10_000_000_000 + (geometry.fileBacked ? geometry.fileDiskBytes : 0),
             build: PromptCanary.build, arithmetic: arithmetic.value)
         promptCache.log = log
         let prefix = try PrefixReuseController(

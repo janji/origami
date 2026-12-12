@@ -5,7 +5,9 @@ import Foundation
 /// the data folder across restarts, so the hot copy (`HotCopyKeeper`) and the further copies `origami setup` writes are
 /// ranked by the model's own routing;
 /// until it covers `minimumTokens`, the shipped ranking (from the derivative Origami was tuned on) is used.
-/// Counts halve when they cover `2 * HotCopy.decayTokens` tokens (`record`), so recent use weighs more.
+/// Counts halve when they cover `2 * HotCopy.decayTokens` tokens (`record`), so recent use weighs more. The arrays keep the
+/// key space (`ModelContract.layers` x `ModelContract.experts`) for every shape; a token is one window per layer of the
+/// shape in use.
 public final class RoutingProfile: @unchecked Sendable {
     public static let minimumTokens = 20_000
     private let lock = NSLock()
@@ -28,7 +30,7 @@ public final class RoutingProfile: @unchecked Sendable {
         }
         windows &+= 1
         // Decay (`HotCopy.halved`): a file of the previous build halves here too until it is under the bound.
-        while windows >= UInt64(2 * HotCopy.decayTokens * ModelContract.layers) {
+        while windows >= UInt64(2 * HotCopy.decayTokens * ModelLayout.shape.layers) {
             windows /= 2
             for i in counts.indices { counts[i] = counts[i] / 2 + counts[i] % 2 }
             for i in misses.indices { misses[i] = misses[i] / 2 + misses[i] % 2 }
@@ -53,7 +55,7 @@ public final class RoutingProfile: @unchecked Sendable {
     public var tokens: Int {
         lock.lock()
         defer { lock.unlock() }
-        return Int(windows / UInt64(ModelContract.layers))
+        return Int(windows / UInt64(ModelLayout.shape.layers))
     }
 
     /// The `count` experts (layer * 512 + expert) of `layer` used most, ties by expert; nil until `minimumTokens`.
@@ -79,8 +81,14 @@ public final class RoutingProfile: @unchecked Sendable {
     }
     private static func ranked(counts: [UInt32], misses: [UInt32]) -> [Int] {
         var shipped = [Int](repeating: Int.max, count: counts.count)
-        for (position, key) in HotExpertRanking.keys.enumerated() { shipped[key] = position }
-        return counts.indices.sorted {
+        // The shipped ranking is Flash's; another shape ranks its own keys only, by its counts.
+        let shape = ModelLayout.shape
+        if shape.isFlash { for (position, key) in HotExpertRanking.keys.enumerated() { shipped[key] = position } }
+        let keys =
+            shape.isFlash
+            ? Array(counts.indices)
+            : counts.indices.filter { $0 / ModelContract.experts < shape.layers && $0 % ModelContract.experts < shape.experts }
+        return keys.sorted {
             (misses[$0], counts[$0]) != (misses[$1], counts[$1])
                 ? (misses[$0], counts[$0]) > (misses[$1], counts[$1])
                 : (shipped[$0], $0) < (shipped[$1], $1)

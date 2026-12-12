@@ -23,7 +23,7 @@ func pinnedRoPEConfigurationAndGeometry() throws {
     let ledger = try MemoryLedger()
     try autoreleasepool {
         let rope = try PinnedRoPE(ledger: ledger)
-        for positions in [[], [-1], [262144], Array(0...256)] {
+        for positions in [[], [-1], [1_048_576], Array(0...256)] {
             var rejected = false
             do { _ = try rope.tables(positions: positions) } catch is EngineError { rejected = true }
             try ropeRequire(rejected, "Pinned RoPE accepted invalid positions")

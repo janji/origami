@@ -4,13 +4,18 @@ import Foundation
 
 /// Version two has bounded binary metadata and stable maximum-capacity slots.
 /// Payload holes are not tensors and are never returned to a reader.
-/// File: a 16 MiB manifest (magic "ORGCKP02", JSON/record/root counts, SHA-256 of the manifest, JSON header,
-/// 44-byte timeline records, 32-byte page roots), then each tensor at a page-aligned offset sized for the full
-/// capacity, so the file is always the capacity's size (sparse) and a longer image only adds pages. A page root
-/// is SHA-256(length || SHA-256 of each 8 KiB chunk) of one 256 KiB page.
+/// File: a 16 MiB manifest (64 MiB for a capacity past 262,144 tokens; magic "ORGCKP02", JSON/record/root counts,
+/// SHA-256 of the manifest, JSON header, 44-byte timeline records, 32-byte page roots), then each tensor at a
+/// page-aligned offset sized for the full capacity, so the file is always the capacity's size (sparse) and a longer
+/// image only adds pages. A page root is SHA-256(length || SHA-256 of each 8 KiB chunk) of one 256 KiB page.
 package enum PagedCheckpointFormat {
     package static let magic = Data("ORGCKP02".utf8)
     package static let manifestBytes = 16 * 1024 * 1024
+    /// The manifest of `capacity`: 16 MiB through 262,144 tokens (every image written before 3.3.6 has one), 64 MiB
+    /// beyond, where a timeline of one-token records alone passes 16 MiB.
+    package static func manifestBytes(capacity: Int) -> Int {
+        capacity <= PinnedAttention.narrowContext ? manifestBytes : 64 * 1024 * 1024
+    }
     package static let maximumJSON = 65536
     package static let segmentBytes = 44
     package static let pageBytes = QSAFilePageStore.pageBytes
@@ -55,7 +60,7 @@ package enum PagedCheckpointFormat {
         var current = PersistentCheckpointStore.expectedSections(tokens: tokens, hasLogits: true)
         if !hasLogits { current[current.count - 1].2 = 0 }
         var sections: [Section] = []
-        var offset = UInt64(manifestBytes)
+        var offset = UInt64(manifestBytes(capacity: capacity))
         var roots = 0
         for (maxSpec, spec) in zip(maximum, current) {
             guard maxSpec.0 == spec.0, spec.2 <= maxSpec.2 else { throw EngineError("Paged checkpoint schema changed") }
@@ -64,7 +69,7 @@ package enum PagedCheckpointFormat {
             roots += pages
             offset += (maxSpec.2 + UInt64(pageBytes) - 1) / UInt64(pageBytes) * UInt64(pageBytes)
         }
-        guard 64 + maximumJSON + capacity * segmentBytes + roots * 32 <= manifestBytes else {
+        guard 64 + maximumJSON + capacity * segmentBytes + roots * 32 <= manifestBytes(capacity: capacity) else {
             throw EngineError("Paged checkpoint manifest exceeds maximum geometry")
         }
         return (sections, offset)
@@ -80,8 +85,9 @@ package enum PagedCheckpointFormat {
         guard (try? probe.resourceValues(forKeys: [.volumeSupportsSparseFilesKey]))?.volumeSupportsSparseFiles == true else {
             return layout.bytes
         }
-        var bytes = UInt64(manifestBytes)
-        var end = UInt64(manifestBytes)
+        let manifest = layout.sections.first?.offset ?? UInt64(manifestBytes)
+        var bytes = manifest
+        var end = manifest
         for section in layout.sections where section.pages > 0 {
             let gap = section.offset - end
             let written = UInt64(section.pages * pageBytes)
@@ -178,7 +184,7 @@ package enum PagedCheckpointFormat {
         encoder.outputFormatting = [.sortedKeys]
         let json = try encoder.encode(header)
         guard json.count <= maximumJSON, timeline.count % segmentBytes == 0, roots.count % 32 == 0,
-            64 + json.count + timeline.count + roots.count <= manifestBytes
+            64 + json.count + timeline.count + roots.count <= manifestBytes(capacity: header.capacity)
         else { throw EngineError("Paged manifest encoding exceeds bounds") }
         var prefix = magic
         append(UInt64(json.count), into: &prefix)
@@ -198,7 +204,7 @@ package enum PagedCheckpointFormat {
         return (output, digest.map { String(format: "%02x", $0) }.joined())
     }
     package static func load(_ file: ExactFile, capacity: Int, maximumBytes: UInt64) throws -> Manifest {
-        guard file.identity.size >= UInt64(manifestBytes), file.identity.size <= maximumBytes else {
+        guard file.identity.size >= UInt64(manifestBytes(capacity: capacity)), file.identity.size <= maximumBytes else {
             throw EngineError("Paged checkpoint file length exceeds bounds")
         }
         let prefix = try file.read(offset: 0, length: 64)
@@ -209,7 +215,7 @@ package enum PagedCheckpointFormat {
         let maxLayout = try layout(capacity: capacity, tokens: capacity, hasLogits: true)
         let maxRoots = maxLayout.sections.reduce(0) { $0 + $1.pages } + 12  // partial raw tails
         guard jsonLength > 0, jsonLength <= maximumJSON, records <= UInt64(capacity), roots <= UInt64(maxRoots),
-            64 + jsonLength + records * UInt64(segmentBytes) + roots * 32 <= manifestBytes,
+            64 + jsonLength + records * UInt64(segmentBytes) + roots * 32 <= manifestBytes(capacity: capacity),
             file.identity.size == maxLayout.bytes
         else { throw EngineError("Paged checkpoint manifest bounds differ") }
         let json = try file.read(offset: 64, length: Int(jsonLength))

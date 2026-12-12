@@ -68,7 +68,8 @@ package enum PromptKernelPortSelfChecks {
         let new = try PinnedDenseLinear(ledger: ledger, splitKRegisters: true)
         var rng = RNG(state: 0x5EED_DE45)
         var timings: [[String: Any]] = []
-        for (width, outputs) in [(2560, 512), (2560, 640), (2560, 48), (10240, 4)] {
+        let s = ModelLayout.shape
+        for (width, outputs) in [(s.hidden, s.experts), (s.hidden, 640), (s.hidden, s.gdnValueHeads), (s.wide, s.streams)] {
             let weights = try buffer(values(width * outputs, &rng, scale: 0.05), device)
             var partitionsSeen = Set<Int>()
             for rows in [2, 3, 8, 9, 24, 31, 32, 33, 64, 100, 128, 200, 253, 256] {
@@ -121,7 +122,7 @@ package enum PromptKernelPortSelfChecks {
                     ])
                 }
             }
-            try require(width == 10240 || partitionsSeen.count >= 2, "\(width)x\(outputs) covered only one partition count")
+            try require(width == s.wide || partitionsSeen.count >= 2, "\(width)x\(outputs) covered only one partition count")
         }
         CheckFixtures.measurements.append(["name": "dense_splitk_registers", "median_gpu_ms": timings])
         FileHandle.standardError.write(Data(("dense_splitk_registers " + "\(timings)" + "\n").utf8))
@@ -129,7 +130,7 @@ package enum PromptKernelPortSelfChecks {
 
     // MARK: GDN recurrence
 
-    private static let gdnState = 48 * 128 * 128
+    private static var gdnState: Int { ModelLayout.shape.gdnInner * 128 }
     /// A prompt of `tokens` GDN inputs shaped like the prepared ones: unit-norm q (scaled by 1/sqrt(128)) and k per key
     /// head, values of unit scale, decay in [0.75, 1), beta in [0, 1), a small initial state; `edges` adds -0.0, huge and
     /// tiny values and masked tokens.
@@ -138,8 +139,8 @@ package enum PromptKernelPortSelfChecks {
         init(tokens: Int, edges: Bool, seed: UInt64) {
             var rng = RNG(state: seed)
             func unitHeads(_ scale: Float) -> [Float] {
-                var x = (0..<(tokens * 2048)).map { _ in rng.signed() }
-                for head in 0..<(tokens * 16) {
+                var x = (0..<(tokens * ModelLayout.shape.gdnKeyWidth)).map { _ in rng.signed() }
+                for head in 0..<(tokens * ModelLayout.shape.gdnKeyHeads) {
                     let norm = sqrt((0..<128).reduce(Float(0)) { $0 + x[head * 128 + $1] * x[head * 128 + $1] })
                     for i in 0..<128 { x[head * 128 + i] = x[head * 128 + i] / norm * scale }
                 }
@@ -147,9 +148,9 @@ package enum PromptKernelPortSelfChecks {
             }
             q = unitHeads(1 / Float(128).squareRoot())
             k = unitHeads(1)
-            v = (0..<(tokens * 6144)).map { _ in rng.signed() * 2 }
-            decay = (0..<(tokens * 48)).map { _ in 0.75 + 0.25 * rng.unit() }
-            beta = (0..<(tokens * 48)).map { _ in rng.unit() }
+            v = (0..<(tokens * ModelLayout.shape.gdnInner)).map { _ in rng.signed() * 2 }
+            decay = (0..<(tokens * ModelLayout.shape.gdnValueHeads)).map { _ in 0.75 + 0.25 * rng.unit() }
+            beta = (0..<(tokens * ModelLayout.shape.gdnValueHeads)).map { _ in rng.unit() }
             mask = [UInt32](repeating: 1, count: tokens)
             initial = (0..<gdnState).map { _ in rng.signed() * 0.01 }
             if edges {
@@ -163,9 +164,11 @@ package enum PromptKernelPortSelfChecks {
         }
         func slice(_ start: Int, _ count: Int) -> [[Float]] {
             [
-                Array(q[(start * 2048)..<((start + count) * 2048)]), Array(k[(start * 2048)..<((start + count) * 2048)]),
-                Array(v[(start * 6144)..<((start + count) * 6144)]), Array(decay[(start * 48)..<((start + count) * 48)]),
-                Array(beta[(start * 48)..<((start + count) * 48)]),
+                Array(q[(start * ModelLayout.shape.gdnKeyWidth)..<((start + count) * ModelLayout.shape.gdnKeyWidth)]),
+                Array(k[(start * ModelLayout.shape.gdnKeyWidth)..<((start + count) * ModelLayout.shape.gdnKeyWidth)]),
+                Array(v[(start * ModelLayout.shape.gdnInner)..<((start + count) * ModelLayout.shape.gdnInner)]),
+                Array(decay[(start * ModelLayout.shape.gdnValueHeads)..<((start + count) * ModelLayout.shape.gdnValueHeads)]),
+                Array(beta[(start * ModelLayout.shape.gdnValueHeads)..<((start + count) * ModelLayout.shape.gdnValueHeads)]),
             ]
         }
     }
@@ -182,16 +185,16 @@ package enum PromptKernelPortSelfChecks {
         for tokens in tiles {
             let parts = try prompt.slice(start, tokens).map { try buffer($0, device) }
             let mask = try buffer(Array(prompt.mask[start..<(start + tokens)]), device)
-            let output = try buffer([UInt32](repeating: 0x7FC0_DEAD, count: tokens * 6144 + gdnState), device)
+            let output = try buffer([UInt32](repeating: 0x7FC0_DEAD, count: tokens * ModelLayout.shape.gdnInner + gdnState), device)
             seconds.append(
                 try gpuSeconds(queue) {
                     try kernels.encodeGDNRecurrence(
                         $0, inputs: parts + [initial, mask], initialOffset: initialOffset, output: output, tokens: tokens,
                         contractUpdates: true, prompt: true)
                 })
-            outputs += bits(output, tokens * 6144)
+            outputs += bits(output, tokens * ModelLayout.shape.gdnInner)
             initial = output
-            initialOffset = tokens * 6144 * 4
+            initialOffset = tokens * ModelLayout.shape.gdnInner * 4
             start += tokens
         }
         let state = Array(
@@ -201,32 +204,32 @@ package enum PromptKernelPortSelfChecks {
     }
     /// Double-precision recurrence over the whole prompt: outputs (unrounded) and the final state.
     private static func gdnReference(_ p: GDNPrompt, tokens: Int) -> (outputs: [Double], state: [Double]) {
-        var outputs = [Double](repeating: 0, count: tokens * 6144)
+        var outputs = [Double](repeating: 0, count: tokens * ModelLayout.shape.gdnInner)
         var state = [Double](repeating: 0, count: gdnState)
         outputs.withUnsafeMutableBufferPointer { out in
             state.withUnsafeMutableBufferPointer { st in
                 nonisolated(unsafe) let out = out
                 nonisolated(unsafe) let st = st
-                DispatchQueue.concurrentPerform(iterations: 48 * 128) { row in
+                DispatchQueue.concurrentPerform(iterations: ModelLayout.shape.gdnInner) { row in
                     let hv = row / 128
-                    let kv = hv / 3
+                    let kv = hv / ModelLayout.shape.gdnValuesPerKey
                     var s = (0..<128).map { Double(p.initial[row * 128 + $0]) }
                     for t in 0..<tokens where p.mask[t] != 0 {
-                        let d = Double(p.decay[t * 48 + hv])
-                        let b = Double(p.beta[t * 48 + hv])
-                        let base = t * 2048 + kv * 128
+                        let d = Double(p.decay[t * ModelLayout.shape.gdnValueHeads + hv])
+                        let b = Double(p.beta[t * ModelLayout.shape.gdnValueHeads + hv])
+                        let base = t * ModelLayout.shape.gdnKeyWidth + kv * 128
                         var memory = 0.0
                         for j in 0..<128 {
                             s[j] *= d
                             memory += s[j] * Double(p.k[base + j])
                         }
-                        let delta = (Double(p.v[t * 6144 + row]) - memory) * b
+                        let delta = (Double(p.v[t * ModelLayout.shape.gdnInner + row]) - memory) * b
                         var value = 0.0
                         for j in 0..<128 {
                             s[j] += Double(p.k[base + j]) * delta
                             value += s[j] * Double(p.q[base + j])
                         }
-                        out[t * 6144 + row] = value
+                        out[t * ModelLayout.shape.gdnInner + row] = value
                     }
                     for j in 0..<128 { st[row * 128 + j] = s[j] }
                 }
@@ -273,6 +276,36 @@ package enum PromptKernelPortSelfChecks {
         FileHandle.standardError.write(Data(("gdn_staged_inputs \(report)\n").utf8))
     }
 
+    /// The GDN recurrences at the shape's value heads (each reads key head value head / values per key head):
+    /// `gdn_exact_rows8` and the staged rows8 kernel equal `gdn_reference` word for word over chained tiles and an edge
+    /// prompt, and stay near a double-precision reference (outputs within BF16 rounding of the largest, 2^-7; the FP32
+    /// state within 1e-4), which a wrong head mapping or stride would miss by far.
+    package static func gdnRecurrenceKernelsAgree() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw EngineError("No Metal device for the GDN recurrence check")
+        }
+        let reference = try ReferenceKernels()
+        let exact = try gdnKernels(staged: false, scan: false)
+        let staged = try gdnKernels(staged: true, scan: false)
+        for (tiles, edges) in [([96, 64], false), ([1, 17, 16, 15, 33], true)] {
+            let tokens = tiles.reduce(0, +)
+            let prompt = GDNPrompt(tokens: tokens, edges: edges, seed: edges ? 13 : 5)
+            let a = try gdnChain(reference, prompt, tiles: tiles, device: device, queue: queue)
+            let b = try gdnChain(exact, prompt, tiles: tiles, device: device, queue: queue)
+            let c = try gdnChain(staged, prompt, tiles: tiles, device: device, queue: queue)
+            try require(a.outputs == b.outputs && a.state == b.state, "gdn_exact_rows8 differs from gdn_reference (tiles \(tiles))")
+            try require(a.outputs == c.outputs && a.state == c.state, "staged GDN differs from gdn_reference (tiles \(tiles))")
+            guard !edges else { continue }
+            let truth = gdnReference(prompt, tokens: tokens)
+            let scale = truth.outputs.reduce(0) { max($0, abs($1)) }
+            let output = zip(a.outputs, truth.outputs).reduce(0.0) { max($0, abs(Double(Float(bitPattern: $1.0)) - $1.1)) }
+            let state = zip(a.state, truth.state).reduce(0.0) { max($0, abs(Double(Float(bitPattern: $1.0)) - $1.1)) }
+            try require(
+                output <= 8e-3 * scale && state <= 1e-4,
+                "GDN recurrence is off the double reference: output \(output / scale), state \(state)")
+        }
+    }
+
     /// `gdn_staged_scan`: over a 2,048-token prompt in eight chained 256-token tiles, outputs and the final state against
     /// `gdn_exact_rows8` and a double-precision reference: the scan's error against the reference must stay within twice
     /// the current kernel's plus 2e-6 (outputs relative to the largest |output|, state absolute). Two runs are equal;
@@ -307,7 +340,7 @@ package enum PromptKernelPortSelfChecks {
         // Per 256-token tile: the outputs' error against the reference, so the growth over the prompt shows.
         var growth: [[String: Double]] = []
         for t in 0..<tiles.count {
-            let range = (t * 256 * 6144)..<((t + 1) * 256 * 6144)
+            let range = (t * 256 * ModelLayout.shape.gdnInner)..<((t + 1) * 256 * ModelLayout.shape.gdnInner)
             let o = errors(Array(a.outputs[range]), Array(reference.outputs[range]))
             let s = errors(Array(b.outputs[range]), Array(reference.outputs[range]))
             growth.append([
@@ -336,7 +369,7 @@ package enum PromptKernelPortSelfChecks {
         let edgeOld = try gdnChain(old, edge, tiles: edgeTiles, device: device, queue: queue)
         let edgeScan = try gdnChain(scan, edge, tiles: edgeTiles, device: device, queue: queue)
         for (index, (x, y)) in zip(edgeOld.outputs, edgeScan.outputs).enumerated() {
-            let token = index / 6144
+            let token = index / ModelLayout.shape.gdnInner
             try require(edge.mask[token] != 0 || y == 0, "the scan wrote a masked token")
             try require(Float(bitPattern: x).isFinite == Float(bitPattern: y).isFinite, "the scan's edge outputs lost finiteness")
         }

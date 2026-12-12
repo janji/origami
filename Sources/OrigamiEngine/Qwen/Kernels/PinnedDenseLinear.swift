@@ -70,17 +70,20 @@ public final class PinnedDenseLinear {
         self.ledger = ledger
     }
 
-    /// The five plain dense shapes actually present in the fixed text model.
+    /// The five plain dense shapes actually present in the text model (Flash: K2560 -> 1, 48, 512, 640; K10240 -> 4).
     /// Unknown shapes fail closed rather than silently choosing another order.
     public static func plan(rows: Int, width: Int, outputs: Int) throws -> Plan {
+        let shape = ModelLayout.shape
+        let indexRow = (shape.indexerHeads + shape.indexerKVHeads) * shape.indexerHeadDim
         guard (1...256).contains(rows),
-            (width == 2560 && [1, 48, 512, 640].contains(outputs)) || (width == 10240 && outputs == 4)
+            (width == shape.hidden && [1, shape.gdnValueHeads, shape.experts, indexRow].contains(outputs))
+                || (width == shape.wide && outputs == shape.streams)
         else {
             throw EngineError("Pinned dense projection is outside the fixed checkpoint geometry")
         }
         if rows == 1 && outputs == 1 {
             // Contiguous M=N=1 precedes GEMV in pinned matmul.cpp. At K2560
-            // there is one FP32 partial, followed only by the output cast.
+            // there is one FP32 partial, followed only by the output cast (any K up to 512 x 32 = 16,384).
             return Plan(
                 kind: .dot, matrixIsInput: true, reductionSIMDGroups: 16,
                 splitKPartitions: 0, splitKPartitionSize: 0)
@@ -196,21 +199,22 @@ public final class PinnedDenseLinear {
         _ command: MTLCommandBuffer, input: MTLBuffer, weights: MTLBuffer,
         output: MTLBuffer, rows: Int
     ) throws {
-        let plan = try executionPlan(rows: rows, width: 2560, outputs: 1)
+        let width = ModelLayout.shape.hidden
+        let plan = try executionPlan(rows: rows, width: width, outputs: 1)
         guard plan.matrixIsInput, plan.kind == .dot || plan.kind == .gemv,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             [input, weights, output].allSatisfy({ $0.device.registryID == device.registryID && $0.storageMode == .shared }),
-            input.length >= rows * 2560 * 4, weights.length >= 2560 * 4, output.length >= rows * 4,
+            input.length >= rows * width * 4, weights.length >= width * 4, output.length >= rows * 4,
             output !== input, output !== weights
         else {
             throw EngineError("Invalid shared gate actual-row dense buffers/schedule")
         }
         if plan.kind == .dot {
             try encode(
-                command, pipeline: dot[1], buffers: [input, weights, output], shape: [2560],
+                command, pipeline: dot[1], buffers: [input, weights, output], shape: [UInt32(width)],
                 grid: MTLSize(width: rows, height: 1, depth: 1), group: MTLSize(width: 512, height: 1, depth: 1))
         } else {
-            let shape: [UInt32] = [2560, UInt32(rows), 1, UInt32(plan.reductionSIMDGroups)]
+            let shape: [UInt32] = [UInt32(width), UInt32(rows), 1, UInt32(plan.reductionSIMDGroups)]
             try encode(
                 command, pipeline: gemv[1], buffers: [input, weights, output], shape: shape,
                 grid: MTLSize(width: rows, height: 1, depth: 1),

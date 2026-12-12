@@ -106,7 +106,7 @@ public final class PinnedRoPE {
         guard command.status == .completed else { throw EngineError.gpu("Pinned RoPE command failed", command.error) }
     }
     private func validate(_ positions: [Int]) throws {
-        guard (1...256).contains(positions.count), positions.allSatisfy({ (0..<ModelContract.maximumContext).contains($0) }) else {
+        guard (1...256).contains(positions.count), positions.allSatisfy({ (0..<PinnedAttention.maximumContext).contains($0) }) else {
             throw EngineError("Pinned RoPE requires 1...256 valid absolute positions")
         }
     }
@@ -172,7 +172,7 @@ public final class PinnedRoPE {
         width: Int, heads: Int, tables: EncodedTables
     ) throws {
         guard tables.owner === self, tables.command === command, command.status == .notEnqueued,
-            [128, 256].contains(width), [1, 2, 4, 24].contains(heads),
+            [128, 256].contains(width), [1, 2, 4, ModelLayout.shape.heads].contains(heads),
             input !== output
         else { throw EngineError("Invalid pinned RoPE region ownership or geometry") }
         let count = tables.positions.count * heads * width
@@ -195,7 +195,7 @@ public final class PinnedRoPE {
 
     public func rotation(_ input: [Float], width: Int, heads: Int, positions: [Int]) throws -> [Float] {
         try validate(positions)
-        guard [128, 256].contains(width), [1, 2, 4, 24].contains(heads),
+        guard [128, 256].contains(width), [1, 2, 4, ModelLayout.shape.heads].contains(heads),
             input.count == positions.count * heads * width
         else { throw EngineError("Invalid pinned RoPE geometry") }
         return try autoreleasepool {

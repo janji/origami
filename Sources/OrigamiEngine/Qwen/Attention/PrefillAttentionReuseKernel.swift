@@ -12,9 +12,9 @@ enum PrefillAttentionReuseKernel {
             constant uint *shape [[buffer(5)]], uint3 group [[threadgroup_position_in_grid]],
             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
             uint sg [[simdgroup_index_in_threadgroup]]) {
-            uint n = shape[1], queryBase = shape[3] / 3 + group.y * 8;
+            uint n = shape[1], queryBase = shape[3] / (SHAPE_HEADS / 8) + group.y * 8;
             uint keyBase = group.x * 128, kv = group.z;
-            threadgroup float as[96 * 16], bs[16 * 128];
+            threadgroup float as[SHAPE_TILE_ROWS * 16], bs[16 * 128];
             threadgroup uint masks[128], active;
             if (tid < 128) {
                 uint key = keyBase + tid, bits = 0;
@@ -33,10 +33,10 @@ enum PrefillAttentionReuseKernel {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (!active) {
-                for (uint i = tid; i < 96 * 128; i += 384) {
+                for (uint i = tid; i < SHAPE_TILE_ROWS * 128; i += SHAPE_TILE_THREADS) {
                     uint row = i / 128, key = keyBase + i % 128;
-                    uint query = queryBase + row / 12, head = kv * 12 + row % 12;
-                    uint unit = (query / 2) * 6 + head / 4, slot = (query % 2) * 4 + head % 4;
+                    uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV;
+                    uint unit = (query / 2) * SHAPE_HEAD_QUADS + head / 4, slot = (query % 2) * 4 + head % 4;
                     if (query < shape[0] && key < n && unit - shape[3] < shape[4]) scores[((unit - shape[3]) * 8 + slot) * n + key] = ushort(0xff7f);
                 }
                 return;
@@ -44,12 +44,12 @@ enum PrefillAttentionReuseKernel {
             simdgroup_float8x8 a, b, c[16];
             for (uint f = 0; f < 16; ++f) c[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
             for (uint d = 0; d < 256; d += 16) {
-                for (uint i = tid; i < 96 * 16; i += 384) {
+                for (uint i = tid; i < SHAPE_TILE_ROWS * 16; i += SHAPE_TILE_THREADS) {
                     uint row = i / 16, col = i % 16;
-                    uint query = queryBase + row / 12, head = kv * 12 + row % 12;
-                    as[i] = query < shape[0] ? round_bf16(0.0625f * load_bf16(queries[(query * 24 + head) * 256 + d + col])) : 0.0f;
+                    uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV;
+                    as[i] = query < shape[0] ? round_bf16(0.0625f * load_bf16(queries[(query * SHAPE_HEADS + head) * 256 + d + col])) : 0.0f;
                 }
-                for (uint i = tid; i < 16 * 128; i += 384) {
+                for (uint i = tid; i < 16 * 128; i += SHAPE_TILE_THREADS) {
                     uint row = i / 128, key = keyBase + i % 128;
                     bs[i] = key < n ? load_bf16(origami_key_bits(keys, key * 512 + kv * 256 + d + row)) : 0.0f;
                 }
@@ -69,10 +69,10 @@ enum PrefillAttentionReuseKernel {
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint i = lane; i < 64; i += 32) {
                     uint row = sg * 8 + i / 8, column = f * 8 + i % 8;
-                    uint query = queryBase + row / 12, head = kv * 12 + row % 12, key = keyBase + column;
-                    uint unit = (query / 2) * 6 + head / 4, slot = (query % 2) * 4 + head % 4;
+                    uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV, key = keyBase + column;
+                    uint unit = (query / 2) * SHAPE_HEAD_QUADS + head / 4, slot = (query % 2) * 4 + head % 4;
                     if (query < shape[0] && key < n && unit - shape[3] < shape[4]) {
-                        scores[((unit - shape[3]) * 8 + slot) * n + key] = (masks[column] & (1u << (row / 12))) ? store_bf16(bs[sg * 64 + i]) : ushort(0xff7f);
+                        scores[((unit - shape[3]) * 8 + slot) * n + key] = (masks[column] & (1u << (row / SHAPE_HEADS_PER_KV))) ? store_bf16(bs[sg * 64 + i]) : ushort(0xff7f);
                     }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -87,8 +87,8 @@ enum PrefillAttentionReuseKernel {
             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
             uint sg [[simdgroup_index_in_threadgroup]]) {
             uint n = shape[1], unit = shape[3] + group.y;
-            uint rowBase = (unit / 6) * 2, rows = min(2u, shape[0] - rowBase) * 4;
-            uint head = (unit % 6) * 4;
+            uint rowBase = (unit / SHAPE_HEAD_QUADS) * 2, rows = min(2u, shape[0] - rowBase) * 4;
+            uint head = (unit % SHAPE_HEAD_QUADS) * 4;
             probabilities += group.y * 8 * n;
             threadgroup float as[64], bs[8 * 256], cs[8 * 64];
             threadgroup uint active;
@@ -116,7 +116,7 @@ enum PrefillAttentionReuseKernel {
                 if (!perform) continue;
                 for (uint i = tid; i < 8 * 256; i += 256) {
                     uint row = i / 256, col = i % 256;
-                    bs[i] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + (head / 12) * 256 + col)) : 0.0f;
+                    bs[i] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + (head / SHAPE_HEADS_PER_KV) * 256 + col)) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_load(a, as, 8);
@@ -131,7 +131,7 @@ enum PrefillAttentionReuseKernel {
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint i = lane; i < 64; i += 32) if (i / 8 < rows) {
                     uint row = i / 8, col = sg * 32 + f * 8 + i % 8;
-                    out[((rowBase + row / 4) * 24 + head + row % 4) * 256 + col] = round_bf16(cs[sg * 64 + i]);
+                    out[((rowBase + row / 4) * SHAPE_HEADS + head + row % 4) * 256 + col] = round_bf16(cs[sg * 64 + i]);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }

@@ -100,6 +100,7 @@ func fusedGDNFixedValuesExceptionsAndCancellation() throws {
 }
 
 func fusedGDNLayerParityThresholdAndTransactionalState() throws {
+    let shape = ModelLayout.shape
     let ledger = try MemoryLedger(ceiling: 300_000_000, transientMargin: 1)
     try autoreleasepool {
         let kernels = try ReferenceKernels(pinnedUnary: true, ledger: ledger)
@@ -109,16 +110,18 @@ func fusedGDNLayerParityThresholdAndTransactionalState() throws {
         let linear: LayerMath.Linear = { input, name, _ in
             if name.hasSuffix("out_proj") {
                 if rejectProjection { throw EngineError("Injected output projection failure") }
-                return (0..<(input.count / 6144 * 2560)).map { input[($0 / 2560) * 6144 + $0 % 2560] }
+                return (0..<(input.count / shape.gdnInner * shape.hidden)).map {
+                    input[($0 / shape.hidden) * shape.gdnInner + $0 % shape.hidden]
+                }
             }
-            let rows = input.count / 2560
-            let width = name.hasSuffix("in_proj_qkv") ? 10240 : (name.hasSuffix("in_proj_z") ? 6144 : 48)
+            let rows = input.count / shape.hidden
+            let width = name.hasSuffix("in_proj_qkv") ? shape.gdnConv : (name.hasSuffix("in_proj_z") ? shape.gdnInner : shape.gdnValueHeads)
             return (0..<(rows * width)).map { LayerArithmetic.round(Float(($0 * 7 + 3) % 31 - 15) / 16) }
         }
         let tensor: LayerMath.Tensor = { name in
-            if name.hasSuffix("conv1d.weight") { return (0..<40960).map { Float($0 % 4 + 1) / 16 } }
+            if name.hasSuffix("conv1d.weight") { return (0..<4 * shape.gdnConv).map { Float($0 % 4 + 1) / 16 } }
             if name.hasSuffix("norm.weight") { return .init(repeating: 1, count: 128) }
-            return .init(repeating: 0, count: 48)
+            return .init(repeating: 0, count: shape.gdnValueHeads)
         }
         let old = LayerMath(kernels: kernels, linear: linear, tensor: tensor, reductions: reductions)
         let new = LayerMath(kernels: kernels, linear: linear, tensor: tensor, reductions: reductions, gdnPreparation: helper)
@@ -131,7 +134,7 @@ func fusedGDNLayerParityThresholdAndTransactionalState() throws {
         for rows in [1, 7, 8, 17] {
             oldCaptures.removeAll()
             newCaptures.removeAll()
-            let x = [Float](repeating: 1, count: rows * 2560)
+            let x = [Float](repeating: 1, count: rows * shape.hidden)
             let a = try old.gdn(x: x, layer: 0, state: &first)
             let b = try new.gdn(x: x, layer: 0, state: &second)
             try gdnPrepRequire(
@@ -144,7 +147,7 @@ func fusedGDNLayerParityThresholdAndTransactionalState() throws {
                 && helper.gatingFallbacks == 0, "GDN row threshold or normal dispatch bypassed")
         let before = second
         rejectProjection = true
-        try gdnPrepReject { _ = try new.gdn(x: .init(repeating: 1, count: 8 * 2560), layer: 0, state: &second) }
+        try gdnPrepReject { _ = try new.gdn(x: .init(repeating: 1, count: 8 * shape.hidden), layer: 0, state: &second) }
         try gdnPrepRequire(
             before.offset == second.offset && before.convolutionTail == second.convolutionTail
                 && before.recurrent.map(\.bitPattern) == second.recurrent.map(\.bitPattern),

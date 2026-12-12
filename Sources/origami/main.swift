@@ -1,7 +1,7 @@
 import Foundation
 import OrigamiEngine
 
-let version = "3.3.5"
+let version = "3.3.6"
 
 /// Options that set a setting; every command that reads settings accepts them. Help lists them in this order: the
 /// ones people change most first, the quality knobs last.
@@ -24,7 +24,8 @@ let optionLines: [String: String] = [
     "name": "--name <name>               the name to list the model under (default: its folder's name)",
     "store":
         "--store <folder>            a folder for copies of the experts (repeatable); replaces the configured ones for this run\n                              (setup: adds it to them and builds there first)",
-    "context": "--context <tokens>          context length, any up to 262144: 8k, 32k, 100000, 256k (default 8k)",
+    "context":
+        "--context <tokens>          context length, any up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most): 8k, 32k, 100000, 256k (default 8k)",
     "port": "--port <n>                  server port (default 11439)",
     "listen": "--listen local|lan          local: this Mac only (default); lan: also other devices on this network, with lan_key",
     "memory-limit": "--memory-limit <size>       memory ceiling, e.g. 20GB (default: automatic)",

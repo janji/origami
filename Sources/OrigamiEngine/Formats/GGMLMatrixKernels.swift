@@ -263,7 +263,7 @@ package final class GGMLMatrixKernels {
     /// + ranks[z] * inputStride` of `input` and its output at `outputOffset + ranks[z] * outputStride` of `output` (`ranks`:
     /// ten UInt32s). The grid is read when it runs: three UInt32s at `grid`, any width, the number of matrices (at most ten)
     /// and 1. The same bits as `encode` per matrix. The caller makes the matrices' buffers resident and keeps the outputs of
-    /// different ranks apart.
+    /// different ranks apart. The spans checked are those of the experts a token uses (`QwenShape.expertsPerToken`).
     package func encodeGathered(
         _ encoder: MTLComputeCommandEncoder, type: Int, part: Int, width: Int, outputs: Int, records: MTLBuffer, ranks: MTLBuffer,
         grid: (buffer: MTLBuffer, offset: Int), input: MTLBuffer, inputOffset: Int, inputStride: Int,
@@ -271,9 +271,12 @@ package final class GGMLMatrixKernels {
     ) throws {
         let shape = try self.shape(type: type, width: width, outputs: outputs, rows: 1)
         guard batches(type: type), part >= 0, part % 16 == 0, inputStride >= 0, inputStride % 16 == 0, outputStride >= shape.outputBytes,
-            records.length >= 80, ranks.length >= 40, grid.offset >= 0, grid.offset % 4 == 0, grid.offset + 12 <= grid.buffer.length,
-            inputOffset >= 0, inputOffset % 16 == 0, inputOffset + 9 * inputStride + shape.inputBytes <= input.length,
-            outputOffset >= 0, outputOffset % 16 == 0, outputOffset + 9 * outputStride + shape.outputBytes <= output.length,
+            records.length >= 80, ranks.length >= ModelLayout.shape.expertsPerToken * 4, grid.offset >= 0, grid.offset % 4 == 0,
+            grid.offset + 12 <= grid.buffer.length,
+            inputOffset >= 0, inputOffset % 16 == 0,
+            inputOffset + (ModelLayout.shape.expertsPerToken - 1) * inputStride + shape.inputBytes <= input.length,
+            outputOffset >= 0, outputOffset % 16 == 0,
+            outputOffset + (ModelLayout.shape.expertsPerToken - 1) * outputStride + shape.outputBytes <= output.length,
             [records, ranks, grid.buffer, input, output].allSatisfy({ $0.device.registryID == device.registryID }), input !== output
         else {
             throw EngineError("Invalid gathered \(GGUFQuant.name(type)) matrices of \(outputs) x \(width)")
@@ -324,8 +327,10 @@ package final class GGMLMatrixKernels {
     ) throws {
         let shape = try self.shape(type: type, width: width, outputs: count, rows: 1)
         guard batches(type: type), parts.0 >= 0, parts.0 % 16 == 0, parts.1 >= 0, parts.1 % 16 == 0, outputStride >= shape.outputBytes,
-            records.length >= 80, ranks.length >= 40, grid.offset >= 0, grid.offset % 4 == 0, grid.offset + 12 <= grid.buffer.length,
-            shape.inputBytes <= input.length, 9 * outputStride + shape.outputBytes <= min(outputs.0.length, outputs.1.length),
+            records.length >= 80, ranks.length >= ModelLayout.shape.expertsPerToken * 4, grid.offset >= 0, grid.offset % 4 == 0,
+            grid.offset + 12 <= grid.buffer.length,
+            shape.inputBytes <= input.length,
+            (ModelLayout.shape.expertsPerToken - 1) * outputStride + shape.outputBytes <= min(outputs.0.length, outputs.1.length),
             [records, ranks, grid.buffer, input, outputs.0, outputs.1].allSatisfy({ $0.device.registryID == device.registryID }),
             input !== outputs.0, input !== outputs.1, outputs.0 !== outputs.1
         else {

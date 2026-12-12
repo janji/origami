@@ -11,6 +11,11 @@ package enum DevicePLESelfChecks {
         if try !value() { throw EngineError(message) }
     }
 
+    /// The shape in use: Flash's PLE rows are 160 values in 100 bytes (80 of nibbles, five scales, five biases).
+    private static var shape: QwenShape { ModelLayout.shape }
+    private static var codes: Int { shape.pleRowValues / 2 }
+    private static var groups: Int { shape.pleRowValues / 32 }
+
     private struct Fixture {
         let keyWords, valueWords: [UInt32]
         let keyScales, keyBiases, valueScales, valueBiases: [UInt16]
@@ -25,25 +30,25 @@ package enum DevicePLESelfChecks {
             (0..<count).map { LayerArithmetic.round(Float(($0 * 37 + seed) % 255 - 127) * scale) }
         }
         return Fixture(
-            keyWords: words(10240 * 320, 17), valueWords: words(2560 * 320, 991),
-            keyScales: scales(10240 * 40, 1), keyBiases: biases(10240 * 40, 1),
-            valueScales: scales(2560 * 40, 2), valueBiases: biases(2560 * 40, 2),
-            normKey: values(2560, 1.0 / 128, 3).map { 1 + $0 }, normQuery: values(2560, 1.0 / 256, 11).map { 1 + $0 },
-            normConv: values(2560, 1.0 / 192, 29).map { 1 + $0 }, convolution: values(40960, 1.0 / 512, 5))
+            keyWords: words(shape.wide * shape.hidden / 8, 17), valueWords: words(shape.hidden * shape.hidden / 8, 991),
+            keyScales: scales(shape.wide * shape.hidden / 64, 1), keyBiases: biases(shape.wide * shape.hidden / 64, 1),
+            valueScales: scales(shape.hidden * shape.hidden / 64, 2), valueBiases: biases(shape.hidden * shape.hidden / 64, 2),
+            normKey: values(shape.hidden, 1.0 / 128, 3).map { 1 + $0 }, normQuery: values(shape.hidden, 1.0 / 256, 11).map { 1 + $0 },
+            normConv: values(shape.hidden, 1.0 / 192, 29).map { 1 + $0 }, convolution: values(4 * shape.wide, 1.0 / 512, 5))
     }
 
     private static func packedRows(tokens: Int, seed: UInt32) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: tokens * 1600)
-        for row in 0..<(tokens * 16) {
-            let base = row * 100
-            for i in 0..<80 { bytes[base + i] = UInt8(truncatingIfNeeded: (UInt32(row * 80 + i) &* 2_246_822_519 &+ seed) >> 13) }
-            for g in 0..<5 {
+        var bytes = [UInt8](repeating: 0, count: tokens * shape.pleHeads * shape.pleRowBytes)
+        for row in 0..<(tokens * shape.pleHeads) {
+            let base = row * shape.pleRowBytes
+            for i in 0..<codes { bytes[base + i] = UInt8(truncatingIfNeeded: (UInt32(row * codes + i) &* 2_246_822_519 &+ seed) >> 13) }
+            for g in 0..<groups {
                 let scale = BF16.encode(Float((row + g) % 9 + 1) / 512)
                 let bias = BF16.encode(-Float((row * 3 + g) % 11) / 256)
-                bytes[base + 80 + g * 2] = UInt8(scale & 0xff)
-                bytes[base + 81 + g * 2] = UInt8(scale >> 8)
-                bytes[base + 90 + g * 2] = UInt8(bias & 0xff)
-                bytes[base + 91 + g * 2] = UInt8(bias >> 8)
+                bytes[base + codes + g * 2] = UInt8(scale & 0xff)
+                bytes[base + codes + 1 + g * 2] = UInt8(scale >> 8)
+                bytes[base + codes + 2 * groups + g * 2] = UInt8(bias & 0xff)
+                bytes[base + codes + 2 * groups + 1 + g * 2] = UInt8(bias >> 8)
             }
         }
         return bytes
@@ -54,40 +59,42 @@ package enum DevicePLESelfChecks {
         hidden: [Float], packed: [UInt8], state: [UInt16], rows: Int, f: Fixture,
         kernels: ReferenceKernels, reductions: PinnedReductions
     ) throws -> (residual: [Float], state: [UInt16]) {
-        let width = 10_240
+        let width = shape.wide
         let arithmetic = kernels.arithmetic
         var embedding: [Float] = []
-        embedding.reserveCapacity(rows * 2560)
-        for row in 0..<(rows * 16) {
-            let data = Data(packed[(row * 100)..<(row * 100 + 100)])
+        embedding.reserveCapacity(rows * shape.hidden)
+        for row in 0..<(rows * shape.pleHeads) {
+            let data = Data(packed[(row * shape.pleRowBytes)..<((row + 1) * shape.pleRowBytes)])
             embedding += try ReferenceWeights.dequantizedRow(
-                words: ReferenceWeights.array(data.subdata(in: 0..<80), UInt32.self),
-                scales: ReferenceWeights.array(data.subdata(in: 80..<90), UInt16.self),
-                biases: ReferenceWeights.array(data.subdata(in: 90..<100), UInt16.self), groupSize: 32)
+                words: ReferenceWeights.array(data.subdata(in: 0..<codes), UInt32.self),
+                scales: ReferenceWeights.array(data.subdata(in: codes..<(codes + 2 * groups)), UInt16.self),
+                biases: ReferenceWeights.array(data.subdata(in: (codes + 2 * groups)..<shape.pleRowBytes), UInt16.self), groupSize: 32)
         }
         let keyRaw = try kernels.qlinearPinnedBF16(
-            x: embedding, width: 2560, words: f.keyWords, scales: f.keyScales,
+            x: embedding, width: shape.hidden, words: f.keyWords, scales: f.keyScales,
             biases: f.keyBiases, simdMatrix: true
         ).output
-        let key = try reductions.groupedRMS(x: keyRaw, weights: f.normKey, groupSize: 2560)
+        let key = try reductions.groupedRMS(x: keyRaw, weights: f.normKey, groupSize: shape.hidden)
         let value = try kernels.qlinearPinnedBF16(
-            x: embedding, width: 2560, words: f.valueWords, scales: f.valueScales,
+            x: embedding, width: shape.hidden, words: f.valueWords, scales: f.valueScales,
             biases: f.valueBiases, simdMatrix: true
         ).output
-        let query = try reductions.groupedRMS(x: hidden, weights: f.normQuery, groupSize: 2560)
+        let query = try reductions.groupedRMS(x: hidden, weights: f.normQuery, groupSize: shape.hidden)
         let dots = try reductions.pleDot(key: key, query: query)
         var gated = [Float](repeating: 0, count: hidden.count)
         for token in 0..<rows {
             for branch in 0..<4 {
-                let start = token * width + branch * 2560
+                let start = token * width + branch * shape.hidden
                 let reduced = dots[token * 4 + branch]
-                let scaled = LayerArithmetic.round(reduced / LayerArithmetic.round(sqrtf(2560)))
+                let scaled = LayerArithmetic.round(reduced / LayerArithmetic.round(sqrtf(Float(shape.hidden))))
                 let magnitude = max(abs(scaled), LayerArithmetic.round(1e-6))
                 let gate = arithmetic.sigmoid(LayerArithmetic.round(sqrtf(magnitude)) * (scaled < 0 ? -1 : (scaled > 0 ? 1 : 0)))
-                for column in 0..<2560 { gated[start + column] = LayerArithmetic.round(gate * value[token * 2560 + column]) }
+                for column in 0..<shape.hidden {
+                    gated[start + column] = LayerArithmetic.round(gate * value[token * shape.hidden + column])
+                }
             }
         }
-        let normalized = try reductions.groupedRMS(x: gated, weights: f.normConv, groupSize: 2560)
+        let normalized = try reductions.groupedRMS(x: gated, weights: f.normConv, groupSize: shape.hidden)
         let full = state.map(BF16.decode) + normalized
         var residual = hidden
         for token in 0..<rows {
@@ -144,7 +151,7 @@ package enum DevicePLESelfChecks {
                 return (output, ple.nextState(workspace))
             }
             func hidden(_ rows: Int, _ seed: Int) -> [Float] {
-                (0..<(rows * 10240)).map { LayerArithmetic.round(Float(($0 * 131 + seed) % 509 - 254) / 97) }
+                (0..<(rows * shape.wide)).map { LayerArithmetic.round(Float(($0 * 131 + seed) % 509 - 254) / 97) }
             }
             func compare(_ label: String, _ a: (residual: [Float], state: [UInt16]), _ b: (residual: [Float], state: [UInt16])) throws {
                 let residual = a.residual.indices.filter { a.residual[$0].bitPattern != b.residual[$0].bitPattern }
@@ -161,7 +168,7 @@ package enum DevicePLESelfChecks {
                     "Device PLE convolution state differs: \(label): \(state.count) elements, first "
                         + state.prefix(4).map { String(format: "%d:%04x/%04x", $0, a.state[$0], b.state[$0]) }.joined(separator: " "))
             }
-            let state0 = (0..<92160).map { BF16.encode(Float(($0 * 7) % 61 - 30) / 64) }
+            let state0 = (0..<9 * shape.wide).map { BF16.encode(Float(($0 * 7) % 61 - 30) / 64) }
             // Full prefill tile, then a chained second tile from the adopted state.
             let h1 = hidden(256, 1)
             let p1 = packedRows(tokens: 256, seed: 5)
@@ -186,13 +193,13 @@ package enum DevicePLESelfChecks {
             // Exceptional values: NaN/Inf/-0 activations and an infinite row scale (NaN embedding).
             var h = hidden(5, 3)
             h[7] = .nan
-            h[10240 + 3] = .infinity
-            h[2 * 10240 + 9] = -.infinity
-            h[3 * 10240 + 1] = -0.0
+            h[shape.wide + 3] = .infinity
+            h[2 * shape.wide + 9] = -.infinity
+            h[3 * shape.wide + 1] = -0.0
             var p = packedRows(tokens: 5, seed: 7)
             let infinite = BF16.encode(.infinity)
-            p[100 * 18 + 82] = UInt8(infinite & 0xff)
-            p[100 * 18 + 83] = UInt8(infinite >> 8)
+            p[shape.pleRowBytes * 18 + codes + 2] = UInt8(infinite & 0xff)
+            p[shape.pleRowBytes * 18 + codes + 3] = UInt8(infinite >> 8)
             try compare(
                 "exceptional", try oracle(hidden: h, packed: p, state: state0, rows: 5, f: f, kernels: kernels, reductions: reductions),
                 try onDevice(hidden: h, packed: p, state: state0, rows: 5))

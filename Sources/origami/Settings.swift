@@ -58,6 +58,9 @@ struct Settings {
     /// `hot_copy_keep`: with a `hot_copy` size set, this model's copy keeps that size while another model is loaded
     /// (`IdleHotCopy`); off (the default), it gives the loaded model's copy what lies above its floor.
     var hotCopyKeep = false
+    /// `hot_copy_free`: the bytes every hot copy leaves free on its drive (`HotCopyKeeper.keepFree`); nil: 5% of the drive,
+    /// 5 to 20 GB.
+    var hotCopyFree: UInt64?
     /// More folders the model search (`Models.found`) looks in.
     var modelsDirs: [URL] = []
     var context = 8192
@@ -196,7 +199,7 @@ struct Settings {
         ),
         (
             "context",
-            "context length in tokens, up to 262144: 8k, 32k, 100000, 256k… (default 8k). Above what this Mac keeps in memory (`origami setup` shows it) the key/value cache is kept in a file on disk: slower, and it needs 32 GB of RAM and about 37 GB of free disk"
+            "context length in tokens, up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 for Qwen4-35B-A3B): 8k, 32k, 100000, 256k, 1024k… (default 8k). Above what this Mac keeps in memory (`origami setup` shows it), and always above 256k, the key/value cache is kept in a file on disk: slower, and it needs 32 GB of RAM and about 37 GB of free disk at 256k (more past it: `origami setup` shows how much)"
         ),
         ("port", "HTTP port (default 11439), on 127.0.0.1, or on every interface with listen lan"),
         (
@@ -307,7 +310,7 @@ struct Settings {
         ),
         (
             "hot_copy",
-            "disk space for a copy of the most-used experts, which reads faster than the model's files: a size such as 20GB, or off; presets: save-space (off), balanced (automatic), fastest (as large as the drive allows) (default: automatic). automatic grows it while the usage counts show it pays, always leaving 20 GB of the drive free. Qwen: `origami setup` builds it; GLM and DeepSeek: built while serving, after the first reply, on a drive other than the model's"
+            "disk space for a copy of the most-used experts, which reads faster than the model's files: a size such as 20GB, or off; presets: save-space (off), balanced (automatic), fastest (as large as the drive allows) (default: automatic). automatic grows it while the usage counts show it pays, always leaving hot_copy_free of the drive free. Qwen: `origami setup` builds it; GLM and DeepSeek: built while serving, after the first reply, on a drive other than the model's"
         ),
         (
             "hot_copy_dir",
@@ -315,11 +318,15 @@ struct Settings {
         ),
         (
             "hot_copy_more",
-            "more places for the hot copy, one per drive: folder=size pairs, comma-separated, such as /Volumes/Fast/Origami/hot-copy=200GB (size: as hot_copy, default auto), or off for none. The most-used experts go to the fastest drive, the next ones to the next drive, none stored twice; each place keeps 20 GB of its drive free (default: none)"
+            "more places for the hot copy, one per drive: folder=size pairs, comma-separated, such as /Volumes/Fast/Origami/hot-copy=200GB (size: as hot_copy, default auto), or off for none. The most-used experts go to the fastest drive, the next ones to the next drive, none stored twice; each place keeps hot_copy_free of its drive free (default: none)"
         ),
         (
             "hot_copy_keep",
             "with a hot_copy size set: keep that size while another model is loaded: true or false (default false: an idle model's copy gives the loaded model's copy on the same drive its least-used experts, down to those covering half of its uses)"
+        ),
+        (
+            "hot_copy_free",
+            "space every hot copy leaves free on its drive, a size such as 20GB (default: automatic, 5% of the drive, at least 5 GB and at most 20 GB)"
         ),
         (
             "models_dirs",
@@ -377,6 +384,7 @@ struct Settings {
             return samplingValues[key].map { key == "top_k" ? "\(Int($0))" : "\($0)" } ?? "(the model's)"
         case "sampling_override": return "\(samplingOverride)"
         case "hot_copy_keep": return "\(hotCopyKeep)"
+        case "hot_copy_free": return hotCopyFree.map(OrigamiPlan.gigabytes) ?? "(automatic: 5% of the drive, 5 to 20 GB)"
         case "expert_memory": return expertMemory.map(OrigamiPlan.gigabytes) ?? "(what memory_limit leaves)"
         case "context_dir": return promptCacheRoot.path
         case "hot_copy": return hotCopy.map(Self.hotCopyName) ?? "(automatic)"
@@ -509,6 +517,10 @@ struct Settings {
             settings.hotCopyDir = URL(fileURLWithPath: expand(text), isDirectory: true)
         }
         if let text = value("hot_copy_more") { settings.hotCopyMore = try copyPlaces(text) }
+        if let text = value("hot_copy_free"), text != "auto" {
+            guard let bytes = parseBytes(text) else { throw CLIError("hot_copy_free \"\(text)\" is not a size such as 20GB") }
+            settings.hotCopyFree = bytes
+        }
         if let text = value("models_dirs") { settings.modelsDirs = list(text).map { URL(fileURLWithPath: $0, isDirectory: true) } }
         if let text = value("hot_copy"), text != "auto", text != "balanced" {
             guard let bytes = Self.hotCopyPreset(text) ?? parseBytes(text) else {
@@ -518,7 +530,7 @@ struct Settings {
         }
         if let text = value("context") {
             guard let tokens = parseContext(text), tokens <= OrigamiPlan.maximumContext else {
-                throw CLIError("context \"\(text)\" is not a token count up to 262144 (256k)")
+                throw CLIError("context \"\(text)\" is not a token count up to 1048576 (1024k); the model's own may be less")
             }
             settings.context = tokens
         }
@@ -677,6 +689,7 @@ struct Settings {
         settings.unknownKeys = file.keys.filter { !asked.contains($0) }.sorted()
         // Every command and server reads settings first: from here a hard link does not change a model's identity.
         LocalModelIdentity.stamps = settings.dataDir.appendingPathComponent("file-stamps.json")
+        HotCopyKeeper.keepFreeSetting = settings.hotCopyFree
         return settings
     }
 
@@ -844,7 +857,7 @@ struct Settings {
                 throw CLIError("lan_key is 16 to 256 characters without spaces, on (make one) or off (none: less safe)")
             }
             return text
-        case "memory_limit", "expert_memory", "hot_copy":
+        case "memory_limit", "expert_memory", "hot_copy", "hot_copy_free":
             if text == "auto" || (key == "hot_copy" && text == "balanced") { return nil }
             guard parseBytes(text) != nil || (key == "hot_copy" && Self.hotCopyPreset(text) != nil) else {
                 throw CLIError("\(key) is a size such as 20GB\(key == "hot_copy" ? ", off, save-space, balanced, fastest" : "") or auto")
@@ -860,7 +873,9 @@ struct Settings {
             return text
         case "context":
             guard let tokens = parseContext(text), tokens <= OrigamiPlan.maximumContext else {
-                throw CLIError("context is a token count up to 262144, such as 8k, 32k, 100000 or 256k")
+                throw CLIError(
+                    "context is a token count up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most), such as 8k, 32k, 100000 or 256k"
+                )
             }
             return tokens % 1024 == 0 ? "\(tokens / 1024)k" : "\(tokens)"
         case "port":

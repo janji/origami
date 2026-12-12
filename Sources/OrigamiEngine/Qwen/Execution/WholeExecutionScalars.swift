@@ -7,7 +7,7 @@ import Metal
 /// addresses, names and the work count change: every FP32/BF16 expression and exceptional-value flag (a flagged tile
 /// takes the host replay) is the row-one original's, so each element is bit-identical (BITWISE). Kernels:
 /// hc_decode_narrow (FP32 -> BF16), hc_decode_lookup_float (BF16 sigmoid table), whole_router_gather (the logits of
-/// each row's top-10 pairs), whole_shared_product (SiLU table x up, BF16), whole_shared_combine (routed + shared x
+/// each row's top-k pairs), whole_shared_product (SiLU table x up, BF16), whole_shared_combine (routed + shared x
 /// gate per token, the injection kernel's expression) and whole_convolution_tail (below).
 package final class WholeExecutionScalars {
     private let device: MTLDevice
@@ -22,31 +22,43 @@ package final class WholeExecutionScalars {
             guard source.components(separatedBy: old).count == 2 else { throw EngineError("Whole scalar original source seam changed") }
             return source.replacingOccurrences(of: old, with: new)
         }
+        // The injection source's seam as Flash's literals or as the shape's names.
+        func replace(_ source: String, either olds: [String], _ new: String) throws -> String {
+            try replace(source, olds.first { source.components(separatedBy: $0).count == 2 } ?? olds[0], new)
+        }
         var shared = DecodeFrontierScalars.source
         shared = try replace(shared, "kernel void frontier_router_gather", "kernel void whole_router_gather")
         shared = try replace(
             shared, "&exceptional [[buffer(3)]], uint i", "&exceptional [[buffer(3)]], constant uint &count [[buffer(4)]], uint i")
-        shared = try replace(shared, "if (i >= 10) return;", "if (i >= count) return;")
-        shared = try replace(shared, "else selected[i] = logits[index];", "else selected[i] = logits[(i / 10u) * 512u + index];")
+        shared = try replace(shared, "if (i >= SHAPE_TOPK) return;", "if (i >= count) return;")
+        shared = try replace(
+            shared, "else selected[i] = logits[index];",
+            "else selected[i] = logits[(i / uint(SHAPE_TOPK)) * uint(SHAPE_EXPERTS) + index];")
         shared = try replace(shared, "kernel void frontier_shared_product", "kernel void whole_shared_product")
         shared = try replace(
             shared, "&exceptional [[buffer(4)]],\n    uint i", "&exceptional [[buffer(4)]], constant uint &count [[buffer(5)]],\n    uint i"
         )
-        shared = try replace(shared, "if (i >= 640) return;", "if (i >= count) return;")
+        shared = try replace(shared, "if (i >= SHAPE_SHARED_WIDTH) return;", "if (i >= count) return;")
         var combined = FusedResidualInjection.source
         combined = try replace(combined, "kernel void residual_injection", "kernel void whole_shared_combine")
         combined = try replace(
-            combined, "uint token = i / 10240, branch = (i % 10240) / 2560, column = i % 2560;",
-            "uint token = i / 2560, column = i % 2560;")
+            combined,
+            either: [
+                "uint token = i / 10240, branch = (i % 10240) / 2560, column = i % 2560;",
+                "uint token = i / SHAPE_WIDE, branch = (i % SHAPE_WIDE) / SHAPE_HIDDEN, column = i % SHAPE_HIDDEN;",
+            ], "uint token = i / SHAPE_HIDDEN, column = i % SHAPE_HIDDEN;")
         combined = try replace(
-            combined, "float a = x[token * 2560 + column], b = g[token * 4 + branch], c = r[i];",
-            "float a = x[token * 2560 + column], b = g[token], c = r[i];")
+            combined,
+            either: [
+                "float a = x[token * 2560 + column], b = g[token * 4 + branch], c = r[i];",
+                "float a = x[token * SHAPE_HIDDEN + column], b = g[token * SHAPE_STREAMS + branch], c = r[i];",
+            ], "float a = x[token * SHAPE_HIDDEN + column], b = g[token], c = r[i];")
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
         let library = try device.makeLibrary(
-            source: ReferenceKernels.quantizedBF16Preamble + "\n" + FusedHCDecode.handoffSource
+            source: ModelLayout.shape.metalDefines + ReferenceKernels.quantizedBF16Preamble + "\n" + FusedHCDecode.handoffSource
                 + "\n" + shared + "\n" + combined + "\n" + Self.convolutionSource, options: options)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let f = library.makeFunction(name: name) else { throw EngineError("Missing whole scalar pipeline") }
@@ -79,7 +91,7 @@ package final class WholeExecutionScalars {
     /// `inputOffset` (bytes, a multiple of 4) narrows a trailing span of `input`: the double-buffered
     /// prefill chain reads the previous tile's last projected rows as the next tile's history.
     package func encodeNarrow(_ command: MTLCommandBuffer, input: MTLBuffer, inputOffset: Int = 0, output: MTLBuffer, count: Int) throws {
-        guard (1...(256 * 10240)).contains(count), inputOffset >= 0, inputOffset % 4 == 0 else {
+        guard (1...(256 * ModelLayout.shape.wide)).contains(count), inputOffset >= 0, inputOffset % 4 == 0 else {
             throw EngineError("Whole narrowing extent invalid")
         }
         let e = try encoder(command, buffers: [input, output], sizes: [inputOffset + count * 4, count * 2])
@@ -107,12 +119,13 @@ package final class WholeExecutionScalars {
         throws
     {
         guard (1...256).contains(rows) else { throw EngineError("Whole shared product rows invalid") }
+        let width = ModelLayout.shape.sharedWidth
         let e = try encoder(
             command, buffers: [gate, up, siluTable, output, exceptions],
-            sizes: [rows * 640 * 4, rows * 640 * 4, 65536 * 2, rows * 640 * 2, 4])
+            sizes: [rows * width * 4, rows * width * 4, 65536 * 2, rows * width * 2, 4])
         e.setComputePipelineState(product)
         for (i, b) in [gate, up, siluTable, output, exceptions].enumerated() { e.setBuffer(b, offset: 0, index: i) }
-        var count = UInt32(rows * 640)
+        var count = UInt32(rows * width)
         e.setBytes(&count, length: 4, index: 5)
         dispatch(e, product, count: Int(count), width: 64)
     }
@@ -121,11 +134,12 @@ package final class WholeExecutionScalars {
         exceptions: MTLBuffer, rows: Int
     ) throws {
         guard (1...256).contains(rows) else { throw EngineError("Whole router gather rows invalid") }
+        let (experts, topK) = (ModelLayout.shape.experts, ModelLayout.shape.expertsPerToken)
         let e = try encoder(
-            command, buffers: [logits, pairs, selected, exceptions], sizes: [rows * 512 * 4, rows * 10 * 8, rows * 10 * 4, 4])
+            command, buffers: [logits, pairs, selected, exceptions], sizes: [rows * experts * 4, rows * topK * 8, rows * topK * 4, 4])
         e.setComputePipelineState(gather)
         for (i, b) in [logits, pairs, selected, exceptions].enumerated() { e.setBuffer(b, offset: 0, index: i) }
-        var count = UInt32(rows * 10)
+        var count = UInt32(rows * topK)
         e.setBytes(&count, length: 4, index: 4)
         dispatch(e, gather, count: Int(count))
     }
@@ -134,12 +148,13 @@ package final class WholeExecutionScalars {
         output: MTLBuffer, exceptions: MTLBuffer, rows: Int
     ) throws {
         guard (1...256).contains(rows) else { throw EngineError("Whole shared combination rows invalid") }
+        let hidden = ModelLayout.shape.hidden
         let e = try encoder(
             command, buffers: [shared, routed, gates, output, exceptions],
-            sizes: [rows * 2560 * 4, rows * 2560 * 4, rows * 4, rows * 2560 * 4, 4])
+            sizes: [rows * hidden * 4, rows * hidden * 4, rows * 4, rows * hidden * 4, 4])
         e.setComputePipelineState(combine)
         for (i, b) in [shared, routed, gates, output].enumerated() { e.setBuffer(b, offset: 0, index: i) }
-        var count = UInt32(rows * 2560)
+        var count = UInt32(rows * hidden)
         e.setBytes(&count, length: 4, index: 4)
         e.setBuffer(exceptions, offset: 0, index: 5)
         dispatch(e, combine, count: Int(count))
@@ -150,19 +165,20 @@ package final class WholeExecutionScalars {
         _ command: MTLCommandBuffer, history: MTLBuffer, mixed: MTLBuffer,
         next: GDNRecurrentStorage
     ) throws {
-        guard let offset = next.convolutionByteOffset, offset >= 0, offset + 61440 <= next.buffer.length else {
+        let conv = ModelLayout.shape.gdnConv
+        guard let offset = next.convolutionByteOffset, offset >= 0, offset + 3 * conv * 2 <= next.buffer.length else {
             throw EngineError("Convolution tail output was not admitted")
         }
-        let e = try encoder(command, buffers: [history, mixed, next.buffer], sizes: [61440, 40960, offset + 61440])
+        let e = try encoder(command, buffers: [history, mixed, next.buffer], sizes: [3 * conv * 2, conv * 4, offset + 3 * conv * 2])
         e.setComputePipelineState(convolutionTail)
         e.setBuffer(history, offset: 0, index: 0)
         e.setBuffer(mixed, offset: 0, index: 1)
         e.setBuffer(next.buffer, offset: offset, index: 2)
-        dispatch(e, convolutionTail, count: 30720)
+        dispatch(e, convolutionTail, count: 3 * conv)
     }
     private static let convolutionSource = #"""
-        // whole_convolution_tail: a decode row's next three-row BF16 convolution history (30,720 threads): rows 1 and 2
-        // of the old history re-encoded (this only quiets NaNs), then the new FP32 row narrowed with ties-to-even.
+        // whole_convolution_tail: a decode row's next three-row BF16 convolution history (3 × SHAPE_GDN_CONV threads): rows
+        // 1 and 2 of the old history re-encoded (this only quiets NaNs), then the new FP32 row narrowed with ties-to-even.
         inline ushort whole_tail_bf16(uint bits) {
             if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u)
                 return ushort(bits >> 16) | 0x0040u;
@@ -170,8 +186,9 @@ package final class WholeExecutionScalars {
         }
         kernel void whole_convolution_tail(device const ushort *history [[buffer(0)]],
             device const float *mixed [[buffer(1)]], device ushort *tail [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-            if (i >= 30720u) return;
-            uint bits = i < 20480u ? uint(history[i + 10240u]) << 16 : as_type<uint>(mixed[i - 20480u]);
+            if (i >= uint(3 * SHAPE_GDN_CONV)) return;
+            uint bits = i < uint(2 * SHAPE_GDN_CONV) ? uint(history[i + uint(SHAPE_GDN_CONV)]) << 16
+                : as_type<uint>(mixed[i - uint(2 * SHAPE_GDN_CONV)]);
             tail[i] = whole_tail_bf16(bits);
         }
         """#

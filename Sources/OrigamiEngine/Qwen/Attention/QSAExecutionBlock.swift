@@ -5,19 +5,21 @@ import Metal
 /// reads in place instead of a whole-index fp32 copy every token. Only bindings whose page changed are rewritten
 /// (the last, partial page every fourth token, a new page every 256 tokens, everything after a conversation switch).
 package final class QSAPooledPageTable {
-    static let maximumPages = 1024
+    /// The indexer's `pooledPages`: 1,024, or 4,096 past 262,144 tokens.
+    let maximumPages: Int
     package let table: MTLBuffer
     private let arguments: MTLArgumentEncoder, ledger: MemoryLedger, reservation: MemoryLedger.Reservation
     private var bound: [(buffer: MTLBuffer, offset: Int)] = []
     private var last: MTLCommandBuffer?
 
-    package init(device: MTLDevice, ledger: MemoryLedger, arguments: MTLArgumentEncoder) throws {
+    package init(device: MTLDevice, ledger: MemoryLedger, arguments: MTLArgumentEncoder, pages: Int = 1024) throws {
         let bytes = (arguments.encodedLength + 16383) / 16384 * 16384
         guard device.argumentBuffersSupport == .tier2, arguments.encodedLength > 0, bytes <= 131072 else {
             throw EngineError("Invalid pooled QSA page-table geometry")
         }
-        // The table, plus the bound list at 1,024 pages.
-        reservation = try ledger.reserve(bytes: UInt64(bytes + 32768), category: "qsa_pooled_page_table")
+        maximumPages = pages
+        // The table, plus the bound list at its pages (32 bytes each).
+        reservation = try ledger.reserve(bytes: UInt64(bytes + 32 * pages), category: "qsa_pooled_page_table")
         guard let table = device.makeBuffer(length: bytes, options: .storageModeShared), table.allocatedSize <= bytes else {
             try? ledger.release(reservation)
             throw EngineError("Pooled QSA page table allocation failed", code: "insufficient_memory")
@@ -31,7 +33,7 @@ package final class QSAPooledPageTable {
 
     /// Points the table at `pages` for `command` and returns the buffers it must make resident.
     package func bind(_ pages: [(buffer: MTLBuffer, offset: Int)], command: MTLCommandBuffer) throws -> [MTLResource] {
-        guard pages.count <= Self.maximumPages, pages.allSatisfy({ $0.buffer.device.registryID == table.device.registryID }) else {
+        guard pages.count <= maximumPages, pages.allSatisfy({ $0.buffer.device.registryID == table.device.registryID }) else {
             throw EngineError("Pooled QSA pages exceed their table")
         }
         // Layers publish in order, so the previous token's reader has joined; a running one is waited for.
@@ -67,6 +69,7 @@ package final class QSAExecutionBlock {
     private let attention: PinnedAttention, scalar: QSAExecutionScalars, selection: QSADeviceSelection
     private let simdMatrix: Bool
     private let pooledTables: [Int: QSAPooledPageTable]
+    private let shape = ModelLayout.shape
 
     init(
         kernels: ReferenceKernels, dense: PinnedDenseLinear, rope: PinnedRoPE, indexer: PinnedIndexer, attention: PinnedAttention,
@@ -81,8 +84,10 @@ package final class QSAExecutionBlock {
         self.selection = selection
         self.simdMatrix = simdMatrix
         var tables: [Int: QSAPooledPageTable] = [:]
-        for layer in stride(from: 3, to: ModelContract.layers, by: 4) {
-            tables[layer] = try QSAPooledPageTable(device: kernels.device, ledger: ledger, arguments: indexer.pooledArguments)
+        let interval = shape.fullAttentionInterval
+        for layer in stride(from: interval - 1, to: shape.layers, by: interval) {
+            tables[layer] = try QSAPooledPageTable(
+                device: kernels.device, ledger: ledger, arguments: indexer.pooledArguments, pages: indexer.pooledPages)
         }
         pooledTables = tables
     }
@@ -181,9 +186,12 @@ package final class QSAExecutionBlock {
         let keys = state.offset + rows
         let blocks = keys / 4
         let newBlocks = blocks - state.offset / 4
-        guard let w = owner.qsa, owner.layer % 4 == 3, keys <= s.layout.capacity, (1...tileRows).contains(rows),
+        let hidden = shape.hidden
+        let width = shape.attentionWidth
+        guard let w = owner.qsa, owner.layer % shape.fullAttentionInterval == shape.fullAttentionInterval - 1,
+            keys <= s.layout.capacity, (1...tileRows).contains(rows),
             (mirror == nil) != (paged == nil), keys <= (mirror?.capacityTokens ?? paged!.capacityTokens),
-            (mirror?.capacityTokens ?? paged!.capacityTokens) <= s.layout.capacity, inputBF16.length >= rows * 2560 * 2,
+            (mirror?.capacityTokens ?? paged!.capacityTokens) <= s.layout.capacity, inputBF16.length >= rows * hidden * 2,
             command.commandQueue.device.registryID == kernels.device.registryID, command.status == .notEnqueued
         else {
             throw EngineError("Whole QSA layer/command/workspace geometry differs")
@@ -200,19 +208,20 @@ package final class QSAExecutionBlock {
                 command, input: input, words: p.words, scales: p.scales, biases: p.biases,
                 output: s[output], partials: s.optional(partial), plan: plan, simdMatrix: simdMatrix)
         }
-        try project(w.queryGate, input: inputBF16, output: .qsaQG, partial: .qsaQPartial, width: 2560, count: 12288)
-        try project(w.key, input: inputBF16, output: .qsaKey, partial: .qsaKPartial, width: 2560, count: 512)
-        try project(w.value, input: inputBF16, output: .qsaValue, partial: .qsaVPartial, width: 2560, count: 512)
+        try project(w.queryGate, input: inputBF16, output: .qsaQG, partial: .qsaQPartial, width: hidden, count: 2 * width)
+        try project(w.key, input: inputBF16, output: .qsaKey, partial: .qsaKPartial, width: hidden, count: 512)
+        try project(w.value, input: inputBF16, output: .qsaValue, partial: .qsaVPartial, width: hidden, count: 512)
         try dense.encodeRows(
             command, input: inputFP32, weights: w.index, output: s[.qsaIndexQK], partials: s.optional(.qsaIndexPartial),
-            rows: tileRows, width: 2560, outputs: 640, outputBF16: true)
+            rows: tileRows, width: hidden, outputs: 640, outputBF16: true)
         try scalar.encodeSplit(command, qg: s[.qsaQG], queries: s[.qsaQuery], gates: s[.qsaGates], rows: rows)
         try kernels.encodeQSARMS(
-            command, input: s[.qsaQuery], weights: w.queryNorm, output: s[.qsaQueryNorm], groups: rows * 24, width: 256)
+            command, input: s[.qsaQuery], weights: w.queryNorm, output: s[.qsaQueryNorm], groups: rows * shape.heads, width: 256)
         try kernels.encodeQSARMS(command, input: s[.qsaKey], weights: w.keyNorm, output: s[.qsaKeyNorm], groups: rows * 2, width: 256)
-        try rope.encodeRotation(command, input: s[.qsaQueryNorm], output: s[.qsaQueryRotated], width: 256, heads: 24, tables: table)
+        try rope.encodeRotation(
+            command, input: s[.qsaQueryNorm], output: s[.qsaQueryRotated], width: 256, heads: shape.heads, tables: table)
         try rope.encodeRotation(command, input: s[.qsaKeyNorm], output: s[.qsaKeyRotated], width: 256, heads: 2, tables: table)
-        try scalar.encodeNarrow(command, input: s[.qsaQueryRotated], output: s[.qsaQueryBF16], count: rows * 6144)
+        try scalar.encodeNarrow(command, input: s[.qsaQueryRotated], output: s[.qsaQueryBF16], count: rows * width)
         try scalar.encodeNarrow(command, input: s[.qsaKeyRotated], output: s[.qsaKeyBF16], count: rows * 512)
         try scalar.encodeNarrow(command, input: s[.qsaValue], output: s[.qsaValueBF16], count: rows * 512)
         guard Self.stageOldTail(state.rawTail, into: s[.qsaOldTail]) else { throw EngineError("QSA old tail exceeds its admitted span") }
@@ -240,7 +249,7 @@ package final class QSAExecutionBlock {
             try kernels.encodeQSARMS(
                 command, input: s[.qsaIndexQuery], weights: w.indexQueryNorm, output: s[.qsaIndexNorm], groups: rows * 4, width: 128)
             try rope.encodeRotation(command, input: s[.qsaIndexNorm], output: s[.qsaIndexRotated], width: 128, heads: 4, tables: table)
-            let stripe = try PinnedIndexer.tileRows(rows: rows, blocks: blocks)
+            let stripe = try PinnedIndexer.tileRows(rows: rows, blocks: blocks, limit: indexer.blockLimit)
             for first in stride(from: 0, to: rows, by: stripe) {
                 try indexer.encodeScores(
                     command, query: s[.qsaIndexRotated], queryOffset: first * 512 * 4,
@@ -283,8 +292,8 @@ package final class QSAExecutionBlock {
             }
             try scalar.encodeGate(
                 command, attended: s[.qsaAttended], gates: s[.qsaGates], output: s[.qsaGated], exceptions: s[.qsaGateFlags], rows: rows)
-            try scalar.encodeNarrow(command, input: s[.qsaGated], output: s[.qsaNarrowed], count: rows * 6144)
-            try project(w.output, input: s[.qsaNarrowed], output: .qsaOutput, partial: .qsaOutputPartial, width: 6144, count: 2560)
+            try scalar.encodeNarrow(command, input: s[.qsaGated], output: s[.qsaNarrowed], count: rows * width)
+            try project(w.output, input: s[.qsaNarrowed], output: .qsaOutput, partial: .qsaOutputPartial, width: width, count: hidden)
         } catch {
             // encode never submits. A failure discards this entire command;
             // subsequent callers must create another mirror before replay.

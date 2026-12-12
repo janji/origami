@@ -8,7 +8,8 @@ import Foundation
 /// of out_proj, elements of A_log and dt_bias), A_log stored as -exp(A_log) becomes log(-x), the conv kernels get their
 /// last dimension back, merged pairs ([qkv | gate], [beta | alpha], [hc down | inject]) split, the indexer's q and k join,
 /// and the PLE table splits back into its 128 shards. Norms are stored the same way in both (1 + w). The GGUF keeps no
-/// tokenizer files Origami reads, so `support` supplies the official config.json and tokenizer; the GGUF's own chat
+/// tokenizer files Origami reads, so `support` supplies the official config.json and tokenizer (Qwen4-35B-A3B's tokens
+/// and merges are Flash's; its config takes the GGUF's own numbers, `QwenShape(gguf:)`); the GGUF's own chat
 /// template wins over the official one. A GGUF whose routed experts are below Origami's 4-bit size keeps them as they are
 /// (`keepsExpertsNative`, `GGUFExperts`).
 extension CheckpointConverter {
@@ -40,9 +41,29 @@ extension CheckpointConverter {
             gguf.tensors.values.filter { !$0.name.contains("nextn") && !GGUFQuant.readable.contains($0.type) }.map {
                 GGUFQuant.name($0.type)
             })
-        return unread.isEmpty
-            ? nil
-            : "its \(unread.sorted().joined(separator: ", ")) tensors use encodings Origami does not read; a Q8_0, Q6_K, Q5_K or Q4_K build converts"
+        guard unread.isEmpty else {
+            return
+                "its \(unread.sorted().joined(separator: ", ")) tensors use encodings Origami does not read; a Q8_0, Q6_K, Q5_K or Q4_K build converts"
+        }
+        do { _ = try QwenShape(gguf: gguf) } catch {
+            return "its \((error as? EngineError)?.description ?? "\(error)"), a shape Origami's kernels are not checked for"
+        }
+        return nil
+    }
+
+    /// The support config (Flash's) given the shape of a GGUF of another verified size: its numbers, layer types, n-gram
+    /// table width and layer (config.json counts layers from one). Flash's own n-gram vocabulary base does not hold for it.
+    package static func shapeConfig(_ config: [String: Any], shape: QwenShape, pleLayers: [Int]) -> [String: Any] {
+        var text = config["text_config"] as? [String: Any] ?? config
+        text.merge(shape.config) { $1 }
+        text["layer_types"] = shape.layerTypes
+        text["ple_embed_dim"] = shape.hidden
+        if !pleLayers.isEmpty { text["ple_layer_ids"] = pleLayers.map { $0 + 1 } }
+        text["ngram_vocab_size_base"] = nil
+        guard config["text_config"] != nil else { return text }
+        var config = config
+        config["text_config"] = text
+        return config
     }
 
     package init(gguf: GGUFSource, support: URL, checkContract: Bool = true) throws {
@@ -81,6 +102,10 @@ extension CheckpointConverter {
         let configData = try Data(contentsOf: support.appendingPathComponent("config.json"))
         guard var config = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any] else {
             throw refuse("the support config.json is not JSON")
+        }
+        // Another verified size than Flash's (whose config the support folder holds) takes its numbers from the GGUF.
+        if let own = try? QwenShape(gguf: gguf), own.difference(from: .flash) != nil {
+            config = Self.shapeConfig(config, shape: own, pleLayers: pleLayers)
         }
         let text = config["text_config"] as? [String: Any] ?? config
         let layers = text["num_hidden_layers"] as? Int ?? ModelContract.layers
@@ -323,7 +348,7 @@ extension CheckpointConverter {
             // The 128 n-gram shards, one table in the GGUF: eight files of sixteen.
             let table = try tensor("per_layer_token_embd.weight")
             let rows = table.shape.first ?? 0
-            let parts = ModelContract.pleShards
+            let parts = text["split_ngram_parts"] as? Int ?? ModelContract.pleShards
             guard rows > 0, rows % parts == 0 else { throw refuse("its PLE table of \(rows) rows does not split into \(parts) shards") }
             for file in 0..<8 {
                 var shard = Shard(file: "model-ple-\(file).safetensors")

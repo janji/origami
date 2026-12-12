@@ -22,7 +22,8 @@ public final class QSAPagedAttentionStorage {
         public let invalidated: Bool
         public let tableBytes, sharedPrefixBytes, descriptorUpdates, transactions: UInt64
     }
-    static let maximumPages = 1024
+    /// Pages the table holds: 1,024 (262,144 tokens), or 4,096 in the wide build (`PinnedAttention.maximumKeys`).
+    let maximumPages: Int
     package let capacityTokens: Int, table: MTLBuffer
     private let header: MTLBuffer, arguments: MTLArgumentEncoder
     private let allocation: QSAPageTableAllocation
@@ -33,16 +34,18 @@ public final class QSAPagedAttentionStorage {
     private var seeded = false, invalidated = false
     private var committedTokens = 0, updates: UInt64 = 0, transactions: UInt64 = 0
 
-    init(device: MTLDevice, ledger: MemoryLedger, arguments: MTLArgumentEncoder, capacityTokens: Int) throws {
-        guard device.argumentBuffersSupport == .tier2, (1...ModelContract.maximumContext).contains(capacityTokens),
-            capacityTokens <= Self.maximumPages * 256, arguments.encodedLength > 0, arguments.encodedLength <= 131072
+    init(device: MTLDevice, ledger: MemoryLedger, arguments: MTLArgumentEncoder, capacityTokens: Int, maximumKeys: Int) throws {
+        try PinnedAttention.requireContext(capacityTokens, maximum: maximumKeys)
+        maximumPages = maximumKeys / 256
+        guard device.argumentBuffersSupport == .tier2,
+            capacityTokens <= maximumPages * 256, arguments.encodedLength > 0, arguments.encodedLength <= 131072
         else {
             throw EngineError("Invalid shared QSA argument-table geometry")
         }
         let rounded = (arguments.encodedLength + 16383) / 16384 * 16384
         // Includes Array capacity/COW/bridging for old/new page resource lists
-        // at the complete 1024-page geometry, not only the pages currently used.
-        let allocation = try QSAPageTableAllocation(ledger: ledger, bytes: UInt64(rounded + 16384 + 1_048_576))
+        // at the complete page geometry (1 KiB a page), not only the pages currently used.
+        let allocation = try QSAPageTableAllocation(ledger: ledger, bytes: UInt64(rounded + 16384 + maximumPages * 1024))
         guard let table = device.makeBuffer(length: rounded, options: .storageModeShared), table.allocatedSize <= rounded,
             let header = device.makeBuffer(length: 16384, options: .storageModeShared), header.allocatedSize <= 16384
         else {
@@ -94,19 +97,19 @@ public final class QSAPagedAttentionStorage {
             fileLease = lease
             keys = k.pages.indices.map { Binding(buffer: lease.buffer, offset: $0 * QSAFilePageStore.pageBytes) }
             values = v.pages.indices.map {
-                Binding(buffer: lease.buffer, offset: QSAFileStaging.frameBytes / 2 + $0 * QSAFilePageStore.pageBytes)
+                Binding(buffer: lease.buffer, offset: lease.owner.valuesOffset + $0 * QSAFilePageStore.pageBytes)
             }
         } else {
             fileLease = nil
             keys = try pages.keys.metalBuffers(device: table.device).map { Binding(buffer: $0, offset: 0) }
             values = try pages.values.metalBuffers(device: table.device).map { Binding(buffer: $0, offset: 0) }
         }
-        guard keys.count == (state.offset + 255) / 256, values.count == keys.count, keys.count <= Self.maximumPages else {
+        guard keys.count == (state.offset + 255) / 256, values.count == keys.count, keys.count <= maximumPages else {
             throw EngineError("Shared QSA page coverage differs")
         }
         arguments.setArgumentBuffer(table, offset: 0)
         defer { arguments.setArgumentBuffer(nil, offset: 0) }
-        for (buffers, prior, base) in [(keys, oldKeys, 0), (values, oldValues, Self.maximumPages)] {
+        for (buffers, prior, base) in [(keys, oldKeys, 0), (values, oldValues, maximumPages)] {
             for index in 0..<max(buffers.count, prior.count) {
                 let next = index < buffers.count ? buffers[index] : nil
                 if index >= prior.count || next == nil || next!.buffer !== prior[index].buffer || next!.offset != prior[index].offset {
@@ -115,9 +118,9 @@ public final class QSAPagedAttentionStorage {
                 }
             }
         }
-        arguments.setBuffer(newKeys, offset: 0, index: 2048)
-        arguments.setBuffer(newValues, offset: 0, index: 2049)
-        arguments.setBuffer(header, offset: 0, index: 2050)
+        arguments.setBuffer(newKeys, offset: 0, index: 2 * maximumPages)
+        arguments.setBuffer(newValues, offset: 0, index: 2 * maximumPages + 1)
+        arguments.setBuffer(header, offset: 0, index: 2 * maximumPages + 2)
         header.contents().storeBytes(of: UInt32(state.offset), as: UInt32.self)
         oldKeys = keys
         oldValues = values
@@ -177,15 +180,15 @@ public final class QSAPagedAttentionStorage {
         #include <metal_stdlib>
         using namespace metal;
         #if ORIGAMI_PAGED_KV
-        // Argument table: 1024 key and 1024 value page pointers (256 tokens x 512 BF16 each), the
-        // uncommitted suffix rows written by this command's projections, and the committed token count.
+        // Argument table: ORIGAMI_KV_PAGES key and value page pointers each (256 tokens x 512 BF16 a page; 1,024 in the
+        // narrow build), the uncommitted suffix rows written by this command's projections, and the committed token count.
         // Token t < offset reads page t / 256 at (t % 256) * 512; later tokens read the suffix.
         struct OrigamiPagedKV {
-            array<device const ushort *, 1024> keys [[id(0)]];
-            array<device const ushort *, 1024> values [[id(1024)]];
-            device const ushort *newKeys [[id(2048)]];
-            device const ushort *newValues [[id(2049)]];
-            constant uint *offset [[id(2050)]];
+            array<device const ushort *, ORIGAMI_KV_PAGES> keys [[id(0)]];
+            array<device const ushort *, ORIGAMI_KV_PAGES> values [[id(ORIGAMI_KV_PAGES)]];
+            device const ushort *newKeys [[id(ORIGAMI_KV_NEW_KEYS)]];
+            device const ushort *newValues [[id(ORIGAMI_KV_NEW_VALUES)]];
+            constant uint *offset [[id(ORIGAMI_KV_OFFSET)]];
         };
         #define ORIGAMI_KV_ARGS constant OrigamiPagedKV &
         inline ushort origami_key_bits(ORIGAMI_KV_ARGS table, uint i) {

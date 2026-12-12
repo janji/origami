@@ -155,8 +155,9 @@ public struct CheckpointConverter: Sendable {
         identity = hash.finalize().map { String(format: "%02x", $0) }.joined()
         // NVFP4 expert banks may span two files: planned over all headers, written into the shard of expert 0's file.
         let banks = nvfp4 ? try Self.nvfp4Banks(headers) : [:]
-        if nvfp4, checkContract, banks.count != ModelContract.layers * 3 {
-            throw refuse("it has \(banks.count) NVFP4 expert banks; Qwen3.8-Flash-Next has \(ModelContract.layers * 3)")
+        let layers = (try? ModelContract.shape(config: configData).layers) ?? ModelContract.layers
+        if nvfp4, checkContract, banks.count != layers * 3 {
+            throw refuse("it has \(banks.count) NVFP4 expert banks; its \(layers) layers have \(layers * 3)")
         }
         let consumed = Set(banks.values.flatMap { $0.names })
         for file in files {

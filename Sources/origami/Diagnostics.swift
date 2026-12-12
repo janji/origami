@@ -75,7 +75,7 @@ enum Diagnostics {
         if reports.isEmpty { print("\(spec) holds no GGUF or safetensors model") }
         for report in reports {
             print(
-                "\(report.source)\n  \(report.family?.displayName ?? "unknown family") (\(report.format), \(report.architecture)), \(gigabytes(report.totalBytes))"
+                "\(report.source)\n  \(report.familyName ?? "unknown family") (\(report.format), \(report.architecture)), \(gigabytes(report.totalBytes))"
             )
             if let g = report.geometry {
                 print(

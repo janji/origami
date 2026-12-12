@@ -254,7 +254,8 @@ final class FamilyStatus: @unchecked Sendable {
             return .some(bytes)
         }
         if let text = query["context"], !text.isEmpty {
-            guard let tokens = Settings.parseContext(text), tokens <= OrigamiPlan.maximumContext else {
+            // GLM's and DeepSeek's previews keep the bound they had (each model's own is applied below).
+            guard let tokens = Settings.parseContext(text), tokens <= 262_144 else {
                 throw ServingFailure("context is a token count up to 262144")
             }
             changed.context = tokens

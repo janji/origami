@@ -70,6 +70,11 @@ public final class GatheredExpertDecode {
         var all: [MTLBuffer] { [input, gate, up, product, down, weights, output, descriptors, ranks] }
     }
     private var scratch: Scratch?
+    /// The routed experts a token uses (Flash: ten; the argument buffer always has room for ten), their inner width and
+    /// the hidden width.
+    private var k: Int { ModelLayout.shape.expertsPerToken }
+    private var w: Int { ModelLayout.shape.expertWidth }
+    private var h: Int { ModelLayout.shape.hidden }
 
     public init(ledger: MemoryLedger, fused: FusedExpertExecution, reductions: PinnedReductions) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
@@ -112,7 +117,9 @@ public final class GatheredExpertDecode {
         }
         guard arguments.encodedLength > 0, arguments.encodedLength <= 16384 else { throw EngineError("Gather descriptor exceeds bound") }
         // The resident lookup writes the ten record pointers as raw GPU addresses.
-        guard arguments.encodedLength == 80 else { throw EngineError("Gathered descriptors are not ten GPU addresses") }
+        guard arguments.encodedLength == 80, ModelLayout.shape.expertsPerToken <= 10 else {
+            throw EngineError("Gathered descriptors are not ten GPU addresses")
+        }
         self.device = device
         self.queue = queue
         self.ledger = ledger
@@ -121,7 +128,7 @@ public final class GatheredExpertDecode {
     }
     public func snapshot() -> Snapshot {
         Snapshot(
-            submittedCommands: submitted, completedCommands: completed, submittedExperts: submitted * 10,
+            submittedCommands: submitted, completedCommands: completed, submittedExperts: submitted * UInt64(k),
             bufferUploadBytes: uploads, floatReadbackBytes: readbacks, hostPrepareSeconds: prepareSeconds,
             hostJoinSeconds: joinSeconds, gpuSeconds: gpuSeconds, demandPinJoinSeconds: demandSeconds,
             retainedBytes: scratch?.all.reduce(0, { $0 + $1.allocatedSize }) ?? 0,
@@ -148,9 +155,9 @@ public final class GatheredExpertDecode {
         return buffer
     }
     private func validate(_ records: [Record], _ ranks: [Int], partial: Bool = false) throws {
-        guard partial ? (1...10).contains(records.count) : records.count == 10,
+        guard partial ? (1...k).contains(records.count) : records.count == k,
             ranks.count == records.count, Set(ranks).count == ranks.count,
-            ranks.allSatisfy({ (0..<10).contains($0) }),
+            ranks.allSatisfy({ (0..<k).contains($0) }),
             records.allSatisfy({
                 $0.buffer.device.registryID == device.registryID && $0.offset >= 0 && $0.offset % 4 == 0 && $0.offset <= $0.buffer.length
                     && ModelLayout.smallestExpertRecordBytes <= $0.buffer.length - $0.offset
@@ -180,7 +187,7 @@ public final class GatheredExpertDecode {
         e.setBuffer(output, offset: 0, index: 3)
         let shape = [
             kind.width, kind.outputs, kind.weightOffset, kind.scaleOffset, kind.biasOffset,
-            kind == .down ? 8 : 16, kind == .down ? kind.width : 0,
+            try QuantizedSchedule(rows: 1, width: kind.width, outputs: kind.outputs).valuesPerLane, kind == .down ? kind.width : 0,
         ].map(UInt32.init)
         shape.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 4) }
         for record in records { e.useResource(record.buffer, usage: .read) }
@@ -217,23 +224,23 @@ public final class GatheredExpertDecode {
                 floats: s.product, gate: s.gate, up: s.up, down: s.down, layout: layout)
         }
         guard let gate = command.makeComputeCommandEncoder() else { throw EngineError("Gathered tile8 product encoder unavailable") }
-        KernelProfile.note(gate, bytes: records.count * 2 * ModelLayout.experts.bytes(width: 2560, outputs: 640))
+        KernelProfile.note(gate, bytes: records.count * 2 * ModelLayout.experts.bytes(width: h, outputs: w))
         gate.setComputePipelineState(tiledProduct)
         for (i, buffer) in [input, s.descriptors, s.ranks, s.product, fused.decodeRegionSiLUTable].enumerated() {
             gate.setBuffer(buffer, offset: 0, index: i)
         }
         for record in records { gate.useResource(record.buffer, usage: .read) }
         gate.dispatchThreads(
-            MTLSize(width: 640 / 8 * 32, height: records.count, depth: 1),
+            MTLSize(width: w / 8 * 32, height: records.count, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         gate.endEncoding()
         guard let down = command.makeComputeCommandEncoder() else { throw EngineError("Gathered tile8 down encoder unavailable") }
-        KernelProfile.note(down, bytes: records.count * ModelLayout.experts.bytes(width: 2560, outputs: 640))
+        KernelProfile.note(down, bytes: records.count * ModelLayout.experts.bytes(width: h, outputs: w))
         down.setComputePipelineState(tiledDown)
         for (i, buffer) in [s.product, s.descriptors, s.ranks, s.down].enumerated() { down.setBuffer(buffer, offset: 0, index: i) }
         for record in records { down.useResource(record.buffer, usage: .read) }
         down.dispatchThreads(
-            MTLSize(width: 2560 / 8 * 32, height: records.count, depth: 1),
+            MTLSize(width: h / 8 * 32, height: records.count, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         down.endEncoding()
     }
@@ -248,12 +255,12 @@ public final class GatheredExpertDecode {
         try validate(records, canonicalRanks)
         let all = s.all + [output]
         let sizes = [
-            10 * 640 * 4, 10 * 640 * 4, 10 * 640 * 2,
-            10 * 2560 * 4, arguments.encodedLength, 10 * 4, 2560 * 4,
+            k * w * 4, k * w * 4, k * w * 2,
+            k * h * 4, arguments.encodedLength, k * 4, h * 4,
         ]
         let reads = [inputBF16, weights] + records.map(\.buffer)
-        guard !active, inputBF16.device.registryID == device.registryID, inputBF16.length >= 2560 * 2,
-            weights.device.registryID == device.registryID, weights.length >= 10 * 4,
+        guard !active, inputBF16.device.registryID == device.registryID, inputBF16.length >= h * 2,
+            weights.device.registryID == device.registryID, weights.length >= k * 4,
             zip(all, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(all.map { ObjectIdentifier($0) }).count == all.count,
             !all.contains(where: { scratch in reads.contains(where: { $0 === scratch }) }),
@@ -269,8 +276,8 @@ public final class GatheredExpertDecode {
     /// A group's region: every buffer on this device and long enough, none shared with another or with `reads`
     /// (the input, at least 2560 BF16 values, comes first).
     private func fits(_ s: RegionBuffers, reads: [MTLBuffer]) -> Bool {
-        let sizes = [10 * 640 * 4, 10 * 640 * 4, 10 * 640 * 2, 10 * 2560 * 4, arguments.encodedLength, 40]
-        return reads[0].length >= 5120 && reads.allSatisfy({ $0.device.registryID == device.registryID })
+        let sizes = [k * w * 4, k * w * 4, k * w * 2, k * h * 4, arguments.encodedLength, k * 4]
+        return reads[0].length >= h * 2 && reads.allSatisfy({ $0.device.registryID == device.registryID })
             && zip(s.all, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 })
             && Set(s.all.map { ObjectIdentifier($0) }).count == s.all.count
             && !s.all.contains(where: { scratch in reads.contains(where: { $0 === scratch }) })
@@ -314,7 +321,7 @@ public final class GatheredExpertDecode {
                 widenInput: widenInput)
         }
         guard let gate = command.makeComputeCommandEncoder() else { throw EngineError("Deferred product encoder unavailable") }
-        KernelProfile.note(gate, bytes: 2 * ModelLayout.experts.bytes(width: 2560, outputs: 640), times: (grids, offset + 4))
+        KernelProfile.note(gate, bytes: 2 * ModelLayout.experts.bytes(width: h, outputs: w), times: (grids, offset + 4))
         gate.setComputePipelineState(tiledProduct)
         for (i, buffer) in [inputBF16, s.descriptors, s.ranks, s.product, fused.decodeRegionSiLUTable].enumerated() {
             gate.setBuffer(buffer, offset: 0, index: i)
@@ -324,7 +331,7 @@ public final class GatheredExpertDecode {
             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         gate.endEncoding()
         guard let down = command.makeComputeCommandEncoder() else { throw EngineError("Deferred down encoder unavailable") }
-        KernelProfile.note(down, bytes: ModelLayout.experts.bytes(width: 2560, outputs: 640), times: (grids, offset + 16))
+        KernelProfile.note(down, bytes: ModelLayout.experts.bytes(width: h, outputs: w), times: (grids, offset + 16))
         down.setComputePipelineState(tiledDown)
         for (i, buffer) in [s.product, s.descriptors, s.ranks, s.down].enumerated() { down.setBuffer(buffer, offset: 0, index: i) }
         down.dispatchThreadgroups(
@@ -339,9 +346,9 @@ public final class GatheredExpertDecode {
         layer: Int, epoch: UInt32, buffers s: RegionBuffers, grids: MTLBuffer, offset: Int
     ) throws {
         // The kernel reads keys[layer * experts + id] (`ExpertCache`'s geometry), writes ten descriptors (80 bytes) and ten ranks.
-        guard (0..<ExpertCache.layers).contains(layer), pairs.length >= 80,
+        guard (0..<ExpertCache.layers).contains(layer), pairs.length >= k * 8,
             table.keys.length >= ExpertCache.layers * ExpertCache.expertsPerLayer * 8, s.descriptors.length >= 80,
-            s.ranks.length >= 40, offset >= 0, offset + Self.deferredGridBytes <= grids.length,
+            s.ranks.length >= k * 4, offset >= 0, offset + Self.deferredGridBytes <= grids.length,
             [pairs, table.keys, table.slots, grids, s.descriptors, s.ranks].allSatisfy({ $0.device.registryID == device.registryID }),
             command.commandQueue.device.registryID == device.registryID,
             command.status == .notEnqueued, let e = command.makeComputeCommandEncoder()
@@ -361,7 +368,7 @@ public final class GatheredExpertDecode {
     }
     /// Writes a deferred group's records, ranks and grid; zero records leave both dispatches empty.
     func fillDeferredGroup(records: [Record], canonicalRanks: [Int], buffers s: RegionBuffers, grids: MTLBuffer, offset: Int) throws {
-        var widths = (product: UInt32(20), depth: UInt32(1), down: UInt32(80))
+        var widths = (product: UInt32(w / 32), depth: UInt32(1), down: UInt32(h / 32))
         if let first = records.first {
             try validate(records, canonicalRanks, partial: true)
             bind(records, canonicalRanks, descriptors: s.descriptors, map: s.ranks)
@@ -378,7 +385,7 @@ public final class GatheredExpertDecode {
     /// up run as one dispatch). Any width computes the same bits: a gathered threadgroup steps over its matrix's groups by
     /// the grid width.
     func deferredWidths(layer: Int) throws -> (product: UInt32, depth: UInt32, down: UInt32) {
-        guard let gguf = fused.gguf, let layout = ModelLayout.ggufExperts else { return (20, 1, 80) }
+        guard let gguf = fused.gguf, let layout = ModelLayout.ggufExperts else { return (UInt32(w / 32), 1, UInt32(h / 32)) }
         return try gguf.deferredWidths(layout.layers[layer])
     }
     /// Check: a deferred group queued behind a wait does not run before its signal, then computes the ready group's
@@ -387,16 +394,16 @@ public final class GatheredExpertDecode {
         try validate(records, canonicalRanks, partial: true)
         func region() throws -> RegionBuffers {
             try RegionBuffers(
-                gate: allocate(10 * 640 * 4), up: allocate(10 * 640 * 4), product: allocate(10 * 640 * 2),
-                down: allocate(10 * 2560 * 4), descriptors: allocate(arguments.encodedLength), ranks: allocate(40))
+                gate: allocate(k * w * 4), up: allocate(k * w * 4), product: allocate(k * w * 2),
+                down: allocate(k * h * 4), descriptors: allocate(arguments.encodedLength), ranks: allocate(k * 4))
         }
         let ready = try region()
         let deferred = try region()
-        let x = try allocate(5120)
+        let x = try allocate(h * 2)
         let grids = try allocate(Self.deferredGridBytes)
-        guard input.count == 2560, let event = device.makeSharedEvent() else { throw EngineError("Deferred group fixture unavailable") }
+        guard input.count == h, let event = device.makeSharedEvent() else { throw EngineError("Deferred group fixture unavailable") }
         let bf = x.contents().assumingMemoryBound(to: UInt16.self)
-        for i in 0..<2560 { bf[i] = BF16.encode(input[i]) }
+        for i in 0..<h { bf[i] = BF16.encode(input[i]) }
         guard let immediate = queue.makeCommandBuffer() else { throw EngineError("Deferred group fixture unavailable") }
         try encodeReadyGroup(immediate, inputBF16: x, records: records, canonicalRanks: canonicalRanks, buffers: ready)
         immediate.commit()
@@ -431,24 +438,24 @@ public final class GatheredExpertDecode {
             }
         }
         let marker = deferred.down.contents().assumingMemoryBound(to: Float.self)
-        for i in 0..<(10 * 2560) { marker[i] = 1.5 }
+        for i in 0..<(k * h) { marker[i] = 1.5 }
         try run { try fillDeferredGroup(records: [], canonicalRanks: [], buffers: deferred, grids: grids, offset: 0) }
-        guard (0..<(10 * 2560)).allSatisfy({ marker[$0] == 1.5 }) else { throw EngineError("An empty deferred expert group wrote outputs") }
+        guard (0..<(k * h)).allSatisfy({ marker[$0] == 1.5 }) else { throw EngineError("An empty deferred expert group wrote outputs") }
 
         // GPU-filled group: the GPU fills the group from a residency table. Records 0..<n-2 were published before the command's
         // epoch (computed), record n-2 at it (skipped) and record n-1 is absent; the result is the ready group of the first.
         guard records.count >= 3 else { return }
-        let keys = try allocate(48 * 512 * 8)
+        let keys = try allocate(ExpertCache.layers * ExpertCache.expertsPerLayer * 8)
         let addresses = try allocate(64 * 8)
-        let pairs = try allocate(80)
+        let pairs = try allocate(k * 8)
         memset(keys.contents(), 0, keys.length)
         memset(deferred.product.contents(), 0, deferred.product.length)
         memset(deferred.down.contents(), 0, deferred.down.length)
         let epoch: UInt32 = 3
         let trusted = records.count - 2
-        let ids = (0..<10).map { (rank: Int) in (rank * 151 + 29) % 512 }
+        let ids = (0..<k).map { (rank: Int) in (rank * 151 + 29) % ModelLayout.shape.experts }
         let pair = pairs.contents().assumingMemoryBound(to: UInt32.self)
-        for rank in 0..<10 {
+        for rank in 0..<k {
             pair[rank * 2] = 0
             pair[rank * 2 + 1] = UInt32(ids[rank])
         }
@@ -456,7 +463,8 @@ public final class GatheredExpertDecode {
         let address = addresses.contents().assumingMemoryBound(to: UInt64.self)
         for (row, record) in records.enumerated() where row < records.count - 1 {
             address[row] = record.buffer.gpuAddress + UInt64(record.offset)
-            entry[layer * 512 + ids[canonicalRanks[row]]] = UInt64(row + 1) | UInt64(row < trusted ? 1 : epoch) << 32
+            entry[layer * ExpertCache.expertsPerLayer + ids[canonicalRanks[row]]] =
+                UInt64(row + 1) | UInt64(row < trusted ? 1 : epoch) << 32
         }
         let expected = try region()
         memset(expected.product.contents(), 0, expected.product.length)
@@ -492,7 +500,7 @@ public final class GatheredExpertDecode {
         _ input: [Float], records: [Record], canonicalRanks: [Int], weights: [Float],
         shouldContinue: () -> Bool = { true }, capture: ((String, [Float]) throws -> Void)? = nil
     ) throws -> [Float] {
-        guard !active, input.count == 2560, weights.count == 10, weights.allSatisfy({ $0.isFinite && $0 >= 0 }),
+        guard !active, input.count == h, weights.count == k, weights.allSatisfy({ $0.isFinite && $0 >= 0 }),
             capture == nil || fused.gguf == nil
         else {
             throw EngineError("Invalid or reentrant gathered decode")
@@ -511,16 +519,16 @@ public final class GatheredExpertDecode {
                         s = retained
                     } else {
                         s = try Scratch(
-                            input: allocate(2560 * 2), gate: allocate(10 * 640 * 4), up: allocate(10 * 640 * 4),
-                            product: allocate(10 * 640 * 2), down: allocate(10 * 2560 * 4), weights: allocate(10 * 4),
-                            output: allocate(2560 * 4), descriptors: allocate(arguments.encodedLength), ranks: allocate(10 * 4))
+                            input: allocate(h * 2), gate: allocate(k * w * 4), up: allocate(k * w * 4),
+                            product: allocate(k * w * 2), down: allocate(k * h * 4), weights: allocate(k * 4),
+                            output: allocate(h * 4), descriptors: allocate(arguments.encodedLength), ranks: allocate(k * 4))
                         scratch = s
                     }
                     bind(records, canonicalRanks, descriptors: s.descriptors, map: s.ranks)
                     let x = s.input.contents().assumingMemoryBound(to: UInt16.self)
                     for i in input.indices { x[i] = BF16.encode(input[i]) }
                     weights.withUnsafeBytes { s.weights.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-                    uploads += 5_200  // BF16 input5120 + FP32 scores40 + rank map40.
+                    uploads += UInt64(h * 2 + k * 8)  // BF16 input + FP32 scores + rank map (Flash: 5,200).
                     guard let command = queue.makeCommandBuffer() else { throw EngineError("Gathered command unavailable") }
                     command.label = "ten-expert-qmv-gate-up-product-down-canonical-reduce"
                     if let gguf = fused.gguf, let layout = ModelLayout.ggufExperts {
@@ -533,7 +541,7 @@ public final class GatheredExpertDecode {
                             output: s.gate)
                         try encode(
                             command, input: s.input, descriptors: s.descriptors, ranks: s.ranks, records: records, kind: .up, output: s.up)
-                        try fused.encodeProduct(command, gate: s.gate, up: s.up, product: s.product, count: 10 * 640)
+                        try fused.encodeProduct(command, gate: s.gate, up: s.up, product: s.product, count: k * w)
                         try encode(
                             command, input: s.product, descriptors: s.descriptors, ranks: s.ranks, records: records, kind: .down,
                             output: s.down)
@@ -542,13 +550,13 @@ public final class GatheredExpertDecode {
                     prepareSeconds += Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
                     try joined(command, shouldContinue: shouldContinue)
                     if let capture {
-                        try capture("gate", floats(s.gate, 10 * 640))
-                        try capture("up", floats(s.up, 10 * 640))
+                        try capture("gate", floats(s.gate, k * w))
+                        try capture("up", floats(s.up, k * w))
                         let bits = s.product.contents().assumingMemoryBound(to: UInt16.self)
-                        try capture("product", (0..<(10 * 640)).map { BF16.decode(bits[$0]) })
-                        try capture("down", floats(s.down, 10 * 2560))
+                        try capture("product", (0..<(k * w)).map { BF16.decode(bits[$0]) })
+                        try capture("down", floats(s.down, k * h))
                     }
-                    return floats(s.output, 2560)
+                    return floats(s.output, h)
                 }
             }
         } catch {
@@ -563,7 +571,7 @@ public final class GatheredExpertDecode {
     /// Down inputs are the canonical [10][640] products; gate and up share one 2560-value input.
     package func diagnosticProjection(_ input: [Float], records: [Record], canonicalRanks: [Int], kind: ExpertProjection) throws -> [Float]
     {
-        guard !active, input.count == (kind == .down ? 10 * 640 : 2560) else { throw EngineError("Invalid gathered diagnostic input") }
+        guard !active, input.count == (kind == .down ? k * w : h) else { throw EngineError("Invalid gathered diagnostic input") }
         try validate(records, canonicalRanks)
         active = true
         defer { active = false }
@@ -571,9 +579,9 @@ public final class GatheredExpertDecode {
             try autoreleasepool {
                 let x = try allocate(input.count * 2)
                 let descriptors = try allocate(arguments.encodedLength)
-                let ranks = try allocate(40)
-                let size = 10 * kind.outputs * 4
-                let output = try allocate(10 * kind.outputs * 4 + 128)
+                let ranks = try allocate(k * 4)
+                let size = k * kind.outputs * 4
+                let output = try allocate(k * kind.outputs * 4 + 128)
                 memset(output.contents(), 0xa5, output.length)
                 let bits = x.contents().assumingMemoryBound(to: UInt16.self)
                 for i in input.indices { bits[i] = BF16.encode(input[i]) }
@@ -585,7 +593,7 @@ public final class GatheredExpertDecode {
                 guard (size..<output.length).allSatisfy({ guardBytes[$0] == 0xa5 }) else {
                     throw EngineError("Gathered diagnostic output guard overwritten")
                 }
-                return floats(output, 10 * kind.outputs)
+                return floats(output, k * kind.outputs)
             }
         }
     }
@@ -598,38 +606,38 @@ public final class GatheredExpertDecode {
         groups explicitGroups: [[Int]]? = nil
     ) throws -> [Float] {
         try validate(records, canonicalRanks)
-        let groups = (explicitGroups ?? [firstIndices, (0..<10).filter { !firstIndices.contains($0) }]).filter { !$0.isEmpty }
-        guard !active, input.count == 2560, weights.count == 10,
+        let groups = (explicitGroups ?? [firstIndices, (0..<k).filter { !firstIndices.contains($0) }]).filter { !$0.isEmpty }
+        guard !active, input.count == h, weights.count == k,
             weights.allSatisfy({ $0.isFinite && $0 >= 0 }),
             Set(firstIndices).count == firstIndices.count,
-            groups.flatMap({ $0 }).sorted() == Array(0..<10), !independentBindings || groups.count <= 2,
-            firstIndices.allSatisfy({ (0..<10).contains($0) })
+            groups.flatMap({ $0 }).sorted() == Array(0..<k), !independentBindings || groups.count <= 2,
+            firstIndices.allSatisfy({ (0..<k).contains($0) })
         else { throw EngineError("Invalid split fixture") }
         return try autoreleasepool {
-            let x = try allocate(5120)
-            let w = try allocate(40)
-            let out = try allocate(10240 + 128)
+            let x = try allocate(h * 2)
+            let weightBuffer = try allocate(k * 4)
+            let out = try allocate(h * 4 + 128)
             let s = try RegionBuffers(
-                gate: allocate(25600), up: allocate(25600), product: allocate(12800),
-                down: allocate(102400), descriptors: allocate(arguments.encodedLength), ranks: allocate(40))
+                gate: allocate(k * w * 4), up: allocate(k * w * 4), product: allocate(k * w * 2),
+                down: allocate(k * h * 4), descriptors: allocate(arguments.encodedLength), ranks: allocate(k * 4))
             let alternate =
                 independentBindings
                 ? try RegionBuffers(
                     gate: s.gate, up: s.up, product: s.product, down: s.down,
-                    descriptors: allocate(arguments.encodedLength), ranks: allocate(40)) : s
+                    descriptors: allocate(arguments.encodedLength), ranks: allocate(k * 4)) : s
             var commands: [MTLCommandBuffer] = []
             defer { for command in commands { try? command.waitBounded() } }
             for b in s.all { memset(b.contents(), 0xa5, b.length) }
             memset(out.contents(), 0xa5, out.length)
             for i in input.indices { x.contents().assumingMemoryBound(to: UInt16.self)[i] = BF16.encode(input[i]) }
-            weights.withUnsafeBytes { w.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            weights.withUnsafeBytes { weightBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             for (number, group) in groups.enumerated() {
                 guard let command = queue.makeCommandBuffer() else { throw EngineError("Split fixture command unavailable") }
                 try encodeReadyGroup(
                     command, inputBF16: x, records: group.map { records[$0] },
                     canonicalRanks: group.map { canonicalRanks[$0] }, buffers: number == 0 ? s : alternate)
                 if number == groups.count - 1 {
-                    try reductions.encodeWeightedExpertReduce10(command, input: s.down, weights: w, output: out, tokens: 1)
+                    try reductions.encodeWeightedExpertReduce10(command, input: s.down, weights: weightBuffer, output: out, tokens: 1)
                 }
                 if independentBindings {
                     commands.append(command)
@@ -643,8 +651,8 @@ public final class GatheredExpertDecode {
                 guard command.status == .completed else { throw EngineError.gpu("Independent group command failed", command.error) }
             }
             let bytes = out.contents().assumingMemoryBound(to: UInt8.self)
-            guard (10240..<out.length).allSatisfy({ bytes[$0] == 0xa5 }) else { throw EngineError("Split output guard overwritten") }
-            return floats(out, 2560)
+            guard (h * 4..<out.length).allSatisfy({ bytes[$0] == 0xa5 }) else { throw EngineError("Split output guard overwritten") }
+            return floats(out, h)
         }
     }
 
@@ -661,7 +669,7 @@ public final class GatheredExpertDecode {
             device uint *ranks [[buffer(5)]], device uint *grid [[buffer(6)]], uint tid [[thread_position_in_grid]]) {
             if (tid != 0) return;
             uint n = 0;
-            for (uint rank = 0; rank < 10; ++rank) {
+            for (uint rank = 0; rank < SHAPE_TOPK; ++rank) {
                 ulong entry = keys[layerEpoch.x * \#(ExpertCache.expertsPerLayer) + min(pairs[rank * 2 + 1], \#(ExpertCache.expertsPerLayer - 1)u)];
                 uint slot = uint(entry & 0xffffffffu);
                 if (slot != 0 && uint(entry >> 32) < layerEpoch.y) { records[n] = slots[slot - 1]; ranks[n] = rank; ++n; }

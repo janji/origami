@@ -187,14 +187,16 @@ public struct ExpertExecutionConfiguration: Codable, Sendable {
 }
 
 /// The three projections of one expert record, in the layout PackStore verified. Offsets are relative to the
-/// start of the record (2,764,800 bytes in the checkpoint's 4-bit group-64 format), not to the enclosing slab.
+/// start of the record (2,764,800 bytes for Flash in the checkpoint's 4-bit group-64 format), not to the enclosing slab.
 public enum ExpertProjection: Int, CaseIterable, Sendable {
     case gate, up, down
-    public var width: Int { self == .down ? 640 : 2560 }
-    public var outputs: Int { self == .down ? 2560 : 640 }
+    public var width: Int { self == .down ? ModelLayout.shape.expertWidth : ModelLayout.shape.hidden }
+    public var outputs: Int { self == .down ? ModelLayout.shape.hidden : ModelLayout.shape.expertWidth }
     /// Offsets in a record of the expert format this process runs (`ModelLayout.experts`); the three
     /// projections have the same size: codes, then scales, then biases.
-    public var weightOffset: Int { rawValue * ModelLayout.experts.bytes(width: 2560, outputs: 640) }
+    public var weightOffset: Int {
+        rawValue * ModelLayout.experts.bytes(width: ModelLayout.shape.hidden, outputs: ModelLayout.shape.expertWidth)
+    }
     public var scaleOffset: Int { weightOffset + ModelLayout.experts.codeBytes(width: width, outputs: outputs) }
     public var biasOffset: Int { scaleOffset + ModelLayout.experts.scaleBytes(width: width, outputs: outputs) }
 }
@@ -737,7 +739,9 @@ public final class ExpertExecution {
         return { ids, layer, keepGoing in
             var requests: [ExpertLoadRequest] = []
             do {
-                guard ids.count == 10, Set(ids).count == 10 else { throw EngineError("Early demand is exactly ten keys") }
+                guard ids.count == ModelLayout.shape.expertsPerToken, Set(ids).count == ids.count else {
+                    throw EngineError("Early demand is exactly the routed keys")
+                }
                 for id in try cache.beginDecodeRow(layer: layer, experts: ids) {
                     guard keepGoing() else { throw IOOperationCancelled() }
                     requests.append(
@@ -774,8 +778,8 @@ public final class ExpertExecution {
         return { ids, layer, keepGoing in
             var issue = DecodePrerouting.Issue()
             do {
-                guard (1...10).contains(ids.count), Set(ids).count == ids.count else {
-                    throw EngineError("Pre-routing issues at most ten distinct keys")
+                guard (1...ModelLayout.shape.expertsPerToken).contains(ids.count), Set(ids).count == ids.count else {
+                    throw EngineError("Pre-routing issues at most the routed count of distinct keys")
                 }
                 for id in ids {
                     guard keepGoing() else { throw IOOperationCancelled() }
@@ -980,7 +984,8 @@ public final class ExpertExecution {
         _ x: [Float], buffer: ExpertBuffer, kernels: ReferenceKernels,
         groupedExpert: Bool = false, simdMatrix: Bool = false
     ) throws -> [Float] {
-        guard !x.isEmpty, x.count % 2560 == 0, x.count / 2560 <= 256 else { throw EngineError("Invalid expert activation geometry") }
+        let hidden = ModelLayout.shape.hidden
+        guard !x.isEmpty, x.count % hidden == 0, x.count / hidden <= 256 else { throw EngineError("Invalid expert activation geometry") }
         // The reference library is compiled for the dense layout; NVFP4 records need the fused kernels.
         guard ModelLayout.experts == AffineFormat(bits: 4, group: ModelLayout.group), ModelLayout.ggufExperts == nil else {
             throw EngineError("The reference expert path reads only the checkpoint's affine 4-bit records")
@@ -1323,11 +1328,13 @@ public final class ExpertDemandWindow {
         }
         return try consumePinned(experts: keys.map(\.expert), maximum: keys.count, body)
     }
+    /// The routed experts of one decode row (ten for Flash: hence the name).
     public func consumeTen<T>(experts: [Int], _ body: ([ExpertBuffer]) throws -> T) throws -> T {
-        guard owner.configuration.demandWindow >= 10, consumed == 0, keys.count == 10, experts.count == 10 else {
-            throw EngineError("Gathered decode requires a complete ten-expert demand window")
+        let topK = ModelLayout.shape.expertsPerToken
+        guard owner.configuration.demandWindow >= topK, consumed == 0, keys.count == topK, experts.count == topK else {
+            throw EngineError("Gathered decode requires a complete routed demand window")
         }
-        return try consumePinned(experts: experts, maximum: 10, body)
+        return try consumePinned(experts: experts, maximum: topK, body)
     }
 
     /// A single fixed split of the same sorted demand: known resident records,
@@ -1361,8 +1368,9 @@ public final class ExpertDemandWindow {
         ready: ([Int], [ExpertBuffer]) throws -> Void,
         finish: ([Int], [ExpertBuffer]) throws -> T
     ) throws -> T {
-        guard !isClosed, !consumingBatch, owner.configuration.demandWindow >= 10, consumed == 0, !keys.isEmpty,
-            keys.count + dropped.count <= 10, experts == keys.map(\.expert), pending.count == keys.count,
+        let topK = ModelLayout.shape.expertsPerToken
+        guard !isClosed, !consumingBatch, owner.configuration.demandWindow >= topK, consumed == 0, !keys.isEmpty,
+            keys.count + dropped.count <= topK, experts == keys.map(\.expert), pending.count == keys.count,
             Set(dropped).count == dropped.count, Set(dropped).isDisjoint(with: experts)
         else {
             throw EngineError("Resident-first decode requires the sorted window of the routed ten (less any dropped)")
@@ -1370,7 +1378,7 @@ public final class ExpertDemandWindow {
         consumingBatch = true
         defer { consumingBatch = false }
         do {
-            return try owner.withBatchMetadata(count: 10) {
+            return try owner.withBatchMetadata(count: topK) {
                 let hits = keys.filter { pending[$0]!.residentAtRequest }
                 // An all-resident window runs as one group in `finish`, unless the caller wants every hit early.
                 // Queued decode experts name the early group themselves: the resident experts the GPU computes from its table.
@@ -1379,7 +1387,7 @@ public final class ExpertDemandWindow {
                     ?? (hits.count < keys.count || residentEarly ? hits : [])
                 let later = keys.filter { !early.contains($0) }
                 var leases = [LoadedExpert]()
-                leases.reserveCapacity(10)
+                leases.reserveCapacity(topK)
                 func pin(_ group: [ExpertKey]) throws -> [ExpertBuffer] {
                     var buffers = [ExpertBuffer]()
                     buffers.reserveCapacity(group.count)
@@ -1449,7 +1457,7 @@ public final class ExpertDemandWindow {
                     let result = try finish(later.map(\.expert) + dropped, buffers)
                     joinReaders()
                     try retire()
-                    consumed = 10
+                    consumed = topK
                     for _ in keys { owner.didConsume() }
                     close()
                     return result

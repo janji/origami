@@ -140,10 +140,12 @@ public final class GDNDeviceBlock {
     ) throws {
         let sizes =
             [
-                10240 * 4, 6144 * 4, 48 * 4, 48 * 4, 3 * 10240 * 2, 40960 * 4, 48 * 4, 48 * 4,
-                10240 * 4, 48 * 4, 48 * 4, 4, 4, 128 * 4, 6144 * 4, 6144 * 4, 4, 6144 * 2, 2560 * 4,
+                dims.gdnConv * 4, dims.gdnInner * 4, dims.gdnValueHeads * 4, dims.gdnValueHeads * 4, dims.gdnTailCount * 2,
+                dims.gdnConv * 4 * 4, dims.gdnValueHeads * 4, dims.gdnValueHeads * 4,
+                dims.gdnConv * 4, dims.gdnValueHeads * 4, dims.gdnValueHeads * 4, 4, 4, 128 * 4, dims.gdnInner * 4, dims.gdnInner * 4, 4,
+                dims.gdnInner * 2, dims.hidden * 4,
             ]
-            + (s.convolved == nil ? [] : [10240 * 4])
+            + (s.convolved == nil ? [] : [dims.gdnConv * 4])
         let device = kernels.device
         let all = s.all
         let reads = [
@@ -155,25 +157,25 @@ public final class GDNDeviceBlock {
             Set(all.map { ObjectIdentifier($0) }).count == all.count,
             !all.contains(where: { scratch in reads.contains(where: { $0 === scratch }) || scratch === next.buffer }),
             reads.allSatisfy({ $0.device.registryID == device.registryID && $0 !== next.buffer }),
-            inputFP32.length >= 2560 * 4, inputBF16.length >= 2560 * 2,
+            inputFP32.length >= dims.hidden * 4, inputBF16.length >= dims.hidden * 2,
             initialOffset >= 0, initialOffset % 4 == 0, initialOffset <= initial.length,
-            48 * 128 * 128 * 4 <= initial.length - initialOffset,
-            next.buffer.device.registryID == device.registryID, next.buffer.length >= (6144 + 48 * 128 * 128) * 4,
+            dims.gdnStateCount * 4 <= initial.length - initialOffset,
+            next.buffer.device.registryID == device.registryID, next.buffer.length >= (dims.gdnInner + dims.gdnStateCount) * 4,
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued
         else {
             throw EngineError("Invalid caller-owned GDN row-one region")
         }
-        let qPlan = try kernels.pinnedProjectionPlan(rows: 1, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
-        let zPlan = try kernels.pinnedProjectionPlan(rows: 1, width: 2560, outputs: 6144, simdMatrix: simdMatrix)
-        let outPlan = try kernels.pinnedProjectionPlan(rows: 1, width: 6144, outputs: 2560, simdMatrix: simdMatrix)
-        let densePlan = try PinnedDenseLinear.plan(rows: 1, width: 2560, outputs: 48)
+        let qPlan = try kernels.pinnedProjectionPlan(rows: 1, width: dims.hidden, outputs: dims.gdnConv, simdMatrix: simdMatrix)
+        let zPlan = try kernels.pinnedProjectionPlan(rows: 1, width: dims.hidden, outputs: dims.gdnInner, simdMatrix: simdMatrix)
+        let outPlan = try kernels.pinnedProjectionPlan(rows: 1, width: dims.gdnInner, outputs: dims.hidden, simdMatrix: simdMatrix)
+        let densePlan = try PinnedDenseLinear.plan(rows: 1, width: dims.hidden, outputs: dims.gdnValueHeads)
         guard qPlan.partialBytes == 0, zPlan.partialBytes == 0, outPlan.partialBytes == 0, densePlan.kind != .splitK else {
             throw EngineError("GDN row-one schedules unexpectedly require partial storage")
         }
         if try !kernels.encodePairedDecodeProjection(
-            command, input: inputBF16, width: 2560,
-            first: .init(words: qkv.words, scales: qkv.scales, biases: qkv.biases, rows: 10240), firstOutput: s.mixed,
-            second: .init(words: z.words, scales: z.scales, biases: z.biases, rows: 6144), secondOutput: s.z)
+            command, input: inputBF16, width: dims.hidden,
+            first: .init(words: qkv.words, scales: qkv.scales, biases: qkv.biases, rows: dims.gdnConv), firstOutput: s.mixed,
+            second: .init(words: z.words, scales: z.scales, biases: z.biases, rows: dims.gdnInner), secondOutput: s.z)
         {
             try kernels.encodePinnedProjection(
                 command, input: inputBF16, words: qkv.words, scales: qkv.scales,
@@ -184,10 +186,10 @@ public final class GDNDeviceBlock {
         }
         try dense.encodeRows(
             command, input: inputFP32, weights: b, output: s.b, partials: nil,
-            rows: 1, width: 2560, outputs: 48, outputBF16: true)
+            rows: 1, width: dims.hidden, outputs: dims.gdnValueHeads, outputBF16: true)
         try dense.encodeRows(
             command, input: inputFP32, weights: a, output: s.a, partials: nil,
-            rows: 1, width: 2560, outputs: 48, outputBF16: true)
+            rows: 1, width: dims.hidden, outputs: dims.gdnValueHeads, outputBF16: true)
         try preparation.encodePreparation(
             command, input: s.mixed, history: s.history, weights: s.convolution,
             aInput: s.a, bInput: s.b, bias: s.bias, logs: s.logs, qkv: s.prepared,
@@ -195,7 +197,7 @@ public final class GDNDeviceBlock {
         try kernels.encodeGDNRecurrence(
             command, inputs: [s.prepared, s.prepared, s.prepared, s.decay, s.beta, initial, s.mask],
             initialOffset: initialOffset, output: next.buffer, tokens: 1, contractUpdates: true,
-            qkvOffsets: [0, 2048 * 4, 4096 * 4])
+            qkvOffsets: [0, dims.gdnKeyWidth * 4, 2 * dims.gdnKeyWidth * 4])
         try kernels.encodeGDNRMS(command, input: next.buffer, weights: s.normWeights, output: s.normed, tokens: 1)
         try preparation.encodeGate(
             command, normed: s.normed, z: s.z, output: s.gated, exceptions: s.gateFlags,
@@ -204,10 +206,10 @@ public final class GDNDeviceBlock {
         encoder.setComputePipelineState(narrow)
         encoder.setBuffer(s.gated, offset: 0, index: 0)
         encoder.setBuffer(s.narrowed, offset: 0, index: 1)
-        var count: UInt32 = 6144
+        var count = UInt32(dims.gdnInner)
         encoder.setBytes(&count, length: 4, index: 2)
         encoder.dispatchThreads(
-            MTLSize(width: 6144, height: 1, depth: 1),
+            MTLSize(width: dims.gdnInner, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, narrow.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         encoder.endEncoding()
         try kernels.encodePinnedProjection(
@@ -229,11 +231,13 @@ public final class GDNDeviceBlock {
     }
     package func tilePartialBytes(rows: Int) throws -> (qkv: Int, z: Int, dense: Int, output: Int) {
         guard (2...256).contains(rows) else { throw EngineError("Invalid GDN tile rows") }
-        let q = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
-        let z = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 6144, simdMatrix: simdMatrix)
-        let out = try kernels.pinnedProjectionPlan(rows: rows, width: 6144, outputs: 2560, simdMatrix: simdMatrix)
-        let d = try PinnedDenseLinear.plan(rows: rows, width: 2560, outputs: 48)
-        return (q.partialBytes, z.partialBytes, d.kind == .splitK ? rows * 48 * d.splitKPartitions * 4 : 0, out.partialBytes)
+        let q = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnConv, simdMatrix: simdMatrix)
+        let z = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnInner, simdMatrix: simdMatrix)
+        let out = try kernels.pinnedProjectionPlan(rows: rows, width: dims.gdnInner, outputs: dims.hidden, simdMatrix: simdMatrix)
+        let d = try PinnedDenseLinear.plan(rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads)
+        return (
+            q.partialBytes, z.partialBytes, d.kind == .splitK ? rows * dims.gdnValueHeads * d.splitKPartitions * 4 : 0, out.partialBytes
+        )
     }
 
     /// A prefill tile (2...256 rows, the 256-row compute tile or a scope's tail) with the plans
@@ -250,13 +254,16 @@ public final class GDNDeviceBlock {
         let device = kernels.device
         let sizes =
             [
-                rows * 10240 * 4, rows * 6144 * 4, rows * 48 * 4, rows * 48 * 4, 3 * 10240 * 2,
-                40960 * 4, 48 * 4, 48 * 4, rows * 10240 * 4, rows * 48 * 4, rows * 48 * 4,
-                4, rows * 4, 128 * 4, rows * 6144 * 4, rows * 6144 * 4, 4, rows * 6144 * 2, rows * 2560 * 4,
+                rows * dims.gdnConv * 4, rows * dims.gdnInner * 4, rows * dims.gdnValueHeads * 4, rows * dims.gdnValueHeads * 4,
+                dims.gdnTailCount * 2,
+                dims.gdnConv * 4 * 4, dims.gdnValueHeads * 4, dims.gdnValueHeads * 4, rows * dims.gdnConv * 4,
+                rows * dims.gdnValueHeads * 4, rows * dims.gdnValueHeads * 4,
+                4, rows * 4, 128 * 4, rows * dims.gdnInner * 4, rows * dims.gdnInner * 4, 4, rows * dims.gdnInner * 2,
+                rows * dims.hidden * 4,
             ]
-            + (s.convolved == nil ? [] : [rows * 10240 * 4])
+            + (s.convolved == nil ? [] : [rows * dims.gdnConv * 4])
         var spans = Array(zip(s.all, sizes))
-        spans.append((recurrence, (rows * 6144 + 48 * 128 * 128) * 4))
+        spans.append((recurrence, (rows * dims.gdnInner + dims.gdnStateCount) * 4))
         for (buffer, bytes) in [
             (p.qkv, partial.qkv), (p.z, partial.z), (p.b, partial.dense),
             (p.a, partial.dense), (p.output, partial.output),
@@ -273,13 +280,13 @@ public final class GDNDeviceBlock {
             Set(spans.map { ObjectIdentifier($0.0) }).count == spans.count,
             reads.allSatisfy({ $0.device.registryID == device.registryID }),
             !spans.contains(where: { s in reads.contains(where: { $0 === s.0 }) }),
-            inputFP32.length >= rows * 2560 * 4, inputBF16.length >= rows * 2560 * 2,
+            inputFP32.length >= rows * dims.hidden * 4, inputBF16.length >= rows * dims.hidden * 2,
             initialOffset >= 0, initialOffset % 4 == 0, initialOffset <= initial.length,
-            48 * 128 * 128 * 4 <= initial.length - initialOffset
+            dims.gdnStateCount * 4 <= initial.length - initialOffset
         else { throw EngineError("Invalid GDN tile buffer spans") }
-        let qPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
-        let zPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 6144, simdMatrix: simdMatrix)
-        let outPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 6144, outputs: 2560, simdMatrix: simdMatrix)
+        let qPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnConv, simdMatrix: simdMatrix)
+        let zPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnInner, simdMatrix: simdMatrix)
+        let outPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.gdnInner, outputs: dims.hidden, simdMatrix: simdMatrix)
         do {
             try kernels.encodePinnedProjection(
                 command, input: inputBF16, words: qkv.words, scales: qkv.scales,
@@ -289,9 +296,11 @@ public final class GDNDeviceBlock {
                 biases: z.biases, output: s.z, partials: p.z, plan: zPlan, simdMatrix: simdMatrix)
         }
         try dense.encodeRows(
-            command, input: inputFP32, weights: b, output: s.b, partials: p.b, rows: rows, width: 2560, outputs: 48, outputBF16: true)
+            command, input: inputFP32, weights: b, output: s.b, partials: p.b, rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads,
+            outputBF16: true)
         try dense.encodeRows(
-            command, input: inputFP32, weights: a, output: s.a, partials: p.a, rows: rows, width: 2560, outputs: 48, outputBF16: true)
+            command, input: inputFP32, weights: a, output: s.a, partials: p.a, rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads,
+            outputBF16: true)
         try preparation.encodePreparation(
             command, input: s.mixed, history: s.history, weights: s.convolution,
             aInput: s.a, bInput: s.b, bias: s.bias, logs: s.logs, qkv: s.prepared, beta: s.beta, decay: s.decay,
@@ -300,7 +309,7 @@ public final class GDNDeviceBlock {
             try kernels.encodeGDNRecurrence(
                 command, inputs: [s.prepared, s.prepared, s.prepared, s.decay, s.beta, initial, s.mask],
                 initialOffset: initialOffset, output: recurrence, tokens: rows, contractUpdates: true,
-                qkvOffsets: [0, rows * 2048 * 4, rows * 4096 * 4], prompt: true)
+                qkvOffsets: [0, rows * dims.gdnKeyWidth * 4, rows * 2 * dims.gdnKeyWidth * 4], prompt: true)
         }
         try kernels.encodeGDNRMS(command, input: recurrence, weights: s.normWeights, output: s.normed, tokens: rows)
         try preparation.encodeGate(
@@ -309,7 +318,7 @@ public final class GDNDeviceBlock {
         e.setComputePipelineState(narrow)
         e.setBuffer(s.gated, offset: 0, index: 0)
         e.setBuffer(s.narrowed, offset: 0, index: 1)
-        var count = UInt32(rows * 6144)
+        var count = UInt32(rows * dims.gdnInner)
         e.setBytes(&count, length: 4, index: 2)
         e.dispatchThreads(
             MTLSize(width: Int(count), height: 1, depth: 1),
@@ -328,11 +337,11 @@ public final class GDNDeviceBlock {
     ) throws -> Result? {
         guard shouldContinue() else { throw IOOperationCancelled() }
         try state.validate()
-        let rows = x.count / 2560
-        let stateCount = 48 * 128 * 128
+        let rows = x.count / dims.hidden
+        let stateCount = dims.gdnStateCount
         let device = kernels.device
-        guard (1...256).contains(rows), x.count == rows * 2560, convolution.count == 40960,
-            dtBias.count == 48, aLog.count == 48, normWeights.count == 128,
+        guard (1...256).contains(rows), x.count == rows * dims.hidden, convolution.count == dims.gdnConv * 4,
+            dtBias.count == dims.gdnValueHeads, aLog.count == dims.gdnValueHeads, normWeights.count == 128,
             mask == nil || mask!.count == rows, rows <= ModelContract.maximumContext - state.offset
         else {
             throw EngineError("Invalid bounded GDN device block geometry")
@@ -343,25 +352,27 @@ public final class GDNDeviceBlock {
                 stateCount * 4 <= old.buffer.length - old.byteOffset
             else { throw EngineError("Invalid GDN block state owner") }
         }
-        let qPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
-        let zPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 6144, simdMatrix: simdMatrix)
-        let outPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 6144, outputs: 2560, simdMatrix: simdMatrix)
-        let dPlan = try PinnedDenseLinear.plan(rows: rows, width: 2560, outputs: 48)
-        let dBytes = dPlan.kind == .splitK ? rows * 48 * dPlan.splitKPartitions * 4 : 0
+        let qPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnConv, simdMatrix: simdMatrix)
+        let zPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.gdnInner, simdMatrix: simdMatrix)
+        let outPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.gdnInner, outputs: dims.hidden, simdMatrix: simdMatrix)
+        let dPlan = try PinnedDenseLinear.plan(rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads)
+        let dBytes = dPlan.kind == .splitK ? rows * dims.gdnValueHeads * dPlan.splitKPartitions * 4 : 0
         let sizes = [
-            x.count * 2, x.count * 4, rows * 10240 * 4, rows * 6144 * 4, rows * 48 * 4, rows * 48 * 4,
-            qPlan.partialBytes, zPlan.partialBytes, dBytes, dBytes, 3 * 10240 * 2, 40960 * 4, 48 * 4, 48 * 4,
-            rows * 10240 * 4, rows * 48 * 4, rows * 48 * 4, capture ? rows * 10240 * 4 : 0, 4,
+            x.count * 2, x.count * 4, rows * dims.gdnConv * 4, rows * dims.gdnInner * 4, rows * dims.gdnValueHeads * 4,
+            rows * dims.gdnValueHeads * 4,
+            qPlan.partialBytes, zPlan.partialBytes, dBytes, dBytes, dims.gdnTailCount * 2, dims.gdnConv * 4 * 4, dims.gdnValueHeads * 4,
+            dims.gdnValueHeads * 4,
+            rows * dims.gdnConv * 4, rows * dims.gdnValueHeads * 4, rows * dims.gdnValueHeads * 4, capture ? rows * dims.gdnConv * 4 : 0, 4,
             state.recurrentStorage == nil ? stateCount * 4 : 0, rows * 4, 128 * 4,
-            rows == 1 ? 0 : (rows * 6144 + stateCount) * 4, rows * 6144 * 4, rows * 6144 * 4, 4,
-            rows * 6144 * 2, rows * 2560 * 4, outPlan.partialBytes,
+            rows == 1 ? 0 : (rows * dims.gdnInner + stateCount) * 4, rows * dims.gdnInner * 4, rows * dims.gdnInner * 4, 4,
+            rows * dims.gdnInner * 2, rows * dims.hidden * 4, outPlan.partialBytes,
         ]
         guard sizes.count == Slot.allCases.count else { throw EngineError("GDN block admission map differs") }
         let page = Int(getpagesize())
         func charge(_ bytes: Int) -> UInt64 { UInt64((bytes + page - 1) / page * page) }
         let transient = sizes.reduce(0) { $0 + charge($1) }
         let owner = try GDNBlockAllocation(ledger: ledger, bytes: transient)
-        let next = rows == 1 ? try GDNRecurrentStorage(device: device, outputCount: 6144, ledger: ledger) : nil
+        let next = rows == 1 ? try GDNRecurrentStorage(device: device, outputCount: dims.gdnInner, ledger: ledger) : nil
         maximumTransient = max(maximumTransient, transient)
         return try withExtendedLifetime((owner, next, state)) {
             try autoreleasepool {
@@ -417,10 +428,10 @@ public final class GDNDeviceBlock {
                     biases: z.biases, output: buffer(.z), partials: optional(.zPartials), plan: zPlan, simdMatrix: simdMatrix)
                 try dense.encodeRows(
                     command, input: buffer(.fp32), weights: b, output: buffer(.b), partials: optional(.bPartials),
-                    rows: rows, width: 2560, outputs: 48, outputBF16: true)
+                    rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads, outputBF16: true)
                 try dense.encodeRows(
                     command, input: buffer(.fp32), weights: a, output: buffer(.a), partials: optional(.aPartials),
-                    rows: rows, width: 2560, outputs: 48, outputBF16: true)
+                    rows: rows, width: dims.hidden, outputs: dims.gdnValueHeads, outputBF16: true)
                 try preparation.encodePreparation(
                     command, input: buffer(.mixed), history: buffer(.history), weights: buffer(.convolution),
                     aInput: buffer(.a), bInput: buffer(.b), bias: buffer(.bias), logs: buffer(.logs), qkv: buffer(.prepared),
@@ -432,7 +443,7 @@ public final class GDNDeviceBlock {
                         buffer(.prepared), buffer(.prepared), buffer(.prepared),
                         buffer(.decay), buffer(.beta), initial, buffer(.mask),
                     ], initialOffset: initialOffset, output: recurrence,
-                    tokens: rows, contractUpdates: true, qkvOffsets: [0, rows * 2048 * 4, rows * 4096 * 4])
+                    tokens: rows, contractUpdates: true, qkvOffsets: [0, rows * dims.gdnKeyWidth * 4, rows * 2 * dims.gdnKeyWidth * 4])
                 try kernels.encodeGDNRMS(command, input: recurrence, weights: buffer(.normWeights), output: buffer(.normed), tokens: rows)
                 try preparation.encodeGate(
                     command, normed: buffer(.normed), z: buffer(.z), output: buffer(.gated),
@@ -443,7 +454,7 @@ public final class GDNDeviceBlock {
                 narrowEncoder.setComputePipelineState(narrow)
                 narrowEncoder.setBuffer(buffer(.gated), offset: 0, index: 0)
                 narrowEncoder.setBuffer(buffer(.narrowed), offset: 0, index: 1)
-                var count = UInt32(rows * 6144)
+                var count = UInt32(rows * dims.gdnInner)
                 narrowEncoder.setBytes(&count, length: 4, index: 2)
                 narrowEncoder.dispatchThreads(
                     MTLSize(width: Int(count), height: 1, depth: 1),
@@ -477,32 +488,34 @@ public final class GDNDeviceBlock {
                         UnsafeBufferPointer(start: source.contents().assumingMemoryBound(to: Float.self).advanced(by: offset), count: count)
                     )
                 }
-                let output = read(buffer(.output), rows * 2560)
+                let output = read(buffer(.output), rows * dims.hidden)
                 var captures: [String: [Float]] = [:]
                 if capture {
                     for (name, slot, count) in [
-                        ("mixed", Slot.mixed, rows * 10240), ("z", .z, rows * 6144),
-                        ("a", .a, rows * 48), ("b", .b, rows * 48), ("convolved", .convolved, rows * 10240),
-                        ("beta", .beta, rows * 48), ("decay", .decay, rows * 48), ("normed", .normed, rows * 6144),
-                        ("gated", .gated, rows * 6144),
+                        ("mixed", Slot.mixed, rows * dims.gdnConv), ("z", .z, rows * dims.gdnInner),
+                        ("a", .a, rows * dims.gdnValueHeads), ("b", .b, rows * dims.gdnValueHeads),
+                        ("convolved", .convolved, rows * dims.gdnConv),
+                        ("beta", .beta, rows * dims.gdnValueHeads), ("decay", .decay, rows * dims.gdnValueHeads),
+                        ("normed", .normed, rows * dims.gdnInner),
+                        ("gated", .gated, rows * dims.gdnInner),
                     ] {
                         captures[name] = read(buffer(slot), count)
                     }
-                    captures["query"] = read(buffer(.prepared), rows * 2048)
-                    captures["keys"] = read(buffer(.prepared), rows * 2048, offset: rows * 2048)
-                    captures["values"] = read(buffer(.prepared), rows * 6144, offset: rows * 4096)
-                    captures["recurrence"] = read(recurrence, rows * 6144)
+                    captures["query"] = read(buffer(.prepared), rows * dims.gdnKeyWidth)
+                    captures["keys"] = read(buffer(.prepared), rows * dims.gdnKeyWidth, offset: rows * dims.gdnKeyWidth)
+                    captures["values"] = read(buffer(.prepared), rows * dims.gdnInner, offset: rows * 2 * dims.gdnKeyWidth)
+                    captures["recurrence"] = read(recurrence, rows * dims.gdnInner)
                     captures["output"] = output
                 }
-                let retained = min(3, rows) * 10240
+                let retained = min(3, rows) * dims.gdnConv
                 let tail =
-                    state.convolutionTail.suffix(3 * 10240 - retained).map { BF16.encode(BF16.decode($0)) }
-                    + read(buffer(.mixed), retained, offset: rows * 10240 - retained).map(BF16.encode)
+                    state.convolutionTail.suffix(dims.gdnTailCount - retained).map { BF16.encode(BF16.decode($0)) }
+                    + read(buffer(.mixed), retained, offset: rows * dims.gdnConv - retained).map(BF16.encode)
                 var updated = state
                 if let next {
                     updated.publishRecurrent(next)
                 } else {
-                    updated.recurrent = read(recurrence, stateCount, offset: rows * 6144)
+                    updated.recurrent = read(recurrence, stateCount, offset: rows * dims.gdnInner)
                 }
                 updated.convolutionTail = tail
                 updated.offset += rows

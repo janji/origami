@@ -20,15 +20,16 @@ private enum BatchedSelectionAssociation { nonisolated(unsafe) static var key: U
 /// No floating-point arithmetic, score conversion, or approximate top-k occurs.
 ///
 /// Up to 1024 entries are sorted in each 8 KiB threadgroup workspace. Sorted
-/// top-k chunks are reduced through stable parallel-rank merges. At the maximum
-/// 65536-column domain this requires six merge encoders and one final CPU wait.
+/// top-k chunks are reduced through stable parallel-rank merges. A 65,536-column
+/// domain (262,144 keys) takes six merge encoders, the maximum 262,144 columns
+/// (1,048,576 keys) eight, and one final CPU wait.
 /// Temporary Metal buffers own page-rounded ledger charges until the underlying
 /// resources retire. Input scores and returned index arrays remain caller-owned.
 /// The same schedule selects the QSA indexer's 512 blocks and the MoE router's 10 of 512 experts
 /// (one 512-column chunk, no merge).
 public final class BatchedTopIndices {
     public static let maximumRows = 256
-    public static let maximumColumns = 65_536
+    public static let maximumColumns = PinnedIndexer.maximumBlocks
     public static let maximumCount = 512
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -68,7 +69,7 @@ public final class BatchedTopIndices {
     /// sorting preserves future -infinity versus visible NaN behavior exactly.
     public func selectedPositions(scores: [Float], positions: [Int], kvLength: Int) throws -> [[UInt32]] {
         let columns = kvLength / 4
-        guard kvLength > 0, kvLength <= ModelContract.maximumContext, !positions.isEmpty,
+        guard kvLength > 0, kvLength <= PinnedAttention.maximumContext, !positions.isEmpty,
             positions.count <= Self.maximumRows, positions.allSatisfy({ $0 >= 0 && $0 < kvLength }),
             scores.count == positions.count * columns
         else { throw EngineError("Invalid batched causal indexer domain") }

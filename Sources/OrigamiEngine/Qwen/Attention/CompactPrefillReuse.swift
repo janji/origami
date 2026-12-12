@@ -1,7 +1,7 @@
 // Fused compact prefill attention (`fused_selected_prefill_attention`, planned on the 32K tier): the QSA
 // prefill's selected-key attention split into union, QK, softmax and PV kernels over each query's compact
 // selection (at most 2051 keys) instead of full score rows. Compact selected scores retain the exact BF16
-// cuts; QK reuses eight queries and twelve heads, and PV reuses the original query pair across the full
+// cuts; QK reuses eight queries and the heads of a KV head (12 in Flash), and PV reuses the original query pair across the full
 // 256-column value width. BITWISE: outputs are bit-identical to the original batched path
 // (compact_prefill_reuse_* checks, up to 262,144 keys). With `qsa_exact_kernels` (the release setting) the
 // QK and PV here are replaced by QSAExactPrefillKernels and remain as their references; the union and
@@ -13,9 +13,10 @@ package enum CompactPrefillReuse {
         package let compact: CompactSelectedAttention.Layout
         package let unionCountsOffset, unionIDsOffset, unionWordsPerGroup, maximumUnionTiles, bytes: Int
     }
-    package static func layout(rows: Int, keys: Int) throws -> Layout {
-        guard (rows...ModelContract.maximumContext).contains(keys) else { throw EngineError("Invalid compact reuse key geometry") }
-        let compact = try CompactSelectedAttention.layout(rows: rows)
+    package static func layout(rows: Int, keys: Int, shape: QwenShape = ModelLayout.shape) throws -> Layout {
+        // In-memory tiers only: 15-bit tile ids and the 32,768-bit union bitmap address PinnedAttention.narrowContext keys.
+        guard (rows...PinnedAttention.narrowContext).contains(keys) else { throw EngineError("Invalid compact reuse key geometry") }
+        let compact = try CompactSelectedAttention.layout(rows: rows, shape: shape)
         func aligned(_ n: Int) -> Int { (n + 255) / 256 * 256 }
         let groups = (rows + 7) / 8
         let tiles = min((keys + 7) / 8, min(rows, 8) * 2051)
@@ -98,8 +99,9 @@ package enum CompactPrefillReuse {
             }
         }
 
-            // QK scores for the union: grid (union tiles / 16, query groups of 8, 2 KV heads), 384 threads (12 SIMD
-            // groups, one per 8 of the 96 query-head rows = 8 queries x 12 heads of the KV head). Queries are scaled by
+            // QK scores for the union: grid (union tiles / 16, query groups of 8, 2 KV heads), SHAPE_TILE_THREADS threads
+            // (384 in Flash: 12 SIMD groups, one per 8 of the 96 query-head rows = 8 queries x 12 heads of the KV head; 256
+            // and 64 rows at 8 heads per KV head). Queries are scaled by
             // 1/16 and rounded to bf16, keys loaded as bf16; FP32 simdgroup 8x8 MMA over the 256-wide head dimension in
             // 16-column steps, 16 tiles (128 keys) per group. Only scores a query actually selected are stored, as bf16,
             // at its compact (sorted) index. Same operand cuts and accumulation order as the original QK: BITWISE.
@@ -119,7 +121,7 @@ package enum CompactPrefillReuse {
                 }
                 uint tileCount = min(16u, unionCounts[group.y] - tileBase);
                 packed += group.y * shape[3];
-                threadgroup float as[96 * 16], bs[16 * 128];
+                threadgroup float as[SHAPE_TILE_ROWS * 16], bs[16 * 128];
                 threadgroup uint mappings[8 * 16], selectedTiles[16];
                 if (tid < 16) selectedTiles[tid] = tid < tileCount ? origami_compact_union_id(packed, tileBase + tid) : 32768u;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -140,12 +142,12 @@ package enum CompactPrefillReuse {
                 simdgroup_float8x8 a, b, c[16];
                 for (uint f = 0; f < 16; ++f) c[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 for (uint d = 0; d < 256; d += 16) {
-                    for (uint i = tid; i < 96 * 16; i += 384) {
+                    for (uint i = tid; i < SHAPE_TILE_ROWS * 16; i += SHAPE_TILE_THREADS) {
                         uint row = i / 16, col = i % 16;
-                        uint query = queryBase + row / 12, head = kv * 12 + row % 12;
-                        as[i] = query < shape[0] ? round_bf16(0.0625f * load_bf16(queries[(query * 24 + head) * 256 + d + col])) : 0.0f;
+                        uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV;
+                        as[i] = query < shape[0] ? round_bf16(0.0625f * load_bf16(queries[(query * SHAPE_HEADS + head) * 256 + d + col])) : 0.0f;
                     }
-                    for (uint i = tid; i < 16 * 128; i += 384) {
+                    for (uint i = tid; i < 16 * 128; i += SHAPE_TILE_THREADS) {
                         uint row = i / 128, key = selectedTiles[(i % 128) / 8] * 8 + i % 8;
                         bs[i] = key < n ? load_bf16(origami_key_bits(keys, key * 512 + kv * 256 + d + row)) : 0.0f;
                     }
@@ -172,11 +174,11 @@ package enum CompactPrefillReuse {
                     simdgroup_barrier(mem_flags::mem_threadgroup);
                     for (uint i = lane; i < 64; i += 32) {
                         uint row = sg * 8 + i / 8, column = f * 8 + i % 8;
-                        uint query = queryBase + row / 12, head = kv * 12 + row % 12, key = selectedTiles[column / 8] * 8 + column % 8;
-                        uint mapping = mappings[(row / 12) * 16 + column / 8], mask = mapping >> 12;
+                        uint query = queryBase + row / SHAPE_HEADS_PER_KV, head = kv * SHAPE_HEADS_PER_KV + row % SHAPE_HEADS_PER_KV, key = selectedTiles[column / 8] * 8 + column % 8;
+                        uint mapping = mappings[(row / SHAPE_HEADS_PER_KV) * 16 + column / 8], mask = mapping >> 12;
                         if (query < shape[0] && key < n && (mask & (1u << (column % 8)))) {
                             uint at = (mapping & 4095u) + popcount(mask & ((1u << (column % 8)) - 1u));
-                            scores[(query * 24 + head) * origami_compact_max + at] = store_bf16(bs[sg * 64 + i]);
+                            scores[(query * SHAPE_HEADS + head) * origami_compact_max + at] = store_bf16(bs[sg * 64 + i]);
                         }
                     }
                     simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -199,7 +201,7 @@ package enum CompactPrefillReuse {
             uint row = group.x, head = group.y, n = shape[1], count = min(counts[row], origami_compact_max);
             device const uint *meta = metadata + row * origami_compact_stride;
             device const uint *entries = meta + 1025, *selected = ids + row * shape[2];
-            scores += (row * 24 + head) * origami_compact_max;
+            scores += (row * SHAPE_HEADS + head) * origami_compact_max;
             threadgroup float maxima[32], sums[32];
             threadgroup uint uniform;
             if (tid < 32) { maxima[tid] = -INFINITY; sums[tid] = 0.0f; }
@@ -267,7 +269,7 @@ package enum CompactPrefillReuse {
                     }
                     uniform = uint(store_bf16(nonfiniteNaN ? NAN : 1.0f / float(n - excluded)));
                 }
-                defaults[row * 24 + head] = ushort(uniform);
+                defaults[row * SHAPE_HEADS + head] = ushort(uniform);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint at = tid; at < count; at += 1024)
@@ -277,7 +279,7 @@ package enum CompactPrefillReuse {
             if (tid == 0) origami_compact_reuse_count(path, 8, 1);
         }
 
-        // PV for one query pair and head quad (8 MMA rows) per 256-thread group, grid ((rows + 1) / 2) x 6. Walks
+        // PV for one query pair and head quad (8 MMA rows) per 256-thread group, grid ((rows + 1) / 2) x head quads. Walks
         // 8-key tiles in the control's order (the partial BK=16 tail first, then the aligned prefix), merging both
         // queries' sorted tiles, or every tile when an unselected key has a nonzero default probability; skips
         // all-zero probability tiles; 8 SIMD groups x 32 value columns, four 8x8 FP32 accumulators each from zero;
@@ -289,8 +291,8 @@ package enum CompactPrefillReuse {
             device atomic_uint *path [[buffer(7)]], constant uint *shape [[buffer(8)]],
             uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-            uint n = shape[1], unit = group.y, rowBase = (unit / 6) * 2;
-            uint rows = min(2u, shape[0] - rowBase) * 4, head = (unit % 6) * 4;
+            uint n = shape[1], unit = group.y, rowBase = (unit / SHAPE_HEAD_QUADS) * 2;
+            uint rows = min(2u, shape[0] - rowBase) * 4, head = (unit % SHAPE_HEAD_QUADS) * 4;
             device const uint *meta0 = metadata + rowBase * origami_compact_stride;
             device const uint *meta1 = metadata + min(rowBase + 1, shape[0] - 1) * origami_compact_stride;
             device const uint *tiles0 = meta0 + 1025 + origami_compact_max;
@@ -302,7 +304,7 @@ package enum CompactPrefillReuse {
             while (tail1 > 0 && tiles1[tail1 - 1] * 8 >= alignedKeys) --tail1;
             bool fullDomain = false;
             for (uint row = 0; row < rows; ++row)
-                fullDomain |= load_bf16(defaults[(rowBase + row / 4) * 24 + head + row % 4]) != 0.0f;
+                fullDomain |= load_bf16(defaults[(rowBase + row / 4) * SHAPE_HEADS + head + row % 4]) != 0.0f;
             threadgroup float as[64], bs[8 * 256], cs[8 * 64];
             threadgroup uint active;
             simdgroup_float8x8 a, b, c[4];
@@ -336,7 +338,7 @@ package enum CompactPrefillReuse {
                                 uint at = fullDomain ? origami_compact_find(ids + q * shape[2], min(counts[q], origami_compact_max), key + col)
                                     : ((mask & (1u << col)) != 0 ? (mapping & 4095u) + popcount(mask & ((1u << col) - 1u)) : origami_compact_max);
                                 probability = load_bf16(at < origami_compact_max
-                                    ? probabilities[(q * 24 + h) * origami_compact_max + at] : defaults[q * 24 + h]);
+                                    ? probabilities[(q * SHAPE_HEADS + h) * origami_compact_max + at] : defaults[q * SHAPE_HEADS + h]);
                             }
                             as[index] = probability; anyProbability |= probability != 0.0f;
                         }
@@ -351,7 +353,7 @@ package enum CompactPrefillReuse {
                     for (uint i = tid; i < 8 * 256; i += 256) {
                         uint row = i / 256, col = i % 256;
                         bs[i] = key + row < n ? load_bf16(origami_value_bits(values,
-                            (key + row) * 512 + (head / 12) * 256 + col)) : 0.0f;
+                            (key + row) * 512 + (head / SHAPE_HEADS_PER_KV) * 256 + col)) : 0.0f;
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     simdgroup_load(a, as, 8);
@@ -367,16 +369,17 @@ package enum CompactPrefillReuse {
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint i = lane; i < 64; i += 32) if (i / 8 < rows) {
                     uint row = i / 8, col = sg * 32 + f * 8 + i % 8;
-                    out[((rowBase + row / 4) * 24 + head + row % 4) * 256 + col] = round_bf16(cs[sg * 64 + i]);
+                    out[((rowBase + row / 4) * SHAPE_HEADS + head + row % 4) * 256 + col] = round_bf16(cs[sg * 64 + i]);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
             if (tid == 0) origami_compact_reuse_count(path, 6, 1);
         }
 
-        // `compact_pv_grouped`: one threadgroup (24 SIMDgroups, 768 threads) per (query pair, KV head). SIMDgroups 8j..8j+7 own the original
-        // 8-row unit j (head quad kv*3+j), 32 value columns each with the original four accumulators. The three
-        // units share each 8x256 V tile load and its barriers; each keeps the original arithmetic: the same tiles
+        // `compact_pv_grouped`: one threadgroup (8 SIMDgroups per head quad of the KV head: 24 and 768 threads in Flash) per
+        // (query pair, KV head). SIMDgroups 8j..8j+7 own the original 8-row unit j (head quad kv*SHAPE_KV_QUADS+j), 32 value
+        // columns each with the original four accumulators. The units share each 8x256 V tile load and its barriers; each
+        // keeps the original arithmetic: the same tiles
         // in the same order (BK=16 tail first, then the aligned prefix), its own all-zero skip, and FP32 MMA
         // accumulation from zero. If any unit needs the full domain, the group walks the full domain, which
         // visits the same nonzero tiles in the same order for the others.
@@ -389,7 +392,7 @@ package enum CompactPrefillReuse {
             uint lane [[thread_index_in_simdgroup]], uint sgAll [[simdgroup_index_in_threadgroup]]) {
             uint n = shape[1], kv = group.y % 2, rowBase = (group.y / 2) * 2;
             uint rows = min(2u, shape[0] - rowBase) * 4;
-            uint unit = sgAll / 8, sg = sgAll % 8, head = (kv * 3 + unit) * 4;
+            uint unit = sgAll / 8, sg = sgAll % 8, head = (kv * SHAPE_KV_QUADS + unit) * 4;
             device const uint *meta0 = metadata + rowBase * origami_compact_stride;
             device const uint *meta1 = metadata + min(rowBase + 1, shape[0] - 1) * origami_compact_stride;
             device const uint *tiles0 = meta0 + 1025 + origami_compact_max;
@@ -400,11 +403,11 @@ package enum CompactPrefillReuse {
             while (tail0 > 0 && tiles0[tail0 - 1] * 8 >= alignedKeys) --tail0;
             while (tail1 > 0 && tiles1[tail1 - 1] * 8 >= alignedKeys) --tail1;
             bool fullDomain = false;
-            for (uint u = 0; u < 3; ++u)
+            for (uint u = 0; u < SHAPE_KV_QUADS; ++u)
                 for (uint row = 0; row < rows; ++row)
-                    fullDomain |= load_bf16(defaults[(rowBase + row / 4) * 24 + (kv * 3 + u) * 4 + row % 4]) != 0.0f;
-            threadgroup float as[3 * 64], bs[8 * 256], cs[24 * 64];
-            threadgroup uint active[3];
+                    fullDomain |= load_bf16(defaults[(rowBase + row / 4) * SHAPE_HEADS + (kv * SHAPE_KV_QUADS + u) * 4 + row % 4]) != 0.0f;
+            threadgroup float as[SHAPE_KV_QUADS * 64], bs[8 * 256], cs[SHAPE_KV_QUADS * 8 * 64];
+            threadgroup uint active[SHAPE_KV_QUADS];
             simdgroup_float8x8 a, b;
             simdgroup_float8x8 c[4];
             for (uint f = 0; f < 4; ++f) c[f] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -435,7 +438,7 @@ package enum CompactPrefillReuse {
                                 uint at = fullDomain ? origami_compact_find(ids + q * shape[2], min(counts[q], origami_compact_max), key + col)
                                     : ((mask & (1u << col)) != 0 ? (mapping & 4095u) + popcount(mask & ((1u << col) - 1u)) : origami_compact_max);
                                 probability = load_bf16(at < origami_compact_max
-                                    ? probabilities[(q * 24 + h) * origami_compact_max + at] : defaults[q * 24 + h]);
+                                    ? probabilities[(q * SHAPE_HEADS + h) * origami_compact_max + at] : defaults[q * SHAPE_HEADS + h]);
                             }
                             as[unit * 64 + index] = probability; anyProbability |= probability != 0.0f;
                         }
@@ -443,11 +446,13 @@ package enum CompactPrefillReuse {
                         if (lane == 0) active[unit] = any;
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
-                    bool perform = active[unit] != 0, anyPerform = active[0] != 0 || active[1] != 0 || active[2] != 0;
+                    // Two or three units (`QwenShape.attentionProblem`); with two the last term repeats the second.
+                    bool perform = active[unit] != 0,
+                        anyPerform = active[0] != 0 || active[1] != 0 || active[SHAPE_KV_QUADS - 1] != 0;
                     // Retire every reader before the next tile rewrites the decisions.
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (!anyPerform) continue;
-                    for (uint i = tid; i < 8 * 256; i += 768) {
+                    for (uint i = tid; i < 8 * 256; i += SHAPE_KV_QUADS * 256) {
                         uint row = i / 256, col = i % 256;
                         bs[i] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + kv * 256 + col)) : 0.0f;
                     }
@@ -467,11 +472,11 @@ package enum CompactPrefillReuse {
                 simdgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint i = lane; i < 64; i += 32) if (i / 8 < rows) {
                     uint row = i / 8, col = sg * 32 + f * 8 + i % 8;
-                    out[((rowBase + row / 4) * 24 + head + row % 4) * 256 + col] = round_bf16(cs[sgAll * 64 + i]);
+                    out[((rowBase + row / 4) * SHAPE_HEADS + head + row % 4) * 256 + col] = round_bf16(cs[sgAll * 64 + i]);
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (tid == 0) origami_compact_reuse_count(path, 6, 3);
+            if (tid == 0) origami_compact_reuse_count(path, 6, SHAPE_KV_QUADS);
         }
         """#
 }

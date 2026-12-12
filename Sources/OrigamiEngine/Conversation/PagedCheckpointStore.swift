@@ -72,7 +72,8 @@ extension PersistentCheckpointStore {
     /// dashboard's view of a saved prompt). The store lock keeps a save from replacing the file mid-read.
     package func savedIDs() throws -> [Int64] {
         let memory = try CheckpointMemoryLease(
-            ledger: ledger, bytes: UInt64(PagedCheckpointFormat.manifestBytes + capacity * 8), category: "checkpoint_saved_ids")
+            ledger: ledger, bytes: UInt64(PagedCheckpointFormat.manifestBytes(capacity: capacity) + capacity * 8),
+            category: "checkpoint_saved_ids")
         defer { withExtendedLifetime(memory) {} }
         return try withStoreLock {
             let file = try pagedFile()
@@ -331,7 +332,7 @@ extension PersistentCheckpointStore {
                 throw EngineError("Paged checkpoint artifact, timeline or consumed frontier mismatch")
             }
             let metadata = UInt64(expectedSegments.count * 1024 + 65536)
-            let referenceBound = pageArena == nil ? 0 : QSAPagedStorage.maximumReferenceBytes
+            let referenceBound = pageArena == nil ? 0 : QSAPagedStorage.maximumReferenceBytes(tokens: capacity)
             let memory = try CheckpointMemoryLease(ledger: ledger, bytes: metadata + referenceBound)
             var sectionIndex = 0
             func readSection(_ into: UnsafeMutableRawBufferPointer, section: Int) throws {
@@ -383,10 +384,10 @@ extension PersistentCheckpointStore {
             let ple = try array(UInt16(0))
             var gdn: [Int: GDNState] = [:]
             var qsa: [Int: QSAState] = [:]
-            for layer in 0..<48 where layer % 4 != 3 {
+            for layer in 0..<ModelLayout.shape.layers where layer % 4 != 3 {
                 gdn[layer] = try GDNState(offset: end, recurrent: array(Float(0)), convolutionTail: array(UInt16(0)))
             }
-            for layer in 0..<48 where layer % 4 == 3 {
+            for layer in 0..<ModelLayout.shape.layers where layer % 4 == 3 {
                 if let pageArena {
                     var pages = QSAPagedStorage(arena: pageArena)
                     pages.keys = try vector(pages.keys) { try $0.appending($1) }

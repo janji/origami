@@ -14,7 +14,13 @@ import Metal
 /// shortcut: one draft token (depth 1) and a sliding window instead of the indexer selection; deeper drafts and the
 /// indexer when a measured Mac shows they pay.
 package final class MTPHead {
-    static let hc = 4, d = 2560, heads = 24, kvHeads = 2, headDim = 256, ropeDims = 64, theta: Float = 10_000_000
+    /// The served shape's streams, hidden width and attention heads (Flash: 4, 2560, 24 query and 2 key/value heads of 256).
+    static var hc: Int { ModelLayout.shape.streams }
+    static var d: Int { ModelLayout.shape.hidden }
+    static var heads: Int { ModelLayout.shape.heads }
+    static var kvHeads: Int { ModelLayout.shape.kvHeads }
+    static var headDim: Int { ModelLayout.shape.headDim }
+    static let ropeDims = 64, theta: Float = 10_000_000
     static let eps: Float = 1e-6, window = 2048
     private struct Linear {
         let w: [Float]
@@ -35,22 +41,23 @@ package final class MTPHead {
         let recordBytes = format.expertRecordBytes
         // Each expert bank holds 512 experts' worth of its part (the three projections have equal part sizes), so the
         // record copy below fills the expert buffer exactly.
+        let (hidden, width, count) = (ModelLayout.shape.hidden, ModelLayout.shape.expertWidth, ModelLayout.shape.experts)
         let parts = [
-            "weight": format.codeBytes(width: 2560, outputs: 640), "scales": format.scaleBytes(width: 2560, outputs: 640),
-            "biases": format.biasBytes(width: 2560, outputs: 640),
+            "weight": format.codeBytes(width: hidden, outputs: width), "scales": format.scaleBytes(width: hidden, outputs: width),
+            "biases": format.biasBytes(width: hidden, outputs: width),
         ]
         let banks = ["gate_proj", "up_proj", "down_proj"].map { p + "layers.0.mlp.switch_mlp.\($0)." }
         guard
             banks.allSatisfy({ bank in
                 parts.allSatisfy { part, bytes in
-                    spans[bank + part].map { $0.shape.first == 512 && $0.length == Int64(512 * bytes) } ?? false
+                    spans[bank + part].map { $0.shape.first == count && $0.length == Int64(count * bytes) } ?? false
                 }
             })
         else {
             throw EngineError("\(file.path) has no MTP head in the 4-bit group-64 MLX layout", code: "model_incompatible")
         }
         self.ledger = ledger
-        let reservation = try ledger.reserve(bytes: UInt64(512 * recordBytes) + 400_000_000, category: "mtp_head")
+        let reservation = try ledger.reserve(bytes: UInt64(count * recordBytes) + 400_000_000, category: "mtp_head")
         var dense: [String: Linear] = [:]
         var norms: [String: [Float]] = [:]
         let buffer: MTLBuffer
@@ -137,7 +144,7 @@ package final class MTPHead {
             var shapes = [
                 "fc_embedding": (d, d), "fc_hidden": (d, d), a + ".q_proj": (Self.heads * 2 * Self.headDim, d),
                 a + ".k_proj": (Self.kvHeads * Self.headDim, d), a + ".v_proj": (Self.kvHeads * Self.headDim, d),
-                a + ".o_proj": (d, Self.heads * Self.headDim), m + ".gate": (512, d), m + ".shared_expert.gate_proj": (inner, d),
+                a + ".o_proj": (d, Self.heads * Self.headDim), m + ".gate": (count, d), m + ".shared_expert.gate_proj": (inner, d),
                 m + ".shared_expert.up_proj": (inner, d), m + ".shared_expert.down_proj": (d, inner), m + ".shared_expert_gate": (1, d),
             ]
             var lengths: [String: Set<Int>] = [
@@ -158,11 +165,11 @@ package final class MTPHead {
                     "\(file.path): the MTP head's matrices or norms differ from Qwen3.8-Flash-Next's", code: "model_incompatible")
             }
             // The expert records, in the order PackStore reads a record: gate, up, down; weight, scales, biases each.
-            guard let made = device.makeBuffer(length: 512 * recordBytes, options: .storageModeShared) else {
+            guard let made = device.makeBuffer(length: count * recordBytes, options: .storageModeShared) else {
                 throw EngineError("MTP expert buffer unavailable", code: "insufficient_memory")
             }
             var cursor = 0
-            for e in 0..<512 {
+            for e in 0..<count {
                 for bank in banks {
                     for part in ["weight", "scales", "biases"] {
                         let data = try bytes(bank + part, row: e)
@@ -314,7 +321,8 @@ package final class MTPHead {
         let m = "layers.0.mlp"
         let (mb, mnormed) = prepare(x, mlpHC)
         let logits = mv(m + ".gate", mb)
-        let ids = logits.indices.sorted { logits[$0] > logits[$1] || (logits[$0] == logits[$1] && $0 < $1) }.prefix(10)
+        let ids = logits.indices.sorted { logits[$0] > logits[$1] || (logits[$0] == logits[$1] && $0 < $1) }.prefix(
+            ModelLayout.shape.expertsPerToken)
         let top = logits[ids.first!]
         let ex = ids.map { exp(logits[$0] - top) }
         let total = ex.reduce(0, +)

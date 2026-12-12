@@ -50,7 +50,7 @@ public final class FusedHyperConnection {
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
-        let library = try device.makeLibrary(source: Self.source, options: options)
+        let library = try device.makeLibrary(source: ModelLayout.shape.metalDefines + Self.source, options: options)
         guard let function = library.makeFunction(name: "hc_sigmoid_sum4") else {
             throw EngineError("Missing fused HC kernel")
         }
@@ -82,8 +82,8 @@ public final class FusedHyperConnection {
         norm: [Float], rawUp: [Float], captureUp: Bool = false,
         shouldContinue: () -> Bool = { true }
     ) throws -> Result {
-        guard !norm.isEmpty, norm.count == rawUp.count, norm.count % 10_240 == 0,
-            (1...256).contains(norm.count / 10_240)
+        guard !norm.isEmpty, norm.count == rawUp.count, norm.count % dims.wide == 0,
+            (1...256).contains(norm.count / dims.wide)
         else {
             throw EngineError("Invalid fused HC geometry")
         }
@@ -112,7 +112,7 @@ public final class FusedHyperConnection {
             command.label = "hc-table-sigmoid-sequential-bf16-sum4"
             try encode(
                 command, norm: normalized, rawUp: up, mixed: mixed, captured: captured,
-                exceptions: exceptions, rows: norm.count / 10240)
+                exceptions: exceptions, rows: norm.count / dims.wide)
             guard shouldContinue() else { throw IOOperationCancelled() }
             command.commit()
             submittedCommands += 1
@@ -124,7 +124,7 @@ public final class FusedHyperConnection {
             guard shouldContinue() else { throw IOOperationCancelled() }
             return try resolve(
                 norm: normalized, rawUp: up, mixed: mixed, captured: captured,
-                exceptions: exceptions, rows: norm.count / 10240)
+                exceptions: exceptions, rows: norm.count / dims.wide)
         }
     }
 
@@ -140,12 +140,12 @@ public final class FusedHyperConnection {
         _ command: MTLCommandBuffer, norm: MTLBuffer, rawUp: MTLBuffer,
         mixed: MTLBuffer, captured: MTLBuffer?, exceptions: MTLBuffer, rows: Int
     ) throws {
-        let count = rows * 2560
+        let count = rows * dims.hidden
         guard (1...256).contains(rows), command.commandQueue.device.registryID == device.registryID,
             [norm, rawUp, mixed, exceptions].allSatisfy({ $0.device.registryID == device.registryID }),
-            norm.length >= rows * 10240 * 4, rawUp.length >= rows * 10240 * 4,
+            norm.length >= rows * dims.wide * 4, rawUp.length >= rows * dims.wide * 4,
             mixed.length >= count * 4, exceptions.length >= ((count + 31) / 32) * 4,
-            captured == nil || (captured!.device.registryID == device.registryID && captured!.length >= rows * 10240 * 4),
+            captured == nil || (captured!.device.registryID == device.registryID && captured!.length >= rows * dims.wide * 4),
             let encoder = command.makeComputeCommandEncoder()
         else {
             throw EngineError("Encoded HC epilogue buffer/geometry mismatch")
@@ -168,10 +168,10 @@ public final class FusedHyperConnection {
         norm: MTLBuffer, rawUp: MTLBuffer, mixed: MTLBuffer,
         captured: MTLBuffer?, exceptions: MTLBuffer, rows: Int
     ) throws -> Result {
-        let count = rows * 2560
-        guard (1...256).contains(rows), norm.length >= rows * 10240 * 4, rawUp.length >= rows * 10240 * 4,
+        let count = rows * dims.hidden
+        guard (1...256).contains(rows), norm.length >= rows * dims.wide * 4, rawUp.length >= rows * dims.wide * 4,
             mixed.length >= count * 4, exceptions.length >= ((count + 31) / 32) * 4,
-            captured == nil || captured!.length >= rows * 10240 * 4
+            captured == nil || captured!.length >= rows * dims.wide * 4
         else { throw EngineError("HC resolution geometry mismatch") }
         let normalized = norm.contents().assumingMemoryBound(to: Float.self)
         let up = rawUp.contents().assumingMemoryBound(to: Float.self)
@@ -183,11 +183,11 @@ public final class FusedHyperConnection {
             while flags != 0 {
                 let index = word * 32 + flags.trailingZeroBitCount
                 guard index < count else { throw EngineError("Encoded HC bitmap exceeded output") }
-                let token = index / 2560
-                let column = index % 2560
+                let token = index / dims.hidden
+                let column = index % dims.hidden
                 var sum: Float = 0
                 for branch in 0..<4 {
-                    let source = token * 10240 + branch * 2560 + column
+                    let source = token * dims.wide + branch * dims.hidden + column
                     let weight = arithmetic.sigmoid(up[source])
                     sum = LayerArithmetic.round(sum + LayerArithmetic.round(weight * normalized[source]))
                 }
@@ -197,12 +197,12 @@ public final class FusedHyperConnection {
             }
         }
         let capture = captured.map {
-            Array(UnsafeBufferPointer(start: $0.contents().assumingMemoryBound(to: Float.self), count: rows * 10240))
+            Array(UnsafeBufferPointer(start: $0.contents().assumingMemoryBound(to: Float.self), count: rows * dims.wide))
         }
         return Result(mixed: output, sigmoidUp: capture, repairedOutputs: repaired)
     }
     private static func allocate(device: MTLDevice, ledger: MemoryLedger, bytes: Int, category: String) throws -> MTLBuffer {
-        guard bytes > 0, bytes <= 256 * 10_240 * 4 else { throw EngineError("Fused HC allocation outside bounded tile") }
+        guard bytes > 0, bytes <= 256 * dims.wide * 4 else { throw EngineError("Fused HC allocation outside bounded tile") }
         let owner = try HyperConnectionAllocation(ledger: ledger, bytes: bytes, category: category)
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
             throw EngineError("Fused HC Metal allocation failed", code: "insufficient_memory")
@@ -236,12 +236,12 @@ public final class FusedHyperConnection {
             device atomic_uint *exceptions [[buffer(5)]],
             constant uint *shape [[buffer(6)]], uint index [[thread_position_in_grid]]) {
             if (index >= shape[0]) return;
-            const uint token = index / 2560, column = index % 2560;
+            const uint token = index / SHAPE_HIDDEN, column = index % SHAPE_HIDDEN;
             float sum = 0.0f;
             bool repair = false;
             #pragma clang loop unroll(full)
             for (uint branch = 0; branch < 4; ++branch) {
-                const uint source = token * 10240 + branch * 2560 + column;
+                const uint source = token * SHAPE_WIDE + branch * SHAPE_HIDDEN + column;
                 const uint key = as_type<uint>(hc_bf16(rawUp[source])) >> 16;
                 const float weight = as_type<float>(uint(sigmoid[key]) << 16);
                 if (shape[1]) captured[source] = weight;

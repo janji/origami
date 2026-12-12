@@ -7,7 +7,7 @@ import ObjectiveC
 /// gated, resident, issued, dropped, refused or failed. Nothing falls back
 /// silently; the authoritative router of the next layer is never replaced.
 public struct DecodePreroutingCounts: Codable, Sendable {
-    /// Prediction batches encoded (one per target layer 1...47 of a decode token).
+    /// Prediction batches encoded (one per target layer 1 to the last of a decode token).
     public var batchesStaged: UInt64 = 0
     /// Batches compared against the authoritative routing of their target layer.
     public var batchesAdopted: UInt64 = 0
@@ -93,7 +93,7 @@ package final class DecodePrerouting {
     }
     private enum Association { nonisolated(unsafe) static var key: UInt8 = 0 }
 
-    /// One row of MoE HC scratch, 512 FP32 logits and the selected pairs. The
+    /// One row of MoE HC scratch, the router's FP32 logits and the selected pairs. The
     /// callback reads it only after the GPU signal; the serial owner reuses it
     /// only after that callback retired.
     final class Workspace: @unchecked Sendable {
@@ -102,12 +102,13 @@ package final class DecodePrerouting {
         let partial: MTLBuffer?
         let bytes: UInt64
         init(device: MTLDevice, ledger: MemoryLedger) throws {
-            let selection = try BatchedTopIndices.bufferPlan(rows: 1, columns: 512, count: 10)
-            let plan = try PinnedDenseLinear.plan(rows: 1, width: 2560, outputs: 512)
-            let partialBytes = plan.kind == .splitK ? 512 * plan.splitKPartitions * 4 : 0
+            let s = ModelLayout.shape
+            let selection = try BatchedTopIndices.bufferPlan(rows: 1, columns: s.experts, count: s.expertsPerToken)
+            let plan = try PinnedDenseLinear.plan(rows: 1, width: s.hidden, outputs: s.experts)
+            let partialBytes = plan.kind == .splitK ? s.experts * plan.splitKPartitions * 4 : 0
             let sizes = [
-                10240 * 4, 10240 * 2, 320 * 4, 320 * 2, 10240 * 4, 2560 * 4, 80 * 4, 16, 16,
-                512 * 4, selection.firstBytes, partialBytes,
+                s.wide * 4, s.wide * 2, s.lowRank * 4, s.lowRank * 2, s.wide * 4, s.hidden * 4, s.hidden / 32 * 4, s.streams * 4,
+                s.streams * 4, s.experts * 4, selection.firstBytes, partialBytes,
             ]
             let total = sizes.reduce(UInt64(0)) { $0 + PrefillMoEBudget.pageRounded($1) }
             let owner = try Allocation(ledger, bytes: total, category: "decode_prerouting_workspace")
@@ -134,7 +135,7 @@ package final class DecodePrerouting {
             bytes = total
         }
         func clearExceptions() {
-            hc.exceptions.contents().initializeMemory(as: UInt8.self, repeating: 0, count: 80 * 4)
+            hc.exceptions.contents().initializeMemory(as: UInt8.self, repeating: 0, count: ModelLayout.shape.hidden / 32 * 4)
         }
     }
 
@@ -213,15 +214,17 @@ package final class DecodePrerouting {
         /// Only the signalled values are read; exception words must be zero.
         private static func read(_ workspace: Workspace) throws -> (ids: [Int], margins: [Float]) {
             let flags = workspace.hc.exceptions.contents().assumingMemoryBound(to: UInt32.self)
-            guard (0..<80).allSatisfy({ flags[$0] == 0 }) else { throw EngineError("Pre-routing hyper-connection raised exceptions") }
+            guard (0..<ModelLayout.shape.hidden / 32).allSatisfy({ flags[$0] == 0 }) else {
+                throw EngineError("Pre-routing hyper-connection raised exceptions")
+            }
             let logits = workspace.logits.contents().assumingMemoryBound(to: Float.self)
             let pairs = workspace.pairs.contents().assumingMemoryBound(to: UInt32.self)
             // A pruned GGUF's columns past its experts are masked (NaN) and never routed.
             let routed = ModelLayout.routedExperts
             guard (0..<routed).allSatisfy({ logits[$0].isFinite }) else { throw EngineError("Pre-routing router logits are not finite") }
             var ids: [Int] = []
-            ids.reserveCapacity(10)
-            for rank in 0..<10 {
+            ids.reserveCapacity(ModelLayout.shape.expertsPerToken)
+            for rank in 0..<ModelLayout.shape.expertsPerToken {
                 let id = Int(pairs[rank * 2 + 1])
                 guard (0..<routed).contains(id), !ids.contains(id) else { throw EngineError("Pre-routing selection is invalid") }
                 ids.append(id)
@@ -339,7 +342,7 @@ package final class DecodePrerouting {
         moeHC: DecodeFrontierWeights.HC, router: MTLBuffer, target: Int, dial: QualityDial = .exact,
         operation: @escaping Factory, discard: @escaping @Sendable ([ExpertLoadRequest]) -> Void
     ) throws -> Batch {
-        guard (1..<48).contains(target), command.status == .notEnqueued, value < UInt64.max else {
+        guard (1..<ModelLayout.shape.layers).contains(target), command.status == .notEnqueued, value < UInt64.max else {
             throw EngineError("Pre-routing target/command is invalid")
         }
         let slot = target % 2

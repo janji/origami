@@ -48,7 +48,17 @@ public final class VisionEncoder {
     /// chunks of attention scores and probabilities (measured: 1.1 GB at 4096 patches).
     public static func workingBytes(patches: Int) -> UInt64 { UInt64(patches) * (160 * 1_024 + 2 * 16 * 1_024 * 4) }
 
+    /// The tower's output is Qwen3.8-Flash-Next's 2,560-wide embedding: a model of another width takes text only.
+    static func requireShape() throws {
+        guard ModelLayout.shape.hidden == output else {
+            throw EngineError(
+                "Images need Qwen3.8-Flash-Next's vision tower; this model (hidden size \(ModelLayout.shape.hidden)) reads text only",
+                code: "model_incompatible")
+        }
+    }
+
     public init(model: ModelSource, ledger: MemoryLedger) throws {
+        try Self.requireShape()
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("Vision encoder needs a Metal GPU")
         }

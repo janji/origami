@@ -47,8 +47,24 @@ package final class HotCopyKeeper: @unchecked Sendable {
     }
     /// A top-up waits for this much more to add unless `Build now` asks.
     package static let topUpBytes: UInt64 = 1_000_000_000
-    /// Bytes a copy leaves free on its drive.
-    package static let keepFree: UInt64 = 20_000_000_000
+    /// `hot_copy_free`: the bytes every copy leaves free on its drive, set by the owner; nil follows each drive's size.
+    nonisolated(unsafe) package static var keepFreeSetting: UInt64?
+    /// Bytes a copy leaves free on a drive of `capacity` bytes: `hot_copy_free`, else 5% of the drive, at least 5 GB and at
+    /// most 20 GB (20 GB from a 400 GB drive up).
+    package static func keepFree(capacity: UInt64) -> UInt64 {
+        keepFreeSetting ?? min(20_000_000_000, max(5_000_000_000, capacity / 20))
+    }
+    /// `keepFree(capacity:)` of the drive `folder` is on (its nearest existing folder's); 20 GB when it cannot be measured,
+    /// or when a check fakes the drive's free space (`DiskBudget.freeForChecks`), whose size is then unknown.
+    package static func keepFree(_ folder: URL) -> UInt64 {
+        var probe = folder.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: probe.path), probe.path != "/" { probe.deleteLastPathComponent() }
+        var info = statfs()
+        guard DiskBudget.shared.freeForChecks == nil, statfs(probe.path, &info) == 0 else { return keepFree }
+        return keepFree(capacity: UInt64(info.f_blocks) * UInt64(info.f_bsize))
+    }
+    /// What a copy leaves free where no drive is named: `hot_copy_free`, else 20 GB.
+    package static var keepFree: UInt64 { keepFreeSetting ?? 20_000_000_000 }
 
     /// What to do with a copy holding `held` (`heldBytes`) when `chosen` is what a copy of `budget` would hold: build it
     /// when there is none; rebuild it once the size is lowered below it (by 10% and 1 GB, or with under 80% of its
@@ -438,7 +454,7 @@ package final class HotCopyKeeper: @unchecked Sendable {
             let reason = "Size limit reduced"
             lock.withLock { rebuildReason = reason }
             // The replacement is written beside the copy in use, which serves until it is attached; never delete-then-build.
-            if let current, all.reduce(0, { $0 + size($1) }) + Self.keepFree > free {
+            if let current, all.reduce(0, { $0 + size($1) }) + Self.keepFree(folder) > free {
                 // No room beside it: the copy in use shrinks in place to the new size instead, its least-used records
                 // given back to the drive (`giveBack`), and serves on.
                 let held = current.slots.filter { $0.key >= 0 }.reduce(UInt64(0)) { $0 + $1.bytes }
@@ -586,7 +602,8 @@ package final class HotCopyKeeper: @unchecked Sendable {
         let duplicates = redundant()
         func fillable() -> UInt64 {
             let free = DiskBudget.shared.free(at: copy.folder)
-            return free > Self.keepFree ? free - Self.keepFree : 0
+            let keep = Self.keepFree(copy.folder)
+            return free > keep ? free - keep : 0
         }
         // Empty slots refill into the drive's room and what idle models' copies on it may give (`grow`).
         let spare = DiskBudget.shared.spare(on: copy.folder, for: model)
@@ -694,8 +711,9 @@ package final class HotCopyKeeper: @unchecked Sendable {
     /// drive give what is missing (`DiskBudget.take`).
     private func grow(_ bytes: UInt64, in folder: URL) {
         let free = DiskBudget.shared.free(at: folder)
-        guard bytes + Self.keepFree > free else { return }
-        let given = DiskBudget.shared.take(bytes + Self.keepFree - free, in: folder, for: model) { [self] line in event(line) }
+        let keep = Self.keepFree(folder)
+        guard bytes + keep > free else { return }
+        let given = DiskBudget.shared.take(bytes + keep - free, in: folder, for: model) { [self] line in event(line) }
         lock.withLock {
             for (from, bytes) in given { took[from] = ((took[from]?.bytes ?? 0) + bytes, Date()) }
         }

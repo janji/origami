@@ -321,6 +321,44 @@ package enum WholeExecutionSelfChecks {
         try Check.require(ledger.snapshot().reserved == 0, "Decoded constants failed retirement")
     }
 
+    /// The file tiers past 262,144 tokens: a C256 prompt tile and a decode tile of the wide build are exactly the bounds
+    /// `ConversationGeometry` plans with (`maximumPrefillTileBytes(context:)`, `maximumDecodeTileBytes(context:)`), which
+    /// are the 262,144-token constants at 262,144. Layouts only: nothing is allocated.
+    package static func workspaceBoundsPast256K() throws {
+        let ledger = try MemoryLedger()
+        try autoreleasepool {
+            let kernels = try ReferenceKernels(
+                pinnedUnary: true, ledger: ledger, pinnedRMS: true, quantizedTiled: true, quantizedTiledBM32: true,
+                quantizedBM32MinRows: 256)
+            let dense = try PinnedDenseLinear(ledger: ledger)
+            let reductions = try PinnedReductions(ledger: ledger)
+            let preparation = try FusedGDNPreparation(arithmetic: kernels.arithmetic, reductions: reductions, ledger: ledger)
+            let gdn = try GDNDeviceBlock(kernels: kernels, dense: dense, preparation: preparation, ledger: ledger, simdMatrix: true)
+            let hc = try FusedHCDecode(arithmetic: kernels.arithmetic, ledger: ledger, prefillKernels: kernels, prefillSIMDMatrix: true)
+            let attention = try PinnedAttention(
+                ledger: ledger, architecture: .medium, batched: true, context: PinnedAttention.maximumContext)
+            try Check.require(
+                ConversationGeometry.maximumPrefillTileBytes(context: 262_144) == ConversationGeometry.maximumPrefillTileBytes
+                    && ConversationGeometry.maximumDecodeTileBytes(context: 262_144) == ConversationGeometry.maximumDecodeTileBytes,
+                "The 256K tile bounds moved")
+            for capacity in [524_288, 1_048_576] {
+                for rows in [1, 256] {
+                    let layout = try WholeExecutionWorkspace.layout(
+                        rows: rows, capacity: capacity, capture: false, argumentBytes: 4096, kernels: kernels, simdMatrix: true,
+                        separateExpertBindings: false, hc: hc, gdn: gdn, attention: attention)
+                    let bound =
+                        rows == 1
+                        ? ConversationGeometry.maximumDecodeTileBytes(context: capacity)
+                        : ConversationGeometry.maximumPrefillTileBytes(context: capacity)
+                    try Check.require(
+                        layout.admittedBytes + layout.savedBytes == bound,
+                        "The \(capacity)-token \(rows == 1 ? "decode" : "prompt") tile is \(layout.admittedBytes + layout.savedBytes) bytes, planned \(bound)"
+                    )
+                }
+            }
+        }
+    }
+
     package static func workspaceAndReaders() throws {
         let ledger = try MemoryLedger(ceiling: 900_000_000, transientMargin: 1_000_000)
         let readers = WholeLayerReaderBudget()
@@ -362,7 +400,7 @@ package enum WholeExecutionSelfChecks {
                             layout.admittedBytes <= ConversationGeometry.maximumDecodeTileBytes,
                             "Smaller decode workspace exceeds reused maximum-context allowance")
                     }
-                    if capacity == ConversationGeometry.maximumFileContext {
+                    if capacity == ConversationGeometry.minimumFileContext {
                         let bound = rows == 1 ? ConversationGeometry.maximumDecodeTileBytes : ConversationGeometry.maximumPrefillTileBytes
                         try Check.require(
                             layout.admittedBytes + layout.savedBytes == bound,

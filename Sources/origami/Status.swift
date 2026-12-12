@@ -138,8 +138,8 @@ final class StatusSource: @unchecked Sendable {
             return .some(bytes)
         }
         if let text = query["context"], !text.isEmpty {
-            guard let tokens = Settings.parseContext(text), tokens <= OrigamiPlan.maximumContext else {
-                throw ServingFailure("context is a token count up to 262144")
+            guard let tokens = Settings.parseContext(text), tokens <= ModelLayout.shape.servedContext else {
+                throw ServingFailure("context is a token count up to \(ModelLayout.shape.servedContext), this model's longest")
             }
             changed.context = tokens
         }
@@ -200,7 +200,7 @@ final class StatusSource: @unchecked Sendable {
             ],
         ]
         // The hot copy (built while serving, as `HotCopy.qwenPlace` sizes it) and the drive of the context file and saves.
-        let recordBytes = model.hotCopyWholeBytes / UInt64(ModelContract.layers * (model.ggufExperts?.experts ?? ModelContract.experts))
+        let recordBytes = model.hotCopyAverageRecordBytes
         let hotCopy = changed.hotCopy == 0 ? 0 : changed.hotCopy.map { Int($0 / recordBytes) } ?? StoreBuilder.maximumMirrorRecords
         let hotNow = keeper?.keepers.reduce(0) { $0 + $1.records } ?? 0
         var apply: [String] = []
@@ -301,7 +301,15 @@ final class StatusSource: @unchecked Sendable {
                 "basis": "measured on an M2 Pro with 32 GB",
             ]
         ]
-        if context.paged {
+        if context.paged, context.served > ConversationGeometry.minimumFileContext {
+            // The 256K measurements do not extend past 256K: their linear fall would reach zero.
+            rows.append([
+                "choice": "\(context.served / 1024)K context, kept in a file on disk",
+                "decode": "not measured past 256K (1.8 tok/s at 256K)",
+                "prompt": "not measured past 256K (67 minutes for a full 256K prompt)",
+                "quality": "unchanged", "basis": "measured on an M2 Pro with 32 GB at 30K and 256K",
+            ])
+        } else if context.paged {
             let c = Double(context.served)
             rows.append([
                 "choice": "\(context.served / 1024)K context, kept in a file on disk",

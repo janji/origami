@@ -60,21 +60,23 @@ public final class PersistentCheckpointStore {
     }
 
     package static func expectedSections(tokens: Int, hasLogits: Bool) -> [(String, String, UInt64)] {
+        // Every size from the shape in use: a file written for another shape has other sections and is refused.
+        let s = ModelLayout.shape
         var output: [(String, String, UInt64)] = [
             ("consumed_ids", "i64", UInt64(tokens) * 8), ("history", "i64", 16),
-            ("ple_convolution", "u16", 9 * 10_240 * 2),
+            ("ple_convolution", "u16", UInt64(9 * s.wide * 2)),
         ]
-        for layer in 0..<48 where layer % 4 != 3 {
-            output.append(("gdn.\(layer).recurrent", "f32", 48 * 128 * 128 * 4))
-            output.append(("gdn.\(layer).tail", "u16", 3 * 10_240 * 2))
+        for layer in 0..<s.layers where layer % 4 != 3 {
+            output.append(("gdn.\(layer).recurrent", "f32", UInt64(s.gdnStateValues * 4)))
+            output.append(("gdn.\(layer).tail", "u16", UInt64(3 * s.gdnConv * 2)))
         }
-        for layer in 0..<48 where layer % 4 == 3 {
+        for layer in 0..<s.layers where layer % 4 == 3 {
             output.append(("qsa.\(layer).keys", "u16", UInt64(tokens) * 512 * 2))
             output.append(("qsa.\(layer).values", "u16", UInt64(tokens) * 512 * 2))
             output.append(("qsa.\(layer).pooled", "u16", UInt64(tokens / 4) * 128 * 2))
             output.append(("qsa.\(layer).tail", "u16", UInt64(tokens % 4) * 128 * 2))
         }
-        if hasLogits { output.append(("next_logits", "f32", 248_320 * 4)) }
+        if hasLogits { output.append(("next_logits", "f32", UInt64(s.vocab * 4))) }
         return output
     }
 

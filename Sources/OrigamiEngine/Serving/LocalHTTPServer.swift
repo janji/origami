@@ -186,7 +186,7 @@ public struct LocalHTTPConfiguration: Sendable {
     public var requestTags: (@Sendable (_ seconds: TimeInterval) -> [String: Any])? = nil
     public init() {}
     public mutating func applyContextLimits(_ context: Int) {
-        if context == ConversationGeometry.maximumFileContext {
+        if context >= ConversationGeometry.minimumFileContext {
             bufferedRequests = 2
             budgetBodyBytes = 4 * 1024 * 1024
             maximumStructureBytes = 1024 * 1024

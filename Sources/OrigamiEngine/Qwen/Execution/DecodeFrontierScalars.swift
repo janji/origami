@@ -15,7 +15,7 @@ private enum FrontierScalarAssociation { nonisolated(unsafe) static var key: UIn
 
 /// Row-one (decode) scalar kernels of the whole schedule: FP32-to-BF16 narrowing, the shared
 /// expert's sigmoid gate and SiLU-times-up product through pinned 65,536-entry BF16 tables, and
-/// the router's top-ten logit gather. Each is the host expression evaluated per element (no
+/// the router's top-k logit gather. Each is the host expression evaluated per element (no
 /// reduction), so results are BITWISE equal to it; exceptional operands raise an exception word
 /// and the caller replays on the host. No command is committed here; the caller owns flags,
 /// buffers and joined original-path replay. WholeExecutionSchedule's scalars patch `source`
@@ -38,7 +38,7 @@ package final class DecodeFrontierScalars {
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
         let library = try device.makeLibrary(
-            source: ReferenceKernels.quantizedBF16Preamble
+            source: ModelLayout.shape.metalDefines + ReferenceKernels.quantizedBF16Preamble
                 + "\n" + FusedHCDecode.handoffSource + "\n" + Self.source, options: options)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else { throw EngineError("Missing decode frontier scalar kernel") }
@@ -78,7 +78,8 @@ package final class DecodeFrontierScalars {
     }
 
     func encodeNarrow(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer, count: Int) throws {
-        guard [640, 2560, 10240].contains(count) else { throw EngineError("Unexpected decode narrowing extent") }
+        let s = ModelLayout.shape
+        guard [s.sharedWidth, s.hidden, s.wide].contains(count) else { throw EngineError("Unexpected decode narrowing extent") }
         let e = try encoder(command, buffers: [input, output], sizes: [count * 4, count * 2])
         e.setComputePipelineState(narrow)
         e.setBuffer(input, offset: 0, index: 0)
@@ -107,10 +108,13 @@ package final class DecodeFrontierScalars {
         _ command: MTLCommandBuffer, logits: MTLBuffer, pairs: MTLBuffer,
         selected: MTLBuffer, exceptions: MTLBuffer
     ) throws {
-        let e = try encoder(command, buffers: [logits, pairs, selected, exceptions], sizes: [512 * 4, 10 * 8, 10 * 4, 4])
+        let (experts, topK) = (ModelLayout.shape.experts, ModelLayout.shape.expertsPerToken)
+        let e = try encoder(
+            command, buffers: [logits, pairs, selected, exceptions], sizes: [experts * 4, topK * 8, topK * 4, 4])
         e.setComputePipelineState(gather)
         for (index, buffer) in [logits, pairs, selected, exceptions].enumerated() { e.setBuffer(buffer, offset: 0, index: index) }
-        e.dispatchThreads(MTLSize(width: 10, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 10, height: 1, depth: 1))
+        e.dispatchThreads(
+            MTLSize(width: topK, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: topK, height: 1, depth: 1))
         e.endEncoding()
     }
 
@@ -118,31 +122,32 @@ package final class DecodeFrontierScalars {
         _ command: MTLCommandBuffer, gate: MTLBuffer, up: MTLBuffer,
         output: MTLBuffer, exceptions: MTLBuffer
     ) throws {
+        let width = ModelLayout.shape.sharedWidth
         let e = try encoder(
             command, buffers: [gate, up, siluTable, output, exceptions],
-            sizes: [640 * 4, 640 * 4, 65536 * 2, 640 * 2, 4])
+            sizes: [width * 4, width * 4, 65536 * 2, width * 2, 4])
         e.setComputePipelineState(product)
         for (index, buffer) in [gate, up, siluTable, output, exceptions].enumerated() { e.setBuffer(buffer, offset: 0, index: index) }
         e.dispatchThreads(
-            MTLSize(width: 640, height: 1, depth: 1),
+            MTLSize(width: width, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(64, product.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         e.endEncoding()
     }
 
     static let source = #"""
         #pragma clang fp contract(off)
-        // Router gather (row one): each of ten threads copies the logit of its selected expert,
-        // pairs[i].y, to selected[i]; an index past 511 writes 0 and raises the exception word.
+        // Router gather (row one): each of SHAPE_TOPK threads copies the logit of its selected expert,
+        // pairs[i].y, to selected[i]; an index past the router's columns writes 0 and raises the exception word.
         // A copy, so exact.
         kernel void frontier_router_gather(device const float *logits [[buffer(0)]],
             device const uint2 *pairs [[buffer(1)]], device float *selected [[buffer(2)]],
             device atomic_uint &exceptional [[buffer(3)]], uint i [[thread_position_in_grid]]) {
-            if (i >= 10) return;
+            if (i >= SHAPE_TOPK) return;
             uint index = pairs[i].y;
-            if (index >= 512u) { atomic_store_explicit(&exceptional, 1u, memory_order_relaxed); selected[i] = 0.0f; }
+            if (index >= uint(SHAPE_EXPERTS)) { atomic_store_explicit(&exceptional, 1u, memory_order_relaxed); selected[i] = 0.0f; }
             else selected[i] = logits[index];
         }
-        // Shared-expert product (row one, 640 columns, one thread each): the BF16 key of gate[i]
+        // Shared-expert product (row one, SHAPE_SHARED_WIDTH columns, one thread each): the BF16 key of gate[i]
         // indexes the pinned SiLU table and that value times up[i] is rounded to BF16, as the host
         // expression does with fp contract off, so BITWISE. Inf/NaN, subnormal or underflowing
         // operands write 0 and raise the exception word; the caller replays the layer on the host.
@@ -150,7 +155,7 @@ package final class DecodeFrontierScalars {
             device const float *up [[buffer(1)]], device const ushort *silu [[buffer(2)]],
             device ushort *out [[buffer(3)]], device atomic_uint &exceptional [[buffer(4)]],
             uint i [[thread_position_in_grid]]) {
-            if (i >= 640) return;
+            if (i >= SHAPE_SHARED_WIDTH) return;
             uint gateBits = uint(hc_decode_key(gate[i]));
             uint activationBits = uint(silu[gateBits]) << 16;
             uint upBits = as_type<uint>(up[i]);

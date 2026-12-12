@@ -20,7 +20,7 @@ package struct PrefillReadSchedule: Sendable {
         promptTokens: Int, computeTile: Int, readScope: Int, startOffset: Int = 0, mergeTerminalTile: Bool = false,
         admitSmallScope: Bool = false
     ) throws {
-        guard promptTokens > 0, promptTokens <= ModelContract.maximumContext, startOffset >= 0, startOffset < promptTokens,
+        guard promptTokens > 0, promptTokens <= ModelLayout.shape.servedContext, startOffset >= 0, startOffset < promptTokens,
             (1...256).contains(computeTile), readScope >= computeTile,
             readScope <= 8192, readScope % computeTile == 0
         else {

@@ -6,6 +6,10 @@ import ObjectiveC
 /// An escrow carved from the existing scope-frontier reservation before any
 /// state mutation. Metal permits retain the entire escrow through retirement;
 /// escaping a buffer never permits either early uncharge or overlapping reuse.
+/// The widths this file's buffers and maps are sized by: the shape's hidden size and experts per token.
+private var hidden: Int { ModelLayout.shape.hidden }
+private var topK: Int { ModelLayout.shape.expertsPerToken }
+
 public final class PrefillMoEBudget {
     private let ledger: MemoryLedger
     private let reservation: MemoryLedger.Reservation
@@ -30,16 +34,16 @@ public final class PrefillMoEBudget {
     public static var batchMetadataBytes: UInt64 { pageRounded(131072) }
     // A mixed scope adds at most one extra chunk per expert. Reserve 4 KiB
     // per extra encoded chunk, without allocating another activation buffer.
-    package static let mixedTailLayerMetadataBytes: UInt64 = 512 * 4096
+    package static var mixedTailLayerMetadataBytes: UInt64 { UInt64(ModelLayout.shape.experts) * 4096 }
     public static func hostBytesForScope(tokens: Int) throws -> UInt64 {
         guard (1...8192).contains(tokens) else { throw EngineError("Invalid device MoE host map scope") }
-        return pageRounded(tokens * 10 * 2) + pageRounded(tokens * 10) + pageRounded(2048 * 4)
+        return pageRounded(tokens * topK * 2) + pageRounded(tokens * topK) + pageRounded(2048 * 4)
     }
     public static func bytesForScope(tokens: Int) throws -> UInt64 {
         guard (1...8192).contains(tokens) else { throw EngineError("Invalid device MoE scope") }
         // Float scope input + canonical ten-rank Float output + eight per-job
         // UInt32 maps + bounded host coverage/ownership bookkeeping.
-        return pageRounded(tokens * 2560 * 4) + pageRounded(tokens * 10 * 2560 * 4)
+        return pageRounded(tokens * hidden * 4) + pageRounded(tokens * topK * hidden * 4)
             + 8 * pageRounded(256 * 4) + (try hostBytesForScope(tokens: tokens)) + batchMetadataBytes
     }
     public init(ledger: MemoryLedger, bytes: UInt64) throws {
@@ -160,7 +164,7 @@ private final class PrefillMoEHostMap {
     private let bytes: Int
     private let permit: PrefillMoEPermit
     init(tokens: Int, budget: PrefillMoEBudget) throws {
-        let count = tokens * 10
+        let count = tokens * topK
         let bytes = Int(try PrefillMoEBudget.hostBytesForScope(tokens: tokens))
         let permit = try budget.take(bytes: UInt64(bytes))
         guard let memory = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), memory != MAP_FAILED else {
@@ -198,11 +202,11 @@ public final class PrefillMoETransfer {
             initializedLayers: initializedLayers, completedBatches: completedBatches,
             completedExpertRows: completedExpertRows, uploadedInputBytes: uploadedInputBytes,
             failedBatches: failedBatches, completedReductions: completedReductions,
-            scatteredOutputBytes: completedExpertRows * 2560 * 4)
+            scatteredOutputBytes: completedExpertRows * UInt64(hidden) * 4)
     }
     fileprivate func didInitialize(tokens: Int) {
         initializedLayers += 1
-        uploadedInputBytes += UInt64(tokens * 2560 * 4)
+        uploadedInputBytes += UInt64(tokens * hidden * 4)
     }
     fileprivate func didAdopt() { initializedLayers += 1 }
     fileprivate func didComplete(rows: Int) {
@@ -220,7 +224,7 @@ public final class PrefillMoETransfer {
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
-        let library = try device.makeLibrary(source: Self.source, options: options)
+        let library = try device.makeLibrary(source: ModelLayout.shape.metalDefines + Self.source, options: options)
         guard let gather = library.makeFunction(name: "moe_indexed_gather"),
             let scatter = library.makeFunction(name: "moe_indexed_scatter")
         else {
@@ -249,43 +253,43 @@ public final class PrefillMoETransfer {
         encoder.setBuffer(source, offset: 0, index: 0)
         encoder.setBuffer(map, offset: mapOffset, index: 1)
         encoder.setBuffer(destination, offset: 0, index: 2)
-        var count = UInt32(rows * 2560)
+        var count = UInt32(rows * hidden)
         withUnsafeBytes(of: &count) { encoder.setBytes($0.baseAddress!, length: $0.count, index: 3) }
         encoder.dispatchThreads(
-            MTLSize(width: rows * 2560, height: 1, depth: 1),
+            MTLSize(width: rows * hidden, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         if supplied == nil { encoder.endEncoding() }
     }
     static let source = #"""
         #include <metal_stdlib>
         using namespace metal;
-        // moe_indexed_gather: one thread per element (count = rows * 2560). Output row r is the FP32 scope input row of
-        // token slots[r] / 10 (slot = token * 10 + rank), narrowed to BF16 with round-to-nearest-even in integer
+        // moe_indexed_gather: one thread per element (count = rows * SHAPE_HIDDEN). Output row r is the FP32 scope input row
+        // of token slots[r] / SHAPE_TOPK (slot = token * SHAPE_TOPK + rank), narrowed to BF16 with round-to-nearest-even in integer
         // arithmetic; a NaN keeps sign and payload and gains the quiet bit. Bit-identical to BF16.encode (BITWISE).
         kernel void moe_indexed_gather(device const uint *input [[buffer(0)]], device const uint *slots [[buffer(1)]],
             device ushort *output [[buffer(2)]], constant uint &count [[buffer(3)]], uint index [[thread_position_in_grid]]) {
             if (index >= count) return;
-            uint bits = input[(slots[index / 2560] / 10) * 2560 + index % 2560];
+            uint bits = input[(slots[index / SHAPE_HIDDEN] / SHAPE_TOPK) * SHAPE_HIDDEN + index % SHAPE_HIDDEN];
             // BF16.encode: preserve NaN sign/payload and force the quiet bit;
             // otherwise round-to-nearest-even using integer arithmetic only.
             output[index] = (bits & 0x7fffffffU) > 0x7f800000U ? ushort((bits >> 16) | 0x40U)
                 : ushort((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
         }
-        // moe_indexed_scatter: copies FP32 expert output row r to row slots[r] of the canonical [token][rank][2560]
+        // moe_indexed_scatter: copies FP32 expert output row r to row slots[r] of the canonical [token][rank][SHAPE_HIDDEN]
         // contribution buffer. A pure copy (BITWISE); the host map lets each slot be written once per layer.
         kernel void moe_indexed_scatter(device const uint *input [[buffer(0)]], device const uint *slots [[buffer(1)]],
             device uint *output [[buffer(2)]], constant uint &count [[buffer(3)]], uint index [[thread_position_in_grid]]) {
-            if (index < count) output[slots[index / 2560] * 2560 + index % 2560] = input[index];
+            if (index < count) output[slots[index / SHAPE_HIDDEN] * SHAPE_HIDDEN + index % SHAPE_HIDDEN] = input[index];
         }
         """#
 }
 
-/// One layer's device MoE state for a prefill scope of T tokens: the FP32 input [T][2560] (uploaded, or adopted from
-/// the whole-prefill scope), the canonical FP32 contribution buffer [T][10][2560] indexed by slot = token * 10 + rank,
+/// One layer's device MoE state for a prefill scope of T tokens: the FP32 input [T][hidden] (uploaded, or adopted from
+/// the whole-prefill scope), the canonical FP32 contribution buffer [T][k][hidden] indexed by slot = token * k + rank,
 /// and a host map holding, per slot, the expert that must write it and whether it is written (0 empty, 2 staged by
 /// the current batch or layer, 1 complete). Writes are accepted only for slots their expert owns, once each, and the
 /// weighted ten-rank reduction (PinnedReductions' fixed order) runs only when every slot is complete, so the result
-/// does not depend on expert or batch order (BITWISE). The T * 102,400-byte contribution buffer is allocated per layer,
+/// does not depend on expert or batch order (BITWISE). The T × k × hidden × 4-byte contribution buffer is allocated per layer,
 /// except on the whole-prefill scope, whose layers pass one on (`PrefillMoEBudget.contributions`): a layer hands it on
 /// only once its reduction read every slot and finished, and the next layer writes every slot again before reducing.
 /// The final layer of a scope whose unread rows skip their routed experts (`stale`) is the one exception: slots of
@@ -310,22 +314,24 @@ public final class PrefillMoEWorkspace {
         input: [Float], selectedRows: [Int: [(Int, Int)]],
         budget: PrefillMoEBudget, transfer: PrefillMoETransfer
     ) throws {
-        guard !input.isEmpty, input.count % 2560 == 0, input.count / 2560 <= 8192 else {
+        guard !input.isEmpty, input.count % hidden == 0, input.count / hidden <= 8192 else {
             throw EngineError("Invalid device MoE input")
         }
-        let tokens = input.count / 2560
+        let tokens = input.count / hidden
         let host = try PrefillMoEHostMap(tokens: tokens, budget: budget)
         for (expert, positions) in selectedRows {
-            guard (0..<512).contains(expert), !positions.isEmpty else { throw EngineError("Invalid device MoE expert map") }
+            guard (0..<ModelLayout.shape.experts).contains(expert), !positions.isEmpty else {
+                throw EngineError("Invalid device MoE expert map")
+            }
             var previous = -1
             for (token, rank) in positions {
-                guard (0..<tokens).contains(token), (0..<10).contains(rank), token > previous,
-                    host.expected[token * 10 + rank] == UInt16.max
+                guard (0..<tokens).contains(token), (0..<topK).contains(rank), token > previous,
+                    host.expected[token * topK + rank] == UInt16.max
                 else {
                     throw EngineError("Device MoE destinations overlap, reorder or exceed scope")
                 }
                 previous = token
-                host.expected[token * 10 + rank] = UInt16(expert)
+                host.expected[token * topK + rank] = UInt16(expert)
             }
         }
         guard (0..<host.count).allSatisfy({ host.expected[$0] != UInt16.max }) else { throw EngineError("Device MoE router map has holes") }
@@ -335,7 +341,7 @@ public final class PrefillMoEWorkspace {
         self.host = host
         staleSlots = 0
         self.input = try Self.allocate(bytes: input.count * 4, budget: budget, device: transfer.device)
-        contributions = try Self.allocate(bytes: tokens * 10 * 2560 * 4, budget: budget, device: transfer.device)
+        contributions = try Self.allocate(bytes: tokens * topK * hidden * 4, budget: budget, device: transfer.device)
         input.withUnsafeBytes { self.input.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         transfer.didInitialize(tokens: tokens)
     }
@@ -346,21 +352,23 @@ public final class PrefillMoEWorkspace {
         tokens: Int, input: MTLBuffer, selectedRows: [Int: [(Int, Int)]], budget: PrefillMoEBudget, transfer: PrefillMoETransfer,
         stale: Bool = false
     ) throws {
-        guard (1...8192).contains(tokens), input.length >= tokens * 2560 * 4,
+        guard (1...8192).contains(tokens), input.length >= tokens * hidden * 4,
             input.device.registryID == transfer.device.registryID, budget.owns(input)
         else {
             throw EngineError("Device MoE input is not owned by its scope escrow")
         }
         let host = try PrefillMoEHostMap(tokens: tokens, budget: budget)
         for (expert, positions) in selectedRows {
-            guard (0..<512).contains(expert), !positions.isEmpty else { throw EngineError("Invalid device MoE expert map") }
+            guard (0..<ModelLayout.shape.experts).contains(expert), !positions.isEmpty else {
+                throw EngineError("Invalid device MoE expert map")
+            }
             var previous = -1
             for (token, rank) in positions {
-                guard (0..<tokens).contains(token), (0..<10).contains(rank), token > previous,
-                    host.expected[token * 10 + rank] == UInt16.max
+                guard (0..<tokens).contains(token), (0..<topK).contains(rank), token > previous,
+                    host.expected[token * topK + rank] == UInt16.max
                 else { throw EngineError("Device MoE destinations overlap, reorder or exceed scope") }
                 previous = token
-                host.expected[token * 10 + rank] = UInt16(expert)
+                host.expected[token * topK + rank] = UInt16(expert)
             }
         }
         var staleSlots = 0
@@ -376,7 +384,7 @@ public final class PrefillMoEWorkspace {
         self.input = input
         self.staleSlots = staleSlots
         completedSlots = staleSlots
-        contributions = try budget.contributions(bytes: tokens * 10 * 2560 * 4, device: transfer.device)
+        contributions = try budget.contributions(bytes: tokens * topK * hidden * 4, device: transfer.device)
         passesOn = true
         transfer.didAdopt()  // No activation upload occurred.
     }
@@ -412,11 +420,11 @@ public final class PrefillMoEWorkspace {
                 var previous = -1
                 for slot in positions {
                     guard Int(slot) < host.count, Int(host.expected[Int(slot)]) == experts[index],
-                        host.covered[Int(slot)] == 0, Int(slot) / 10 > previous, staged < 2048
+                        host.covered[Int(slot)] == 0, Int(slot) / topK > previous, staged < 2048
                     else {
                         throw EngineError("Device MoE batch repeats or changes a canonical destination")
                     }
-                    previous = Int(slot) / 10
+                    previous = Int(slot) / topK
                     host.pending[staged] = slot
                     staged += 1
                     host.covered[Int(slot)] = 2
@@ -440,7 +448,7 @@ public final class PrefillMoEWorkspace {
         experts: [Int], selectedRows: [Int: [(Int, Int)]], map: MTLBuffer,
         ungroupedTailStart: Int? = nil, partial: Bool = false
     ) throws -> Int {
-        guard !active, !invalidated, partial || completedSlots == staleSlots, (1...512).contains(experts.count),
+        guard !active, !invalidated, partial || completedSlots == staleSlots, (1...ModelLayout.shape.experts).contains(experts.count),
             experts.count == selectedRows.count, experts.capacity <= 1024,
             map.device.registryID == transfer.device.registryID, map.length == host.count * 4
         else {
@@ -457,7 +465,7 @@ public final class PrefillMoEWorkspace {
         let slots = map.contents().assumingMemoryBound(to: UInt32.self)
         do {
             for expert in experts {
-                guard (0..<512).contains(expert), expert > previousExpert,
+                guard (0..<ModelLayout.shape.experts).contains(expert), expert > previousExpert,
                     let positions = selectedRows[expert], (1...tokens).contains(positions.count)
                 else {
                     throw EngineError("Layer map expert union is invalid")
@@ -471,10 +479,10 @@ public final class PrefillMoEWorkspace {
                 }
                 var previousToken = -1
                 for (token, rank) in positions {
-                    guard (0..<tokens).contains(token), (0..<10).contains(rank), token > previousToken else {
+                    guard (0..<tokens).contains(token), (0..<topK).contains(rank), token > previousToken else {
                         throw EngineError("Layer map rows are invalid or reordered")
                     }
-                    let slot = token * 10 + rank
+                    let slot = token * topK + rank
                     guard staged < host.count, host.covered[slot] == 0, Int(host.expected[slot]) == expert else {
                         throw EngineError("Layer map repeats or changes a canonical destination")
                     }
@@ -527,7 +535,7 @@ public final class PrefillMoEWorkspace {
         active = false
     }
     /// Stale slots of tokens `token...`: a mixed tail's QMV rows cover the rest.
-    func staleSlots(from token: Int) -> Int { staleSlots == 0 ? 0 : (token * 10..<host.count).filter { host.covered[$0] == 3 }.count }
+    func staleSlots(from token: Int) -> Int { staleSlots == 0 ? 0 : (token * topK..<host.count).filter { host.covered[$0] == 3 }.count }
     package func mapBuffer(_ slots: [UInt32]) throws -> MTLBuffer {
         guard active, !invalidated else { throw EngineError("Device MoE map outside active batch") }
         let result = try Self.allocate(bytes: slots.count * 4, budget: budget, device: transfer.device)
@@ -538,7 +546,7 @@ public final class PrefillMoEWorkspace {
         _ command: MTLCommandBuffer, map: MTLBuffer, output: MTLBuffer, rows: Int,
         mapOffset: Int = 0, encoder: MTLComputeCommandEncoder? = nil
     ) throws {
-        guard active, !invalidated, output.length >= rows * 2560 * 2 else { throw EngineError("Invalid device MoE gather") }
+        guard active, !invalidated, output.length >= rows * hidden * 2 else { throw EngineError("Invalid device MoE gather") }
         try transfer.encode(
             command, gather: true, source: input, map: map, destination: output, rows: rows, mapOffset: mapOffset, encoder: encoder)
     }
@@ -546,7 +554,7 @@ public final class PrefillMoEWorkspace {
         _ command: MTLCommandBuffer, map: MTLBuffer, input: MTLBuffer, rows: Int,
         mapOffset: Int = 0, encoder: MTLComputeCommandEncoder? = nil
     ) throws {
-        guard active, !invalidated, input.length >= rows * 2560 * 4 else { throw EngineError("Invalid device MoE scatter") }
+        guard active, !invalidated, input.length >= rows * hidden * 4 else { throw EngineError("Invalid device MoE scatter") }
         try transfer.encode(
             command, gather: false, source: input, map: map, destination: contributions, rows: rows, mapOffset: mapOffset, encoder: encoder)
     }
@@ -557,7 +565,7 @@ public final class PrefillMoEWorkspace {
         return contributions
     }
     public func reduce(weights: [Float], using reductions: PinnedReductions) throws -> [Float] {
-        guard !active, !invalidated, completedSlots == tokens * 10, (0..<host.count).allSatisfy({ host.covered[$0] & 1 == 1 }) else {
+        guard !active, !invalidated, completedSlots == tokens * topK, (0..<host.count).allSatisfy({ host.covered[$0] & 1 == 1 }) else {
             throw EngineError("Device MoE contributions are incomplete or invalidated")
         }
         let result = try reductions.weightedExpertReduce10(buffer: contributions, tokens: tokens, weights: weights)
@@ -570,7 +578,7 @@ public final class PrefillMoEWorkspace {
         throws
     {
         guard !active, !invalidated, encodedReduction == nil, !encodedReductionFinished,
-            completedSlots == tokens * 10, (0..<host.count).allSatisfy({ host.covered[$0] & 1 == 1 }),
+            completedSlots == tokens * topK, (0..<host.count).allSatisfy({ host.covered[$0] & 1 == 1 }),
             command.status == .notEnqueued, command.commandQueue.device.registryID == transfer.device.registryID,
             weights.device.registryID == transfer.device.registryID, output.device.registryID == transfer.device.registryID,
             output !== contributions, output !== weights, output !== input

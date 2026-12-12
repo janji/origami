@@ -1,7 +1,8 @@
 import Foundation
 
 /// Host-joined execution of one layer's mixers for 1...256 chronological rows: the hyper-connection
-/// entry (`hyperConnection`: 4 x 2560 residual streams -> one 2560 input plus 4 injection gates), the
+/// entry (`hyperConnection`: 4 x 2560 residual streams -> one 2560 input plus 4 injection gates; sizes are the
+/// shape's, `ModelLayout.shape`, Flash's quoted), the
 /// gated delta net (`gdn`, layers with layer % 4 != 3) and sparse attention (`qsa`, layer % 4 == 3).
 /// The whole-execution schedule is the normal serving path; this class serves short prefill scopes,
 /// the readout mixer, replays after a flagged numerical exception, cache bypasses and the MTP pair step.
@@ -41,7 +42,7 @@ public final class LayerMath {
     /// Shares the existing request-bound mirror owner. Invalidated speculative
     /// suffixes are removed only after every writer has joined/discarded.
     func wholeDecodeMirror(layer: Int, requestID: UUID) throws -> QSADecodeStorage {
-        guard decodeRequestID == requestID, (0..<48).contains(layer), layer % 4 == 3, let pinnedAttention else {
+        guard decodeRequestID == requestID, (0..<ModelLayout.shape.layers).contains(layer), layer % 4 == 3, let pinnedAttention else {
             throw EngineError("Whole decode mirror request/layer identity differs")
         }
         if let value = decodeStorage[layer] {
@@ -64,7 +65,7 @@ public final class LayerMath {
         for value in pagedDecodeStorage.values where !value.snapshot().invalidated { try value.rollback(to: tokens) }
     }
     func wholePagedStorage(layer: Int, requestID: UUID) throws -> QSAPagedAttentionStorage {
-        guard decodeRequestID == requestID, layer % 4 == 3, (0..<48).contains(layer), let pinnedAttention else {
+        guard decodeRequestID == requestID, layer % 4 == 3, (0..<ModelLayout.shape.layers).contains(layer), let pinnedAttention else {
             throw EngineError("Shared QSA request/layer identity differs")
         }
         if let value = pagedDecodeStorage[layer], !value.snapshot().invalidated { return value }
@@ -162,7 +163,8 @@ public final class LayerMath {
         throws -> (mixed: [Float], injection: [Float])
     {
         try autoreleasepool {
-            let tokens = try rows(residual, width: 10240)
+            let s = ModelLayout.shape
+            let tokens = try rows(residual, width: s.wide)
             if tokens != 2, let result = try hyperConnectionDecode?(residual, base, useCombine, capture != nil, shouldContinue) {
                 if let capture {
                     guard let norm = result.norm, let down = result.down, let up = result.sigmoidUp else {
@@ -174,11 +176,11 @@ public final class LayerMath {
                 }
                 return (result.mixed, result.injection)
             }
-            let normWeights = try weights(base + ".hc_norm.weight", count: 10240)
+            let normWeights = try weights(base + ".hc_norm.weight", count: s.wide)
             let norm =
-                try reductions?.groupedRMS(x: residual, weights: normWeights, groupSize: 2560)
-                ?? kernels.rmsnorm(x: residual, weights: normWeights, groupSize: 2560)
-            let down = try project(norm, base + ".input_mix_weight_down", count: tokens * 320)
+                try reductions?.groupedRMS(x: residual, weights: normWeights, groupSize: s.hidden)
+                ?? kernels.rmsnorm(x: residual, weights: normWeights, groupSize: s.hidden)
+            let down = try project(norm, base + ".input_mix_weight_down", count: tokens * s.lowRank)
             let activated = down.map { kernels.arithmetic.silu(LayerArithmetic.round($0 / 4)) }
             let rawUp = try project(activated, base + ".input_mix_weight_up", count: residual.count)
             let up: [Float]
@@ -192,17 +194,17 @@ public final class LayerMath {
             } else {
                 // Retain the existing host path below the configured row floor.
                 up = rawUp.map(kernels.arithmetic.sigmoid)
-                var values = [Float](repeating: 0, count: tokens * 2560)
+                var values = [Float](repeating: 0, count: tokens * s.hidden)
                 for token in 0..<tokens {
-                    for column in 0..<2560 {
+                    for column in 0..<s.hidden {
                         var sum: Float = 0
                         for branch in 0..<4 {
-                            let index = token * 10240 + branch * 2560 + column
+                            let index = token * s.wide + branch * s.hidden + column
                             // Pinned strided BF16 sum4 uses col_reduce_small:
                             // four sequential BF16 additions, then BF16 mean.
                             sum = LayerArithmetic.round(sum + LayerArithmetic.round(up[index] * norm[index]))
                         }
-                        values[token * 2560 + column] = LayerArithmetic.round(sum / 4)
+                        values[token * s.hidden + column] = LayerArithmetic.round(sum / 4)
                     }
                 }
                 mixed = values
@@ -222,8 +224,9 @@ public final class LayerMath {
 
     public func gdn(x: [Float], layer: Int, state: inout GDNState) throws -> [Float] {
         try autoreleasepool {
-            let tokens = try rows(x, width: 2560)
-            guard (0..<48).contains(layer), layer % 4 != 3 else { throw EngineError("Layer is not GDN") }
+            let s = ModelLayout.shape
+            let tokens = try rows(x, width: s.hidden)
+            guard (0..<s.layers).contains(layer), layer % 4 != 3 else { throw EngineError("Layer is not GDN") }
             try state.validate()
             guard tokens <= ModelContract.maximumContext - state.offset else { throw EngineError("GDN context limit exceeded") }
             let base = "model.layers.\(layer).linear_attn"
@@ -244,8 +247,8 @@ public final class LayerMath {
             let b: [Float]
             let a: [Float]
             if let inputs = try gdnInputProjections?(x, base, shouldContinue) {
-                guard inputs.qkv.count == tokens * 10240, inputs.z.count == tokens * 6144,
-                    inputs.b.count == tokens * 48, inputs.a.count == tokens * 48
+                guard inputs.qkv.count == tokens * s.gdnConv, inputs.z.count == tokens * s.gdnInner,
+                    inputs.b.count == tokens * s.gdnValueHeads, inputs.a.count == tokens * s.gdnValueHeads
                 else {
                     throw EngineError("GDN input composition returned invalid projection geometry")
                 }
@@ -254,14 +257,14 @@ public final class LayerMath {
                 b = inputs.b
                 a = inputs.a
             } else {
-                mixed = try project(x, base + ".in_proj_qkv", count: tokens * 10240)
-                z = try project(x, base + ".in_proj_z", count: tokens * 6144)
-                b = try project(x, base + ".in_proj_b", count: tokens * 48)
-                a = try project(x, base + ".in_proj_a", count: tokens * 48)
+                mixed = try project(x, base + ".in_proj_qkv", count: tokens * s.gdnConv)
+                z = try project(x, base + ".in_proj_z", count: tokens * s.gdnInner)
+                b = try project(x, base + ".in_proj_b", count: tokens * s.gdnValueHeads)
+                a = try project(x, base + ".in_proj_a", count: tokens * s.gdnValueHeads)
             }
-            let convolution = try weights(base + ".conv1d.weight", count: 10240 * 4)
-            let dtBias = try weights(base + ".dt_bias", count: 48)
-            let aLog = try weights(base + ".A_log", count: 48)
+            let convolution = try weights(base + ".conv1d.weight", count: s.gdnConv * 4)
+            let dtBias = try weights(base + ".dt_bias", count: s.gdnValueHeads)
+            let aLog = try weights(base + ".A_log", count: s.gdnValueHeads)
             let history = state.convolutionTail
             typealias GDNPrepared = (conv: [Float], q: [Float], k: [Float], v: [Float], beta: [Float], decay: [Float], nextTail: [UInt16])
             func originalPreparation() throws -> GDNPrepared {
@@ -269,10 +272,10 @@ public final class LayerMath {
                 func convolve() -> [Float] {
                     var conv = [Float](repeating: 0, count: mixed.count)
                     for token in 0..<tokens {
-                        for channel in 0..<10240 {
+                        for channel in 0..<s.gdnConv {
                             var sum: Float = 0
-                            for tap in 0..<4 { sum += raw[(token + tap) * 10240 + channel] * convolution[channel * 4 + tap] }
-                            conv[token * 10240 + channel] = kernels.arithmetic.silu(LayerArithmetic.round(sum))
+                            for tap in 0..<4 { sum += raw[(token + tap) * s.gdnConv + channel] * convolution[channel * 4 + tap] }
+                            conv[token * s.gdnConv + channel] = kernels.arithmetic.silu(LayerArithmetic.round(sum))
                         }
                     }
                     return conv
@@ -281,20 +284,20 @@ public final class LayerMath {
                 var q: [Float] = []
                 var k: [Float] = []
                 var v: [Float] = []
-                q.reserveCapacity(tokens * 2048)
-                k.reserveCapacity(tokens * 2048)
-                v.reserveCapacity(tokens * 6144)
+                q.reserveCapacity(tokens * s.gdnKeyWidth)
+                k.reserveCapacity(tokens * s.gdnKeyWidth)
+                v.reserveCapacity(tokens * s.gdnInner)
                 for token in 0..<tokens {
-                    let start = token * 10240
-                    q.append(contentsOf: conv[start..<(start + 2048)])
-                    k.append(contentsOf: conv[(start + 2048)..<(start + 4096)])
-                    v.append(contentsOf: conv[(start + 4096)..<(start + 10240)])
+                    let start = token * s.gdnConv
+                    q.append(contentsOf: conv[start..<(start + s.gdnKeyWidth)])
+                    k.append(contentsOf: conv[(start + s.gdnKeyWidth)..<(start + 2 * s.gdnKeyWidth)])
+                    v.append(contentsOf: conv[(start + 2 * s.gdnKeyWidth)..<(start + s.gdnConv)])
                 }
                 let beta = b.map(kernels.arithmetic.sigmoid)
                 let decay: [Float]
                 if let reductions {
                     let softplus = a.enumerated().map { index, value in
-                        kernels.arithmetic.softplus(LayerArithmetic.round(value + dtBias[index % 48]))
+                        kernels.arithmetic.softplus(LayerArithmetic.round(value + dtBias[index % s.gdnValueHeads]))
                     }
                     let prepared = try reductions.prepareGDN(query: q, keys: k, aLog: aLog, softplus: softplus)
                     q = prepared.query
@@ -304,10 +307,12 @@ public final class LayerMath {
                     q = try LayerArithmetic.l2norm(q, width: 128, scale: 1 / sqrtf(128))
                     k = try LayerArithmetic.l2norm(k, width: 128)
                     decay = a.enumerated().map { index, value in
-                        expf(-expf(aLog[index % 48]) * kernels.arithmetic.softplus(LayerArithmetic.round(value + dtBias[index % 48])))
+                        expf(
+                            -expf(aLog[index % s.gdnValueHeads])
+                                * kernels.arithmetic.softplus(LayerArithmetic.round(value + dtBias[index % s.gdnValueHeads])))
                     }
                 }
-                return (conv, q, k, v, beta, decay, raw.suffix(3 * 10240).map(BF16.encode))
+                return (conv, q, k, v, beta, decay, raw.suffix(3 * s.gdnConv).map(BF16.encode))
             }
             let prepared: GDNPrepared
             let fusion = gdnPreparation.flatMap { $0.usesGPU(rows: tokens) ? $0 : nil }
@@ -353,7 +358,7 @@ public final class LayerMath {
                     gated = zip(normed, z).map { LayerArithmetic.round($0 * kernels.arithmetic.sigmoidFP32($1)) }
                 }
             }
-            let output = try project(gated, base + ".out_proj", count: tokens * 2560)
+            let output = try project(gated, base + ".out_proj", count: tokens * s.hidden)
             // All fallible work precedes state publication.
             nextState.convolutionTail = nextTail
             nextState.offset += tokens
@@ -378,18 +383,19 @@ public final class LayerMath {
 
     public func qsa(x: [Float], layer: Int, state: inout QSAState, requestID: UUID? = nil) throws -> [Float] {
         try autoreleasepool {
-            let tokens = try rows(x, width: 2560)
-            guard (0..<48).contains(layer), layer % 4 == 3 else { throw EngineError("Layer is not QSA") }
+            let s = ModelLayout.shape
+            let tokens = try rows(x, width: s.hidden)
+            guard (0..<s.layers).contains(layer), layer % 4 == 3 else { throw EngineError("Layer is not QSA") }
             try state.validate()
             guard tokens <= ModelContract.maximumContext - state.offset else { throw EngineError("QSA context limit exceeded") }
             let offset = state.offset
             let kvLength = offset + tokens
             let base = "model.layers.\(layer).self_attn"
             let indexBase = base + ".indexer"
-            let qg = try project(x, base + ".q_proj", count: tokens * 24 * 512)
-            var queries = [Float](repeating: 0, count: tokens * 24 * 256)
+            let qg = try project(x, base + ".q_proj", count: tokens * s.heads * 512)
+            var queries = [Float](repeating: 0, count: tokens * s.heads * 256)
             var gates = queries
-            for row in 0..<(tokens * 24) {
+            for row in 0..<(tokens * s.heads) {
                 queries.replaceSubrange((row * 256)..<((row + 1) * 256), with: qg[(row * 512)..<(row * 512 + 256)])
                 gates.replaceSubrange((row * 256)..<((row + 1) * 256), with: qg[(row * 512 + 256)..<((row + 1) * 512)])
             }
@@ -398,7 +404,7 @@ public final class LayerMath {
                 x: project(x, base + ".k_proj", count: tokens * 512),
                 weights: weights(base + ".k_norm.weight", count: 256))
             let newValues = try project(x, base + ".v_proj", count: tokens * 512).map(BF16.encode)
-            queries = try rotate(queries, width: 256, heads: 24, positions: Array(offset..<kvLength))
+            queries = try rotate(queries, width: 256, heads: s.heads, positions: Array(offset..<kvLength))
             newKeys = try rotate(newKeys, width: 256, heads: 2, positions: Array(offset..<kvLength))
             let newKeyBits = newKeys.map(BF16.encode)
             let indexQK = try project(x, indexBase + ".index_qk_proj", count: tokens * 640)
@@ -498,12 +504,12 @@ public final class LayerMath {
                         oldValues: state.values, newValues: newValues, selectedPositions: positions, decodeStorage: storage)
                 }
             } else {
-                attended.reserveCapacity(tokens * 6144)
+                attended.reserveCapacity(tokens * s.attentionWidth)
                 let oldKeys = try state.keys
                 let oldValues = try state.values
                 for token in 0..<tokens {
                     let positions = try selectedPositions(for: token)
-                    let query = Array(queries[(token * 6144)..<((token + 1) * 6144)])
+                    let query = Array(queries[(token * s.attentionWidth)..<((token + 1) * s.attentionWidth)])
                     let output: [Float]
                     if positions.isEmpty {
                         // Preserve the independent unfused fallback's all-masked
@@ -516,7 +522,7 @@ public final class LayerMath {
                                 mean[channel] += probability * BF16.decode(value)
                             }
                         }
-                        output = (0..<(24 * 256)).map { LayerArithmetic.round(mean[($0 / 256 / 12) * 256 + $0 % 256]) }
+                        output = (0..<(s.heads * 256)).map { LayerArithmetic.round(mean[($0 / 256 / s.headsPerKV) * 256 + $0 % 256]) }
                     } else {
                         let selectedKeys = gather(oldKeys, newKeyBits, offset: offset, positions: positions)
                         let selectedValues = gather(oldValues, newValues, offset: offset, positions: positions)
@@ -530,7 +536,7 @@ public final class LayerMath {
                 }
             }
             let gated = zip(attended, gates).map { LayerArithmetic.round($0 * kernels.arithmetic.sigmoid($1)) }
-            let output = try project(gated, base + ".o_proj", count: tokens * 2560)
+            let output = try project(gated, base + ".o_proj", count: tokens * s.hidden)
             try state.append(keys: newKeyBits, values: newValues, pooledKeys: newPooled, rawTail: newTail, tokens: tokens)
             capture?(base + ".query", queries)
             capture?(base + ".attended", attended)

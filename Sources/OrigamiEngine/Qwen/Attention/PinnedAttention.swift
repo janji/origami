@@ -14,7 +14,7 @@ private final class PinnedAttentionAllocation {
 }
 private enum PinnedAttentionAssociation { nonisolated(unsafe) static var key: UInt8 = 0 }
 
-/// The QSA layers' sparse attention (24 query heads, 2 KV heads, head dim 256, scale 1/16) over a
+/// The QSA layers' sparse attention (the shape's query heads, 24 in Flash, 2 KV heads, head dim 256, scale 1/16) over a
 /// sorted causal selection of at most 2,051 keys per query, reproducing MLX's kernels on the M2 Pro
 /// ("medium" architecture) bit for bit (BITWISE). Production always builds it as `.medium`, so every
 /// Mac runs the same reduction schedule.
@@ -31,6 +31,16 @@ public final class PinnedAttention {
     public static let maximumScoreScratchBytes = 32 * 1024 * 1024
     public static let maximumQueries = 256
     public static let maximumSelectedKeys = 2051
+    /// The most keys any attention is built and checked for: the wide build's (`maximumKeys`), whatever a checkpoint declares.
+    public static let maximumContext = 1_048_576
+    /// The most keys the original layouts address, and every in-memory tier: the compact softmax keeps one bit per
+    /// 4,096-key round in 64 bits, the compact union packs K8 tile ids in 15 bits over a 32,768-bit threadgroup bitmap,
+    /// the long fused decode keeps a 32 KiB selection bitmap at 1,024 partitions, and the paged K/V table holds 1,024
+    /// pages of 256 tokens. A longer context (file-backed only) runs the wide build: four mask words and 4,096 pages,
+    /// without the fused compact prefill and the register decode, which stay at this limit.
+    public static let narrowContext = 262_144
+    /// The keys this instance addresses: `narrowContext`, or `maximumContext` when built for a longer context.
+    public let maximumKeys: Int
     /// MLX's GPU size class; it sets the decode partition count and so the reduction order.
     public enum Architecture: String, Codable { case small, medium, large }
     private let device: MTLDevice
@@ -121,31 +131,46 @@ public final class PinnedAttention {
     private var longFusedDispatches = 0
     package var longFusedDecodeDispatches: Int { longFusedDispatches + (pagedVariant?.longFusedDecodeDispatches ?? 0) }
     private let pageArguments: MTLArgumentEncoder?
+    /// The shape the library was compiled for (`ModelLayout.shape` when made); every grid and size here follows it.
+    private let modelShape: QwenShape
     private var pagedVariant: PinnedAttention?
     private var indirectResources: [MTLResource]?
 
     /// The architecture is explicit because MLX branches on the final character
     /// of MTLDevice.architecture.name: s=medium, d=large, otherwise small.
+    /// `context`: the configured context; above `narrowContext` the wide build is compiled.
     public convenience init(
-        ledger: MemoryLedger, architecture: Architecture, batched: Bool = false, registerDecode: Bool = false, fusedPrefill: Bool = false
+        ledger: MemoryLedger, architecture: Architecture, batched: Bool = false, registerDecode: Bool = false, fusedPrefill: Bool = false,
+        context: Int = narrowContext
     ) throws {
         try self.init(
             ledger: ledger, architecture: architecture, batched: batched, pagedKV: false, registerDecode: registerDecode,
-            fusedPrefill: fusedPrefill)
+            fusedPrefill: fusedPrefill, shape: ModelLayout.shape,
+            maximumKeys: context > Self.narrowContext ? Self.maximumContext : Self.narrowContext)
     }
-    private init(ledger: MemoryLedger, architecture: Architecture, batched: Bool, pagedKV: Bool, registerDecode: Bool, fusedPrefill: Bool)
-        throws
-    {
+    private init(
+        ledger: MemoryLedger, architecture: Architecture, batched: Bool, pagedKV: Bool, registerDecode: Bool, fusedPrefill: Bool,
+        shape: QwenShape, maximumKeys: Int
+    ) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("Pinned attention Metal runtime unavailable")
         }
         try ModelContract.validate(device: device)
+        if let problem = shape.attentionProblem { throw EngineError("This model's " + problem, code: "model_incompatible") }
+        guard maximumKeys == Self.narrowContext || !(registerDecode || fusedPrefill) else {
+            throw EngineError(
+                "The register decode and the fused compact prefill address at most \(Self.narrowContext) keys",
+                code: "invalid_configuration")
+        }
+        self.maximumKeys = maximumKeys
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .fast
         let library = try device.makeLibrary(
-            source: "#define ORIGAMI_PAGED_KV \(pagedKV ? 1 : 0)\n" + QSAPagedAttentionStorage.preamble + "\n" + Self.source + "\n"
+            source: "#define ORIGAMI_PAGED_KV \(pagedKV ? 1 : 0)\n" + Self.contextDefines(maximumKeys: maximumKeys) + shape.metalDefines
+                + shape.attentionMetalDefines
+                + QSAPagedAttentionStorage.preamble + "\n" + Self.source + "\n"
                 + CompactSelectedAttention.source + "\n" + PrefillAttentionReuseKernel.source + "\n" + QSAExactPrefillKernels.stripeSource
                 + "\n"
                 + (fusedPrefill
@@ -153,6 +178,7 @@ public final class PinnedAttention {
                     : "") + "\n"
                 + (registerDecode ? RegisterAttentionKernel.source : ""), options: options)
         self.library = library
+        self.modelShape = shape
         self.fusedPrefill = fusedPrefill
         self.pagedKV = pagedKV
         self.registerDecode = registerDecode
@@ -165,8 +191,8 @@ public final class PinnedAttention {
         } else {
             pageArguments = nil
         }
-        func pipeline(_ name: String) throws -> MTLComputePipelineState {
-            try Self.makePipeline(library, device, name, pagedKV: pagedKV)
+        func pipeline(_ name: String, threads: Int? = nil) throws -> MTLComputePipelineState {
+            try Self.makePipeline(library, device, name, pagedKV: pagedKV, shape: shape, threads: threads)
         }
         vector = try pipeline("origami_sdpa_vector")
         partial = try pipeline("origami_sdpa_partial")
@@ -192,14 +218,11 @@ public final class PinnedAttention {
         compactReuseSoftmax = try fusedPrefill ? pipeline("origami_compact_softmax_reuse") : nil
         compactReusePV = try fusedPrefill ? pipeline("origami_compact_pv_reuse") : nil
         compactReusePVGrouped = try fusedPrefill ? pipeline("origami_compact_pv_reuse_kv") : nil
-        fusedSparseLists =
-            try fusedPrefill ? Self.makePipeline(library, device, "origami_fused_sparse_lists", pagedKV: pagedKV, threads: 256) : nil
-        fusedSparseAttention =
-            try fusedPrefill ? Self.makePipeline(library, device, "origami_fused_sparse_attention", pagedKV: pagedKV, threads: 384) : nil
-        fusedSparseReduce =
-            try fusedPrefill ? Self.makePipeline(library, device, "origami_fused_sparse_reduce", pagedKV: pagedKV, threads: 256) : nil
+        fusedSparseLists = try fusedPrefill ? pipeline("origami_fused_sparse_lists", threads: 256) : nil
+        fusedSparseAttention = try fusedPrefill ? pipeline("origami_fused_sparse_attention", threads: shape.tileThreads) : nil
+        fusedSparseReduce = try fusedPrefill ? pipeline("origami_fused_sparse_reduce", threads: 256) : nil
         if let compactReusePVGrouped {
-            guard compactReusePVGrouped.maxTotalThreadsPerThreadgroup >= 768,
+            guard compactReusePVGrouped.maxTotalThreadsPerThreadgroup >= shape.kvQuads * 256,
                 compactReusePVGrouped.staticThreadgroupMemoryLength <= 16384
             else {
                 throw EngineError(
@@ -218,9 +241,9 @@ public final class PinnedAttention {
             finish.maxTotalThreadsPerThreadgroup >= 1024,
             softmaxLong.maxTotalThreadsPerThreadgroup >= 1024,
             batchedSoftmaxLong.maxTotalThreadsPerThreadgroup >= 1024,
-            partial.maxTotalThreadsPerThreadgroup >= 768,
-            selectedPartial.maxTotalThreadsPerThreadgroup >= 768,
-            prefillQK.maxTotalThreadsPerThreadgroup >= 384,
+            partial.maxTotalThreadsPerThreadgroup >= 64 * shape.headsPerKV,
+            selectedPartial.maxTotalThreadsPerThreadgroup >= 64 * shape.headsPerKV,
+            prefillQK.maxTotalThreadsPerThreadgroup >= shape.tileThreads,
             prefillPV.maxTotalThreadsPerThreadgroup >= 256,
             prefillQK.staticThreadgroupMemoryLength <= 15360,
             prefillPV.staticThreadgroupMemoryLength <= 11264
@@ -245,7 +268,7 @@ public final class PinnedAttention {
     }
 
     private static func makePipeline(
-        _ library: MTLLibrary, _ device: MTLDevice, _ name: String, pagedKV: Bool,
+        _ library: MTLLibrary, _ device: MTLDevice, _ name: String, pagedKV: Bool, shape: QwenShape,
         threads explicitThreads: Int? = nil
     ) throws -> MTLComputePipelineState {
         guard let function = library.makeFunction(name: name) else { throw EngineError("Missing pinned attention kernel \(name)") }
@@ -259,9 +282,9 @@ public final class PinnedAttention {
             } else if name.contains("softmax") {
                 threads = 1024
             } else if name == "origami_compact_qk_reuse" || name == "origami_compact_qk_reuse_dbuf" {
-                threads = 384
+                threads = shape.tileThreads
             } else if name == "origami_compact_pv_reuse_kv" {
-                threads = 768
+                threads = shape.kvQuads * 256
             } else if ["origami_compact_prepare", "origami_compact_union_prepare", "origami_compact_pv_reuse"].contains(name) {
                 threads = 256
             } else {
@@ -283,7 +306,8 @@ public final class PinnedAttention {
             let descriptor = MTLComputePipelineDescriptor()
             descriptor.computeFunction = function
             descriptor.label = name
-            descriptor.maxTotalThreadsPerThreadgroup = name == "origami_sdpa_vector" ? 1024 : 768
+            // The partial kernels' group is 32 lanes x the heads of a KV head x 2 rows (768 in Flash).
+            descriptor.maxTotalThreadsPerThreadgroup = name == "origami_sdpa_vector" ? 1024 : 64 * shape.headsPerKV
             return try device.makeComputePipelineState(descriptor: descriptor, options: [], reflection: nil)
         }
         let descriptor = MTLComputePipelineDescriptor()
@@ -296,7 +320,7 @@ public final class PinnedAttention {
     /// no threadgroup memory. Created on first use; an unavailable geometry is an error, never a fallback.
     private func exactStripePipeline() throws -> MTLComputePipelineState {
         if let exactStripePV { return exactStripePV }
-        let made = try Self.makePipeline(library, device, "origami_pv_direct_stripe_c64", pagedKV: pagedKV, threads: 128)
+        let made = try Self.makePipeline(library, device, "origami_pv_direct_stripe_c64", pagedKV: pagedKV, shape: modelShape, threads: 128)
         guard made.threadExecutionWidth == 32, made.maxTotalThreadsPerThreadgroup >= 128, made.staticThreadgroupMemoryLength == 0 else {
             throw EngineError(
                 "Direct stripe PV exceeded its 128-thread register geometry: \(made.staticThreadgroupMemoryLength) bytes, \(made.maxTotalThreadsPerThreadgroup) threads"
@@ -310,13 +334,15 @@ public final class PinnedAttention {
     private func exactCompactPipelines() throws -> (qk: MTLComputePipelineState, pv: MTLComputePipelineState) {
         if let exactCompactQK, let exactCompactPV { return (exactCompactQK, exactCompactPV) }
         guard fusedPrefill else { throw EngineError("Exact compact kernels require compact-reuse fused prefill") }
-        let qk = try Self.makePipeline(library, device, "origami_compact_qk_reuse_dbuf", pagedKV: pagedKV)
-        guard qk.threadExecutionWidth == 32, qk.maxTotalThreadsPerThreadgroup >= 384, qk.staticThreadgroupMemoryLength <= 15360 else {
+        let qk = try Self.makePipeline(library, device, "origami_compact_qk_reuse_dbuf", pagedKV: pagedKV, shape: modelShape)
+        guard qk.threadExecutionWidth == 32, qk.maxTotalThreadsPerThreadgroup >= modelShape.tileThreads,
+            qk.staticThreadgroupMemoryLength <= 15360
+        else {
             throw EngineError(
                 "Double-buffered compact QK exceeded its threadgroup owner: \(qk.staticThreadgroupMemoryLength) bytes, \(qk.maxTotalThreadsPerThreadgroup) threads"
             )
         }
-        let pv = try Self.makePipeline(library, device, "origami_pv_direct_compact_c64", pagedKV: pagedKV, threads: 128)
+        let pv = try Self.makePipeline(library, device, "origami_pv_direct_compact_c64", pagedKV: pagedKV, shape: modelShape, threads: 128)
         guard pv.threadExecutionWidth == 32, pv.maxTotalThreadsPerThreadgroup >= 128, pv.staticThreadgroupMemoryLength == 0 else {
             throw EngineError(
                 "Direct compact PV exceeded its 128-thread register geometry: \(pv.staticThreadgroupMemoryLength) bytes, \(pv.maxTotalThreadsPerThreadgroup) threads"
@@ -340,7 +366,7 @@ public final class PinnedAttention {
         if let pagedVariant { return pagedVariant }
         let made = try PinnedAttention(
             ledger: ledger, architecture: architecture, batched: batched, pagedKV: true, registerDecode: registerDecode,
-            fusedPrefill: fusedPrefill)
+            fusedPrefill: fusedPrefill, shape: modelShape, maximumKeys: maximumKeys)
         made.compactPVGrouped = compactPVGrouped
         made.qsaExactKernels = qsaExactKernels
         made.fusedSparsePrefill = fusedSparsePrefill
@@ -351,7 +377,16 @@ public final class PinnedAttention {
     package func makePagedStorage(capacityTokens: Int) throws -> QSAPagedAttentionStorage {
         let variant = try sharedVariant()
         return try QSAPagedAttentionStorage(
-            device: device, ledger: ledger, arguments: variant.pageArguments!, capacityTokens: capacityTokens)
+            device: device, ledger: ledger, arguments: variant.pageArguments!, capacityTokens: capacityTokens, maximumKeys: maximumKeys)
+    }
+    /// The build's address space in the library text: pages of the K/V table (`QSAPagedAttentionStorage`) and its
+    /// argument ids, and the 64-bit words of the compact softmax's round mask. The narrow build's are the literals it had.
+    static func contextDefines(maximumKeys: Int) -> String {
+        let pages = maximumKeys / 256
+        return [
+            ("ORIGAMI_KV_PAGES", pages), ("ORIGAMI_KV_NEW_KEYS", 2 * pages), ("ORIGAMI_KV_NEW_VALUES", 2 * pages + 1),
+            ("ORIGAMI_KV_OFFSET", 2 * pages + 2), ("ORIGAMI_ROUND_WORDS", maximumKeys / narrowContext),
+        ].map { "#define \($0.0) \($0.1)\n" }.joined()
     }
 
     private func registerPipeline(partitions: Int) throws -> MTLComputePipelineState {
@@ -425,14 +460,17 @@ public final class PinnedAttention {
 
     /// One unit contains two query tokens and four heads sharing one KV head.
     /// The final unit group can contain fewer query rows without changing its
-    /// score stride. Geometry is checked before multiplication or admission.
-    public static func unfusedBatchPlan(queries: Int, keys: Int) throws -> UnfusedBatchPlan {
+    /// score stride. Geometry is checked before multiplication or admission. `maximumKeys`: the build's (the narrow one's
+    /// unless given).
+    public static func unfusedBatchPlan(
+        queries: Int, keys: Int, shape: QwenShape = ModelLayout.shape, maximumKeys: Int = narrowContext
+    ) throws -> UnfusedBatchPlan {
         guard (3...maximumQueries).contains(queries), keys >= queries,
-            keys <= ModelContract.maximumContext
+            keys <= maximumKeys
         else {
             throw EngineError("Invalid batched pinned attention geometry")
         }
-        let units = ((queries + 1) / 2) * 6
+        let units = ((queries + 1) / 2) * shape.headQuads
         let stripeBytes = 8 * keys * 2
         let perBatch = min(units, maximumScoreScratchBytes / stripeBytes)
         guard perBatch > 0 else { throw EngineError("Pinned attention stripe exceeds scratch limit") }
@@ -442,7 +480,7 @@ public final class PinnedAttention {
     }
 
     public static func vectorPartitions(keys: Int, queries: Int, architecture: Architecture) throws -> Int {
-        guard (1...ModelContract.maximumContext).contains(keys), (1...2).contains(queries), keys >= queries else {
+        guard (1...maximumContext).contains(keys), (1...2).contains(queries), keys >= queries else {
             throw EngineError("Invalid pinned vector attention geometry")
         }
         if keys < (architecture == .small ? 4096 : 1024) { return 0 }
@@ -469,16 +507,17 @@ public final class PinnedAttention {
         oldValues: [UInt16], newValues: [UInt16],
         selectedPositions: [[UInt32]], decodeStorage: QSADecodeStorage? = nil
     ) throws -> [Float] {
-        guard !queries.isEmpty, queries.count % 6144 == 0,
-            queries.count / 6144 <= Self.maximumQueries,
+        let width = modelShape.attentionWidth
+        guard !queries.isEmpty, queries.count % width == 0,
+            queries.count / width <= Self.maximumQueries,
             oldKeys.count % 512 == 0, newKeys.count % 512 == 0,
             oldKeys.count == oldValues.count, newKeys.count == newValues.count,
-            oldKeys.count / 512 <= ModelContract.maximumContext,
-            newKeys.count / 512 <= ModelContract.maximumContext - oldKeys.count / 512
+            oldKeys.count / 512 <= maximumKeys,
+            newKeys.count / 512 <= maximumKeys - oldKeys.count / 512
         else {
             throw EngineError("Invalid pinned attention input geometry")
         }
-        let rows = queries.count / 6144
+        let rows = queries.count / width
         let keys = (oldKeys.count + newKeys.count) / 512
         guard keys >= rows, selectedPositions.count == rows else { throw EngineError("Invalid pinned attention key domain") }
         let causalOffset = keys - rows
@@ -534,17 +573,18 @@ public final class PinnedAttention {
                 if partitions == 0 {
                     try encode(
                         command, vector, [query, key, value, ids, counts, output], shape,
-                        grid: MTLSize(width: 24, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+                        grid: MTLSize(width: modelShape.heads, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
                 } else {
-                    let intermediate = try buffer("intermediate", rows * 24 * partitions * 256 * 2)
-                    let sums = try buffer("sums", rows * 24 * partitions * 4)
-                    let maxima = try buffer("maxima", rows * 24 * partitions * 4)
+                    let intermediate = try buffer("intermediate", rows * modelShape.heads * partitions * 256 * 2)
+                    let sums = try buffer("sums", rows * modelShape.heads * partitions * 4)
+                    let maxima = try buffer("maxima", rows * modelShape.heads * partitions * 4)
                     try encode(
                         command, partial, [query, key, value, ids, counts, intermediate, sums, maxima], shape,
-                        grid: MTLSize(width: 2, height: 1, depth: partitions), group: MTLSize(width: 32, height: 12, depth: rows))
+                        grid: MTLSize(width: 2, height: 1, depth: partitions),
+                        group: MTLSize(width: 32, height: modelShape.headsPerKV, depth: rows))
                     try encode(
                         command, finish, [intermediate, sums, maxima, output], shape,
-                        grid: MTLSize(width: 24, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+                        grid: MTLSize(width: modelShape.heads, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
                 }
             } else if batched {
                 let scores = try allocate(bytes: batchedScratchBytes(rows: rows, keys: keys))
@@ -557,7 +597,7 @@ public final class PinnedAttention {
                 let softmaxThreads = keys <= 4096 ? ((keys + 127) / 128) * 32 : 1024
                 for rowBase in Swift.stride(from: 0, to: rows, by: 8) {
                     let stripeRows = min(8, rows - rowBase)
-                    for head in 0..<24 {
+                    for head in 0..<modelShape.heads {
                         let shape = [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(rowBase), UInt32(stripeRows), UInt32(head)]
                         try encode(
                             command, qk, [query, key, ids, counts, stripe], shape,
@@ -588,9 +628,9 @@ public final class PinnedAttention {
         queries: [Float], state: QSAState, newKeys: [UInt16], newValues: [UInt16],
         selectedPositions: [[UInt32]], storage provided: QSAPagedAttentionStorage? = nil
     ) throws -> [Float] {
-        let rows = queries.count / 6144
+        let rows = queries.count / modelShape.attentionWidth
         let keys = state.offset + rows
-        guard state.pages != nil, !queries.isEmpty, queries.count % 6144 == 0, (1...256).contains(rows),
+        guard state.pages != nil, !queries.isEmpty, queries.count % modelShape.attentionWidth == 0, (1...256).contains(rows),
             newKeys.count == rows * 512, newValues.count == newKeys.count, selectedPositions.count == rows
         else {
             throw EngineError("Invalid shared-prefix host attention geometry")
@@ -694,7 +734,7 @@ public final class PinnedAttention {
         package let intermediateBytes, sumsBytes, maximaBytes, scoreBytes: Int
     }
     package func bufferScratchPlan(rows: Int, keys: Int) throws -> BufferScratchPlan {
-        guard (1...Self.maximumQueries).contains(rows), (rows...ModelContract.maximumContext).contains(keys) else {
+        guard (1...Self.maximumQueries).contains(rows), (rows...maximumKeys).contains(keys) else {
             throw EngineError("Invalid encoded attention geometry")
         }
         if rows <= 2 {
@@ -704,8 +744,9 @@ public final class PinnedAttention {
             let selectedTraversal = architecture == .medium && partitions >= 256
             let positionBytes = selectedTraversal ? rows * partitions * (1 + (keys + partitions - 1) / partitions) * 4 : 0
             return BufferScratchPlan(
-                intermediateBytes: rows * 24 * partitions * 256 * 2,
-                sumsBytes: rows * 24 * partitions * 4, maximaBytes: rows * 24 * partitions * 4, scoreBytes: positionBytes)
+                intermediateBytes: rows * modelShape.heads * partitions * 256 * 2,
+                sumsBytes: rows * modelShape.heads * partitions * 4, maximaBytes: rows * modelShape.heads * partitions * 4,
+                scoreBytes: positionBytes)
         }
         return BufferScratchPlan(
             intermediateBytes: 0, sumsBytes: 0, maximaBytes: 0,
@@ -719,7 +760,7 @@ public final class PinnedAttention {
         ids: MTLBuffer, counts: MTLBuffer
     ) throws -> EncodedPositions {
         let rows = selected.count
-        guard (1...Self.maximumQueries).contains(rows), (rows...ModelContract.maximumContext).contains(keys),
+        guard (1...Self.maximumQueries).contains(rows), (rows...maximumKeys).contains(keys),
             command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             ids !== counts, ids.device.registryID == device.registryID, counts.device.registryID == device.registryID
         else {
@@ -772,8 +813,8 @@ public final class PinnedAttention {
         let counts = positions.counts
         let p = try bufferScratchPlan(rows: rows, keys: keys)
         var spans: [(MTLBuffer, Int)] = [
-            (query, rows * 6144 * 2),
-            (ids, rows * stride * 4), (counts, rows * 4), (output, rows * 6144 * 4),
+            (query, rows * modelShape.attentionWidth * 2),
+            (ids, rows * stride * 4), (counts, rows * 4), (output, rows * modelShape.attentionWidth * 4),
         ]
         if pagedKV {
             guard key === value, indirectResources?.isEmpty == false, let pageArguments else {
@@ -798,7 +839,7 @@ public final class PinnedAttention {
             try encode(
                 command, registerPipeline(partitions: partitions), [query, key, value, ids, counts, output],
                 [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(partitions)],
-                grid: MTLSize(width: 24, height: 1, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+                grid: MTLSize(width: modelShape.heads, height: 1, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
             registerDispatches += 1
             return
         }
@@ -814,7 +855,7 @@ public final class PinnedAttention {
                         scratch.intermediate!, scratch.sums!, scratch.maxima!, output,
                     ],
                     [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(partitions)],
-                    grid: MTLSize(width: 24, height: 1, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+                    grid: MTLSize(width: modelShape.heads, height: 1, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
                 longFusedDispatches += 1
                 return
             }
@@ -825,7 +866,7 @@ public final class PinnedAttention {
             if partitions == 0 {
                 try encode(
                     command, vector, [query, key, value, ids, counts, output], shape,
-                    grid: MTLSize(width: 24, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+                    grid: MTLSize(width: modelShape.heads, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
             } else {
                 let intermediate = scratch.intermediate!
                 let sums = scratch.sums!
@@ -837,15 +878,17 @@ public final class PinnedAttention {
                         grid: MTLSize(width: rows, height: 1, depth: 1), group: MTLSize(width: 1, height: 1, depth: 1))
                     try encode(
                         command, selectedPartial, [query, key, value, partitioned, counts, intermediate, sums, maxima], shape,
-                        grid: MTLSize(width: 2, height: 1, depth: partitions), group: MTLSize(width: 32, height: 12, depth: rows))
+                        grid: MTLSize(width: 2, height: 1, depth: partitions),
+                        group: MTLSize(width: 32, height: modelShape.headsPerKV, depth: rows))
                 } else {
                     try encode(
                         command, partial, [query, key, value, ids, counts, intermediate, sums, maxima], shape,
-                        grid: MTLSize(width: 2, height: 1, depth: partitions), group: MTLSize(width: 32, height: 12, depth: rows))
+                        grid: MTLSize(width: 2, height: 1, depth: partitions),
+                        group: MTLSize(width: 32, height: modelShape.headsPerKV, depth: rows))
                 }
                 try encode(
                     command, finish, [intermediate, sums, maxima, output], shape,
-                    grid: MTLSize(width: 24, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+                    grid: MTLSize(width: modelShape.heads, height: rows, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
             }
         } else if batched {
             try encodeBatched(
@@ -857,7 +900,7 @@ public final class PinnedAttention {
             let softmaxThreads = keys <= 4096 ? ((keys + 127) / 128) * 32 : 1024
             for rowBase in Swift.stride(from: 0, to: rows, by: 8) {
                 let stripeRows = min(8, rows - rowBase)
-                for head in 0..<24 {
+                for head in 0..<modelShape.heads {
                     let shape = [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(rowBase), UInt32(stripeRows), UInt32(head)]
                     try encode(
                         command, qk, [query, key, ids, counts, stripe], shape,
@@ -874,10 +917,10 @@ public final class PinnedAttention {
     }
 
     private func batchedScratchBytes(rows: Int, keys: Int) throws -> Int {
-        if fusedPrefill { return try CompactPrefillReuse.layout(rows: rows, keys: keys).bytes }
+        if fusedPrefill { return try CompactPrefillReuse.layout(rows: rows, keys: keys, shape: modelShape).bytes }
         return try keys >= CompactSelectedAttention.minimumKeys
-            ? CompactSelectedAttention.layout(rows: rows).bytes
-            : Self.unfusedBatchPlan(queries: rows, keys: keys).scoreScratchBytes
+            ? CompactSelectedAttention.layout(rows: rows, shape: modelShape).bytes
+            : Self.unfusedBatchPlan(queries: rows, keys: keys, shape: modelShape, maximumKeys: maximumKeys).scoreScratchBytes
     }
 
     private func encodeBatched(
@@ -908,7 +951,7 @@ public final class PinnedAttention {
                 output: output, scores: scores, rows: rows, keys: keys, stride: stride)
             return
         }
-        let layout = try CompactSelectedAttention.layout(rows: rows)
+        let layout = try CompactSelectedAttention.layout(rows: rows, shape: modelShape)
         let shape = [UInt32(rows), UInt32(keys), UInt32(stride)]
         let one = MTLSize(width: 32, height: 1, depth: 1)
         try encode(
@@ -916,15 +959,15 @@ public final class PinnedAttention {
             grid: MTLSize(width: rows, height: 1, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
         try encode(
             command, compactQK, [query, key, ids, counts, scores, scores], shape,
-            grid: MTLSize(width: Self.maximumSelectedKeys, height: rows, depth: 4), group: one,
+            grid: MTLSize(width: Self.maximumSelectedKeys, height: rows, depth: modelShape.heads / modelShape.compactHeads), group: one,
             offsets: [0, 0, 0, 0, 0, layout.probabilitiesOffset])
         try encode(
             command, compactSoftmax, [scores, ids, counts, scores, scores], shape,
-            grid: MTLSize(width: rows, height: 24, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1),
+            grid: MTLSize(width: rows, height: modelShape.heads, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1),
             offsets: [layout.probabilitiesOffset, 0, 0, 0, layout.defaultsOffset])
         try encode(
             command, compactPV, [scores, value, ids, counts, scores, scores, output], shape,
-            grid: MTLSize(width: 32, height: ((rows + 1) / 2) * 6, depth: 1), group: one,
+            grid: MTLSize(width: 32, height: ((rows + 1) / 2) * modelShape.headQuads, depth: 1), group: one,
             offsets: [layout.probabilitiesOffset, 0, 0, 0, 0, layout.defaultsOffset, 0])
     }
 
@@ -933,7 +976,7 @@ public final class PinnedAttention {
         _ command: MTLCommandBuffer, ids: MTLBuffer, counts: MTLBuffer,
         scores: MTLBuffer, rows: Int, keys: Int, stride: Int
     ) throws -> CompactPrefillReuse.Layout {
-        let layout = try CompactPrefillReuse.layout(rows: rows, keys: keys)
+        let layout = try CompactPrefillReuse.layout(rows: rows, keys: keys, shape: modelShape)
         guard fusedPrefill, stride > 0 && stride <= Self.maximumSelectedKeys,
             scores.length >= layout.bytes, ids.length >= rows * stride * 4, counts.length >= rows * 4
         else {
@@ -959,7 +1002,7 @@ public final class PinnedAttention {
         let compact = layout.compact
         let shape = [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(layout.unionWordsPerGroup), UInt32(layout.maximumUnionTiles)]
         if fusedSparsePrefill {
-            let fused = try FusedSparsePrefillAttention.layout(layout, rows: rows, keys: keys)
+            let fused = try FusedSparsePrefillAttention.layout(layout, rows: rows, keys: keys, shape: modelShape)
             let shape = shape + [UInt32(fused.groups), UInt32(fused.splitTiles), UInt32(fused.splits)]
             try encode(
                 command, fusedSparseLists!, [scores, scores, scores, scores], shape,
@@ -967,40 +1010,41 @@ public final class PinnedAttention {
                 offsets: [0, layout.unionIDsOffset, layout.unionCountsOffset, fused.masksOffset])
             try encode(
                 command, fusedSparseAttention!, [query, key, value, scores, scores, scores, scores, scores], shape,
-                grid: .init(width: fused.splits, height: fused.groups, depth: 2), group: .init(width: 384, height: 1, depth: 1),
+                grid: .init(width: fused.splits, height: fused.groups, depth: 2),
+                group: .init(width: modelShape.tileThreads, height: 1, depth: 1),
                 offsets: [0, 0, 0, layout.unionIDsOffset, layout.unionCountsOffset, fused.masksOffset, 0, fused.statisticsOffset])
             try encode(
                 command, fusedSparseReduce!, [scores, scores, counts, value, output], shape,
-                grid: .init(width: 24, height: rows, depth: 1), group: .init(width: 256, height: 1, depth: 1),
+                grid: .init(width: modelShape.heads, height: rows, depth: 1), group: .init(width: 256, height: 1, depth: 1),
                 offsets: [0, fused.statisticsOffset, 0, 0, 0])
             fusedSparseCalls += 1
             return
         }
-        // `qsa_exact_kernels`: the same dispatch grids and buffers; the double-buffered QK keeps 384 threads,
+        // `qsa_exact_kernels`: the same dispatch grids and buffers; the double-buffered QK keeps the tile's threads,
         // the direct PV runs one 128-thread group per 8-row unit (one SIMD group per 64 value columns).
         let exact = qsaExactKernels ? try exactCompactPipelines() : nil
         let qkGrid = MTLSize(width: (layout.maximumUnionTiles + 15) / 16, height: (rows + 7) / 8, depth: 2)
         try encode(
             command, exact?.qk ?? compactReuseQK!, [query, key, ids, counts, scores, scores, fusedPrefillCounters!, scores, scores], shape,
-            grid: qkGrid, group: .init(width: 384, height: 1, depth: 1),
+            grid: qkGrid, group: .init(width: modelShape.tileThreads, height: 1, depth: 1),
             offsets: [0, 0, 0, 0, 0, compact.probabilitiesOffset, 0, layout.unionIDsOffset, layout.unionCountsOffset])
         if exact != nil { exactQKGroups += UInt64(qkGrid.width * qkGrid.height * qkGrid.depth) }
         if diagnosticCompactReuseQKOnly { return }
         try encode(
             command, compactReuseSoftmax!, [scores, ids, counts, scores, scores, fusedPrefillCounters!], shape,
-            grid: .init(width: rows, height: 24, depth: 1), group: .init(width: 1024, height: 1, depth: 1),
+            grid: .init(width: rows, height: modelShape.heads, depth: 1), group: .init(width: 1024, height: 1, depth: 1),
             offsets: [compact.probabilitiesOffset, 0, 0, 0, compact.defaultsOffset, 0])
         let pvPipeline: MTLComputePipelineState
         let pvGroups: Int
         let pvThreads: Int
         if let exact {
             pvPipeline = exact.pv
-            pvGroups = ((rows + 1) / 2) * 6
+            pvGroups = ((rows + 1) / 2) * modelShape.headQuads
             pvThreads = 128
         } else {
             pvPipeline = compactPVGrouped ? compactReusePVGrouped! : compactReusePV!
-            pvGroups = ((rows + 1) / 2) * (compactPVGrouped ? 2 : 6)
-            pvThreads = compactPVGrouped ? 768 : 256
+            pvGroups = ((rows + 1) / 2) * (compactPVGrouped ? modelShape.kvHeads : modelShape.headQuads)
+            pvThreads = compactPVGrouped ? modelShape.kvQuads * 256 : 256
         }
         try encode(
             command, pvPipeline, [scores, value, ids, counts, scores, scores, output, fusedPrefillCounters!], shape,
@@ -1016,9 +1060,11 @@ public final class PinnedAttention {
         ids: MTLBuffer, counts: MTLBuffer, output: MTLBuffer, scores: MTLBuffer,
         rows: Int, keys: Int, stride: Int
     ) throws {
-        let plan = try Self.unfusedBatchPlan(queries: rows, keys: keys)
-        let perBatch = (plan.unitsPerBatch / 24) * 24
-        guard rows == 256, (256...7680).contains(keys), perBatch >= 24,
+        let plan = try Self.unfusedBatchPlan(queries: rows, keys: keys, shape: modelShape, maximumKeys: maximumKeys)
+        // A QK group covers 8 queries: as many units as heads (4 query pairs x heads / 4).
+        let unitsPerGroup = modelShape.heads
+        let perBatch = (plan.unitsPerBatch / unitsPerGroup) * unitsPerGroup
+        guard rows == 256, (256...7680).contains(keys), perBatch >= unitsPerGroup,
             scores.length >= plan.scoreScratchBytes
         else { throw EngineError("Invalid prefill reuse stripe geometry") }
         let softmax = keys <= 4096 ? batchedSoftmaxShort : batchedSoftmaxLong
@@ -1030,8 +1076,8 @@ public final class PinnedAttention {
             let shape = [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(firstUnit), UInt32(count)]
             try encode(
                 command, prefillQK, [query, key, ids, counts, scores], shape,
-                grid: MTLSize(width: (keys + 127) / 128, height: (count + 23) / 24, depth: 2),
-                group: MTLSize(width: 384, height: 1, depth: 1))
+                grid: MTLSize(width: (keys + 127) / 128, height: (count + unitsPerGroup - 1) / unitsPerGroup, depth: 2),
+                group: MTLSize(width: modelShape.tileThreads, height: 1, depth: 1))
             try encode(
                 command, softmax, [scores], shape,
                 grid: MTLSize(width: 8, height: count, depth: 1),
@@ -1051,7 +1097,7 @@ public final class PinnedAttention {
         ids: MTLBuffer, counts: MTLBuffer, output: MTLBuffer, scores: MTLBuffer,
         rows: Int, keys: Int, stride: Int
     ) throws {
-        let plan = try Self.unfusedBatchPlan(queries: rows, keys: keys)
+        let plan = try Self.unfusedBatchPlan(queries: rows, keys: keys, shape: modelShape, maximumKeys: maximumKeys)
         let softmax = keys <= 4096 ? batchedSoftmaxShort : batchedSoftmaxLong
         let softmaxThreads = keys <= 4096 ? ((keys + 127) / 128) * 32 : 1024
         for firstUnit in Swift.stride(from: 0, to: plan.units, by: plan.unitsPerBatch) {
@@ -1070,10 +1116,20 @@ public final class PinnedAttention {
     }
 
     public func makeDecodeStorage(capacityTokens: Int) throws -> QSADecodeStorage {
-        guard (1...ModelContract.maximumContext).contains(capacityTokens) else { throw EngineError("Invalid decode mirror capacity") }
+        try Self.requireContext(capacityTokens, maximum: maximumKeys)
         let keys = try allocate(bytes: capacityTokens * 512 * 2)
         let values = try allocate(bytes: capacityTokens * 512 * 2)
         return try QSADecodeStorage(capacityTokens: capacityTokens, keys: keys, values: values)
+    }
+
+    /// Refuses a store for more tokens than the attention was built for (`maximumKeys`).
+    package static func requireContext(_ tokens: Int, maximum: Int) throws {
+        guard tokens >= 1 else { throw EngineError("Invalid QSA attention store capacity \(tokens)") }
+        guard tokens <= maximum else {
+            throw EngineError(
+                "A context of \(tokens) tokens is beyond the \(maximum) the attention stores are built for",
+                code: "context_exceeded")
+        }
     }
 
     private func allocate(bytes: Int) throws -> MTLBuffer {
@@ -1143,10 +1199,10 @@ public final class PinnedAttention {
             device float *out [[buffer(5)]], constant uint *shape [[buffer(6)]],
             uint3 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
-            uint head = group.x, row = group.y, kv = head / 12, n = shape[1];
+            uint head = group.x, row = group.y, kv = head / SHAPE_HEADS_PER_KV, n = shape[1];
             float q[8], o[8] = {0};
             threadgroup float outputs[1024], maxima[32], sums[32];
-            for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * 24 + head) * 256 + lane * 8 + j]);
+            for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * SHAPE_HEADS + head) * 256 + lane * 8 + j]);
             float maximum = -FLT_MAX, sum = 0;
             for (uint key = sg; key < n; key += 32) {
                 if (selected(ids + row * shape[2], counts[row], key)) {
@@ -1170,7 +1226,7 @@ public final class PinnedAttention {
                 o[j] = sum == 0 ? o[j] : o[j] / sum;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (lane == 0) for (uint j = 0; j < 8; ++j) out[(row * 24 + head) * 256 + sg * 8 + j] = round_bf16(o[j]);
+            if (lane == 0) for (uint j = 0; j < 8; ++j) out[(row * SHAPE_HEADS + head) * 256 + sg * 8 + j] = round_bf16(o[j]);
         }
 
         // MLX sdpa_vector_2pass_1: grid (2 KV heads, 1, P partitions), threadgroup (32 lanes, 12 heads,
@@ -1182,9 +1238,9 @@ public final class PinnedAttention {
             device ushort *out [[buffer(5)]], device float *sums [[buffer(6)]], device float *maxima [[buffer(7)]],
             constant uint *shape [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
             uint3 local [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-            uint kv = group.x, block = group.z, row = local.z, head = kv * 12 + local.y, blocks = shape[3];
+            uint kv = group.x, block = group.z, row = local.z, head = kv * SHAPE_HEADS_PER_KV + local.y, blocks = shape[3];
             float q[8], o[8] = {0};
-            for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * 24 + head) * 256 + lane * 8 + j]);
+            for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * SHAPE_HEADS + head) * 256 + lane * 8 + j]);
             float maximum = -FLT_MAX, sum = 0;
             for (uint key = block; key < shape[1]; key += blocks) {
                 if (selected(ids + row * shape[2], counts[row], key)) {
@@ -1232,9 +1288,9 @@ public final class PinnedAttention {
             device ushort *out [[buffer(5)]], device float *sums [[buffer(6)]], device float *maxima [[buffer(7)]],
             constant uint *shape [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
             uint3 local [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-            uint kv = group.x, block = group.z, row = local.z, head = kv * 12 + local.y, blocks = shape[3];
+            uint kv = group.x, block = group.z, row = local.z, head = kv * SHAPE_HEADS_PER_KV + local.y, blocks = shape[3];
             float q[8], o[8] = {0};
-            for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * 24 + head) * 256 + lane * 8 + j]);
+            for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * SHAPE_HEADS + head) * 256 + lane * 8 + j]);
             float maximum = -FLT_MAX, sum = 0;
             uint bucketStride = (shape[1] + blocks - 1) / blocks;
             uint base = row * blocks * (bucketStride + 1), count = ids[base + block];
@@ -1278,7 +1334,7 @@ public final class PinnedAttention {
                 o[j] = simd_sum(outputs[sg * 32 + lane]); o[j] = sum == 0 ? o[j] : o[j] / sum;
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            if (lane == 0) for (uint j = 0; j < 8; ++j) out[(row * 24 + head) * 256 + sg * 8 + j] = round_bf16(o[j]);
+            if (lane == 0) for (uint j = 0; j < 8; ++j) out[(row * SHAPE_HEADS + head) * 256 + sg * 8 + j] = round_bf16(o[j]);
         }
 
         // Steel GEMM's float-accumulator 8x8 MMA fragments, advancing K by eight.
@@ -1292,8 +1348,8 @@ public final class PinnedAttention {
             for (uint d = 0; d < 256; d += 8) {
                 for (uint index = lane; index < 64; index += 32) {
                     uint row = index / 8, col = index % 8;
-                    as[index] = row < rows ? round_bf16(0.0625f * load_bf16(queries[((rowBase + row) * 24 + head) * 256 + d + col])) : 0.0f;
-                    bs[index] = keyBase + col < n ? load_bf16(origami_key_bits(keys, (keyBase + col) * 512 + (head / 12) * 256 + d + row)) : 0.0f;
+                    as[index] = row < rows ? round_bf16(0.0625f * load_bf16(queries[((rowBase + row) * SHAPE_HEADS + head) * 256 + d + col])) : 0.0f;
+                    bs[index] = keyBase + col < n ? load_bf16(origami_key_bits(keys, (keyBase + col) * 512 + (head / SHAPE_HEADS_PER_KV) * 256 + d + row)) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_load(a, as, 8); simdgroup_load(b, bs, 8); simdgroup_multiply_accumulate(c, a, b, c);
@@ -1377,14 +1433,14 @@ public final class PinnedAttention {
                 for (uint index = lane; index < 64; index += 32) {
                     uint row = index / 8, col = index % 8;
                     as[index] = row < rows && key + col < n ? load_bf16(probabilities[row * n + key + col]) : 0.0f;
-                    bs[index] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + (head / 12) * 256 + column + col)) : 0.0f;
+                    bs[index] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + (head / SHAPE_HEADS_PER_KV) * 256 + column + col)) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_load(a, as, 8); simdgroup_load(b, bs, 8); simdgroup_multiply_accumulate(c, a, b, c);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             simdgroup_store(c, cs, 8); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint index = lane; index < 64; index += 32) if (index / 8 < rows) out[((rowBase + index / 8) * 24 + head) * 256 + column + index % 8] = round_bf16(cs[index]);
+            for (uint index = lane; index < 64; index += 32) if (index / 8 < rows) out[((rowBase + index / 8) * SHAPE_HEADS + head) * 256 + column + index % 8] = round_bf16(cs[index]);
         }
 
         // Batched prefill groups two query tokens across four heads of one KV head.
@@ -1394,7 +1450,7 @@ public final class PinnedAttention {
             device const uint *ids [[buffer(2)]], device const uint *counts [[buffer(3)]], device ushort *scores [[buffer(4)]],
             constant uint *shape [[buffer(5)]], uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
             uint n = shape[1], unit = shape[3] + group.y;
-            uint rowBase = (unit / 6) * 2, rows = min(2u, shape[0] - rowBase) * 4, head = (unit % 6) * 4, keyBase = group.x * 8;
+            uint rowBase = (unit / SHAPE_HEAD_QUADS) * 2, rows = min(2u, shape[0] - rowBase) * 4, head = (unit % SHAPE_HEAD_QUADS) * 4, keyBase = group.x * 8;
             scores += group.y * 8 * n;
             // All 32 lanes agree before bypassing an entirely masked 8-key tile.
             bool anySelected = false;
@@ -1414,8 +1470,8 @@ public final class PinnedAttention {
             for (uint d = 0; d < 256; d += 8) {
                 for (uint index = lane; index < 64; index += 32) {
                     uint row = index / 8, col = index % 8;
-                    as[index] = row < rows ? round_bf16(0.0625f * load_bf16(queries[((rowBase + row / 4) * 24 + head + row % 4) * 256 + d + col])) : 0.0f;
-                    bs[index] = keyBase + col < n ? load_bf16(origami_key_bits(keys, (keyBase + col) * 512 + (head / 12) * 256 + d + row)) : 0.0f;
+                    as[index] = row < rows ? round_bf16(0.0625f * load_bf16(queries[((rowBase + row / 4) * SHAPE_HEADS + head + row % 4) * 256 + d + col])) : 0.0f;
+                    bs[index] = keyBase + col < n ? load_bf16(origami_key_bits(keys, (keyBase + col) * 512 + (head / SHAPE_HEADS_PER_KV) * 256 + d + row)) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_load(a, as, 8); simdgroup_load(b, bs, 8); simdgroup_multiply_accumulate(c, a, b, c);
@@ -1435,7 +1491,7 @@ public final class PinnedAttention {
             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
             uint tid = localID.x;
             uint n = shape[1], unit = shape[3] + group.y, row = group.x;
-            uint rowBase = (unit / 6) * 2;
+            uint rowBase = (unit / SHAPE_HEAD_QUADS) * 2;
             if (row >= min(2u, shape[0] - rowBase) * 4) return;
             scores += group.y * 8 * n;
             uint offset = row * n + tid * 4;
@@ -1463,7 +1519,7 @@ public final class PinnedAttention {
             uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
             uint tid = localID.x;
             uint n = shape[1], unit = shape[3] + group.y, row = group.x;
-            uint rowBase = (unit / 6) * 2;
+            uint rowBase = (unit / SHAPE_HEAD_QUADS) * 2;
             if (row >= min(2u, shape[0] - rowBase) * 4) return;
             scores += group.y * 8 * n;
             uint base = row * n; threadgroup float maxima[32], sums[32];
@@ -1496,7 +1552,7 @@ public final class PinnedAttention {
             device float *out [[buffer(2)]], constant uint *shape [[buffer(3)]],
             uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
             uint n = shape[1], unit = shape[3] + group.y;
-            uint rowBase = (unit / 6) * 2, rows = min(2u, shape[0] - rowBase) * 4, head = (unit % 6) * 4, column = group.x * 8;
+            uint rowBase = (unit / SHAPE_HEAD_QUADS) * 2, rows = min(2u, shape[0] - rowBase) * 4, head = (unit % SHAPE_HEAD_QUADS) * 4, column = group.x * 8;
             probabilities += group.y * 8 * n;
             threadgroup float as[64], bs[64], cs[64];
             simdgroup_float8x8 a, b, c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -1517,14 +1573,14 @@ public final class PinnedAttention {
                 if (!simd_any(anyProbability)) continue;
                 for (uint index = lane; index < 64; index += 32) {
                     uint row = index / 8, col = index % 8;
-                    bs[index] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + (head / 12) * 256 + column + col)) : 0.0f;
+                    bs[index] = key + row < n ? load_bf16(origami_value_bits(values, (key + row) * 512 + (head / SHAPE_HEADS_PER_KV) * 256 + column + col)) : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_load(a, as, 8); simdgroup_load(b, bs, 8); simdgroup_multiply_accumulate(c, a, b, c);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             simdgroup_store(c, cs, 8); threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint index = lane; index < 64; index += 32) if (index / 8 < rows) out[((rowBase + (index / 8) / 4) * 24 + head + (index / 8) % 4) * 256 + column + index % 8] = round_bf16(cs[index]);
+            for (uint index = lane; index < 64; index += 32) if (index / 8 < rows) out[((rowBase + (index / 8) / 4) * SHAPE_HEADS + head + (index / 8) % 4) * 256 + column + index % 8] = round_bf16(cs[index]);
         }
         """#
 }

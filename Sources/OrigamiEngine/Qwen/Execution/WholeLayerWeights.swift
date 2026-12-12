@@ -17,7 +17,7 @@ private enum WholeConstantAssociation { nonisolated(unsafe) static var key: UInt
 /// Build the complete immutable reader set before publishing any of it. The
 /// same transaction is exercised with lightweight readers in standalone checks.
 package enum WholeTokenPlanConstruction {
-    static let layerCount = 48
+    static var layerCount: Int { ModelLayout.shape.layers }
     package static let metadataBytes: UInt64 = 65_536
 
     package static func prepare<Owner>(

@@ -29,7 +29,7 @@ package final class DecodeEarlyDemand {
                 WholeExecutionWorkspace.Slot.hcAFlags, .hcMFlags, .attentionInjectionFlags,
                 .routerFlags, .gdnPrepareFlags, .gdnGateFlags, .qsaPoolFlags, .qsaSelectionFlags, .qsaGateFlags,
             ] {
-                flags.append((next[role], role == .hcAFlags || role == .hcMFlags ? 80 : 1))
+                flags.append((next[role], role == .hcAFlags || role == .hcMFlags ? ModelLayout.shape.hidden / 32 : 1))
             }
             for role in [WholeExecutionWorkspace.Slot.sharedFlags, .combinationFlags, .finalInjectionFlags] {
                 flags.append((preceding[role], 1))
@@ -47,10 +47,10 @@ package final class DecodeEarlyDemand {
             let w = weights.contents().assumingMemoryBound(to: Float.self)
             var ids: [Int] = []
             var sum: Float = 0
-            for rank in 0..<10 {
+            for rank in 0..<ModelLayout.shape.expertsPerToken {
                 let id = Int(p[rank * 2 + 1])
                 let weight = w[rank]
-                guard (0..<512).contains(id), !ids.contains(id), weight.isFinite, weight >= 0 else {
+                guard (0..<ModelLayout.shape.experts).contains(id), !ids.contains(id), weight.isFinite, weight >= 0 else {
                     throw EngineError("Signalled routing IDs/probabilities are invalid")
                 }
                 ids.append(id)

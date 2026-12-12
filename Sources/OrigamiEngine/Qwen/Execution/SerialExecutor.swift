@@ -2,7 +2,7 @@ import Foundation
 import Metal
 
 /// The model executor: runs the prefill scopes and decode tokens of one sequence at a time
-/// through the 48 layers, with explicit chronological state, canonical (fixed-order) reductions
+/// through the model's layers, with explicit chronological state, canonical (fixed-order) reductions
 /// and no inference framework. The whole-schedule paths (forwardWholePrefill, forwardWholeDecode,
 /// the MTP pair step) encode GPU commands per layer; a tile or layer whose exception flags are set
 /// is replayed on the original host-joined path, so a flagged value never reaches the state.
@@ -41,7 +41,7 @@ public final class SerialExecutor {
     package var nextPrefillScope: [Int]?
     private var pendingPLEPrefetch: (prefix: [Int64], ids: [Int], prefetch: PLERowPrefetch)?
     /// Host-stage prefetch: embedding rows read concurrently before the expert read-ahead (and the
-    /// next scope's rows behind layers 2-47, adopted only for identical tokens), and dense layer
+    /// next scope's rows behind layers 2 onward, adopted only for identical tokens), and dense layer
     /// weights warmed into the resident caches ahead of the prefill layer loop.
     private let hostStagePrefetch: Bool
     /// Decode next-layer pre-routing (see DecodePrerouting); its counters live in the whole schedule.
@@ -84,8 +84,10 @@ public final class SerialExecutor {
             }
             if ledger.optionalGrowthAllowed, let device = MTLCreateSystemDefaultDevice() {
                 do {
-                    let slots = DelayedExpertSchedule(policy: policy, layers: ModelContract.layers).slots
-                    delayedStorage = try (0..<slots).map { _ in try DelayedExpertStorage(device: device, ledger: ledger, hidden: 2560) }
+                    let slots = DelayedExpertSchedule(policy: policy, layers: ModelLayout.shape.layers).slots
+                    delayedStorage = try (0..<slots).map { _ in
+                        try DelayedExpertStorage(device: device, ledger: ledger, hidden: ModelLayout.shape.hidden)
+                    }
                     delayedRead = expertExecution!.makeDelayedRead()
                 } catch let error as EngineError where error.code == "insufficient_memory" {
                     delayedStorage = []
@@ -220,7 +222,7 @@ public final class SerialExecutor {
             throw EngineError("hc_decode_fusion requires fused_hc_decode", code: "invalid_configuration")
         }
         self.hcDecodeFusion = hcDecodeFusion
-        let fileBacked = fileBackedContext ?? (contextLimit == ConversationGeometry.maximumFileContext)
+        let fileBacked = fileBackedContext ?? (contextLimit >= ConversationGeometry.minimumFileContext)
         guard
             !registerQSADecode
                 || (wholeExecutionSchedule && ConversationGeometry.inMemory(contextLimit, fileBacked: fileBacked) && pinnedAttention
@@ -356,7 +358,7 @@ public final class SerialExecutor {
             throw EngineError("Fused prefill requires batched pinned attention")
         }
         guard !batchedPinnedAttention || pinnedAttention else { throw EngineError("batched_pinned_attention requires pinned_attention") }
-        guard (2...ModelContract.maximumContext).contains(contextLimit) else { throw EngineError("Invalid served context") }
+        guard (2...ModelLayout.shape.servedContext).contains(contextLimit) else { throw EngineError("Invalid served context") }
         guard !fusedExperts || experts.mode != .legacyOriginal else { throw EngineError("Fused experts require pinned slab records") }
         guard (1...8).contains(expertCommandBatch), expertCommandBatch == 1 || (fusedExperts && experts.mode != .legacyOriginal) else {
             throw EngineError("Expert command batching requires one to eight jobs and fused slab execution", code: "invalid_configuration")
@@ -430,14 +432,14 @@ public final class SerialExecutor {
                 ? try {
                     let attention = try PinnedAttention(
                         ledger: ledger, architecture: .medium, batched: batchedPinnedAttention,
-                        registerDecode: registerQSADecode, fusedPrefill: fusedSelectedPrefillAttention)
+                        registerDecode: registerQSADecode, fusedPrefill: fusedSelectedPrefillAttention, context: contextLimit)
                     attention.compactPVGrouped = compactPVGrouped
                     attention.qsaExactKernels = qsaExactKernels
                     attention.fusedSparsePrefill = fusedSparsePrefillAttention
                     if qsaExactKernels { try attention.prepareExactKernels() }
                     return attention
                 }() : nil, batchedRoPE: batchedRoPE, pinnedRoPE: pinnedRoPE ? try PinnedRoPE(ledger: ledger) : nil,
-            pinnedIndexer: pinnedIndexer ? try PinnedIndexer(ledger: ledger) : nil,
+            pinnedIndexer: pinnedIndexer ? try PinnedIndexer(ledger: ledger, context: contextLimit) : nil,
             hyperConnectionEpilogue: fusedHCEpilogue
                 ? try FusedHyperConnection(arithmetic: kernels.arithmetic, ledger: ledger, minimumRows: fusedHCMinRows) : nil,
             gdnPreparation: gdnHelper,
@@ -756,7 +758,9 @@ public final class SerialExecutor {
 
     /// A single arithmetic tile. Larger read scopes must use forwardScope so
     /// projection shapes and the enclosing MoE dispatch remain explicit.
-    public func forward(_ ids: [Int], state: SequenceState, maximumLayers: Int = 48, returnLogits: Bool = true) throws -> [Float] {
+    public func forward(
+        _ ids: [Int], state: SequenceState, maximumLayers: Int = ModelLayout.shape.layers, returnLogits: Bool = true
+    ) throws -> [Float] {
         guard !ids.isEmpty, ids.count <= 256 else { throw EngineError("Invalid reference tile") }
         return try forwardScope(ids, computeTile: ids.count, state: state, maximumLayers: maximumLayers, returnLogits: returnLogits)
     }
@@ -766,7 +770,7 @@ public final class SerialExecutor {
     /// State becomes reusable only after all layers commit this scope.
     public func forwardScope(
         _ ids: [Int], computeTile: Int, state: SequenceState,
-        maximumLayers: Int = 48, returnLogits: Bool = true
+        maximumLayers: Int = ModelLayout.shape.layers, returnLogits: Bool = true
     ) throws -> [Float] {
         // Includes short prefill tails and final readout bridges. Escaped
         // persistent storage retains its own charge; all GPU/I/O work joins
@@ -784,7 +788,7 @@ public final class SerialExecutor {
     ) throws -> [Float] {
         try autoreleasepool {
             try forwardScopeImpl(
-                ids, computeTile: 256, state: state, maximumLayers: 48,
+                ids, computeTile: 256, state: state, maximumLayers: ModelLayout.shape.layers,
                 returnLogits: returnLogits, conversationCapture: capture)
         }
     }
@@ -793,12 +797,13 @@ public final class SerialExecutor {
         _ ids: [Int], computeTile: Int, state: SequenceState,
         maximumLayers: Int, returnLogits: Bool, conversationCapture: ConversationScopeCapture?
     ) throws -> [Float] {
+        let s = ModelLayout.shape
         let mixedLayout =
             raggedPrefillScope && computeTile == 256 && ids.count % 256 != 0
             ? try WholePrefillScope.layout(tokens: ids.count, allowTail: true, admitSmallScope: prefillDeviceTail) : nil
         guard active == state.id, !executingScope, !ids.isEmpty, ids.count <= 8192,
             (1...256).contains(computeTile), ids.count % computeTile == 0 || mixedLayout != nil,
-            ids.count <= state.capacity - state.tokenCount, (1...48).contains(maximumLayers)
+            ids.count <= state.capacity - state.tokenCount, (1...s.layers).contains(maximumLayers)
         else {
             throw EngineError("Invalid reference read scope")
         }
@@ -811,7 +816,7 @@ public final class SerialExecutor {
             && ids.count == 1 && computeTile == 1
         guard
             conversationCapture == nil
-                || (wholeSchedule != nil && !wholeDecode && maximumLayers == 48 && computeTile == 256 && state.pageArena != nil)
+                || (wholeSchedule != nil && !wholeDecode && maximumLayers == s.layers && computeTile == 256 && state.pageArena != nil)
         else {
             throw EngineError("Intra-scope checkpoints require the actual complete whole-prefill schedule")
         }
@@ -861,10 +866,10 @@ public final class SerialExecutor {
             var embeddings = try weights.embedding(ids)
             try state.images?.inject(into: &embeddings, start: state.tokenCount)
             var residual: [Float] = []
-            residual.reserveCapacity(ids.count * 10_240)
+            residual.reserveCapacity(ids.count * s.wide)
             for token in ids.indices {
-                let row = embeddings[(token * 2560)..<((token + 1) * 2560)]
-                for _ in 0..<4 { residual.append(contentsOf: row) }
+                let row = embeddings[(token * s.hidden)..<((token + 1) * s.hidden)]
+                for _ in 0..<s.streams { residual.append(contentsOf: row) }
             }
             let history = state.history + ids.map(Int64.init)
             let historyBase = state.history.count
@@ -876,13 +881,13 @@ public final class SerialExecutor {
                     var inputs: [Float] = []
                     var injections: [Float] = []
                     bases.reserveCapacity(residual.count)
-                    inputs.reserveCapacity(ids.count * 2560)
-                    injections.reserveCapacity(ids.count * 4)
+                    inputs.reserveCapacity(ids.count * s.hidden)
+                    injections.reserveCapacity(ids.count * s.streams)
                     for lo in stride(from: 0, to: ids.count, by: computeTile) {
                         try boundary()
                         let hi = lo + computeTile
                         try autoreleasepool {
-                            var hidden = Array(residual[(lo * 10_240)..<(hi * 10_240)])
+                            var hidden = Array(residual[(lo * s.wide)..<(hi * s.wide)])
                             if layer == 1 {
                                 let begin = max(0, historyBase + lo - 2)
                                 let extra = try ple.call(
@@ -919,7 +924,7 @@ public final class SerialExecutor {
                 }
                 progressObserver?(state.tokenCount, ids.count, layer + 1)
             }
-            guard maximumLayers == 48 else {
+            guard maximumLayers == s.layers else {
                 state.valid = false
                 return residual
             }
@@ -930,10 +935,10 @@ public final class SerialExecutor {
                     try weights.enterLayer(nil)
                     for lo in stride(from: 0, to: ids.count, by: computeTile) {
                         let mixed = try math.hyperConnection(
-                            residual: Array(residual[(lo * 10_240)..<((lo + computeTile) * 10_240)]),
+                            residual: Array(residual[(lo * s.wide)..<((lo + computeTile) * s.wide)]),
                             base: "model.hyper_connection_mixer", useCombine: false
                         ).mixed
-                        if lo + computeTile == ids.count { logits = try weights.linear(Array(mixed.suffix(2560)), name: "lm_head") }
+                        if lo + computeTile == ids.count { logits = try weights.linear(Array(mixed.suffix(s.hidden)), name: "lm_head") }
                     }
                 }
             }
@@ -955,7 +960,7 @@ public final class SerialExecutor {
     }
 
     private func inject(_ output: [Float], into residual: [Float], gates: [Float]) throws -> [Float] {
-        if let residualInjection, residualInjection.usesGPU(rows: residual.count / 10240) {
+        if let residualInjection, residualInjection.usesGPU(rows: residual.count / ModelLayout.shape.wide) {
             return try residualInjection.evaluate(output: output, residual: residual, gates: gates, shouldContinue: shouldContinue)
         }
         return try FusedResidualInjection.reference(output: output, residual: residual, gates: gates)
@@ -970,6 +975,8 @@ public final class SerialExecutor {
     ) throws {
         let sorted = selectedRows.keys.sorted()
         let recordsPerBatch = min(expertCommandBatch, window.maximumBatchCount)
+        let hidden = ModelLayout.shape.hidden
+        let topK = ModelLayout.shape.expertsPerToken
         for start in stride(from: 0, to: sorted.count, by: recordsPerBatch) {
             try boundary()
             let experts = Array(sorted[start..<min(start + recordsPerBatch, sorted.count)])
@@ -991,14 +998,14 @@ public final class SerialExecutor {
                     try weights.expertBatch(jobs, shouldContinue: self.shouldContinue) { index, output in
                         let destination = destinations[index]
                         let positions = selectedRows[destination.expert]!
-                        guard output.count == (destination.upper - destination.lower) * 2560 else {
+                        guard output.count == (destination.upper - destination.lower) * hidden else {
                             throw EngineError("Expert command batch returned an invalid tile")
                         }
                         for row in destination.lower..<destination.upper {
                             let position = positions[row]
-                            let source = (row - destination.lower) * 2560
-                            let target = (position.0 * 10 + position.1) * 2560
-                            contributions.replaceSubrange(target..<(target + 2560), with: output[source..<(source + 2560)])
+                            let source = (row - destination.lower) * hidden
+                            let target = (position.0 * topK + position.1) * hidden
+                            contributions.replaceSubrange(target..<(target + hidden), with: output[source..<(source + hidden)])
                         }
                     }
                     jobs.removeAll(keepingCapacity: true)
@@ -1014,14 +1021,14 @@ public final class SerialExecutor {
                         // phase workspace bound. Metal allocations are charged
                         // separately by the joined command implementation.
                         if deviceWorkspace != nil {
-                            let slots = positions[lower..<upper].map { UInt32($0.0 * 10 + $0.1) }
+                            let slots = positions[lower..<upper].map { UInt32($0.0 * topK + $0.1) }
                             deviceJobs.append(
                                 FusedExpertExecution.DeviceJob(
                                     expert: expert, slots: slots, buffer: buffers[index],
                                     groupedExpert: grouped, simdMatrix: weights.simdMatrix))
                             if deviceJobs.count == expertCommandBatch { try flush() }
                         } else {
-                            let input = positions[lower..<upper].flatMap { Array(x[($0.0 * 2560)..<(($0.0 + 1) * 2560)]) }
+                            let input = positions[lower..<upper].flatMap { Array(x[($0.0 * hidden)..<(($0.0 + 1) * hidden)]) }
                             jobs.append(
                                 FusedExpertExecution.Job(
                                     input: input, buffer: buffers[index],
@@ -1037,33 +1044,38 @@ public final class SerialExecutor {
     }
 
     private func moe(_ x: [Float], layer: Int, computeTile: Int, deviceBudget: PrefillMoEBudget? = nil) throws -> [Float] {
-        let tokens = x.count / 2560
+        let s = ModelLayout.shape
+        let hidden = s.hidden
+        let topK = s.expertsPerToken
+        let columns = s.experts
+        let tokens = x.count / hidden
         let base = "model.layers.\(layer).mlp"
         // Routing and shared projections preserve the original compute shapes.
         var logits: [Float] = []
         for lo in stride(from: 0, to: tokens, by: computeTile) {
             logits.append(
                 contentsOf: try weights.linear(
-                    Array(x[(lo * 2560)..<((lo + computeTile) * 2560)]),
+                    Array(x[(lo * hidden)..<((lo + computeTile) * hidden)]),
                     name: base + ".gate", outputBF16: false))
         }
-        BatchedTopIndices.maskColumns(&logits, columns: 512, eligible: ModelLayout.routedExperts)
+        BatchedTopIndices.maskColumns(&logits, columns: columns, eligible: ModelLayout.routedExperts)
         var selectedBatch: [[UInt32]] = []
         if let selector {
             for lo in stride(from: 0, to: tokens, by: computeTile) {
                 selectedBatch.append(
                     contentsOf: try selector.topIndices(
-                        scores: Array(logits[(lo * 512)..<((lo + computeTile) * 512)]), columns: 512, count: 10))
+                        scores: Array(logits[(lo * columns)..<((lo + computeTile) * columns)]), columns: columns, count: topK))
             }
         }
         var ids: [[Int]] = []
         var scores: [[Float]] = []
         var selectedLogits: [Float] = []
-        selectedLogits.reserveCapacity(tokens * 10)
+        selectedLogits.reserveCapacity(tokens * topK)
         var selectedRows: [Int: [(Int, Int)]] = [:]
         for row in 0..<tokens {
-            let values = Array(logits[(row * 512)..<((row + 1) * 512)])
-            let selected = try (selector == nil ? weights.kernels.topIndices(scores: values, count: 10) : selectedBatch[row]).map(Int.init)
+            let values = Array(logits[(row * columns)..<((row + 1) * columns)])
+            let selected = try (selector == nil ? weights.kernels.topIndices(scores: values, count: topK) : selectedBatch[row]).map(
+                Int.init)
             selectedLogits.append(contentsOf: selected.map { values[$0] })
             let maximum = selected.map { values[$0] }.max()!
             let exponentials = selected.map { expf(values[$0] - maximum) }
@@ -1074,9 +1086,9 @@ public final class SerialExecutor {
             for (rank, expert) in selected.enumerated() { selectedRows[expert, default: []].append((row, rank)) }
         }
         if let reductions {
-            let pinned = try reductions.softmax(rows: selectedLogits, width: 10)
+            let pinned = try reductions.softmax(rows: selectedLogits, width: topK)
             guard pinned.allSatisfy({ $0.isFinite && $0 >= 0 }) else { throw EngineError("Nonfinite pinned router probabilities") }
-            scores = (0..<tokens).map { Array(pinned[($0 * 10)..<(($0 + 1) * 10)]) }
+            scores = (0..<tokens).map { Array(pinned[($0 * topK)..<(($0 + 1) * topK)]) }
         }
         let deviceWorkspace: PrefillMoEWorkspace?
         if let deviceBudget, let prefillMoETransfer {
@@ -1087,14 +1099,14 @@ public final class SerialExecutor {
         }
         let gathered = tokens == 1 && expertExecution?.isDecodePhase == true ? gatheredExperts : nil
         var gatheredRouted: [Float]?
-        var contributions = deviceWorkspace == nil && gathered == nil ? [Float](repeating: 0, count: tokens * 10 * 2560) : []
+        var contributions = deviceWorkspace == nil && gathered == nil ? [Float](repeating: 0, count: tokens * topK * hidden) : []
         func sharedExpert() throws -> (value: [Float], gate: [Float]) {
             var shared: [Float] = []
             var sharedGate: [Float] = []
             shared.reserveCapacity(x.count)
             sharedGate.reserveCapacity(tokens)
             for lo in stride(from: 0, to: tokens, by: computeTile) {
-                let tile = Array(x[(lo * 2560)..<((lo + computeTile) * 2560)])
+                let tile = Array(x[(lo * hidden)..<((lo + computeTile) * hidden)])
                 let gate = try weights.linear(tile, name: base + ".shared_expert.gate_proj")
                 let up = try weights.linear(tile, name: base + ".shared_expert.up_proj")
                 let activation = zip(gate, up).map { LayerArithmetic.round(weights.kernels.arithmetic.silu($0) * $1) }
@@ -1144,11 +1156,11 @@ public final class SerialExecutor {
                 let grouped = groupedExpertPrefill && computeTile >= 256
                 func evaluate(_ buffer: ExpertBuffer?) throws -> [Float] {
                     var output: [Float] = []
-                    output.reserveCapacity(positions.count * 2560)
+                    output.reserveCapacity(positions.count * hidden)
                     for lo in stride(from: 0, to: positions.count, by: 256) {
                         try boundary()
                         let hi = min(positions.count, lo + 256)
-                        let inputs = positions[lo..<hi].flatMap { Array(x[($0.0 * 2560)..<(($0.0 + 1) * 2560)]) }
+                        let inputs = positions[lo..<hi].flatMap { Array(x[($0.0 * hidden)..<(($0.0 + 1) * hidden)]) }
                         if let buffer {
                             output.append(
                                 contentsOf: try weights.expert(
@@ -1162,8 +1174,8 @@ public final class SerialExecutor {
                 let output: [Float]
                 if let window { output = try window.consume(expert: expert) { try evaluate($0) } } else { output = try evaluate(nil) }
                 for (index, position) in positions.enumerated() {
-                    let start = (position.0 * 10 + position.1) * 2560
-                    contributions.replaceSubrange(start..<(start + 2560), with: output[(index * 2560)..<((index + 1) * 2560)])
+                    let start = (position.0 * topK + position.1) * hidden
+                    contributions.replaceSubrange(start..<(start + hidden), with: output[(index * hidden)..<((index + 1) * hidden)])
                 }
             }
         }
@@ -1188,15 +1200,15 @@ public final class SerialExecutor {
         }
         var result = [Float](repeating: 0, count: x.count)
         for row in 0..<tokens {
-            for column in 0..<2560 {
+            for column in 0..<hidden {
                 var sum: Float = 0
                 if let routed {
-                    sum = routed[row * 2560 + column]
+                    sum = routed[row * hidden + column]
                 } else {
-                    for rank in 0..<10 { sum += contributions[(row * 10 + rank) * 2560 + column] * scores[row][rank] }
+                    for rank in 0..<topK { sum += contributions[(row * topK + rank) * hidden + column] * scores[row][rank] }
                 }
-                result[row * 2560 + column] = LayerArithmetic.round(
-                    LayerArithmetic.round(sum) + LayerArithmetic.round(shared[row * 2560 + column] * sharedGate[row]))
+                result[row * hidden + column] = LayerArithmetic.round(
+                    LayerArithmetic.round(sum) + LayerArithmetic.round(shared[row * hidden + column] * sharedGate[row]))
             }
         }
         return result
@@ -1210,7 +1222,8 @@ extension SerialExecutor {
         selectedRows.filter { $0.value.contains { $0.0 >= from } }
     }
     static func lastRows(_ residual: [Float], count: Int, keep: Int) -> [[Float]] {
-        (max(0, count - keep)..<count).map { Array(residual[($0 * 10240)..<(($0 + 1) * 10240)]) }
+        let wide = ModelLayout.shape.wide
+        return (max(0, count - keep)..<count).map { Array(residual[($0 * wide)..<(($0 + 1) * wide)]) }
     }
     /// The MTP head's ten routed experts on the GPU (records in the head's own buffer), weighted and summed.
     package func mtpExperts(_ x: [Float], head: MTPHead, ids: [Int], weights gates: [Float]) throws -> [Float] {
@@ -1218,7 +1231,7 @@ extension SerialExecutor {
         let bytes = AffineFormat(bits: 4, group: 64).expertRecordBytes
         return try schedule.gathered.evaluate(
             x, records: ids.map { .init(buffer: head.experts, offset: $0 * bytes) },
-            canonicalRanks: Array(0..<10), weights: gates)
+            canonicalRanks: Array(0..<ModelLayout.shape.expertsPerToken), weights: gates)
     }
     package func embeddingRow(_ id: Int) throws -> [Float] {
         try weights.enterLayer(nil)
@@ -1310,7 +1323,10 @@ extension SerialExecutor {
         let p = try schedule.pairTile()
         let tiles = [try schedule.decodeTile(0), try schedule.decodeTile(1)]
         let groupBytes = GatheredExpertDecode.deferredGridBytes
-        if pairGrids == nil { pairGrids = weights.kernels.device.makeBuffer(length: 48 * 2 * groupBytes, options: .storageModeShared) }
+        let s = ModelLayout.shape
+        if pairGrids == nil {
+            pairGrids = weights.kernels.device.makeBuffer(length: s.layers * 2 * groupBytes, options: .storageModeShared)
+        }
         guard let grids = pairGrids else { throw unsupported("no grid buffer") }
         // Hold growth first, so no slab is added after the residency set's buffers are taken.
         execution.holdSlabGrowth(true)
@@ -1323,21 +1339,22 @@ extension SerialExecutor {
         try weights.enterLayer(nil)
         let embedding = try weights.embedding(ids)
         for row in 0..<2 {
-            for branch in 0..<4 {
+            for branch in 0..<s.streams {
                 try schedule.copy(
-                    Array(embedding[(row * 2560)..<((row + 1) * 2560)]), to: p[.residual], offset: (row * 10240 + branch * 2560) * 4)
+                    Array(embedding[(row * s.hidden)..<((row + 1) * s.hidden)]), to: p[.residual],
+                    offset: (row * s.wide + branch * s.hidden) * 4)
             }
         }
         let history = state.history + ids.map(Int64.init)
         var gpuSeconds = 0.0
 
         var segmentStart = 0
-        while segmentStart < 48 {
-            let segmentEnd = segmentStart == 0 ? 0 : min(47, (segmentStart / 4) * 4 + 3)
+        while segmentStart < s.layers {
+            let segmentEnd = segmentStart == 0 ? 0 : min(s.layers - 1, (segmentStart / 4) * 4 + 3)
             try boundary()
             try autoreleasepool {
                 if segmentStart == 1 {
-                    let old = try schedule.read(p[.result], count: 2 * 10240)
+                    let old = try schedule.read(p[.result], count: 2 * s.wide)
                     let extra = try ple.call(old, history: history, newCount: 2, state: &state.ple)
                     try schedule.copy(zip(old, extra).map { LayerArithmetic.round($0 + $1) }, to: p[.residual])
                 }
@@ -1365,11 +1382,14 @@ extension SerialExecutor {
                     try schedule.layer.encodeShared(command, weights: owner, workspace: p)
                     let epoch = execution.holdForGPU(layer: layer)
                     guard let toRows = command.makeBlitCommandEncoder() else { throw unsupported("blit unavailable") }
+                    let (pairs, gates, mixed) = (s.expertsPerToken * 8, s.expertsPerToken * 4, s.hidden * 2)
                     for (row, t) in tiles.enumerated() {
-                        toRows.copy(from: p[.routerPairs], sourceOffset: row * 80, to: t[.routerPairs], destinationOffset: 0, size: 80)
-                        toRows.copy(from: p[.routerWeights], sourceOffset: row * 40, to: t[.routerWeights], destinationOffset: 0, size: 40)
                         toRows.copy(
-                            from: p[.mixedMoEBF16], sourceOffset: row * 5120, to: t[.mixedMoEBF16], destinationOffset: 0, size: 5120)
+                            from: p[.routerPairs], sourceOffset: row * pairs, to: t[.routerPairs], destinationOffset: 0, size: pairs)
+                        toRows.copy(
+                            from: p[.routerWeights], sourceOffset: row * gates, to: t[.routerWeights], destinationOffset: 0, size: gates)
+                        toRows.copy(
+                            from: p[.mixedMoEBF16], sourceOffset: row * mixed, to: t[.mixedMoEBF16], destinationOffset: 0, size: mixed)
                     }
                     toRows.endEncoding()
                     for (row, t) in tiles.enumerated() {
@@ -1381,7 +1401,8 @@ extension SerialExecutor {
                     }
                     guard let back = command.makeBlitCommandEncoder() else { throw unsupported("blit unavailable") }
                     for (row, t) in tiles.enumerated() {
-                        back.copy(from: t[.routed], sourceOffset: 0, to: p[.routed], destinationOffset: row * 10240, size: 10240)
+                        back.copy(
+                            from: t[.routed], sourceOffset: 0, to: p[.routed], destinationOffset: row * s.hidden * 4, size: s.hidden * 4)
                     }
                     back.endEncoding()
                     try schedule.layer.encodeMix(command, workspace: p)
@@ -1391,7 +1412,7 @@ extension SerialExecutor {
                 for layer in segmentStart...segmentEnd {
                     for row in 0..<2 {
                         let found = grids.contents().load(fromByteOffset: (layer * 2 + row) * groupBytes + 4, as: UInt32.self)
-                        guard found == 10 else {
+                        guard found == s.expertsPerToken else {
                             pairResidentGPUSeconds = gpuSeconds
                             throw EngineError("Pair step: layer \(layer) has experts outside memory", code: "pair_miss")
                         }
@@ -1414,7 +1435,7 @@ extension SerialExecutor {
         var logits: [[Float]] = []
         var hidden: [[Float]] = []
         for row in 0..<2 {
-            let residual = try schedule.read(p[.result], count: 10240, offset: row * 10240)
+            let residual = try schedule.read(p[.result], count: s.wide, offset: row * s.wide)
             let mixed = try math.hyperConnection(residual: residual, base: "model.hyper_connection_mixer", useCombine: false).mixed
             logits.append(try weights.linear(mixed, name: "lm_head"))
             hidden.append(residual)
@@ -1441,16 +1462,18 @@ extension SerialExecutor {
         try boundary()
         let p = try schedule.pairTile()
         let rowTiles = [try schedule.decodeTile(0), try schedule.decodeTile(1)]
+        let s = ModelLayout.shape
         try weights.enterLayer(nil)
         let embedding = try weights.embedding(ids)
         for row in 0..<2 {
-            for branch in 0..<4 {
+            for branch in 0..<s.streams {
                 try schedule.copy(
-                    Array(embedding[(row * 2560)..<((row + 1) * 2560)]), to: p[.residual], offset: (row * 10240 + branch * 2560) * 4)
+                    Array(embedding[(row * s.hidden)..<((row + 1) * s.hidden)]), to: p[.residual],
+                    offset: (row * s.wide + branch * s.hidden) * 4)
             }
         }
         let history = state.history + ids.map(Int64.init)
-        for layer in 0..<48 {
+        for layer in 0..<s.layers {
             try boundary()
             try autoreleasepool {
                 try weights.enterLayer(layer)
@@ -1458,7 +1481,7 @@ extension SerialExecutor {
                     throw unsupported("layer \(layer) has no whole owner")
                 }
                 if layer == 1 {
-                    let old = try schedule.read(p[.result], count: 2 * 10240)
+                    let old = try schedule.read(p[.result], count: 2 * s.wide)
                     let extra = try ple.call(old, history: history, newCount: 2, state: &state.ple)
                     try schedule.copy(zip(old, extra).map { LayerArithmetic.round($0 + $1) }, to: p[.residual])
                 }
@@ -1477,9 +1500,9 @@ extension SerialExecutor {
                 for row in 0..<2 {
                     let t = rowTiles[row]
                     t[.mixedMoEBF16].contents().copyMemory(
-                        from: p[.mixedMoEBF16].contents().advanced(by: row * 2560 * 2), byteCount: 2560 * 2)
+                        from: p[.mixedMoEBF16].contents().advanced(by: row * s.hidden * 2), byteCount: s.hidden * 2)
                     t[.routerWeights].contents().copyMemory(
-                        from: p[.routerWeights].contents().advanced(by: row * 10 * 4), byteCount: 10 * 4)
+                        from: p[.routerWeights].contents().advanced(by: row * s.expertsPerToken * 4), byteCount: s.expertsPerToken * 4)
                 }
                 let union = Array(Set(routing.ids[0] + routing.ids[1])).sorted()
                 let window = try execution.makeWindow(
@@ -1508,8 +1531,8 @@ extension SerialExecutor {
                     guard let blit = command.makeBlitCommandEncoder() else { throw EngineError("Pair routed copy unavailable") }
                     for row in 0..<2 {
                         blit.copy(
-                            from: rowTiles[row][.routed], sourceOffset: 0, to: p[.routed], destinationOffset: row * 2560 * 4, size: 2560 * 4
-                        )
+                            from: rowTiles[row][.routed], sourceOffset: 0, to: p[.routed], destinationOffset: row * s.hidden * 4,
+                            size: s.hidden * 4)
                     }
                     blit.endEncoding()
                     try schedule.layer.encodeMix(command, workspace: p)
@@ -1527,7 +1550,7 @@ extension SerialExecutor {
         var logits: [[Float]] = []
         var hidden: [[Float]] = []
         for row in 0..<2 {
-            let residual = try schedule.read(p[.result], count: 10240, offset: row * 10240)
+            let residual = try schedule.read(p[.result], count: s.wide, offset: row * s.wide)
             let mixed = try math.hyperConnection(residual: residual, base: "model.hyper_connection_mixer", useCombine: false).mixed
             logits.append(try weights.linear(mixed, name: "lm_head"))
             hidden.append(residual)
@@ -1626,13 +1649,14 @@ extension SerialExecutor {
                     }
                     let post = storage.post.contents().assumingMemoryBound(to: Float.self)
                     let streams = targetStorage[.afterAttention].contents().assumingMemoryBound(to: Float.self)
+                    let hidden = ModelLayout.shape.hidden
                     for contribution in group {
-                        let expert = targetStorage.experts.down.contents().assumingMemoryBound(to: Float.self) + contribution.rank * 2560
-                        for d in 0..<4 {
-                            for j in 0..<2560 {
+                        let expert = targetStorage.experts.down.contents().assumingMemoryBound(to: Float.self) + contribution.rank * hidden
+                        for d in 0..<ModelLayout.shape.streams {
+                            for j in 0..<hidden {
                                 let delta = LayerArithmetic.round(expert[j] * contribution.gate)
-                                streams[d * 2560 + j] = LayerArithmetic.round(
-                                    streams[d * 2560 + j] + LayerArithmetic.round(delta * post[d]))
+                                streams[d * hidden + j] = LayerArithmetic.round(
+                                    streams[d * hidden + j] + LayerArithmetic.round(delta * post[d]))
                             }
                         }
                     }
@@ -1744,9 +1768,10 @@ extension SerialExecutor {
             _ = try schedule.decodeTile(1)  // Both generations admitted before state mutation.
             try weights.enterLayer(nil)
             let embedding = try weights.embedding([id])
-            for branch in 0..<4 { try schedule.copy(embedding, to: first[.residual], offset: branch * 2560 * 4) }
+            let shape = ModelLayout.shape
+            for branch in 0..<shape.streams { try schedule.copy(embedding, to: first[.residual], offset: branch * shape.hidden * 4) }
             let history = state.history + [Int64(id)]
-            // Device PLE reads this token's 16 rows while layers 0 and 1 are prepared.
+            // Device PLE reads this token's 16 rows (`pleHeads`) while layers 0 and 1 are prepared.
             let deviceDecode = devicePLE != nil && !ple.hasCapture && maximumLayers > 1
             var tokenRows: PLERowPrefetch?
             if deviceDecode {
@@ -1767,7 +1792,7 @@ extension SerialExecutor {
                     deviceWork = (devicePLE, devicePLEDecodeWorkspace!, projections, rows)
                 } else if layerIndex == 1 {
                     if deviceDecode { devicePLE?.recordFallback() }
-                    let old = try schedule.read(s[.residual], count: 10240)
+                    let old = try schedule.read(s[.residual], count: shape.wide)
                     let extra = try ple.call(old, history: history, newCount: 1, state: &state.ple)
                     try schedule.copy(zip(old, extra).map { LayerArithmetic.round($0 + $1) }, to: s[.residual])
                 }
@@ -1776,7 +1801,7 @@ extension SerialExecutor {
                     var command = try schedule.command("whole-decode-first-router")
                     if let work = deviceWork {
                         let waited = try work.rows.wait(shouldContinue: shouldContinue)
-                        work.ple.recordRows(requested: 16, read: work.rows.uniqueRows, waitSeconds: waited, decode: true)
+                        work.ple.recordRows(requested: shape.pleHeads, read: work.rows.uniqueRows, waitSeconds: waited, decode: true)
                         let packed = try work.rows.packed(tokens: 0..<1)
                         try packed.withUnsafeBytes {
                             try work.ple.encode(
@@ -1821,7 +1846,7 @@ extension SerialExecutor {
                 // Quality dial (exact: unchanged): the routed ranks this token keeps. Their renormalised gates are
                 // written before anything that reads them is encoded or signalled; dropped experts are not read
                 // (the window holds only the kept ones) and get a pinned kept record with a zero gate.
-                var gates = Array(routing.probabilities.prefix(10))
+                var gates = Array(routing.probabilities.prefix(shape.expertsPerToken))
                 var kept = sorted
                 try applyQualityDial(
                     layerIndex: layerIndex, routed: routed, gates: &gates, kept: &kept, s: s, schedule: schedule,
@@ -1834,7 +1859,7 @@ extension SerialExecutor {
                 if preencoded != nil {
                     let keys = try sorted.map { try ExpertKey(layer: layerIndex, expert: $0) }
                     onGPU = Set(zip(sorted, execution.gpuComputes(keys, epoch: armedEpoch[generation])).filter(\.1).map(\.0))
-                    if onGPU.count == 10 {
+                    if onGPU.count == shape.expertsPerToken {
                         try schedule.fillPreencoded(tile: generation, workspace: s, records: [], ranks: [])
                         signalled = true
                     }
@@ -1896,8 +1921,8 @@ extension SerialExecutor {
                         let added = delayed!.admit(
                             source: layerIndex, late: ranks, weights: originalGates, experts: routed, capacity: capacity - read.unfinished)
                         guard !added.isEmpty else { return [] }
-                        storage.input.contents().copyMemory(from: s[.mixedMoEBF16].contents(), byteCount: 2560 * 2)
-                        storage.post.contents().copyMemory(from: s[.hcMInjection].contents(), byteCount: 16)
+                        storage.input.contents().copyMemory(from: s[.mixedMoEBF16].contents(), byteCount: shape.hidden * 2)
+                        storage.post.contents().copyMemory(from: s[.hcMInjection].contents(), byteCount: shape.streams * 4)
                         var immediate = originalGates
                         for contribution in added { immediate[contribution.rank] = 0 }
                         try schedule.copy(immediate, to: s[.routerWeights])
@@ -2031,7 +2056,7 @@ extension SerialExecutor {
                                 try schedule.reductions.encodeWeightedExpertReduce10(
                                     command, input: s.experts.down,
                                     weights: s[.routerWeights], output: s[.routed], tokens: 1)
-                            } else if views.count == 10 {
+                            } else if views.count == shape.expertsPerToken {
                                 try schedule.gathered.encodeRegion(
                                     command, inputBF16: s[.mixedMoEBF16], weights: s[.routerWeights],
                                     records: views, canonicalRanks: ranks, output: s[.routed], buffers: s.experts)
@@ -2145,7 +2170,8 @@ extension SerialExecutor {
                         }
                         try weights.enterLayer(layerIndex)
                         if layerIndex % 4 == 3 { try math.retireInvalidWholeMirror(layer: layerIndex, requestID: state.id) }
-                        let values = try wholeOriginalAttention(schedule.read(s[.residual], count: 10240), layer: layerIndex, state: state)
+                        let values = try wholeOriginalAttention(
+                            schedule.read(s[.residual], count: shape.wide), layer: layerIndex, state: state)
                         let result = try originalDecodeMoE(values, layer: layerIndex)
                         try schedule.copy(result, to: s[.result])
                     }
@@ -2163,7 +2189,7 @@ extension SerialExecutor {
                             let next = try schedule.decodeTile(1 - generation)
                             // This path is only first/PLE/repair/cache-bypass;
                             // both source and destination have no live GPU user.
-                            try schedule.copy(schedule.read(s[.result], count: 10240), to: next[.residual])
+                            try schedule.copy(schedule.read(s[.result], count: shape.wide), to: next[.residual])
                         }
                         generation = 1 - generation
                     }
@@ -2233,7 +2259,7 @@ extension SerialExecutor {
                 let resident: Set<Int> =
                     try requestDial.tailSkipMissesOnly ? Set(execution.residentExperts(layer: layerIndex)) : []
                 let ranks = requestDial.keptRanks(gates) { resident.contains(routed[$0]) }
-                if ranks.count < 10 {
+                if ranks.count < ModelLayout.shape.expertsPerToken {
                     gates = QualityDial.gates(gates, kept: ranks)
                     try schedule.copy(gates, to: s[.routerWeights])
                     kept = ranks.map { routed[$0] }.sorted()
@@ -2263,7 +2289,7 @@ extension SerialExecutor {
         if substitutes {
             substitute = { skipped in
                 let ranks = skipped.map { routed.firstIndex(of: $0)! }
-                let logits = try schedule.read(logitBuffer, count: 512)
+                let logits = try schedule.read(logitBuffer, count: ModelLayout.shape.experts)
                 let chosen = QualityDial.substitutes(
                     late: ranks, weights: gates, routed: routed, logits: logits,
                     resident: try execution.residentExperts(layer: layer))
@@ -2288,11 +2314,12 @@ extension SerialExecutor {
         schedule: WholeExecutionSchedule
     ) throws -> [Float] {
         let last = try schedule.decodeTile(generation)
-        guard maximumLayers == 48 else {
+        let wide = ModelLayout.shape.wide
+        guard maximumLayers == ModelLayout.shape.layers else {
             state.valid = false
-            return try schedule.read(last[.result], count: 10240)
+            return try schedule.read(last[.result], count: wide)
         }
-        if captureHiddenRows > 0 { lastHidden = [try schedule.read(last[.result], count: 10240)] }
+        if captureHiddenRows > 0 { lastHidden = [try schedule.read(last[.result], count: wide)] }
         var logits: [Float] = []
         if returnLogits {
             do {
@@ -2304,7 +2331,7 @@ extension SerialExecutor {
                     logits = fastLogits
                 } else {
                     let mixed = try math.hyperConnection(
-                        residual: schedule.read(last[.result], count: 10240),
+                        residual: schedule.read(last[.result], count: wide),
                         base: "model.hyper_connection_mixer", useCombine: false
                     ).mixed
                     logits = try weights.linear(mixed, name: "lm_head")
@@ -2356,22 +2383,25 @@ extension SerialExecutor {
     private func wholeOriginalRoutingShared(_ input: [Float], layer: Int)
         throws -> (routing: WholeLayerExecution.Routing, shared: [Float], gate: [Float])
     {
-        guard let selector, let reductions, input.count % 2560 == 0 else { throw EngineError("Missing original whole replay primitives") }
-        let rows = input.count / 2560
+        let s = ModelLayout.shape
+        guard let selector, let reductions, input.count % s.hidden == 0 else {
+            throw EngineError("Missing original whole replay primitives")
+        }
+        let rows = input.count / s.hidden
         let base = "model.layers.\(layer).mlp"
         var logits = try weights.linear(input, name: base + ".gate", outputBF16: false)
-        BatchedTopIndices.maskColumns(&logits, columns: 512, eligible: ModelLayout.routedExperts)
-        let ids = try selector.topIndices(scores: logits, columns: 512, count: 10).map { $0.map(Int.init) }
+        BatchedTopIndices.maskColumns(&logits, columns: s.experts, eligible: ModelLayout.routedExperts)
+        let ids = try selector.topIndices(scores: logits, columns: s.experts, count: s.expertsPerToken).map { $0.map(Int.init) }
         var selected: [Float] = []
-        selected.reserveCapacity(rows * 10)
+        selected.reserveCapacity(rows * s.expertsPerToken)
         for row in 0..<rows {
-            let values = ids[row].map { logits[row * 512 + $0] }
+            let values = ids[row].map { logits[row * s.experts + $0] }
             let maximum = values.max()!
             let denominator = values.map { expf($0 - maximum) }.reduce(Float(0), +)
             guard denominator.isFinite, denominator > 0 else { throw EngineError("Nonfinite original whole router probabilities") }
             selected.append(contentsOf: values)
         }
-        let probabilities = try reductions.softmax(rows: selected, width: 10)
+        let probabilities = try reductions.softmax(rows: selected, width: s.expertsPerToken)
         guard probabilities.allSatisfy({ $0.isFinite && $0 >= 0 }) else { throw EngineError("Nonfinite pinned whole replay probabilities") }
         let gate = try weights.linear(input, name: base + ".shared_expert.gate_proj")
         let up = try weights.linear(input, name: base + ".shared_expert.up_proj")
@@ -2458,6 +2488,7 @@ extension SerialExecutor {
             // Both admissions precede state mutation; the scope itself keeps
             // device and host portions, including an explicitly admitted small-scope supplement, charged.
             let tileRows = computeTile
+            let shape = ModelLayout.shape
             let s = try schedule.prefillTile(rows: tileRows)
             // Both double-buffer workspaces are admitted before any tile of the scope is submitted.
             let doubleBuffered = prefillDoubleBuffer && tileRows == 256 && ids.count >= 512
@@ -2473,14 +2504,14 @@ extension SerialExecutor {
             // against about 47k on an otherwise idle drive. Rows are hashed from two tokens
             // before the scope, which yields the same rows as each tile's window.
             let devicePrefill = devicePLE != nil && !ple.hasCapture && maximumLayers > 1
-            // Layer 47's routed experts reach only the rows the reply reads: the logits row of the prompt's last scope
-            // and MTP's hidden rows (a prompt cache saves state and those logits only). Their union runs with complete
-            // row sets; the other rows' slots keep stale values nothing reads, and the read-ahead stops at layer 47.
+            // The last layer's routed experts reach only the rows the reply reads: the logits row of the prompt's last
+            // scope and MTP's hidden rows (a prompt cache saves state and those logits only). Their union runs with
+            // complete row sets; the other rows' slots keep stale values nothing reads, and the read-ahead stops before it.
             let keptRows = min(ids.count, max(returnLogits ? 1 : 0, captureHiddenRows))
             let skipFrom =
-                maximumLayers == 48 && keptRows < ids.count && execution.configuration.prefillLayerCommand
+                maximumLayers == shape.layers && keptRows < ids.count && execution.configuration.prefillLayerCommand
                     && math.capture == nil ? ids.count - keptRows : nil
-            let readAheadLayers = skipFrom == nil ? maximumLayers : 47
+            let readAheadLayers = skipFrom == nil ? maximumLayers : shape.layers - 1
             var plePrefetch: PLERowPrefetch?
             var pleWorkspace: DevicePLE.Workspace?
             var pleProjections: DevicePLE.Projections?
@@ -2543,12 +2574,12 @@ extension SerialExecutor {
                 var embedding = try embeddingPrefetch?.embedding() ?? weights.embedding(ids)
                 try state.images?.inject(into: &embedding, start: state.tokenCount)
                 try scope.stageEmbeddings(embedding)
-                schedule.uploaded(ids.count * 10240 * 4)
+                schedule.uploaded(ids.count * shape.wide * 4)
             }
             embeddingPrefetch = nil
             for layerIndex in 0..<maximumLayers {
                 try boundary()
-                let skipping = layerIndex == 47 ? skipFrom : nil
+                let skipping = layerIndex == shape.layers - 1 ? skipFrom : nil
                 let replaysBefore = schedule.prefillReplays
                 densePrefetch?.enter(layerIndex)
                 try weights.enterLayer(layerIndex)
@@ -2564,7 +2595,8 @@ extension SerialExecutor {
                             pleWorkspace = try devicePLE.makeWorkspace(rows: tileRows)
                             let waited = try prefetch.wait(shouldContinue: shouldContinue)
                             devicePLE.recordRows(
-                                requested: ids.count * 16, read: prefetch.uniqueRows, waitSeconds: pleFrontWait + waited, decode: false)
+                                requested: ids.count * shape.pleHeads, read: prefetch.uniqueRows, waitSeconds: pleFrontWait + waited,
+                                decode: false)
                         }
                     }
                     // Double-buffered GDN layers (never layer 1 or a QSA layer): the full tiles run
@@ -2591,7 +2623,7 @@ extension SerialExecutor {
                             let deviceTile = layerIndex == 1 && owner != nil && (rows == tileRows || deviceTail) && pleWorkspace != nil
                             if layerIndex == 1 && !deviceTile {
                                 if devicePrefill { devicePLE?.recordFallback() }
-                                let old = try schedule.read(scope[.residual], count: rows * 10240, offset: start * 10240)
+                                let old = try schedule.read(scope[.residual], count: rows * shape.wide, offset: start * shape.wide)
                                 let begin = max(0, historyBase + start - 2)
                                 // prefill_ple_overlap: the scope already read this tail's rows; take those bytes.
                                 var scopeRows: PLEScopeRowSource?
@@ -2620,7 +2652,10 @@ extension SerialExecutor {
                                     {
                                         var packed = try prefetch.packed(tokens: start..<(start + rows))
                                         // Padding rows repeat the real tokens' packed rows, as padTile repeats their residuals.
-                                        while packed.count < tileRows * 1600 { packed += packed.prefix(tileRows * 1600 - packed.count) }
+                                        let tokenBytes = shape.pleHeads * shape.pleRowBytes
+                                        while packed.count < tileRows * tokenBytes {
+                                            packed += packed.prefix(tileRows * tokenBytes - packed.count)
+                                        }
                                         try packed.withUnsafeBytes {
                                             try devicePLE.encode(
                                                 command, residual: s[.residual], rows: tileRows, packedRows: $0,
@@ -2663,15 +2698,15 @@ extension SerialExecutor {
                                     let original =
                                         try pleResidual
                                         ?? (owner == nil || (rows != tileRows && !deviceTail)
-                                            ? schedule.read(scope[.residual], count: rows * 10240, offset: start * 10240)
-                                            : schedule.read(s[.residual], count: rows * 10240))
+                                            ? schedule.read(scope[.residual], count: rows * shape.wide, offset: start * shape.wide)
+                                            : schedule.read(s[.residual], count: rows * shape.wide))
                                     let values = try wholeOriginalAttention(original, layer: layerIndex, state: state)
                                     let replay = try wholeOriginalRoutingShared(values.input, layer: layerIndex)
                                     for (role, values, width) in [
-                                        (WholePrefillScope.Slot.residual, values.base, 10240),
-                                        (.input, values.input, 2560), (.injection, values.gates, 4),
-                                        (.routingWeights, replay.routing.probabilities, 10),
-                                        (.shared, replay.shared, 2560), (.sharedGate, replay.gate, 1),
+                                        (WholePrefillScope.Slot.residual, values.base, shape.wide),
+                                        (.input, values.input, shape.hidden), (.injection, values.gates, shape.streams),
+                                        (.routingWeights, replay.routing.probabilities, shape.expertsPerToken),
+                                        (.shared, replay.shared, shape.hidden), (.sharedGate, replay.gate, 1),
                                     ] {
                                         try schedule.copy(values, to: scope[role], offset: start * width * 4)
                                     }
@@ -2699,7 +2734,7 @@ extension SerialExecutor {
                         pleWorkspace = nil
                         pleProjections = nil
                         plePrefetch = nil
-                        // This scope's rows are consumed: read the next scope's rows behind layers 2-47.
+                        // This scope's rows are consumed: read the next scope's rows behind layers 2 onward.
                         if devicePrefill, let next = nextScope, !next.isEmpty {
                             let store = weights.store
                             let nextBase = historyBase + ids.count
@@ -2769,18 +2804,18 @@ extension SerialExecutor {
                                 if rows < tileRows && !deviceMix {
                                     // The first full tile already joined the canonical reduction
                                     // for every valid row. Preserve the original short-tile mix.
-                                    let routed = try schedule.read(scope[.routed], count: rows * 2560, offset: start * 2560)
-                                    let shared = try schedule.read(scope[.shared], count: rows * 2560, offset: start * 2560)
+                                    let routed = try schedule.read(scope[.routed], count: rows * shape.hidden, offset: start * shape.hidden)
+                                    let shared = try schedule.read(scope[.shared], count: rows * shape.hidden, offset: start * shape.hidden)
                                     let gate = try schedule.read(scope[.sharedGate], count: rows, offset: start)
                                     let mixed = routed.indices.map { i in
                                         LayerArithmetic.round(
-                                            LayerArithmetic.round(routed[i]) + LayerArithmetic.round(shared[i] * gate[i / 2560]))
+                                            LayerArithmetic.round(routed[i]) + LayerArithmetic.round(shared[i] * gate[i / shape.hidden]))
                                     }
                                     let result = try inject(
                                         mixed,
-                                        into: schedule.read(scope[.residual], count: rows * 10240, offset: start * 10240),
-                                        gates: schedule.read(scope[.injection], count: rows * 4, offset: start * 4))
-                                    try schedule.copy(result, to: scope[.residual], offset: start * 10240 * 4)
+                                        into: schedule.read(scope[.residual], count: rows * shape.wide, offset: start * shape.wide),
+                                        gates: schedule.read(scope[.injection], count: rows * shape.streams, offset: start * shape.streams))
+                                    try schedule.copy(result, to: scope[.residual], offset: start * shape.wide * 4)
                                     return
                                 }
                                 s[.combinationFlags].contents().storeBytes(of: UInt32(0), as: UInt32.self)
@@ -2795,16 +2830,16 @@ extension SerialExecutor {
                                 try schedule.joined(command, shouldContinue: shouldContinue)
                                 if start == 0 { try deviceWorkspace.completeEncodedReduction(command) }
                                 if schedule.flagged(s, [.combinationFlags, .finalInjectionFlags]) {
-                                    let routed = try schedule.read(s[.routed], count: rows * 2560)
-                                    let shared = try schedule.read(s[.sharedOutput], count: rows * 2560)
+                                    let routed = try schedule.read(s[.routed], count: rows * shape.hidden)
+                                    let shared = try schedule.read(s[.sharedOutput], count: rows * shape.hidden)
                                     let gate = try schedule.read(s[.sharedSigmoid], count: rows)
                                     let mixed = routed.indices.map { i in
                                         LayerArithmetic.round(
-                                            LayerArithmetic.round(routed[i]) + LayerArithmetic.round(shared[i] * gate[i / 2560]))
+                                            LayerArithmetic.round(routed[i]) + LayerArithmetic.round(shared[i] * gate[i / shape.hidden]))
                                     }
                                     let result = try inject(
-                                        mixed, into: schedule.read(s[.afterAttention], count: rows * 10240),
-                                        gates: schedule.read(s[.hcMInjection], count: rows * 4))
+                                        mixed, into: schedule.read(s[.afterAttention], count: rows * shape.wide),
+                                        gates: schedule.read(s[.hcMInjection], count: rows * shape.streams))
                                     try schedule.copy(result, to: s[.result])
                                     schedule.replay()
                                 }
@@ -2821,14 +2856,15 @@ extension SerialExecutor {
                 progressObserver?(state.tokenCount, ids.count, layerIndex + 1)
             }
             execution.finishPrefillReadAhead()
-            guard maximumLayers == 48 else {
+            guard maximumLayers == shape.layers else {
                 state.valid = false
-                return try schedule.read(scope[.residual], count: ids.count * 10240)
+                return try schedule.read(scope[.residual], count: ids.count * shape.wide)
             }
             if captureHiddenRows > 0 {
                 let keep = min(captureHiddenRows, ids.count)
                 lastHidden = Self.lastRows(
-                    try schedule.read(scope[.residual], count: keep * 10240, offset: (ids.count - keep) * 10240), count: keep, keep: keep)
+                    try schedule.read(scope[.residual], count: keep * shape.wide, offset: (ids.count - keep) * shape.wide), count: keep,
+                    keep: keep)
             }
             var logits: [Float] = []
             if returnLogits {
@@ -2837,9 +2873,9 @@ extension SerialExecutor {
                     // Only the last tile's last row reaches the LM head; under the skip the earlier rows are stale.
                     for start in stride(from: skipFrom == nil ? 0 : (ids.count - 1) / tileRows * tileRows, to: ids.count, by: tileRows) {
                         let rows = min(tileRows, ids.count - start)
-                        let tile = try schedule.read(scope[.residual], count: rows * 10240, offset: start * 10240)
+                        let tile = try schedule.read(scope[.residual], count: rows * shape.wide, offset: start * shape.wide)
                         let mixed = try math.hyperConnection(residual: tile, base: "model.hyper_connection_mixer", useCombine: false).mixed
-                        if start + rows == ids.count { logits = try weights.linear(Array(mixed.suffix(2560)), name: "lm_head") }
+                        if start + rows == ids.count { logits = try weights.linear(Array(mixed.suffix(shape.hidden)), name: "lm_head") }
                     }
                 }
             }
@@ -2961,13 +2997,15 @@ extension SerialExecutor {
                 let start = tile * tileRows
                 let w = workspaces[tile % 2]
                 let routing: WholeLayerExecution.Routing = try autoreleasepool { () throws -> WholeLayerExecution.Routing in
-                    let original = try schedule.read(w[.residual], count: tileRows * 10240)
+                    let shape = ModelLayout.shape
+                    let original = try schedule.read(w[.residual], count: tileRows * shape.wide)
                     let values = try wholeOriginalAttention(original, layer: layerIndex, state: state)
                     let replay = try wholeOriginalRoutingShared(values.input, layer: layerIndex)
                     for (role, values, width) in [
-                        (WholePrefillScope.Slot.residual, values.base, 10240),
-                        (.input, values.input, 2560), (.injection, values.gates, 4), (.routingWeights, replay.routing.probabilities, 10),
-                        (.shared, replay.shared, 2560), (.sharedGate, replay.gate, 1),
+                        (WholePrefillScope.Slot.residual, values.base, shape.wide),
+                        (.input, values.input, shape.hidden), (.injection, values.gates, shape.streams),
+                        (.routingWeights, replay.routing.probabilities, shape.expertsPerToken),
+                        (.shared, replay.shared, shape.hidden), (.sharedGate, replay.gate, 1),
                     ] {
                         try schedule.copy(values, to: scope[role], offset: start * width * 4)
                     }
@@ -3022,15 +3060,16 @@ extension SerialExecutor {
                     guard shouldContinue() else { throw IOOperationCancelled() }
                     if start == 0 { try deviceWorkspace.completeEncodedReduction(ticket.command) }
                     if schedule.flagged(w, [.combinationFlags, .finalInjectionFlags]) {
-                        let routed = try schedule.read(w[.routed], count: rows * 2560)
-                        let shared = try schedule.read(w[.sharedOutput], count: rows * 2560)
+                        let hidden = ModelLayout.shape.hidden
+                        let routed = try schedule.read(w[.routed], count: rows * hidden)
+                        let shared = try schedule.read(w[.sharedOutput], count: rows * hidden)
                         let gate = try schedule.read(w[.sharedSigmoid], count: rows)
                         let mixed = routed.indices.map { i in
-                            LayerArithmetic.round(LayerArithmetic.round(routed[i]) + LayerArithmetic.round(shared[i] * gate[i / 2560]))
+                            LayerArithmetic.round(LayerArithmetic.round(routed[i]) + LayerArithmetic.round(shared[i] * gate[i / hidden]))
                         }
                         let result = try inject(
-                            mixed, into: schedule.read(w[.afterAttention], count: rows * 10240),
-                            gates: schedule.read(w[.hcMInjection], count: rows * 4))
+                            mixed, into: schedule.read(w[.afterAttention], count: rows * ModelLayout.shape.wide),
+                            gates: schedule.read(w[.hcMInjection], count: rows * ModelLayout.shape.streams))
                         try schedule.copy(result, to: w[.result])
                         schedule.replay()
                     }

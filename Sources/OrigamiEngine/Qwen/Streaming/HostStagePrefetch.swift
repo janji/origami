@@ -160,7 +160,9 @@ package final class DenseLayerPrefetch: @unchecked Sendable {
 
     /// `prefetch(layer)` returns (tensor reads, complete).
     package init(layers count: Int, distance: Int, prefetch: @escaping @Sendable (Int) throws -> (reads: Int, complete: Bool)) throws {
-        guard (1...48).contains(count), (0...8).contains(distance) else { throw EngineError("Dense layer prefetch bounds differ") }
+        guard (1...ModelLayout.shape.layers).contains(count), (0...8).contains(distance) else {
+            throw EngineError("Dense layer prefetch bounds differ")
+        }
         group.enter()
         let thread = Thread { [self] in
             defer { group.leave() }

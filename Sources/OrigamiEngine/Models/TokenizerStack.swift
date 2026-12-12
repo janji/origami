@@ -146,7 +146,7 @@ public final class TokenizerStack: Sendable {
         guard let text = template.flatMap({ String(data: $0, encoding: .utf8) }) else {
             throw EngineError("The model's chat template is not UTF-8 text", code: "model_incompatible")
         }
-        self.template = Self.pythonDictCalls(text)
+        self.template = Self.callAsName(Self.pythonDictCalls(text))
         promptEncoding = try PromptEncodingCache(
             template: self.template, configuration: configuration, tokens: addedTokens, sectionSafe: sectionSafe)
         let tokenizer = try await AutoTokenizer.from(modelFolder: modelDirectory)
@@ -541,6 +541,65 @@ public final class TokenizerStack: Sendable {
     static func pythonDictCalls(_ template: String) -> String {
         template.replacingOccurrences(of: #"(?<![A-Za-z0-9_.])dict\("#, with: "_python_dict(", options: .regularExpression)
             .replacingOccurrences(of: #"(?<![A-Za-z0-9_.])range\("#, with: "_bounded_range(", options: .regularExpression)
+    }
+    /// A variable named `call` (`{% for call in message.tool_calls %}`, as Qwen4-35B's template has it): Jinja allows it,
+    /// swift-jinja's lexer reads the word as the `call` statement and refuses the template. Inside tags, outside string
+    /// literals and where it does not open a statement, the name becomes `_call`; a template without one is unchanged.
+    package static func callAsName(_ template: String) -> String {
+        let text = Array(template.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(text.count + 64)
+        func word(_ c: UInt8) -> Bool { c == 95 || (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c) }
+        // `close`: the byte before `}` that ends the tag (`%` or `}`), 0 outside one; `first`: no token of the tag yet.
+        var at = 0
+        var close: UInt8 = 0
+        var quote: UInt8 = 0
+        var first = false
+        while at < text.count {
+            let c = text[at]
+            let next = at + 1 < text.count ? text[at + 1] : 0
+            if close == 0 {
+                if c == UInt8(ascii: "{"), next == UInt8(ascii: "%") || next == UInt8(ascii: "{") {
+                    close = next == UInt8(ascii: "%") ? next : UInt8(ascii: "}")
+                    first = next == UInt8(ascii: "%")
+                    out += [c, next]
+                    at += 2
+                } else {
+                    out.append(c)
+                    at += 1
+                }
+            } else if quote != 0 {
+                if c == UInt8(ascii: "\\"), next != 0 {
+                    out += [c, next]
+                    at += 2
+                    continue
+                }
+                if c == quote { quote = 0 }
+                out.append(c)
+                at += 1
+            } else if c == UInt8(ascii: "'") || c == UInt8(ascii: "\"") {
+                (quote, first) = (c, false)
+                out.append(c)
+                at += 1
+            } else if c == close, next == UInt8(ascii: "}") {
+                close = 0
+                out += [c, next]
+                at += 2
+            } else if word(c) {
+                var end = at
+                while end < text.count, word(text[end]) { end += 1 }
+                let attribute = at > 0 && text[at - 1] == UInt8(ascii: ".")
+                if !first, !attribute, text[at..<end].elementsEqual("call".utf8) { out.append(UInt8(ascii: "_")) }
+                out += text[at..<end]
+                (at, first) = (end, false)
+            } else {
+                // Whitespace and the trim marks (`{%- call`, `{%+ call`) come before a statement's first token.
+                if ![UInt8(ascii: " "), 9, 10, 13, UInt8(ascii: "-"), UInt8(ascii: "+")].contains(c) { first = false }
+                out.append(c)
+                at += 1
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
     /// Jinja's `range()` with at most 65,536 values: the chat template comes from the model file, and the built-in made
     /// `range(9999999)` a gigabyte list on every prompt (and trapped on a step past Int.max). Templates loop over

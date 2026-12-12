@@ -9,6 +9,8 @@ final class QSAExecutionScalars {
     private let device: MTLDevice
     private let split, index, pool, gate, narrow: MTLComputePipelineState
     private let sigmoid: MTLBuffer
+    /// Query (and gate) values per row: the shape's attention width.
+    private let width = ModelLayout.shape.attentionWidth
 
     init(device: MTLDevice, sigmoidBF16: MTLBuffer) throws {
         guard sigmoidBF16.device.registryID == device.registryID, sigmoidBF16.length >= 65536 * 2 else {
@@ -54,8 +56,8 @@ final class QSAExecutionScalars {
     func encodeSplit(_ command: MTLCommandBuffer, qg: MTLBuffer, queries: MTLBuffer, gates: MTLBuffer, rows: Int) throws {
         guard (1...256).contains(rows) else { throw EngineError("Invalid QSA split rows") }
         try encode(
-            command, split, [qg, queries, gates], sizes: [rows * 12288 * 4, rows * 6144 * 4, rows * 6144 * 4],
-            shape: [UInt32(rows * 6144)], count: rows * 6144)
+            command, split, [qg, queries, gates], sizes: [rows * 2 * width * 4, rows * width * 4, rows * width * 4],
+            shape: [UInt32(rows * width)], count: rows * width)
     }
 
     /// Old raw tail is BF16; the new projected rows are FP32. Preserve that
@@ -94,12 +96,12 @@ final class QSAExecutionScalars {
         guard (1...256).contains(rows) else { throw EngineError("Invalid QSA gating rows") }
         try encode(
             command, gate, [attended, gates, sigmoid, output, exceptions],
-            sizes: [rows * 6144 * 4, rows * 6144 * 4, 65536 * 2, rows * 6144 * 4, 4],
-            shape: [UInt32(rows * 6144)], count: rows * 6144)
+            sizes: [rows * width * 4, rows * width * 4, 65536 * 2, rows * width * 4, 4],
+            shape: [UInt32(rows * width)], count: rows * width)
     }
 
     func encodeNarrow(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer, count: Int) throws {
-        guard count > 0, count <= 256 * 6144 else { throw EngineError("Invalid QSA narrowing extent") }
+        guard count > 0, count <= 256 * width else { throw EngineError("Invalid QSA narrowing extent") }
         try encode(command, narrow, [input, output], sizes: [count * 4, count * 2], shape: [UInt32(count)], count: count)
     }
 

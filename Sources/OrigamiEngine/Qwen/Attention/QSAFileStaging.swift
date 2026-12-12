@@ -6,15 +6,17 @@ import ObjectiveC
 private final class QSAFileFrameAllocation: @unchecked Sendable {
     let pointer: UnsafeMutableRawPointer
     private let memory: CheckpointMemoryLease
-    init(ledger: MemoryLedger) throws {
+    private let mapped: Int
+    init(ledger: MemoryLedger, capacityTokens: Int) throws {
         memory = try CheckpointMemoryLease(
-            ledger: ledger, bytes: QSAFileStaging.admittedBytes, category: "conversation_file_kv_staging_cache")
-        guard let p = mmap(nil, QSAFileStaging.mappedBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), p != MAP_FAILED else {
+            ledger: ledger, bytes: QSAFileStaging.admittedBytes(capacity: capacityTokens), category: "conversation_file_kv_staging_cache")
+        mapped = QSAFileStaging.frameBytes(capacity: capacityTokens) + QSAFileStaging.cacheBytes
+        guard let p = mmap(nil, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0), p != MAP_FAILED else {
             throw EngineError("File-KV frame/cache allocation failed", code: "insufficient_memory")
         }
         pointer = p
     }
-    deinit { munmap(pointer, QSAFileStaging.mappedBytes) }
+    deinit { munmap(pointer, mapped) }
 }
 private enum QSAFileLeaseAssociation { nonisolated(unsafe) static var key: UInt8 = 0 }
 
@@ -22,15 +24,20 @@ private enum QSAFileLeaseAssociation { nonisolated(unsafe) static var key: UInt8
 /// Frame positions retain absolute token addresses, preserving attention's
 /// original lane/partition arithmetic. A sparse lease authorizes initialized
 /// chunks only. No second GPU reader may overlap a frame mutation.
-/// One 1 GiB anonymous mapping: a 512 MiB frame (keys in the first half, values in the second, page n
-/// at n x 256 KiB, so 1024 pages = 262,144 tokens per half) wrapped as one Metal buffer, then a 480 MiB
-/// LRU cache of verified 8 KiB chunks keyed by (slot, chunk, generation). Prefill stages whole layers;
-/// decode stages only the chunks its <= 2051 selected keys touch.
+/// One anonymous mapping: a frame for the context's capacity (keys in the first half, values in the second, page n
+/// at n x 256 KiB: 512 MiB for 262,144 tokens, 1,024 pages a half, up to 2 GiB for 1,048,576) wrapped as one Metal
+/// buffer, then a 480 MiB LRU cache of verified 8 KiB chunks keyed by (slot, chunk, generation); 1 GiB in all at
+/// 262,144 tokens. Prefill stages whole layers; decode stages only the chunks its <= 2051 selected keys touch.
 package final class QSAFileStaging: @unchecked Sendable {
-    package static let admittedBytes: UInt64 = 1 << 30
-    package static let frameBytes = 512 * 1024 * 1024
-    private static let cacheBytes = 480 * 1024 * 1024
-    fileprivate static let mappedBytes = frameBytes + cacheBytes
+    /// The frame and the admission of the 262,144-token tier.
+    package static let admittedBytes: UInt64 = admittedBytes(capacity: PinnedAttention.narrowContext)
+    package static let frameBytes = frameBytes(capacity: PinnedAttention.narrowContext)
+    package static func frameBytes(capacity: Int) -> Int {
+        max(capacity, PinnedAttention.narrowContext) / 256 * 2 * QSAFilePageStore.pageBytes
+    }
+    /// The frame, the chunk cache and the 32 MiB escrow of its metadata.
+    package static func admittedBytes(capacity: Int) -> UInt64 { UInt64(frameBytes(capacity: capacity) + 512 * 1024 * 1024) }
+    fileprivate static let cacheBytes = 480 * 1024 * 1024
     private static let cacheCapacity = cacheBytes / QSAFilePageStore.chunkBytes
     /// A chunk of one slot generation and its length (views of a slot share its full chunks, not a partial one):
     /// (slot × 32 + chunk) << 14 | bytes, so the key stays two words and the index within its escrow.
@@ -72,28 +79,41 @@ package final class QSAFileStaging: @unchecked Sendable {
     private let cache: UnsafeMutableRawPointer
     private var entries: [Entry], index: [Key: Int] = [:]
     private var used = 0, newest = -1, oldest = -1
-    private var keys = [QSAFilePageStore.Page?](repeating: nil, count: 1024)
-    private var values = [QSAFilePageStore.Page?](repeating: nil, count: 1024)
-    private var keyMask = [UInt32](repeating: 0, count: 1024), valueMask = [UInt32](repeating: 0, count: 1024)
+    /// Pages of one half and where the values' half starts.
+    private let pages: Int
+    package let valuesOffset: Int
+    private var keys: [QSAFilePageStore.Page?], values: [QSAFilePageStore.Page?]
+    private var keyMask: [UInt32], valueMask: [UInt32]
     private let lock = NSLock()
     private var active: UUID?
     private var fileReadBytes: UInt64 = 0, cacheHitBytes: UInt64 = 0
     private var transactions = 0
     package var deviceID: UInt64 { frame.device.registryID }
 
-    package init(device: MTLDevice, ledger: MemoryLedger, store: QSAFilePageStore) throws {
-        let allocation = try QSAFileFrameAllocation(ledger: ledger)
+    /// `capacityTokens`: the context the frame holds (whole pages, at least 262,144 tokens).
+    package init(device: MTLDevice, ledger: MemoryLedger, store: QSAFilePageStore, capacityTokens: Int = PinnedAttention.narrowContext)
+        throws
+    {
+        guard (1...PinnedAttention.maximumContext).contains(capacityTokens) else { throw EngineError("Invalid file-KV staging capacity") }
+        let frameBytes = Self.frameBytes(capacity: capacityTokens)
+        let allocation = try QSAFileFrameAllocation(ledger: ledger, capacityTokens: capacityTokens)
         guard
             let frame = device.makeBuffer(
-                bytesNoCopy: allocation.pointer, length: Self.frameBytes, options: .storageModeShared,
-                deallocator: { [allocation] _, _ in withExtendedLifetime(allocation) {} }), frame.allocatedSize <= Self.frameBytes
+                bytesNoCopy: allocation.pointer, length: frameBytes, options: .storageModeShared,
+                deallocator: { [allocation] _, _ in withExtendedLifetime(allocation) {} }), frame.allocatedSize <= frameBytes
         else {
             throw EngineError("File-KV Metal frame exceeds admission", code: "insufficient_memory")
         }
         self.allocation = allocation
         self.frame = frame
         self.store = store
-        cache = allocation.pointer.advanced(by: Self.frameBytes)
+        pages = frameBytes / 2 / QSAFilePageStore.pageBytes
+        valuesOffset = frameBytes / 2
+        keys = Array(repeating: nil, count: pages)
+        values = Array(repeating: nil, count: pages)
+        keyMask = Array(repeating: 0, count: pages)
+        valueMask = Array(repeating: 0, count: pages)
+        cache = allocation.pointer.advanced(by: frameBytes)
         entries = [Entry](repeating: Entry(), count: Self.cacheCapacity)
         index.reserveCapacity(Self.cacheCapacity)
         // Conservative Swift Array/Dictionary allocator slack. Fixed cardinality
@@ -151,10 +171,10 @@ package final class QSAFileStaging: @unchecked Sendable {
         guard index.count == used, used <= Self.cacheCapacity else { throw EngineError("File-KV cache exceeds fixed cardinality") }
     }
     private func stageVector(_ vector: QSAFileVector, value: Bool, chunks: [UInt32]?) throws {
-        guard vector.store === store, vector.count <= ModelContract.maximumContext * 512 else {
+        guard vector.store === store, vector.count <= pages * 256 * 512 else {
             throw EngineError("File-KV staging owner/extent differs")
         }
-        let base = value ? Self.frameBytes / 2 : 0
+        let base = value ? valuesOffset : 0
         for (number, page) in vector.pages.enumerated() {
             let previous = value ? values[number] : keys[number]
             if previous !== page {
@@ -192,7 +212,7 @@ package final class QSAFileStaging: @unchecked Sendable {
             if value { valueMask[number] = mask } else { keyMask[number] = mask }
         }
         // Release old-layer/old-branch file readers beyond the new frontier.
-        for number in vector.pages.count..<1024 {
+        for number in vector.pages.count..<pages {
             if value {
                 values[number] = nil
                 valueMask[number] = 0
@@ -210,7 +230,7 @@ package final class QSAFileStaging: @unchecked Sendable {
         defer { lock.unlock() }
         guard active == nil, command.status == .notEnqueued, command.commandQueue.device.registryID == frame.device.registryID,
             keys.count == values.count, keys.count % 512 == 0, (1...256).contains(rows),
-            keys.count / 512 <= ModelContract.maximumContext - rows
+            keys.count / 512 <= pages * 256 - rows
         else {
             throw EngineError("File-KV staging frontier/command differs")
         }
@@ -218,7 +238,7 @@ package final class QSAFileStaging: @unchecked Sendable {
         var chunks: [UInt32]?
         if let selected {
             guard rows <= 2, selected.count == rows else { throw EngineError("Sparse file-KV staging requires vector rows") }
-            var needed = [UInt32](repeating: 0, count: 1024)
+            var needed = [UInt32](repeating: 0, count: pages)
             for (row, positions) in selected.enumerated() {
                 guard positions.count <= PinnedAttention.maximumSelectedKeys, zip(positions, positions.dropFirst()).allSatisfy({ $0 < $1 }),
                     positions.allSatisfy({ Int($0) <= old + row })
@@ -284,7 +304,7 @@ package final class QSAFileStaging: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return Snapshot(
-            admittedBytes: Self.admittedBytes, fileReadBytes: fileReadBytes, cacheHitBytes: cacheHitBytes,
+            admittedBytes: Self.admittedBytes(capacity: pages * 256), fileReadBytes: fileReadBytes, cacheHitBytes: cacheHitBytes,
             cacheEntries: used, transactions: transactions, active: active != nil)
     }
 }

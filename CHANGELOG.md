@@ -4,6 +4,32 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.6 (2026-12-12)
+
+Replies at temperature 0 are unchanged: the same tokens as 3.3.5 on replayed agent turns of Qwen (four turns of 42K–44K
+tokens) and DeepSeek (two turns of 38K–39K). GLM was not replayed (no GLM build was at hand). Saved prompts are read
+again once (the arithmetic files of all three models changed).
+
+- New: no size of the Qwen model is fixed in the code. Layers, widths, experts, heads, the n-gram table and the longest
+  context come from the checkpoint (`QwenShape`), and a shape runs when its kernels are checked against the host
+  reference: Qwen3.8-Flash-Next and Qwen4-35B-A3B today. Another shape is refused with the setting that differs.
+- New: **Qwen4-35B-A3B** is compatible (`origami model add <its .gguf>`; not a supported model: `origami setup` does
+  not offer it and it is not measured for each release): 40 layers, 256 experts of which a token uses 8. On
+  unsloth's UD-IQ4_XS build it loads in 6 s and writes 13–23 tok/s on short replies on a 32 GB M2 Pro; 8 of 14 short
+  replies at temperature 0 were word for word those of another engine on the same file, the others differed in wording
+  (its dense weights are re-quantized to 4-bit, as for every Qwen GGUF). Text only: images are refused. A model this
+  size fits in memory whole, so an engine that keeps it there is faster; Origami's gain is for models that do not fit.
+- New: a context longer than 262,144 tokens for a model that declares one (Qwen4-35B-A3B: 1,048,576). Past 262,144 the
+  context is kept in a file and a wider set of attention tables is built; up to 262,144 the kernels and every stored
+  byte are the ones of 3.3.5. Not yet run on a real conversation of that length.
+- Changed: the hot copy leaves 5% of its drive free, at least 5 GB and at most 20 GB (20 GB before, so nothing changes
+  on a drive of 400 GB or more); `hot_copy_free` states another size.
+- Fixed: "Found on this Mac" offered the GGUF a model already reads its experts from as another model to add.
+- Fixed: the storage map called the hot copy of the model in use "unused" and offered to remove it when a file's
+  identity had changed since the model was added (a refresh, a move): it went by the fingerprint recorded then.
+- Fixed: a Qwen GGUF of a size Origami cannot run was listed as "converts once" and refused only by `model add`.
+- Fixed: a chat template with a variable named `call` (Qwen4-35B-A3B's) was refused by the template engine.
+
 ## 3.3.5 (2026-12-10)
 
 Replies at temperature 0 are unchanged: the same tokens as 3.3.4.1 on replayed agent turns of Qwen, GLM and DeepSeek. Saved prompts are read again once (the decode files of all three models changed).

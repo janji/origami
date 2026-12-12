@@ -61,10 +61,11 @@ package final class DevicePLE {
         private let ledger: MemoryLedger, reservation: MemoryLedger.Reservation
         fileprivate init(device: MTLDevice, rows: Int, keyPartialBytes: Int, valuePartialBytes: Int, ledger: MemoryLedger) throws {
             guard (1...256).contains(rows) else { throw EngineError("Device PLE workspace rows must be 1...256") }
-            let wide = rows * 10240
+            let wide = rows * dims.wide
             let sizes = [
-                rows * 1600, rows * 2560 * 2, wide * 4, wide * 2, wide * 4, rows * 2560 * 4,
-                wide * 2, wide * 4, rows * 16, wide * 4, wide * 2, wide * 4, 92160 * 2, 92160 * 2, keyPartialBytes, valuePartialBytes,
+                rows * dims.pleHeads * dims.pleRowBytes, rows * dims.hidden * 2, wide * 4, wide * 2, wide * 4, rows * dims.hidden * 4,
+                wide * 2, wide * 4, rows * 16, wide * 4, wide * 2, wide * 4, 9 * dims.wide * 2, 9 * dims.wide * 2, keyPartialBytes,
+                valuePartialBytes,
             ]
             let total = sizes.reduce(0) { $0 + (($1 + 16383) / 16384) * 16384 }
             reservation = try ledger.reserve(bytes: UInt64(total), category: "device_ple_workspace")
@@ -116,10 +117,12 @@ package final class DevicePLE {
         normKey: [Float], normQuery: [Float], normConv: [Float], convolution: [Float], ledger: MemoryLedger
     ) throws {
         let device = kernels.device
-        guard convolution.count == 40960 else { throw EngineError("Device PLE convolution weights differ") }
+        guard convolution.count == dims.wide * 4 else { throw EngineError("Device PLE convolution weights differ") }
         func tiled(_ values: [Float]) throws -> [UInt16] {
-            if values.count == 10240 { return values.map(BF16.encode) }
-            guard values.count == 2560 else { throw EngineError("Device PLE norm weights must be 2560 or 10240 values") }
+            if values.count == dims.wide { return values.map(BF16.encode) }
+            guard values.count == dims.hidden else {
+                throw EngineError("Device PLE norm weights must be \(dims.hidden) or \(dims.wide) values")
+            }
             let row = values.map(BF16.encode)
             return row + row + row + row
         }
@@ -146,7 +149,7 @@ package final class DevicePLE {
             options.languageVersion = .version3_1
             options.mathMode = .safe
             options.mathFloatingPointFunctions = .precise
-            let library = try device.makeLibrary(source: Self.source, options: options)
+            let library = try device.makeLibrary(source: ModelLayout.shape.metalDefines + Self.source, options: options)
             func pipeline(_ name: String) throws -> MTLComputePipelineState {
                 guard let function = library.makeFunction(name: name) else { throw EngineError("Missing device PLE kernel \(name)") }
                 return try device.makeComputePipelineState(function: function)
@@ -169,7 +172,7 @@ package final class DevicePLE {
 
     /// ReferencePLE's scalar gate for every BF16 value of the pinned PLE dot.
     static func gateTable(arithmetic: LayerUnaryArithmetic) -> [UInt16] {
-        let root = LayerArithmetic.round(sqrtf(2560))
+        let root = LayerArithmetic.round(sqrtf(Float(dims.hidden)))
         let floor = LayerArithmetic.round(1e-6)
         return (0..<65_536).map { bits in
             let reduced = BF16.decode(UInt16(bits))
@@ -181,8 +184,8 @@ package final class DevicePLE {
     }
 
     package func makeWorkspace(rows: Int) throws -> Workspace {
-        let key = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
-        let value = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 2560, simdMatrix: simdMatrix)
+        let key = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.wide, simdMatrix: simdMatrix)
+        let value = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.hidden, simdMatrix: simdMatrix)
         return try Workspace(
             device: device, rows: rows, keyPartialBytes: key.partialBytes, valuePartialBytes: value.partialBytes, ledger: ledger)
     }
@@ -196,22 +199,23 @@ package final class DevicePLE {
     ) throws {
         // `prefill_device_tail`: rows past `stateRows` are padding; the next state follows the real rows only.
         let stateRows = stateRows ?? rows
-        guard rows == workspace.rows, (1...rows).contains(stateRows), packedRows.count == rows * 1600, state.count == 92160,
-            residual.length >= rows * 40960, residual.storageMode == .shared,
+        guard rows == workspace.rows, (1...rows).contains(stateRows), packedRows.count == rows * dims.pleHeads * dims.pleRowBytes,
+            state.count == 9 * dims.wide,
+            residual.length >= rows * dims.wide * 4, residual.storageMode == .shared,
             command.status == .notEnqueued, command.commandQueue.device.registryID == device.registryID
         else {
             throw EngineError("Device PLE encode geometry or command differs")
         }
         workspace.packed.contents().copyMemory(from: packedRows.baseAddress!, byteCount: packedRows.count)
         state.withUnsafeBytes { workspace.state.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        let wide = rows * 10240
-        try dispatch(command, dequant, [workspace.packed, workspace.embedding], count: rows * 2560)
-        let keyPlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 10240, simdMatrix: simdMatrix)
+        let wide = rows * dims.wide
+        try dispatch(command, dequant, [workspace.packed, workspace.embedding], count: rows * dims.hidden)
+        let keyPlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.wide, simdMatrix: simdMatrix)
         try kernels.encodePinnedProjection(
             command, input: workspace.embedding, words: projections.keyWords,
             scales: projections.keyScales, biases: projections.keyBiases, output: workspace.keyRaw,
             partials: workspace.keyPartials, plan: keyPlan, simdMatrix: simdMatrix)
-        let valuePlan = try kernels.pinnedProjectionPlan(rows: rows, width: 2560, outputs: 2560, simdMatrix: simdMatrix)
+        let valuePlan = try kernels.pinnedProjectionPlan(rows: rows, width: dims.hidden, outputs: dims.hidden, simdMatrix: simdMatrix)
         try kernels.encodePinnedProjection(
             command, input: workspace.embedding, words: projections.valueWords,
             scales: projections.valueScales, biases: projections.valueBiases, output: workspace.value,
@@ -219,23 +223,24 @@ package final class DevicePLE {
         try dispatch(command, narrow, [workspace.keyRaw, workspace.key16], count: wide)
         try reductions.encodeGroupedRMS(
             command, input: workspace.key16, weights: normKey, output: workspace.keyNorm,
-            rows: rows, width: 10240, groupSize: 2560)
+            rows: rows, width: dims.wide, groupSize: dims.hidden)
         try dispatch(command, narrow, [residual, workspace.hidden16], count: wide)
         try reductions.encodeGroupedRMS(
             command, input: workspace.hidden16, weights: normQuery, output: workspace.query,
-            rows: rows, width: 10240, groupSize: 2560)
+            rows: rows, width: dims.wide, groupSize: dims.hidden)
         try dispatch(command, narrow, [workspace.keyNorm, workspace.key16], count: wide)
         try dispatch(command, narrow, [workspace.query, workspace.hidden16], count: wide)
         try reductions.encodePLEDot(command, key: workspace.key16, query: workspace.hidden16, output: workspace.dots, rows: rows * 4)
         try dispatch(command, gate, [workspace.dots, gateTable, workspace.value, workspace.gated, workspace.gated16], count: wide)
         try reductions.encodeGroupedRMS(
             command, input: workspace.gated16, weights: normConv, output: workspace.normalized,
-            rows: rows, width: 10240, groupSize: 2560)
+            rows: rows, width: dims.wide, groupSize: dims.hidden)
         try dispatch(
             command, convolution, [workspace.state, workspace.normalized, convolutionWeights, workspace.gated, siluTable, residual],
             count: wide)
         try dispatch(
-            command, stateTail, [workspace.state, workspace.normalized, workspace.nextState], count: 92160, extra: UInt32(stateRows))
+            command, stateTail, [workspace.state, workspace.normalized, workspace.nextState], count: 9 * dims.wide, extra: UInt32(stateRows)
+        )
         if decode {
             counts.decodeTokens += 1
         } else {
@@ -246,7 +251,7 @@ package final class DevicePLE {
 
     /// The convolution state after the joined command; adopt only when the PLE result is used.
     package func nextState(_ workspace: Workspace) -> [UInt16] {
-        Array(UnsafeBufferPointer(start: workspace.nextState.contents().assumingMemoryBound(to: UInt16.self), count: 92160))
+        Array(UnsafeBufferPointer(start: workspace.nextState.contents().assumingMemoryBound(to: UInt16.self), count: 9 * dims.wide))
     }
 
     func recordFallback() { counts.hostFallbackTiles += 1 }
@@ -322,14 +327,15 @@ package final class DevicePLE {
 
         // ReferenceWeights.dequantizedRow over 16 rows of 100 bytes per token: 80 bytes of nibbles,
         // then five BF16 scales and five BF16 biases (group 32). nibble*scale is exact in FP32.
+        // (Flash's rows of 160 values; SHAPE_PLE_ROW_VALUES / 2 bytes of nibbles, then values / 32 scales and biases.)
         kernel void ple_device_dequant(device const uchar *packed [[buffer(0)]], device ushort *embedding [[buffer(1)]],
             constant uint &count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
             if (i >= count) return;
-            uint token = i / 2560u, j = i % 2560u, row = j / 160u, k = j % 160u;
-            uint base = (token * 16u + row) * 100u, w = base + (k / 8u) * 4u;
+            uint token = i / SHAPE_HIDDEN, j = i % SHAPE_HIDDEN, row = j / SHAPE_PLE_ROW_VALUES, k = j % SHAPE_PLE_ROW_VALUES;
+            uint base = (token * SHAPE_PLE_HEADS + row) * SHAPE_PLE_ROW_BYTES, w = base + (k / 8u) * 4u;
             uint word = uint(packed[w]) | (uint(packed[w + 1u]) << 8) | (uint(packed[w + 2u]) << 16) | (uint(packed[w + 3u]) << 24);
             float nibble = float((word >> ((k % 8u) * 4u)) & 15u);
-            uint g = base + 80u + (k / 32u) * 2u, h = base + 90u + (k / 32u) * 2u;
+            uint g = base + SHAPE_PLE_ROW_VALUES / 2u + (k / 32u) * 2u, h = base + (SHAPE_PLE_ROW_VALUES / 2u + SHAPE_PLE_ROW_VALUES / 16u) + (k / 32u) * 2u;
             float scale = ple_float(ushort(uint(packed[g]) | (uint(packed[g + 1u]) << 8)));
             float bias = ple_float(ushort(uint(packed[h]) | (uint(packed[h + 1u]) << 8)));
             embedding[i] = ple_key(ple_add(ple_mul(nibble, scale), bias));
@@ -344,9 +350,9 @@ package final class DevicePLE {
             device const float *value [[buffer(2)]], device float *gated [[buffer(3)]], device ushort *gated16 [[buffer(4)]],
             constant uint &count [[buffer(5)]], uint i [[thread_position_in_grid]]) {
             if (i >= count) return;
-            uint token = i / 10240u, branch = (i % 10240u) / 2560u, column = i % 2560u;
+            uint token = i / SHAPE_WIDE, branch = (i % SHAPE_WIDE) / SHAPE_HIDDEN, column = i % SHAPE_HIDDEN;
             float g = ple_float(table[ple_key(dots[token * 4u + branch])]);
-            ushort key = ple_key(ple_mul(g, value[token * 2560u + column]));
+            ushort key = ple_key(ple_mul(g, value[token * SHAPE_HIDDEN + column]));
             gated[i] = ple_float(key); gated16[i] = key;
         }
         // Four FMA taps at stride 3 over [9 state rows | normalized rows], SiLU table, gated sum,
@@ -355,11 +361,11 @@ package final class DevicePLE {
             device const float *weights [[buffer(2)]], device const float *gated [[buffer(3)]], device const ushort *silu [[buffer(4)]],
             device float *residual [[buffer(5)]], constant uint &count [[buffer(6)]], uint i [[thread_position_in_grid]]) {
             if (i >= count) return;
-            uint token = i / 10240u, column = i % 10240u;
+            uint token = i / SHAPE_WIDE, column = i % SHAPE_WIDE;
             float sum = 0.0f;
             for (uint tap = 0u; tap < 4u; ++tap) {
                 uint k = token + tap * 3u;
-                float x = k < 9u ? ple_float(state[k * 10240u + column]) : normalized[(k - 9u) * 10240u + column];
+                float x = k < 9u ? ple_float(state[k * SHAPE_WIDE + column]) : normalized[(k - 9u) * SHAPE_WIDE + column];
                 sum = ple_fma(x, weights[column * 4u + tap], sum);
             }
             float activated = ple_float(silu[ple_key(sum)]);
@@ -371,8 +377,8 @@ package final class DevicePLE {
             device ushort *next [[buffer(2)]], constant uint &count [[buffer(3)]], constant uint &rows [[buffer(4)]],
             uint i [[thread_position_in_grid]]) {
             if (i >= count) return;
-            uint row = i / 10240u, column = i % 10240u, source = rows + row;
-            float x = source < 9u ? ple_float(state[source * 10240u + column]) : normalized[(source - 9u) * 10240u + column];
+            uint row = i / SHAPE_WIDE, column = i % SHAPE_WIDE, source = rows + row;
+            float x = source < 9u ? ple_float(state[source * SHAPE_WIDE + column]) : normalized[(source - 9u) * SHAPE_WIDE + column];
             next[i] = ple_key(x);
         }
         """#

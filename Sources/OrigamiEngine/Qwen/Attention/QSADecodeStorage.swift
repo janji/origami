@@ -25,8 +25,8 @@ public final class QSADecodeStorage {
     private var scratch: [String: MTLBuffer] = [:]
 
     init(capacityTokens: Int, keys: MTLBuffer, values: MTLBuffer) throws {
-        guard (1...ModelContract.maximumContext).contains(capacityTokens),
-            keys.length >= capacityTokens * 512 * 2, values.length >= capacityTokens * 512 * 2
+        try PinnedAttention.requireContext(capacityTokens, maximum: PinnedAttention.maximumContext)
+        guard keys.length >= capacityTokens * 512 * 2, values.length >= capacityTokens * 512 * 2
         else {
             throw EngineError("Invalid QSA decode storage capacity")
         }

@@ -72,7 +72,8 @@ public final class FusedGDNPreparation {
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .fast
         let library = try device.makeLibrary(
-            source: Self.source + (exactKernels ? GDNExactKernels.convolutionSource : ""), options: options)
+            source: ModelLayout.shape.metalDefines + Self.source + (exactKernels ? GDNExactKernels.convolutionSource : ""),
+            options: options)
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             guard let function = library.makeFunction(name: name) else { throw EngineError("Missing fused GDN kernel") }
             return try device.makeComputePipelineState(function: function)
@@ -119,13 +120,13 @@ public final class FusedGDNPreparation {
         a: [Float], b: [Float], dtBias: [Float], aLog: [Float],
         captureConvolved: Bool = false, shouldContinue: () -> Bool = { true }
     ) throws -> Prepared {
-        guard !mixed.isEmpty, mixed.count % 10_240 == 0, (1...256).contains(mixed.count / 10_240),
-            tail.count == 3 * 10_240, convolution.count == 4 * 10_240,
-            a.count == mixed.count / 10_240 * 48, b.count == a.count,
-            dtBias.count == 48, aLog.count == 48
+        guard !mixed.isEmpty, mixed.count % dims.gdnConv == 0, (1...256).contains(mixed.count / dims.gdnConv),
+            tail.count == dims.gdnTailCount, convolution.count == 4 * dims.gdnConv,
+            a.count == mixed.count / dims.gdnConv * dims.gdnValueHeads, b.count == a.count,
+            dtBias.count == dims.gdnValueHeads, aLog.count == dims.gdnValueHeads
         else { throw EngineError("Invalid fused GDN preparation geometry") }
         guard shouldContinue() else { throw IOOperationCancelled() }
-        let rows = mixed.count / 10_240
+        let rows = mixed.count / dims.gdnConv
         return try autoreleasepool {
             let input = try copy(mixed)
             let history = try copy(tail)
@@ -152,7 +153,7 @@ public final class FusedGDNPreparation {
             constants.withUnsafeBytes { convEncoder.setBytes($0.baseAddress!, length: $0.count, index: 7) }
             convEncoder.setBuffer(exceptions, offset: 0, index: 8)
             convEncoder.dispatchThreadgroups(
-                MTLSize(width: rows * 80, height: 1, depth: 1),
+                MTLSize(width: rows * (dims.gdnConv / 128), height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
             convEncoder.endEncoding()
             if exactKernels { exactConvTiles += 1 }
@@ -180,8 +181,9 @@ public final class FusedGDNPreparation {
                 return result
             }
             return Prepared(
-                query: read(qkv, count: rows * 2048), keys: read(qkv, count: rows * 2048, offset: rows * 2048),
-                values: read(qkv, count: rows * 6144, offset: rows * 4096), beta: read(beta, count: a.count),
+                query: read(qkv, count: rows * dims.gdnKeyWidth),
+                keys: read(qkv, count: rows * dims.gdnKeyWidth, offset: rows * dims.gdnKeyWidth),
+                values: read(qkv, count: rows * dims.gdnInner, offset: rows * 2 * dims.gdnKeyWidth), beta: read(beta, count: a.count),
                 decay: read(decay, count: a.count),
                 convolved: convolved.map { read($0, count: mixed.count) }, nextTail: Self.nextTail(tail: tail, mixed: mixed))
         }
@@ -200,11 +202,13 @@ public final class FusedGDNPreparation {
         }
         let spans =
             [
-                (input, rows * 10240 * 4), (history, 3 * 10240 * 2), (weights, 4 * 10240 * 4),
-                (aInput, rows * 48 * 4), (bInput, rows * 48 * 4), (bias, 48 * 4), (logs, 48 * 4),
-                (qkv, rows * 10240 * 4), (beta, rows * 48 * 4), (decay, rows * 48 * 4), (exceptions, 4),
+                (input, rows * dims.gdnConv * 4), (history, dims.gdnTailCount * 2), (weights, 4 * dims.gdnConv * 4),
+                (aInput, rows * dims.gdnValueHeads * 4), (bInput, rows * dims.gdnValueHeads * 4), (bias, dims.gdnValueHeads * 4),
+                (logs, dims.gdnValueHeads * 4),
+                (qkv, rows * dims.gdnConv * 4), (beta, rows * dims.gdnValueHeads * 4), (decay, rows * dims.gdnValueHeads * 4),
+                (exceptions, 4),
             ]
-            + (convolved.map { [($0, rows * 10240 * 4)] } ?? [])
+            + (convolved.map { [($0, rows * dims.gdnConv * 4)] } ?? [])
         for (buffer, bytes) in spans {
             guard buffer.device.registryID == device.registryID, buffer.storageMode == .shared, buffer.length >= bytes else {
                 throw EngineError("Invalid device GDN preparation span")
@@ -222,7 +226,7 @@ public final class FusedGDNPreparation {
         constants.withUnsafeBytes { convEncoder.setBytes($0.baseAddress!, length: $0.count, index: 7) }
         convEncoder.setBuffer(exceptions, offset: 0, index: 8)
         convEncoder.dispatchThreadgroups(
-            MTLSize(width: rows * 80, height: 1, depth: 1),
+            MTLSize(width: rows * (dims.gdnConv / 128), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         convEncoder.endEncoding()
         if exactKernels { exactConvTiles += 1 }
@@ -231,11 +235,11 @@ public final class FusedGDNPreparation {
         for (index, buffer) in [aInput, bInput, bias, logs, softplusTable, sigmoidTable, beta, decay].enumerated() {
             factorEncoder.setBuffer(buffer, offset: 0, index: index)
         }
-        var factorCount = UInt32(rows * 48)
+        var factorCount = UInt32(rows * dims.gdnValueHeads)
         factorEncoder.setBytes(&factorCount, length: MemoryLayout<UInt32>.size, index: 8)
         factorEncoder.setBuffer(exceptions, offset: 0, index: 9)
         factorEncoder.dispatchThreads(
-            MTLSize(width: rows * 48, height: 1, depth: 1),
+            MTLSize(width: rows * dims.gdnValueHeads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, factors.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         factorEncoder.endEncoding()
     }
@@ -243,8 +247,8 @@ public final class FusedGDNPreparation {
     /// Equivalent to round(normed * arithmetic.sigmoidFP32(z)). The FP32 table
     /// deliberately retains the wide sigmoid, unlike the BF16 beta table.
     public func gate(normed: [Float], z: [Float], shouldContinue: () -> Bool = { true }) throws -> [Float] {
-        guard !normed.isEmpty, normed.count == z.count, normed.count % 6144 == 0,
-            (1...256).contains(normed.count / 6144)
+        guard !normed.isEmpty, normed.count == z.count, normed.count % dims.gdnInner == 0,
+            (1...256).contains(normed.count / dims.gdnInner)
         else { throw EngineError("Invalid fused GDN gating geometry") }
         guard shouldContinue() else { throw IOOperationCancelled() }
         return try autoreleasepool {
@@ -286,8 +290,8 @@ public final class FusedGDNPreparation {
             throw EngineError("GDN region cannot enable a gate below its configured row floor")
         }
         for (buffer, bytes) in [
-            (normed, tokens * 6144 * 4), (z, tokens * 6144 * 4),
-            (output, tokens * 6144 * 4), (exceptions, 4),
+            (normed, tokens * dims.gdnInner * 4), (z, tokens * dims.gdnInner * 4),
+            (output, tokens * dims.gdnInner * 4), (exceptions, 4),
         ] {
             guard buffer.device.registryID == device.registryID, buffer.storageMode == .shared, buffer.length >= bytes else {
                 throw EngineError("Invalid embedded GDN gate buffer")
@@ -296,7 +300,7 @@ public final class FusedGDNPreparation {
         let compute = try encoder(command)
         compute.setComputePipelineState(gating)
         for (index, buffer) in [normed, z, wideSigmoidTable, output].enumerated() { compute.setBuffer(buffer, offset: 0, index: index) }
-        var count = UInt32(tokens * 6144)
+        var count = UInt32(tokens * dims.gdnInner)
         compute.setBytes(&count, length: 4, index: 4)
         compute.setBuffer(exceptions, offset: 0, index: 5)
         compute.dispatchThreads(
@@ -312,9 +316,9 @@ public final class FusedGDNPreparation {
     }
 
     private static func nextTail(tail: [UInt16], mixed: [Float]) -> [UInt16] {
-        let retained = min(3 * 10_240, mixed.count)
-        var result = tail.suffix(3 * 10_240 - retained).map { BF16.encode(BF16.decode($0)) }
-        result.reserveCapacity(3 * 10_240)
+        let retained = min(dims.gdnTailCount, mixed.count)
+        var result = tail.suffix(dims.gdnTailCount - retained).map { BF16.encode(BF16.decode($0)) }
+        result.reserveCapacity(dims.gdnTailCount)
         result.append(contentsOf: mixed.suffix(retained).map(BF16.encode))
         return result
     }
@@ -322,38 +326,40 @@ public final class FusedGDNPreparation {
         mixed: [Float], tail: [UInt16], convolution: [Float], a: [Float], b: [Float],
         dtBias: [Float], aLog: [Float], captureConvolved: Bool
     ) throws -> Prepared {
-        let rows = mixed.count / 10_240
+        let rows = mixed.count / dims.gdnConv
         let raw = tail.map(BF16.decode) + mixed
         var conv = [Float](repeating: 0, count: mixed.count)
         for token in 0..<rows {
-            for channel in 0..<10_240 {
+            for channel in 0..<dims.gdnConv {
                 var sum: Float = 0
-                for tap in 0..<4 { sum += raw[(token + tap) * 10_240 + channel] * convolution[channel * 4 + tap] }
-                conv[token * 10_240 + channel] = arithmetic.silu(LayerArithmetic.round(sum))
+                for tap in 0..<4 { sum += raw[(token + tap) * dims.gdnConv + channel] * convolution[channel * 4 + tap] }
+                conv[token * dims.gdnConv + channel] = arithmetic.silu(LayerArithmetic.round(sum))
             }
         }
         var query: [Float] = []
         var keys: [Float] = []
         var values: [Float] = []
-        query.reserveCapacity(rows * 2048)
-        keys.reserveCapacity(rows * 2048)
-        values.reserveCapacity(rows * 6144)
+        query.reserveCapacity(rows * dims.gdnKeyWidth)
+        keys.reserveCapacity(rows * dims.gdnKeyWidth)
+        values.reserveCapacity(rows * dims.gdnInner)
         for token in 0..<rows {
-            let start = token * 10_240
-            query.append(contentsOf: conv[start..<(start + 2048)])
-            keys.append(contentsOf: conv[(start + 2048)..<(start + 4096)])
-            values.append(contentsOf: conv[(start + 4096)..<(start + 10_240)])
+            let start = token * dims.gdnConv
+            query.append(contentsOf: conv[start..<(start + dims.gdnKeyWidth)])
+            keys.append(contentsOf: conv[(start + dims.gdnKeyWidth)..<(start + 2 * dims.gdnKeyWidth)])
+            values.append(contentsOf: conv[(start + 2 * dims.gdnKeyWidth)..<(start + dims.gdnConv)])
         }
         let beta = b.map(arithmetic.sigmoid)
-        let softplus = a.enumerated().map { index, value in arithmetic.softplus(LayerArithmetic.round(value + dtBias[index % 48])) }
+        let softplus = a.enumerated().map { index, value in
+            arithmetic.softplus(LayerArithmetic.round(value + dtBias[index % dims.gdnValueHeads]))
+        }
         let result = try reductions.prepareGDN(query: query, keys: keys, aLog: aLog, softplus: softplus)
         return Prepared(
             query: result.query, keys: result.keys, values: values, beta: beta, decay: result.decay,
-            convolved: captureConvolved ? conv : nil, nextTail: raw.suffix(3 * 10_240).map(BF16.encode))
+            convolved: captureConvolved ? conv : nil, nextTail: raw.suffix(dims.gdnTailCount).map(BF16.encode))
     }
     private func allocate(_ bytes: Int) throws -> MTLBuffer { try Self.allocate(device: device, ledger: ledger, bytes: bytes) }
     private static func allocate(device: MTLDevice, ledger: MemoryLedger, bytes: Int) throws -> MTLBuffer {
-        guard bytes > 0, bytes <= 256 * 10_240 * 4 else { throw EngineError("Fused GDN allocation exceeds one bounded tile") }
+        guard bytes > 0, bytes <= 256 * dims.gdnConv * 4 else { throw EngineError("Fused GDN allocation exceeds one bounded tile") }
         let owner = try GDNPreparationAllocation(ledger: ledger, bytes: bytes)
         guard let buffer = device.makeBuffer(length: bytes, options: .storageModeShared), UInt64(buffer.allocatedSize) <= owner.charged
         else {
@@ -432,13 +438,13 @@ public final class FusedGDNPreparation {
             device float *capture [[buffer(5)]], constant uint *shape [[buffer(6)]], constant float *constants [[buffer(7)]],
             device atomic_uint *exceptions [[buffer(8)]],
             uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-            uint token = group / 80, head = group % 80, column = head * 128 + lane * 4;
+            uint token = group / (SHAPE_GDN_CONV / 128), head = group % (SHAPE_GDN_CONV / 128), column = head * 128 + lane * 4;
             float values[4];
             for (uint j = 0; j < 4; ++j) {
                 float sum = 0.0f;
                 for (uint tap = 0; tap < 4; ++tap) {
                     uint row = token + tap;
-                    float value = row < 3 ? gdn_from_bf16(tail[row * 10240 + column + j]) : mixed[(row - 3) * 10240 + column + j];
+                    float value = row < 3 ? gdn_from_bf16(tail[row * SHAPE_GDN_CONV + column + j]) : mixed[(row - 3) * SHAPE_GDN_CONV + column + j];
                     float weight = weights[(column + j) * 4 + tap]; gdn_check(value, exceptions); gdn_check(weight, exceptions);
                     gdn_check_product(value, weight, exceptions);
                     float product = value * weight;
@@ -448,20 +454,20 @@ public final class FusedGDNPreparation {
                 }
                 values[j] = gdn_from_bf16(silu[gdn_key(sum)]);
                 gdn_check(sum, exceptions); gdn_check(values[j], exceptions);
-                if (shape[1]) capture[token * 10240 + column + j] = values[j];
+                if (shape[1]) capture[token * SHAPE_GDN_CONV + column + j] = values[j];
             }
-            if (head < 32) {
+            if (head < 2 * SHAPE_GDN_KEY_HEADS) {
                 float total = 0.0f;
                 for (uint j = 0; j < 4; ++j) { float squared = values[j] * values[j]; total = squared + total; }
                 total = simd_sum(total);
                 float inverse = metal::precise::rsqrt(total + constants[0]);
-                uint base = (head < 16 ? 0 : shape[0] * 2048) + token * 2048 + (head % 16) * 128 + lane * 4;
+                uint base = (head < SHAPE_GDN_KEY_HEADS ? 0 : shape[0] * SHAPE_GDN_KEY_WIDTH) + token * SHAPE_GDN_KEY_WIDTH + (head % SHAPE_GDN_KEY_HEADS) * 128 + lane * 4;
                 for (uint j = 0; j < 4; ++j) {
                     float normalized = gdn_bf16(values[j] * inverse);
-                    qkv[base + j] = head < 16 ? gdn_bf16(normalized * constants[1]) : normalized;
+                    qkv[base + j] = head < SHAPE_GDN_KEY_HEADS ? gdn_bf16(normalized * constants[1]) : normalized;
                 }
             } else {
-                uint base = shape[0] * 4096 + token * 6144 + (head - 32) * 128 + lane * 4;
+                uint base = shape[0] * 2 * SHAPE_GDN_KEY_WIDTH + token * SHAPE_GDN_INNER + (head - 2 * SHAPE_GDN_KEY_HEADS) * 128 + lane * 4;
                 for (uint j = 0; j < 4; ++j) qkv[base + j] = values[j];
             }
         }
@@ -474,10 +480,10 @@ public final class FusedGDNPreparation {
             device atomic_uint *exceptions [[buffer(9)]],
             uint index [[thread_position_in_grid]]) {
             if (index >= count) return;
-            gdn_check(a[index], exceptions); gdn_check(b[index], exceptions); gdn_check(bias[index % 48], exceptions); gdn_check(logs[index % 48], exceptions);
+            gdn_check(a[index], exceptions); gdn_check(b[index], exceptions); gdn_check(bias[index % SHAPE_GDN_VALUE_HEADS], exceptions); gdn_check(logs[index % SHAPE_GDN_VALUE_HEADS], exceptions);
             beta[index] = gdn_from_bf16(sigmoid[gdn_key(b[index])]);
-            float factor = gdn_from_bf16(softplus[gdn_key(a[index] + bias[index % 48])]);
-            float logarithm = gdn_bf16(logs[index % 48]);
+            float factor = gdn_from_bf16(softplus[gdn_key(a[index] + bias[index % SHAPE_GDN_VALUE_HEADS])]);
+            float logarithm = gdn_bf16(logs[index % SHAPE_GDN_VALUE_HEADS]);
             float inner = metal::precise::exp(logarithm);
             float product = -inner * factor;
             decay[index] = metal::precise::exp(product);

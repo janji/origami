@@ -335,7 +335,7 @@ enum Models {
                 continue
             }
             var model: [String: Any] = [
-                "path": url.path, "name": displayName(url), "family": family.displayName, "bytes": report.totalBytes,
+                "path": url.path, "name": displayName(url), "family": report.familyName ?? family.displayName, "bytes": report.totalBytes,
                 "verdict": report.verdict.rawValue, "reason": report.reason, "drive": Stores.driveName(url.path),
             ]
             // What its packs and copies are named by (`Storage`): a Qwen folder's fingerprint, a GGUF's key.
@@ -380,7 +380,10 @@ enum Models {
             return SamplingDefaults.recommended(gguf.metadata, splitModes: ModelFamily.detect(gguf: gguf.metadata) == .qwen)
         }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
-        let experts = (try? Data(contentsOf: folder.appendingPathComponent(GGUFExperts.file))).flatMap { try? GGUFExperts(manifest: $0) }
+        let shape = (try? Data(contentsOf: folder.appendingPathComponent("config.json"))).flatMap { try? ModelContract.shape(config: $0) }
+        let experts = (try? Data(contentsOf: folder.appendingPathComponent(GGUFExperts.file))).flatMap {
+            try? GGUFExperts(manifest: $0, shape: shape ?? .flash)
+        }
         return SamplingDefaults.recommended(folder: folder, gguf: experts?.files.first?.path)
     }
 

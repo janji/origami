@@ -8,7 +8,7 @@ package struct PrefillReadPolicy {
     /// `PromptReadRows.minimum` for this model's top-k and experts per layer (351 rows for 10 of 512; a pruned GGUF's
     /// fewer experts lower it). Skewed routing is caught by the coverage gate.
     package static var minimumBroadRows: Int {
-        PromptReadRows.minimum(expertsPerToken: ModelContract.geometry["num_experts_per_tok"]!, experts: ModelLayout.routedExperts)
+        PromptReadRows.minimum(expertsPerToken: ModelLayout.shape.expertsPerToken, experts: ModelLayout.routedExperts)
     }
     package static let minimumCoverage = 0.75
     /// With a second source for every record (a pack or the model's file beside the hot copy, on another drive) the

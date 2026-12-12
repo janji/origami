@@ -32,10 +32,10 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
             startupPreparation = [
                 "seconds": ProcessInfo.processInfo.systemUptime - started,
                 "fixed_layers": layers, "tensor_reads": reads,
-                "complete": layers == ModelContract.layers, "reason": reason,
+                "complete": layers == ModelLayout.shape.layers, "reason": reason,
             ]
         }
-        for layer in 0..<ModelContract.layers {
+        for layer in 0..<ModelLayout.shape.layers {
             guard driver.executor.ledger.optionalGrowthAllowed,
                 MemoryPressureLevel.current().map({ $0 == .normal }) ?? true
             else {
@@ -63,7 +63,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
     package func canary(yielding: Bool = false) throws -> String {
         var logits: [[Float]] = []
         let run = { [self] in
-            let probe = PromptCanary.qwenProbe(vocabulary: ModelContract.geometry["vocab_size"]!)
+            let probe = PromptCanary.qwenProbe(vocabulary: ModelLayout.shape.vocab)
             if yielding { driver.executor.shouldContinue = { [gate] in !gate.waiting } }
             defer { driver.executor.shouldContinue = { true } }
             _ = try driver.generate(
@@ -251,7 +251,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
             throw ServingFailure(FastLateMissSkip.notAllowed, status: 400, code: "fast_not_allowed")
         }
         do { _ = try request.quality.validated() } catch { throw ServingFailure(String(describing: error)) }
-        if let teacher = request.teacherTokens, teacher.contains(where: { $0 >= ModelContract.geometry["vocab_size"]! }) {
+        if let teacher = request.teacherTokens, teacher.contains(where: { $0 >= ModelLayout.shape.vocab }) {
             throw ServingFailure("origami_teacher_tokens holds an ID outside the vocabulary")
         }
         try cancellation.check()
@@ -495,7 +495,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                     budget: request.thinkingBudget, end: driver.tokenizer.thinkEnd!, closing: closing) : nil
             let constraint = request.decodeGrammar.map {
                 JSONConstraint(
-                    grammar: $0, tokenizer: driver.tokenizer, vocabularySize: ModelContract.geometry["vocab_size"]!,
+                    grammar: $0, tokenizer: driver.tokenizer, vocabularySize: ModelLayout.shape.vocab,
                     stops: TokenizerStack.eos.sorted(),
                     thinking: thinking, toolOpener: request.toolOpener(.qwen))
             }
@@ -556,7 +556,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                     }
                     guard event.phase == "prefill", let tokens = event.scopeTokens else { return }
                     // Within a read scope, layers complete in order: count the scope's share of finished layers.
-                    let done = event.completedPromptTokens + tokens * (event.layersComplete ?? 0) / ModelContract.layers
+                    let done = event.completedPromptTokens + tokens * (event.layersComplete ?? 0) / ModelLayout.shape.layers
                     cancellation.report { $0.completedPromptTokens = min(max($0.completedPromptTokens, done), prompt.count) }
                 },
                 onSample: { [cancellation] in cancellation.reportGeneratedTokens($0) },

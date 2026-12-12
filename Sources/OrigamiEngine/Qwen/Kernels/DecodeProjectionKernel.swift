@@ -26,12 +26,16 @@ package final class DecodeProjectionKernel {
     private let library: MTLLibrary
     private var pipelines: [String: MTLComputePipelineState] = [:]
 
+    /// The model's dense widths (Flash: hidden 2560, attention and GDN inner 6144, 4 x hidden 10240), all whole 512-wide steps.
     static func supports(width: Int, outputs: Int) -> Bool {
-        [2560, 6144, 10240].contains(width) && outputs > 0 && outputs <= 248320 && outputs % 8 == 0
+        let shape = ModelLayout.shape
+        return [shape.hidden, shape.attentionWidth, shape.gdnInner, shape.wide].contains(width) && width % 512 == 0 && outputs > 0
+            && outputs <= 248320 && outputs % 8 == 0
     }
     /// Two rows also take the HC up projection (width 320, twenty active lanes); one row keeps the pinned schedule.
     static func supports(width: Int, outputs: Int, inputRows: Int) -> Bool {
-        supports(width: width, outputs: outputs) || (inputRows == 2 && width == 320 && outputs % 8 == 0 && outputs <= 248320)
+        supports(width: width, outputs: outputs)
+            || (inputRows == 2 && width == ModelLayout.shape.lowRank && width % 16 == 0 && outputs % 8 == 0 && outputs <= 248320)
     }
     init(device: MTLDevice) throws {
         self.device = device
@@ -254,7 +258,8 @@ extension DecodeProjectionKernel {
         func buffer<T>(_ values: [T]) -> MTLBuffer {
             values.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)! }
         }
-        for width in [2560, 6144, 10240, 320] {
+        let shape = ModelLayout.shape
+        for width in [shape.hidden, shape.attentionWidth, shape.wide, shape.lowRank] {
             let outputs = 64
             let group = ModelLayout.group
             let words = (0..<(outputs * width / 8)).map { _ in next() }
@@ -271,7 +276,7 @@ extension DecodeProjectionKernel {
                 return Array(UnsafeBufferPointer(start: out.contents().assumingMemoryBound(to: Float.self), count: rows * outputs))
             }
             let pair = try run(x, rows: 2)
-            if width != 320 {
+            if width != shape.lowRank {
                 let one = try run(Array(x[0..<width]), rows: 1) + run(Array(x[width...]), rows: 1)
                 guard pair.map(\.bitPattern) == one.map(\.bitPattern) else {
                     throw EngineError("Two-row projection differs from one row at width \(width)")

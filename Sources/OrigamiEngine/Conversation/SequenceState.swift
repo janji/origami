@@ -26,7 +26,7 @@ public final class SequenceState {
     }
     package init(inputTokens: Int, outputTokens: Int, ledger: MemoryLedger, contextLimit: Int, pageArena: QSAPageArena?) throws {
         guard inputTokens > 0, outputTokens > 0, inputTokens <= contextLimit,
-            outputTokens <= contextLimit - inputTokens, contextLimit <= ModelContract.maximumContext
+            outputTokens <= contextLimit - inputTokens, contextLimit <= ModelLayout.shape.servedContext
         else {
             throw EngineError("Input plus requested output exceeds context limit")
         }
@@ -40,7 +40,7 @@ public final class SequenceState {
             bytes: pageArena == nil ? 2 * (logical + 3_000_000) : 240_000_000,
             category: pageArena == nil ? "reference_sequence_capacity_and_copy_bound" : "conversation_active_host_state_bound")
         do {
-            for layer in 0..<48 {
+            for layer in 0..<ModelLayout.shape.layers {
                 if layer % 4 == 3 {
                     var state = pageArena.map { QSAState(arena: $0) } ?? QSAState()
                     try state.reserveCapacity(tokens: capacity)
@@ -58,9 +58,10 @@ public final class SequenceState {
 
     public func validate() throws {
         guard valid, tokenCount >= 0, tokenCount <= capacity, history.count == 2,
-            history.allSatisfy({ (0..<248_320).contains($0) }), ple.convolution.count == 9 * 10_240,
-            Set(gdn.keys) == Set((0..<48).filter { $0 % 4 != 3 }), Set(qsa.keys) == Set((0..<48).filter { $0 % 4 == 3 }),
-            emittedButUnconsumed == nil || (0..<248_320).contains(emittedButUnconsumed!)
+            history.allSatisfy({ (0..<Int64(ModelLayout.shape.vocab)).contains($0) }), ple.convolution.count == 9 * ModelLayout.shape.wide,
+            Set(gdn.keys) == Set((0..<ModelLayout.shape.layers).filter { $0 % 4 != 3 }),
+            Set(qsa.keys) == Set((0..<ModelLayout.shape.layers).filter { $0 % 4 == 3 }),
+            emittedButUnconsumed == nil || (0..<ModelLayout.shape.vocab).contains(emittedButUnconsumed!)
         else {
             throw EngineError("Sequence is invalid, incomplete or exhausted")
         }

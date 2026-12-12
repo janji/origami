@@ -431,6 +431,12 @@ check 0 "$tmp/place=40.0 GB" "$bin" config get hot_copy_more
 check 0 "false" "$bin" config get hot_copy_keep
 check 0 "hot_copy_keep = true" "$bin" config set hot_copy_keep true
 check 1 "is true or false" "$bin" config set hot_copy_keep maybe
+# What every hot copy leaves free on its drive (`hot_copy_free`): a size, else 5% of the drive (5 to 20 GB).
+check 0 "automatic" "$bin" config get hot_copy_free
+check 0 "hot_copy_free = 10GB" "$bin" config set hot_copy_free 10GB
+check 0 "10.0 GB" "$bin" config get hot_copy_free
+check 1 "hot_copy_free is a size" "$bin" config set hot_copy_free lots
+check 0 "hot_copy_free reset to its default" "$bin" config unset hot_copy_free
 check 0 "off" "$bin" config get hot_copy
 check 0 "hot_copy_more reset to its default" "$bin" config unset hot_copy_more
 check 0 "(none)" "$bin" config get hot_copy_more
@@ -1012,6 +1018,22 @@ if command -v python3 > /dev/null; then
     [ -f "$tmp/data/store/qm-$fp/pack.json" ] || { echo "FAIL  a found model's pack was removed"; failures=$((failures + 1)); }
     "$bin" config unset models_dirs > /dev/null; rm -rf "$tmp/found" "$tmp/data/store/qm-$fp"
 else echo "skip  a found model's pack (no python3)"; fi
+# A registered Qwen folder whose recorded fingerprint went stale (a file's identity changed since it was added): its
+# copies are keyed by the fingerprint it has now, and the storage map counts them as its own, in use.
+if command -v python3 > /dev/null; then
+    qwen_fixture "$tmp/data/models/sq" banks
+    "$bin" model add "$tmp/data/models/sq" > /dev/null 2>&1
+    sfp=$(python3 -c 'import json, sys; print(next(m["manifest"]["fingerprint"][:12] for m in json.load(open(sys.argv[1]))["models"] if m["name"] == "sq"))' "$tmp/data/models.json")
+    store_fixture "$tmp/data/store/sq-$sfp" pack
+    python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))
+for m in r["models"]:
+    if m["name"] == "sq": m["manifest"]["fingerprint"] = "0" * 64
+json.dump(r, open(sys.argv[1], "w"))' "$tmp/data/models.json"
+    owner=$(curl -s -m 20 127.0.0.1:$port_a/v1/storage | python3 -c 'import json, sys; print([(i.get("model"), i.get("unused")) for d in json.load(sys.stdin)["drives"] for i in d["items"] if i["path"].endswith("/" + sys.argv[1])])' "sq-$sfp/pack.json")
+    [ "$owner" = "[('sq', False)]" ] && echo "ok    a copy keyed by a model's present fingerprint is its own" || { echo "FAIL  a stale recorded fingerprint orphans the model's copy: $owner"; failures=$((failures + 1)); }
+    "$bin" model remove sq > /dev/null 2>&1; rm -rf "$tmp/data/models/sq" "$tmp/data/store/sq-$sfp"
+else echo "skip  a stale recorded fingerprint (no python3)"; fi
 # Locate… on a Qwen model moved by hand: the same model (its path-free identity) is accepted, and its copy follows it to
 # the fingerprint it has there.
 if command -v python3 > /dev/null; then
@@ -1422,7 +1444,7 @@ check 0 "true" "$bin" config get status_messages --status-messages true
 check 0 "$tmp/mtp.safetensors" "$bin" config get speculation --speculation "$tmp/mtp.safetensors"
 check 0 "$tmp/requests" "$bin" config get request_log --request-log "$tmp/requests"
 check 0 "replaces the configured ones for this run" "$bin" serve --help
-check 0 "any up to 262144" "$bin" serve --help
+check 0 "any up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most)" "$bin" serve --help
 check 0 "xhigh" "$bin" serve --help
 # Storage from the command line, in a data folder of its own: a model moved and moved back as the dashboard moves it; a
 # move stopped after its rename put back by `move recover`; one whose carry-over waits for a model that cannot be read

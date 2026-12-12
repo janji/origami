@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import Metal
 
-/// One routed expert of one layer (`ExpertCache.layers` x `ExpertCache.expertsPerLayer`: 48 x 512), flattened to
+/// One routed expert of one layer (`ExpertCache.layers` x `ExpertCache.expertsPerLayer`: 48 x 512 for Flash), flattened to
 /// `layer * expertsPerLayer + expert` for the cache lookup and the GPU residency table.
 public struct ExpertKey: Hashable, Sendable {
     public let layer, expert: Int
@@ -66,17 +66,17 @@ public final class ExpertBuffer: @unchecked Sendable {
 /// up to three classes (`SizeClasses`), the byte limit split between them by their layers' bytes, so each layer keeps the
 /// same share of records as with one class while the padding of smaller layers' slots holds more records.
 public final class ExpertCache: @unchecked Sendable {
-    /// The layers and expert ids per layer that keys, the cache's tables and the GPU residency table are indexed by: 48
-    /// and 512 for every config `ModelContract.validate` accepts (a pruned GGUF keeps 512 ids). Checks set a smaller
-    /// geometry around a fixture (`useGeometry`) while no runtime is loaded.
-    nonisolated(unsafe) public private(set) static var layers = ModelContract.layers
-    nonisolated(unsafe) public private(set) static var expertsPerLayer = ModelContract.experts
-    /// Checks only: a fixture's geometry; `useGeometry()` restores the contract's.
-    package static func useGeometry(layers: Int = ModelContract.layers, experts: Int = ModelContract.experts) {
+    /// The layers and expert ids per layer that keys, the cache's tables and the GPU residency table are indexed by: the
+    /// shape's layers, and 512 ids for every config `ModelContract.validate` accepts (the key stride: a smaller or pruned
+    /// model keeps it). Checks set a smaller geometry around a fixture (`useGeometry`) while no runtime is loaded.
+    public static var layers: Int { fixture?.layers ?? ModelLayout.shape.layers }
+    public static var expertsPerLayer: Int { fixture?.experts ?? ModelContract.experts }
+    nonisolated(unsafe) private static var fixture: (layers: Int, experts: Int)?
+    /// Checks only: a fixture's geometry; `useGeometry()` restores the shape's.
+    package static func useGeometry(layers: Int? = nil, experts: Int = ModelContract.experts) {
         // At most 64 layers: `ExpertGPUResidency` keeps one bit per layer.
-        precondition((1...64).contains(layers) && (1...ModelContract.experts).contains(experts), "Invalid expert geometry")
-        self.layers = layers
-        expertsPerLayer = experts
+        precondition((1...64).contains(layers ?? 1) && (1...ModelContract.experts).contains(experts), "Invalid expert geometry")
+        fixture = layers.map { ($0, experts) }
     }
     /// One slot: `PackStore.expertBytes` rounded up to 4 KiB, so an uncached read lands in the slot directly (the 4-bit
     /// records already are; a GGUF's are not). Cache sizes, slabs and memory plans count slots in these bytes.

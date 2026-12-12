@@ -13,9 +13,9 @@ private final class WholeScopeHostAllocation {
 }
 private enum WholeScopeAssociation { nonisolated(unsafe) static var key: UInt8 = 0 }
 
-/// The device frontiers of one whole-prefill scope of R <= 8192 tokens: the residual stream [R][4][2560] FP32 (four
-/// hyper-connection branches per token), the MoE input [R][2560], injection gates [R][4], routing weights [R][10],
-/// shared-expert output [R][2560] and gate [R], and the routed output [R][2560]. They share one escrow carved from
+/// The device frontiers of one whole-prefill scope of R <= 8192 tokens: the residual stream [R][4][hidden] FP32 (four
+/// hyper-connection branches per token), the MoE input [R][hidden], injection gates [R][4], routing weights [R][top-k],
+/// shared-expert output [R][hidden] and gate [R], and the routed output [R][hidden]. They share one escrow carved from
 /// the per-scope allowance max(0, R - 256) * 240,000 bytes that the per-layer path also uses (the fixed 2 GB phase
 /// reserve is untouched); its owner lives as long as any buffer, including an adopted MoE input. `layout` is nil
 /// when the scope does not fit that allowance (below 1,515 tokens with a ragged tail, 1,536 in C256 multiples) and
@@ -36,9 +36,10 @@ package final class WholePrefillScope {
         guard (1...8192).contains(tokens), tokens % 256 == 0 || allowTail else {
             throw EngineError("Whole prefill requires declared C256 or mixed-tail scope geometry")
         }
+        let s = ModelLayout.shape
         let sizes = [
-            tokens * 10240 * 4, tokens * 2560 * 4, tokens * 4 * 4, tokens * 10 * 4,
-            tokens * 2560 * 4, tokens * 4, tokens * 2560 * 4,
+            tokens * s.wide * 4, tokens * s.hidden * 4, tokens * s.streams * 4, tokens * s.expertsPerToken * 4,
+            tokens * s.hidden * 4, tokens * 4, tokens * s.hidden * 4,
         ]
         // Keep the historical scheduling allowance: callers that only plan checkpoint segments must not
         // start merging previously separate small scopes because execution can now admit their buffers.
@@ -51,12 +52,12 @@ package final class WholePrefillScope {
         let device = try PrefillMoEBudget.bytesForScope(tokens: tokens) + additional + 131072 + mixedMetadata
         // Remaining host frontiers: embeddings + serial route/index maps and
         // their allocator slack. At 32 bytes/route (two Ints plus 2x capacity),
-        // routing needs 320 B/token. Keep a conservative additional 4 MiB metadata
+        // routing needs 32 B per routed expert of a token. Keep a conservative additional 4 MiB metadata
         // bound. The unchanged phase reserve covers at most two C256 original
         // replay tiles/PLE work and captures, never full scope duplications.
         let host =
-            PrefillMoEBudget.pageRounded(tokens * 2560 * 4 * 2)
-            + PrefillMoEBudget.pageRounded(tokens * 320) + 4 * 1024 * 1024
+            PrefillMoEBudget.pageRounded(tokens * s.hidden * 4 * 2)
+            + PrefillMoEBudget.pageRounded(tokens * 32 * s.expertsPerToken) + 4 * 1024 * 1024
         let required = device + host
         let supplement = required > old ? required - old : 0
         guard supplement == 0 || (admitSmallScope && tokens <= 1536) else { return nil }
@@ -82,12 +83,13 @@ package final class WholePrefillScope {
     /// Input Float rows are copied directly into the four residual branches;
     /// no full-scope host residual Array or transient duplicated frontier.
     package func stageEmbeddings(_ values: [Float]) throws {
-        guard values.count == layout.tokens * 2560 else { throw EngineError("Whole scope embedding shape differs") }
+        let (hidden, streams) = (ModelLayout.shape.hidden, ModelLayout.shape.streams)
+        guard values.count == layout.tokens * hidden else { throw EngineError("Whole scope embedding shape differs") }
         values.withUnsafeBytes { source in
             for row in 0..<layout.tokens {
-                for branch in 0..<4 {
-                    self[.residual].contents().advanced(by: (row * 10240 + branch * 2560) * 4)
-                        .copyMemory(from: source.baseAddress!.advanced(by: row * 2560 * 4), byteCount: 2560 * 4)
+                for branch in 0..<streams {
+                    self[.residual].contents().advanced(by: (row * streams * hidden + branch * hidden) * 4)
+                        .copyMemory(from: source.baseAddress!.advanced(by: row * hidden * 4), byteCount: hidden * 4)
                 }
             }
         }
@@ -99,22 +101,24 @@ package final class WholePrefillScope {
             start % workspace.layout.rows == 0, start <= layout.tokens - rows,
             command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
         else { throw EngineError("Whole scope tile extent/command differs") }
+        let wide = ModelLayout.shape.wide
         e.copy(
-            from: self[.residual], sourceOffset: start * 10240 * 4, to: workspace[.residual], destinationOffset: 0,
-            size: rows * 10240 * 4)
+            from: self[.residual], sourceOffset: start * wide * 4, to: workspace[.residual], destinationOffset: 0,
+            size: rows * wide * 4)
         e.endEncoding()
         if rows < workspace.layout.rows { try Self.padTile(command, workspace[.residual], rows: rows, of: workspace.layout.rows) }
     }
-    /// `prefill_device_tail`: rows `rows..<tileRows` of `buffer` (10240 FP32 values a row) become copies of row
+    /// `prefill_device_tail`: rows `rows..<tileRows` of `buffer` (4 × hidden FP32 values a row) become copies of row
     /// `i % rows`, so a padded row computes what a real row computes and raises no flag a real row would not.
     package static func padTile(_ command: MTLCommandBuffer, _ buffer: MTLBuffer, rows: Int, of tileRows: Int) throws {
-        guard (1..<tileRows).contains(rows), buffer.length >= tileRows * 40960, let e = command.makeBlitCommandEncoder() else {
+        let row = ModelLayout.shape.wide * 4
+        guard (1..<tileRows).contains(rows), buffer.length >= tileRows * row, let e = command.makeBlitCommandEncoder() else {
             throw EngineError("Whole tile padding extent/command differs")
         }
         var filled = rows
         while filled < tileRows {
             let count = min(filled, tileRows - filled)
-            e.copy(from: buffer, sourceOffset: 0, to: buffer, destinationOffset: filled * 40960, size: count * 40960)
+            e.copy(from: buffer, sourceOffset: 0, to: buffer, destinationOffset: filled * row, size: count * row)
             filled += count
         }
         e.endEncoding()
@@ -129,10 +133,12 @@ package final class WholePrefillScope {
         guard (1...256).contains(s.layout.rows), (1...s.layout.rows).contains(rows), start >= 0, start % s.layout.rows == 0,
             start <= layout.tokens - rows, command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
         else { throw EngineError("Whole scope output extent/command differs") }
+        let shape = ModelLayout.shape
         for (from, to, width) in [
-            (WholeExecutionWorkspace.Slot.afterAttention, Slot.residual, 10240),
-            (.hcMMixed, .input, 2560), (.hcMInjection, .injection, 4), (.routerWeights, .routingWeights, 10),
-            (.sharedOutput, .shared, 2560), (.sharedSigmoid, .sharedGate, 1),
+            (WholeExecutionWorkspace.Slot.afterAttention, Slot.residual, shape.wide),
+            (.hcMMixed, .input, shape.hidden), (.hcMInjection, .injection, shape.streams),
+            (.routerWeights, .routingWeights, shape.expertsPerToken),
+            (.sharedOutput, .shared, shape.hidden), (.sharedSigmoid, .sharedGate, 1),
         ] {
             e.copy(from: s[from], sourceOffset: 0, to: self[to], destinationOffset: start * width * 4, size: rows * width * 4)
         }
@@ -143,9 +149,11 @@ package final class WholePrefillScope {
         guard (1...256).contains(s.layout.rows), (1...s.layout.rows).contains(rows), start >= 0, start % s.layout.rows == 0,
             start <= layout.tokens - rows, command.status == .notEnqueued, let e = command.makeBlitCommandEncoder()
         else { throw EngineError("Whole scope mix extent/command differs") }
+        let shape = ModelLayout.shape
         for (from, to, width) in [
-            (Slot.residual, WholeExecutionWorkspace.Slot.afterAttention, 10240),
-            (.injection, .hcMInjection, 4), (.shared, .sharedOutput, 2560), (.sharedGate, .sharedSigmoid, 1), (.routed, .routed, 2560),
+            (Slot.residual, WholeExecutionWorkspace.Slot.afterAttention, shape.wide),
+            (.injection, .hcMInjection, shape.streams), (.shared, .sharedOutput, shape.hidden), (.sharedGate, .sharedSigmoid, 1),
+            (.routed, .routed, shape.hidden),
         ] {
             e.copy(from: self[from], sourceOffset: start * width * 4, to: s[to], destinationOffset: 0, size: rows * width * 4)
         }
@@ -165,8 +173,9 @@ package final class WholePrefillScope {
         else {
             return false
         }
-        self[.residual].contents().advanced(by: start * 10240 * 4).copyMemory(
-            from: s[.result].contents(), byteCount: rows * 10240 * 4)
+        let wide = ModelLayout.shape.wide
+        self[.residual].contents().advanced(by: start * wide * 4).copyMemory(
+            from: s[.result].contents(), byteCount: rows * wide * 4)
         return true
     }
     /// Joined discard of a double-buffered successor tile: its encodeTileOutputs already copied
@@ -179,8 +188,9 @@ package final class WholePrefillScope {
         else {
             return false
         }
-        self[.residual].contents().advanced(by: start * 10240 * 4).copyMemory(
-            from: s[.residual].contents(), byteCount: s.layout.rows * 10240 * 4)
+        let wide = ModelLayout.shape.wide
+        self[.residual].contents().advanced(by: start * wide * 4).copyMemory(
+            from: s[.residual].contents(), byteCount: s.layout.rows * wide * 4)
         return true
     }
 }

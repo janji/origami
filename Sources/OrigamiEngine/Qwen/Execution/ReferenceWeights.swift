@@ -23,7 +23,7 @@ public final class ReferenceWeights {
     private var tokenWeights: [WholeLayerWeights] = []
     private var tokenPlanReservation: MemoryLedger.Reservation?
     static let tokenPlanOwnerBytes: UInt64 = 10 * 1024 * 1024
-    var hasWholeTokenPlan: Bool { tokenWeights.count == 48 }
+    var hasWholeTokenPlan: Bool { tokenWeights.count == ModelLayout.shape.layers }
 
     /// The retained read-only leases remove per-token cache mutation, geometry
     /// construction and descriptor-stat batches. All payload bytes remain in
@@ -47,7 +47,7 @@ public final class ReferenceWeights {
     /// decode pre-routing needs layer L+2's MoE HC and router while layer L+1
     /// is the entered lookahead layer. nil when no complete plan is held.
     func wholeTokenPlanWeights(layer: Int) -> WholeLayerWeights? {
-        guard hasWholeTokenPlan, (0..<48).contains(layer) else { return nil }
+        guard hasWholeTokenPlan, (0..<ModelLayout.shape.layers).contains(layer) else { return nil }
         return tokenWeights[layer]
     }
     func validateWholeTokenPlan() throws {
@@ -275,7 +275,7 @@ public final class ReferenceWeights {
 
     /// The tensors one whole-schedule layer acquires, in acquisition order: raw affine4/BF16
     /// tensors, dense float matrices and decoded constants.
-    static func wholeLayerSpecs(layer: Int) -> (
+    package static func wholeLayerSpecs(layer: Int) -> (
         raw: [(String, [Int], String)], dense: [(String, [Int])],
         constants: [(name: String, count: Int)]
     ) {
@@ -293,37 +293,43 @@ public final class ReferenceWeights {
                 (name + ".biases", [outputs, width / ModelLayout.group], "BF16"),
             ]
         }
+        let s = ModelLayout.shape
         func hc(_ name: String) {
-            rawSpecs.append((name + ".hc_norm.weight", [10240], "BF16"))
-            quantized(name + ".input_mix_weight_down", width: 10240, outputs: 320)
-            quantized(name + ".input_mix_weight_up", width: 320, outputs: 10240)
-            denseSpecs.append((name + ".block_inject_weight.weight", [4, 10240]))
+            rawSpecs.append((name + ".hc_norm.weight", [s.wide], "BF16"))
+            quantized(name + ".input_mix_weight_down", width: s.wide, outputs: s.lowRank)
+            quantized(name + ".input_mix_weight_up", width: s.lowRank, outputs: s.wide)
+            denseSpecs.append((name + ".block_inject_weight.weight", [s.streams, s.wide]))
         }
         hc(base + ".attn_hyper_connection")
         hc(base + ".mlp_hyper_connection")
         if layer % 4 == 3 {
-            quantized(qsaBase + ".q_proj", width: 2560, outputs: 12288)
-            quantized(qsaBase + ".k_proj", width: 2560, outputs: 512)
-            quantized(qsaBase + ".v_proj", width: 2560, outputs: 512)
-            denseSpecs.append((qsaBase + ".indexer.index_qk_proj.weight", [640, 2560]))
-            quantized(qsaBase + ".o_proj", width: 6144, outputs: 2560)
+            quantized(qsaBase + ".q_proj", width: s.hidden, outputs: s.queryGateWidth)
+            quantized(qsaBase + ".k_proj", width: s.hidden, outputs: s.kvWidth)
+            quantized(qsaBase + ".v_proj", width: s.hidden, outputs: s.kvWidth)
+            denseSpecs.append((qsaBase + ".indexer.index_qk_proj.weight", [s.indexerRow, s.hidden]))
+            quantized(qsaBase + ".o_proj", width: s.attentionWidth, outputs: s.hidden)
             constantSpecs = [
-                (qsaBase + ".q_norm.weight", 256), (qsaBase + ".k_norm.weight", 256),
-                (qsaBase + ".indexer.q_layernorm.weight", 128), (qsaBase + ".indexer.k_layernorm.weight", 128),
+                (qsaBase + ".q_norm.weight", s.headDim), (qsaBase + ".k_norm.weight", s.headDim),
+                (qsaBase + ".indexer.q_layernorm.weight", s.indexerHeadDim),
+                (qsaBase + ".indexer.k_layernorm.weight", s.indexerHeadDim),
             ]
         } else {
-            quantized(gdnBase + ".in_proj_qkv", width: 2560, outputs: 10240)
-            quantized(gdnBase + ".in_proj_z", width: 2560, outputs: 6144)
-            quantized(gdnBase + ".out_proj", width: 6144, outputs: 2560)
-            denseSpecs += [(gdnBase + ".in_proj_b.weight", [48, 2560]), (gdnBase + ".in_proj_a.weight", [48, 2560])]
+            quantized(gdnBase + ".in_proj_qkv", width: s.hidden, outputs: s.gdnConv)
+            quantized(gdnBase + ".in_proj_z", width: s.hidden, outputs: s.gdnInner)
+            quantized(gdnBase + ".out_proj", width: s.gdnInner, outputs: s.hidden)
+            denseSpecs += [
+                (gdnBase + ".in_proj_b.weight", [s.gdnValueHeads, s.hidden]),
+                (gdnBase + ".in_proj_a.weight", [s.gdnValueHeads, s.hidden]),
+            ]
             constantSpecs = [
-                (gdnBase + ".conv1d.weight", 40960), (gdnBase + ".dt_bias", 48), (gdnBase + ".A_log", 48), (gdnBase + ".norm.weight", 128),
+                (gdnBase + ".conv1d.weight", s.gdnConv * s.convKernel), (gdnBase + ".dt_bias", s.gdnValueHeads),
+                (gdnBase + ".A_log", s.gdnValueHeads), (gdnBase + ".norm.weight", s.gdnValueDim),
             ]
         }
-        quantized(mlp + ".shared_expert.gate_proj", width: 2560, outputs: 640)
-        quantized(mlp + ".shared_expert.up_proj", width: 2560, outputs: 640)
-        quantized(mlp + ".shared_expert.down_proj", width: 640, outputs: 2560)
-        denseSpecs += [(mlp + ".gate.weight", [512, 2560]), (mlp + ".shared_expert_gate.weight", [1, 2560])]
+        quantized(mlp + ".shared_expert.gate_proj", width: s.hidden, outputs: s.sharedWidth)
+        quantized(mlp + ".shared_expert.up_proj", width: s.hidden, outputs: s.sharedWidth)
+        quantized(mlp + ".shared_expert.down_proj", width: s.sharedWidth, outputs: s.hidden)
+        denseSpecs += [(mlp + ".gate.weight", [s.experts, s.hidden]), (mlp + ".shared_expert_gate.weight", [1, s.hidden])]
         return (rawSpecs, denseSpecs, constantSpecs)
     }
 
@@ -331,7 +337,9 @@ public final class ReferenceWeights {
     /// (same names and order as `acquireWholeLayerWeights`). Thread-safe: touches only the
     /// lock-protected caches. Returns tensor reads and whether every tensor is now resident.
     func prefetchWholeLayer(_ layer: Int) throws -> (reads: Int, complete: Bool) {
-        guard (0..<48).contains(layer), residentSmallTensors, let residentCache, let denseResidentCache else { return (0, false) }
+        guard (0..<ModelLayout.shape.layers).contains(layer), residentSmallTensors, let residentCache, let denseResidentCache else {
+            return (0, false)
+        }
         let (rawSpecs, denseSpecs, constantSpecs) = Self.wholeLayerSpecs(layer: layer)
         var reads = 0
         var complete = true
@@ -355,7 +363,7 @@ public final class ReferenceWeights {
     func embeddingRowLayout() throws -> EmbeddingRowPrefetch.Layout {
         func rowBytes(_ part: String, _ dtype: String) throws -> Int {
             let geometry = try span("model.embed_tokens." + part)
-            guard geometry.dtype == dtype, geometry.shape.count == 2, geometry.shape[0] == 248_320,
+            guard geometry.dtype == dtype, geometry.shape.count == 2, geometry.shape[0] == ModelLayout.shape.vocab,
                 geometry.length % Int64(geometry.shape[0]) == 0
             else { throw EngineError("Embedding row geometry differs") }
             return Int(geometry.length / Int64(geometry.shape[0]))
@@ -363,7 +371,8 @@ public final class ReferenceWeights {
         let layout = EmbeddingRowPrefetch.Layout(
             wordBytes: try rowBytes("weight", "U32"), scaleBytes: try rowBytes("scales", "BF16"),
             biasBytes: try rowBytes("biases", "BF16"))
-        guard layout.wordBytes / 4 * 8 == 2560, layout.scaleBytes == 2560 / ModelLayout.group * 2 else {
+        let hidden = ModelLayout.shape.hidden
+        guard layout.wordBytes / 4 * 8 == hidden, layout.scaleBytes == hidden / ModelLayout.group * 2 else {
             throw EngineError("Embedding row geometry differs")
         }
         return layout
@@ -373,7 +382,7 @@ public final class ReferenceWeights {
     /// This never borrows per-layer host Array charges that enterLayer retires.
     /// Existing raw/dense cache limits, source checks and bypass policy remain.
     func acquireWholeLayerWeights(layer: Int, forTokenPlan: Bool = false) throws -> WholeLayerWeights? {
-        guard (0..<48).contains(layer), currentLayer == layer, residentSmallTensors,
+        guard (0..<ModelLayout.shape.layers).contains(layer), currentLayer == layer, residentSmallTensors,
             hcDecodeEnabled, hcPrefillEnabled
         else { throw EngineError("Whole-schedule layer/dependencies differ") }
         if hasWholeTokenPlan && !forTokenPlan { return tokenWeights[layer] }
@@ -484,7 +493,8 @@ public final class ReferenceWeights {
             guard raw.count == 9, zip(raw, names).allSatisfy({ $0.0.name == $0.1 }) else {
                 throw EngineError("GDN block resident group differs")
             }
-            for (group, width, outputs) in [(0, 2560, 10240), (1, 2560, 6144), (2, 6144, 2560)] {
+            let s = ModelLayout.shape
+            for (group, width, outputs) in [(0, s.hidden, s.gdnConv), (1, s.hidden, s.gdnInner), (2, s.gdnInner, s.hidden)] {
                 for (part, divisor, dtype) in [(0, 8, "U32"), (1, ModelLayout.group, "BF16"), (2, ModelLayout.group, "BF16")] {
                     let span = raw[group * 3 + part].span
                     guard span.shape == [outputs, width / divisor], span.dtype == dtype else {
@@ -496,7 +506,7 @@ public final class ReferenceWeights {
             return try withExtendedLifetime(b) {
                 guard let a = try denseResidentCache.acquire(canonical + ".in_proj_a.weight") else { return nil }
                 return try withExtendedLifetime(a) {
-                    guard [b, a].allSatisfy({ Self.floatMatrix($0, [48, 2560]) }) else {
+                    guard [b, a].allSatisfy({ Self.floatMatrix($0, [s.gdnValueHeads, s.hidden]) }) else {
                         throw EngineError("GDN block dense tensor violates checkpoint geometry")
                     }
                     func projection(_ i: Int) -> GDNDeviceBlock.Projection {
@@ -524,11 +534,12 @@ public final class ReferenceWeights {
                 guard raw.count == 6, zip(raw, names).allSatisfy({ $0.0.name == $0.1 }) else {
                     throw EngineError("GDN input resident group differs from requested tensors")
                 }
-                let groups = 2560 / ModelLayout.group
+                let s = ModelLayout.shape
+                let groups = s.hidden / ModelLayout.group
                 for (index, shape, dtype) in [
-                    (0, [10240, 320], "U32"), (1, [10240, groups], "BF16"),
-                    (2, [10240, groups], "BF16"), (3, [6144, 320], "U32"),
-                    (4, [6144, groups], "BF16"), (5, [6144, groups], "BF16"),
+                    (0, [s.gdnConv, s.hidden / 8], "U32"), (1, [s.gdnConv, groups], "BF16"),
+                    (2, [s.gdnConv, groups], "BF16"), (3, [s.gdnInner, s.hidden / 8], "U32"),
+                    (4, [s.gdnInner, groups], "BF16"), (5, [s.gdnInner, groups], "BF16"),
                 ] {
                     guard raw[index].span.shape == shape, raw[index].span.dtype == dtype else {
                         throw EngineError("GDN input resident tensor violates checkpoint geometry")
@@ -538,7 +549,7 @@ public final class ReferenceWeights {
                 return try withExtendedLifetime(b) {
                     guard let a = try denseResidentCache.acquire(canonical + ".in_proj_a.weight") else { return nil }
                     return try withExtendedLifetime(a) {
-                        guard [b, a].allSatisfy({ Self.floatMatrix($0, [48, 2560]) }) else {
+                        guard [b, a].allSatisfy({ Self.floatMatrix($0, [s.gdnValueHeads, s.hidden]) }) else {
                             throw EngineError("GDN dense input group violates checkpoint geometry")
                         }
                         return try gdnInputs.evaluate(
@@ -659,8 +670,9 @@ public final class ReferenceWeights {
         _ residual: [Float], base: String, useCombine: Bool,
         capture: Bool, shouldContinue: () -> Bool
     ) throws -> FusedHCDecode.Result? {
-        let rows = residual.count / 10240
-        guard residual.count % 10240 == 0,
+        let s = ModelLayout.shape
+        let rows = residual.count / s.wide
+        guard residual.count % s.wide == 0,
             (rows == 1 && hcDecodeEnabled) || ((3...256).contains(rows) && hcPrefillEnabled),
             let hcDecode, let residentCache
         else { return nil }
@@ -674,15 +686,15 @@ public final class ReferenceWeights {
         guard let leases = try residentCache.acquire(names) else { return nil }
         return try withExtendedLifetime(leases) {
             guard leases.count == 7, zip(leases, names).allSatisfy({ pair in pair.0.name == pair.1 }),
-                leases[0].span.dtype == "BF16", leases[0].span.length == 10240 * 2
+                leases[0].span.dtype == "BF16", leases[0].span.length == s.wide * 2
             else {
                 throw EngineError("HC resident norm/group differs from fixed checkpoint contract")
             }
             let g = ModelLayout.group
             for (index, shape, dtype) in [
-                (1, [320, 1280], "U32"), (2, [320, 10240 / g], "BF16"),
-                (3, [320, 10240 / g], "BF16"), (4, [10240, 40], "U32"),
-                (5, [10240, 320 / g], "BF16"), (6, [10240, 320 / g], "BF16"),
+                (1, [s.lowRank, s.wide / 8], "U32"), (2, [s.lowRank, s.wide / g], "BF16"),
+                (3, [s.lowRank, s.wide / g], "BF16"), (4, [s.wide, s.lowRank / 8], "U32"),
+                (5, [s.wide, s.lowRank / g], "BF16"), (6, [s.wide, s.lowRank / g], "BF16"),
             ] {
                 guard leases[index].span.shape == shape, leases[index].span.dtype == dtype else {
                     throw EngineError("HC resident projection differs from fixed checkpoint contract")
@@ -691,7 +703,7 @@ public final class ReferenceWeights {
             let injectionLease: ResidentFloatTensorLease?
             if useCombine {
                 guard let lease = try denseResidentCache?.acquire(canonical + ".block_inject_weight.weight") else { return nil }
-                guard Self.floatMatrix(lease, [4, 10240]) else {
+                guard Self.floatMatrix(lease, [s.streams, s.wide]) else {
                     throw EngineError("HC resident injection differs from fixed checkpoint contract")
                 }
                 injectionLease = lease
@@ -734,14 +746,15 @@ public final class ReferenceWeights {
         ]
         guard let leases = try residentCache.acquire(names), leases.count == 10 else { return nil }
         let g = ModelLayout.group
-        guard leases[0].span.dtype == "BF16", leases[0].span.length == 10240 * 2,
-            leases[1].span.shape == [320, 1280], leases[1].span.dtype == "U32",
-            leases[2].span.shape == [320, 10240 / g], leases[2].span.dtype == "BF16",
-            leases[3].span.shape == [320, 10240 / g], leases[3].span.dtype == "BF16",
-            leases[4].span.shape == [10240, 40], leases[4].span.dtype == "U32",
-            leases[5].span.shape == [10240, 320 / g], leases[5].span.dtype == "BF16",
-            leases[6].span.shape == [10240, 320 / g], leases[6].span.dtype == "BF16",
-            leases[7].span.dtype == "U32", leases[7].span.shape.count == 2, leases[7].span.shape[1] * 8 == 2560,
+        let s = ModelLayout.shape
+        guard leases[0].span.dtype == "BF16", leases[0].span.length == s.wide * 2,
+            leases[1].span.shape == [s.lowRank, s.wide / 8], leases[1].span.dtype == "U32",
+            leases[2].span.shape == [s.lowRank, s.wide / g], leases[2].span.dtype == "BF16",
+            leases[3].span.shape == [s.lowRank, s.wide / g], leases[3].span.dtype == "BF16",
+            leases[4].span.shape == [s.wide, s.lowRank / 8], leases[4].span.dtype == "U32",
+            leases[5].span.shape == [s.wide, s.lowRank / g], leases[5].span.dtype == "BF16",
+            leases[6].span.shape == [s.wide, s.lowRank / g], leases[6].span.dtype == "BF16",
+            leases[7].span.dtype == "U32", leases[7].span.shape.count == 2, leases[7].span.shape[1] * 8 == s.hidden,
             leases[8].span.dtype == "BF16", leases[9].span.dtype == "BF16"
         else { return nil }
         return DecodeReadoutWeights(
@@ -758,7 +771,9 @@ public final class ReferenceWeights {
     private static let embeddingCacheCapacity = 512
 
     public func embedding(_ ids: [Int]) throws -> [Float] {
-        guard !ids.isEmpty, ids.allSatisfy({ (0..<248_320).contains($0) }) else { throw EngineError("Invalid embedding token IDs") }
+        guard !ids.isEmpty, ids.allSatisfy({ (0..<ModelLayout.shape.vocab).contains($0) }) else {
+            throw EngineError("Invalid embedding token IDs")
+        }
         var rows: [Int: [Float]] = [:]
         rows.reserveCapacity(ids.count)
         let unique = Set(ids)
@@ -803,7 +818,8 @@ public final class ReferenceWeights {
     public func expert(_ x: [Float], layer: Int, expert: Int, groupedExpert: Bool = false) throws -> [Float] {
         // The reference path reads the original record; the cached and scheduled
         // expert paths are checked against it.
-        guard !x.isEmpty, x.count % 2560 == 0, x.count / 2560 <= 256 else { throw EngineError("Invalid expert activation tile") }
+        let hidden = ModelLayout.shape.hidden
+        guard !x.isEmpty, x.count % hidden == 0, x.count / hidden <= 256 else { throw EngineError("Invalid expert activation tile") }
         guard ModelLayout.experts == AffineFormat(bits: 4, group: ModelLayout.group), ModelLayout.ggufExperts == nil else {
             throw EngineError("The reference expert path reads only the checkpoint's affine 4-bit records")
         }
@@ -903,7 +919,8 @@ public final class ReferenceWeights {
         guard let leases = try residentCache.acquire(names), leases.count == 6,
             leases[0].span.dtype == "U32", leases[3].span.dtype == "U32",
             [1, 2, 4, 5].allSatisfy({ leases[$0].span.dtype == "BF16" }),
-            leases[0].span.shape == [10240, 320], leases[3].span.shape == [2560, 320],
+            leases[0].span.shape == [ModelLayout.shape.wide, ModelLayout.shape.hidden / 8],
+            leases[3].span.shape == [ModelLayout.shape.hidden, ModelLayout.shape.hidden / 8],
             leases.allSatisfy({ $0.buffer.storageMode == .shared })
         else { return nil }
         return .init(

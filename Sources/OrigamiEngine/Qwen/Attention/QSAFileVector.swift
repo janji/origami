@@ -9,7 +9,7 @@ package struct QSAFileVector: Sendable {
     package init(store: QSAFilePageStore) { self.store = store }
     package func appending(_ values: [UInt16], shouldContinue: () -> Bool = { true }) throws -> Self {
         guard !values.isEmpty else { return self }
-        guard values.count % 512 == 0, values.count <= ModelContract.maximumContext * 512 - count else {
+        guard values.count % 512 == 0, values.count <= PinnedAttention.maximumContext * 512 - count else {
             throw EngineError("File-KV vector append exceeds its token geometry")
         }
         let capacity = QSAFilePageStore.pageBytes / 2

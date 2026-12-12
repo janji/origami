@@ -135,41 +135,57 @@ package final class WholeExecutionWorkspace {
         // Its documented 32 MiB limit safely covers every intervening frontier.
         let attentionScores =
             rows == 1 ? attn.scoreBytes : (attention.batched ? PinnedAttention.maximumScoreScratchBytes : 8 * capacity * 2)
+        // The indexer's widths (its 4 × 128 query, 128-wide keys, the 512 blocks it keeps, its 2,048 + 3 positions) are the
+        // same in every verified shape.
+        let s = ModelLayout.shape
+        let (hidden, wide, conv, inner, query, kv, topK) = (
+            s.hidden, s.wide, s.gdnConv, s.gdnInner, s.attentionWidth, s.kvWidth, s.expertsPerToken
+        )
         let hcSizes = [
-            rows * 10240 * 4, rows * 10240 * 2, rows * 320 * 4, rows * 320 * 2,
-            rows * 10240 * 4, rows * 2560 * 4, rows * 80 * 4, rows * 16, rows * 16,
-            capture ? rows * 10240 * 4 : 0, h.down, h.up, h.injection,
+            rows * wide * 4, rows * wide * 2, rows * s.lowRank * 4, rows * s.lowRank * 2,
+            rows * wide * 4, rows * hidden * 4, rows * hidden / 32 * 4, rows * s.streams * 4, rows * s.streams * 4,
+            capture ? rows * wide * 4 : 0, h.down, h.up, h.injection,
         ]
         var sizes = [
-            rows * 10240 * 4, rows * 10240 * 2, rows * 10240 * 4, rows * 10240 * 2,
-            rows * 10240 * 4, rows * 2560 * 2, rows * 2560 * 2,
+            rows * wide * 4, rows * wide * 2, rows * wide * 4, rows * wide * 2,
+            rows * wide * 4, rows * hidden * 2, rows * hidden * 2,
         ]
         sizes += hcSizes
         sizes += hcSizes
         sizes += [
-            rows * 10240 * 4, rows * 6144 * 4, rows * 48 * 4, rows * 48 * 4, 3 * 10240 * 2,
-            rows * 10240 * 4, rows * 48 * 4, rows * 48 * 4, 4, rows * 4,
-            rows * 6144 * 4, rows * 6144 * 4, 4, rows * 6144 * 2, rows * 2560 * 4,
-            capture ? rows * 10240 * 4 : 0, 48 * 128 * 128 * 4, (rows * 6144 + 48 * 128 * 128) * 4,
+            rows * conv * 4, rows * inner * 4, rows * s.gdnValueHeads * 4, rows * s.gdnValueHeads * 4, (s.convKernel - 1) * conv * 2,
+            rows * conv * 4, rows * s.gdnValueHeads * 4, rows * s.gdnValueHeads * 4, 4, rows * 4,
+            rows * inner * 4, rows * inner * 4, 4, rows * inner * 2, rows * hidden * 4,
+            capture ? rows * conv * 4 : 0, s.gdnStateValues * 4, (rows * inner + s.gdnStateValues) * 4,
             g.qkv, g.z, g.dense, g.dense, g.output,
         ]
         sizes += [
-            rows * 12288 * 4, rows * 6144 * 4, rows * 6144 * 4, rows * 6144 * 4, rows * 6144 * 4, rows * 6144 * 2,
-            rows * 512 * 4, rows * 512 * 4, rows * 512 * 4, rows * 512 * 2, rows * 512 * 4, rows * 512 * 2,
-            rows * 640 * 4, 3 * 128 * 2, rows * 512 * 4, (rows + 3) * 128 * 4,
+            rows * s.queryGateWidth * 4, rows * query * 4, rows * query * 4, rows * query * 4, rows * query * 4,
+            rows * query * 2,
+            rows * kv * 4, rows * kv * 4, rows * kv * 4, rows * kv * 2, rows * kv * 4, rows * kv * 2,
+            rows * s.indexerRow * 4, 3 * 128 * 2, rows * 512 * 4, (rows + 3) * 128 * 4,
             poolRows * 128 * 4, poolRows * 128 * 4, poolRows * 128 * 4, poolRows * 128 * 2, 3 * 128 * 2,
             rows * 512 * 4, rows * 512 * 4, min(32 * 1024 * 1024, rows * 4 * blocks * 4),
             rows * blocks * 4, rows * blocks * 4, sort.firstBytes, sort.secondBytes,
-            rows * 4, rows * 2051 * 4, rows * 4, 4, 4, rows * 6144 * 4, rows * 6144 * 4, 4, rows * 6144 * 2, rows * 2560 * 4,
+            rows * 4, rows * 2051 * 4, rows * 4, 4, 4, rows * query * 4, rows * query * 4, 4, rows * query * 2,
+            rows * hidden * 4,
             attn.intermediateBytes, attn.sumsBytes, attn.maximaBytes, attentionScores,
         ]
-        sizes += try [partial(2560, 12288), partial(2560, 512), partial(2560, 512), densePartial(2560, 640), partial(6144, 2560)]
-        sizes += [rows * 512 * 4, rows * 512 * 8, rows * 10 * 4, rows * 10 * 4, 4, try densePartial(2560, 512)]
-        sizes += [rows * 640 * 4, rows * 640 * 4, rows * 640 * 2, rows * 2560 * 4, rows * 4, rows * 4, 4]
-        sizes += try [partial(2560, 640), partial(2560, 640), partial(640, 2560), densePartial(2560, 1)]
-        sizes += rows == 1 ? [10 * 640 * 4, 10 * 640 * 4, 10 * 640 * 2, 10 * 2560 * 4, argumentBytes, 10 * 4] : [0, 0, 0, 0, 0, 0]
-        sizes += rows == 1 && separateExpertBindings ? [argumentBytes, 10 * 4] : [0, 0]
-        sizes += [rows * 2560 * 4, rows * 2560 * 4, 4, 4, 4]
+        sizes += try [
+            partial(hidden, s.queryGateWidth), partial(hidden, kv), partial(hidden, kv), densePartial(hidden, s.indexerRow),
+            partial(query, hidden),
+        ]
+        sizes += [rows * s.experts * 4, rows * s.experts * 8, rows * topK * 4, rows * topK * 4, 4, try densePartial(hidden, s.experts)]
+        sizes += [rows * s.sharedWidth * 4, rows * s.sharedWidth * 4, rows * s.sharedWidth * 2, rows * hidden * 4, rows * 4, rows * 4, 4]
+        sizes += try [
+            partial(hidden, s.sharedWidth), partial(hidden, s.sharedWidth), partial(s.sharedWidth, hidden), densePartial(hidden, 1),
+        ]
+        let expert = s.expertWidth
+        sizes +=
+            rows == 1
+            ? [topK * expert * 4, topK * expert * 4, topK * expert * 2, topK * hidden * 4, argumentBytes, topK * 4] : [0, 0, 0, 0, 0, 0]
+        sizes += rows == 1 && separateExpertBindings ? [argumentBytes, topK * 4] : [0, 0]
+        sizes += [rows * hidden * 4, rows * hidden * 4, 4, 4, 4]
         guard sizes.count == Slot.allCases.count, sizes.allSatisfy({ $0 >= 0 }) else {
             throw EngineError("Whole tile layout differs from declared roles")
         }

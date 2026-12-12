@@ -35,23 +35,26 @@ public struct GGUFExperts: Sendable, Equatable {
         public let size: UInt64
         public let modified: Int64?
     }
-    /// Routed experts per layer in the GGUF (512, or fewer for a pruned one); the engine's other expert ids are never routed.
+    /// Routed experts per layer in the GGUF (the shape's, or fewer for a pruned one); the engine's other expert ids are never
+    /// routed.
     public let experts: Int
     public let layers: [Layer]
     public let files: [File]
     /// The largest layer's record: the largest cache slot.
     public let recordBytes: Int
 
-    /// The architecture's shape of each projection: (outputs, inputs).
-    static let shapes = [(640, 2560), (640, 2560), (2560, 640)]
+    /// The shape of each projection of a model of `shape`: (outputs, inputs).
+    static func shapes(_ shape: QwenShape) -> [(Int, Int)] {
+        [(shape.expertWidth, shape.hidden), (shape.expertWidth, shape.hidden), (shape.hidden, shape.expertWidth)]
+    }
 
-    /// `parts`: per layer, gate, up and down as (path, offset, stride, type); shapes are the architecture's.
-    private init(experts: Int, files: [File], parts: [[(path: String, offset: Int, stride: Int, type: Int)]]) {
+    /// `parts`: per layer, gate, up and down as (path, offset, stride, type); shapes are the model's.
+    private init(experts: Int, files: [File], parts: [[(path: String, offset: Int, stride: Int, type: Int)]], shape: QwenShape) {
         self.experts = experts
         self.files = files
         layers = parts.map { list in
             var cursor = Self.headerBytes
-            let made = zip(list, Self.shapes).map { part, shape -> Part in
+            let made = zip(list, Self.shapes(shape)).map { part, shape -> Part in
                 let (block, size) = GGUFQuant.sizes[part.type]!
                 let bytes = shape.0 * (shape.1 / block) * size
                 defer { cursor += (bytes + 15) / 16 * 16 }
@@ -65,13 +68,13 @@ public struct GGUFExperts: Sendable, Equatable {
     }
 
     /// A layout without files, for checks: `types[layer]` are gate, up and down's ggml types.
-    package init(experts: Int, types: [[Int]]) {
-        self.init(experts: experts, files: [], parts: types.map { $0.map { (path: "", offset: 0, stride: 0, type: $0) } })
+    package init(experts: Int, types: [[Int]], shape: QwenShape = .flash) {
+        self.init(experts: experts, files: [], parts: types.map { $0.map { (path: "", offset: 0, stride: 0, type: $0) } }, shape: shape)
     }
 
-    /// Reads and checks a manifest (untrusted): every shape is the architecture's, every type has a kernel, every bank lies
-    /// inside its file, and the files are there with the sizes recorded.
-    public init(manifest data: Data) throws {
+    /// Reads and checks a manifest (untrusted) of a model of `shape`: every shape is the model's, every type has a kernel,
+    /// every bank lies inside its file, and the files are there with the sizes recorded.
+    public init(manifest data: Data, shape: QwenShape = .flash) throws {
         func bad(_ why: String) -> EngineError {
             EngineError("\(Self.file) is not usable: \(why); add the GGUF again with `origami model add`", code: "model_incompatible")
         }
@@ -83,13 +86,13 @@ public struct GGUFExperts: Sendable, Equatable {
         guard data.count <= 1 << 20, let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
             root["format"] as? String == Self.format
         else { throw bad("it is not an \(Self.format) manifest") }
-        guard let experts = int(root["experts"]), (10...ModelContract.experts).contains(experts) else {
-            throw bad("its expert count is not 10 to 512")
+        guard let experts = int(root["experts"]), (shape.expertsPerToken...shape.experts).contains(experts) else {
+            throw bad("its expert count is not \(shape.expertsPerToken) to \(shape.experts)")
         }
         guard let listed = root["files"] as? [[String: Any]], (1...64).contains(listed.count),
-            let layers = root["layers"] as? [[String: Any]], layers.count == ModelContract.layers
+            let layers = root["layers"] as? [[String: Any]], layers.count == shape.layers
         else {
-            throw bad("it does not list the GGUF files and \(ModelContract.layers) layers")
+            throw bad("it does not list the GGUF files and \(shape.layers) layers")
         }
         var files: [File] = []
         for entry in listed {
@@ -108,7 +111,7 @@ public struct GGUFExperts: Sendable, Equatable {
         var parts: [[(path: String, offset: Int, stride: Int, type: Int)]] = []
         for (index, layer) in layers.enumerated() {
             var list: [(path: String, offset: Int, stride: Int, type: Int)] = []
-            for (name, shape) in zip(["gate", "up", "down"], Self.shapes) {
+            for (name, shape) in zip(["gate", "up", "down"], Self.shapes(shape)) {
                 guard let part = layer[name] as? [String: Any], let path = part["path"] as? String,
                     let file = files.first(where: { $0.path == path }),
                     let offset = int(part["offset"]), let stride = int(part["stride"]), let type = int(part["type"]),
@@ -130,7 +133,7 @@ public struct GGUFExperts: Sendable, Equatable {
             }
             parts.append(list)
         }
-        self.init(experts: experts, files: files, parts: parts)
+        self.init(experts: experts, files: files, parts: parts, shape: shape)
     }
 
     /// The manifest the converter writes: `layers[l]` holds gate, up and down as (path, offset, stride, type, rows, columns).
@@ -207,7 +210,7 @@ public struct GGUFExperts: Sendable, Equatable {
 }
 
 extension GGUFExperts {
-    /// Layers whose router and shared-expert gate `variant` compares with the base's.
+    /// Layers whose router and shared-expert gate `variant` compares with the base's (those the base has).
     static let comparedLayers = [0, 11, 23, 35, 47]
 
     /// The manifest of a low-bit variant of `base`: its routed experts read from `gguf` (some or all parts of a split set;
@@ -283,7 +286,7 @@ extension GGUFExperts {
             }
             return out
         }
-        for layer in comparedLayers {
+        for layer in comparedLayers where layer < base.shape.layers {
             for (ours, theirs, what) in [
                 ("mlp.gate.weight", "ffn_gate_inp.weight", "router"),
                 ("mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight", "shared-expert gate"),
@@ -308,7 +311,7 @@ extension GGUFExperts {
         }
         let experts = Int(gguf.metadata["qwen4exp.expert_count"]?.integer ?? 0)
         var layers: [[(path: String, offset: Int, stride: Int, type: Int, rows: Int, columns: Int)]] = []
-        for layer in 0..<ModelContract.layers {
+        for layer in 0..<base.shape.layers {
             // As the converter reads them (`CheckpointConverter(gguf:)`): a fused gate/up bank is two parts.
             func bank(_ name: String, part: Int = 0, of parts: Int = 1) throws -> (
                 path: String, offset: Int, stride: Int, type: Int, rows: Int, columns: Int
@@ -332,7 +335,7 @@ extension GGUFExperts {
                 (gguf.tensors[b + "ffn_gate_up_exps.weight"] != nil
                     ? [try bank(b + "ffn_gate_up_exps.weight", part: 0, of: 2), try bank(b + "ffn_gate_up_exps.weight", part: 1, of: 2)]
                     : [try bank(b + "ffn_gate_exps.weight"), try bank(b + "ffn_up_exps.weight")]) + [try bank(b + "ffn_down_exps.weight")])
-            for (part, shape) in zip(layers[layer], shapes) where (part.rows, part.columns) != shape {
+            for (part, shape) in zip(layers[layer], shapes(base.shape)) where (part.rows, part.columns) != shape {
                 throw refuse("layer \(layer)'s banks are \(part.rows) × \(part.columns), not the architecture's \(shape.0) × \(shape.1)")
             }
         }
@@ -341,7 +344,7 @@ extension GGUFExperts {
             return (path, stat(path, &info) == 0 ? UInt64(info.st_size) : 0)
         }
         let data = try manifest(experts: experts, files: files, layers: layers)
-        _ = try GGUFExperts(manifest: data)  // as the engine reads it
+        _ = try GGUFExperts(manifest: data, shape: base.shape)  // as the engine reads it
         return data
     }
 }
@@ -359,7 +362,8 @@ package final class GGUFExpertKernels {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
         options.mathMode = .safe
-        let library = try device.makeLibrary(source: Self.source, options: options)
+        let library = try device.makeLibrary(
+            source: "#define GGUF_EXPERT_WIDTH \(ModelLayout.shape.expertWidth)\n" + Self.source, options: options)
         guard let w = library.makeFunction(name: "gguf_expert_widen"), let s = library.makeFunction(name: "gguf_expert_swiglu"),
             let r = library.makeFunction(name: "gguf_expert_swiglu_ranks")
         else {
@@ -419,7 +423,8 @@ package final class GGUFExpertKernels {
     }
 
     /// One decode group: `records` (one layer's) over the bf16 row `input`, record i at canonical rank `ranks[i]`. `floats`
-    /// receives the f32 row (2560 values), `gate` and `up` hold [10][640] (gate ends as the product) and `down` [10][2560],
+    /// receives the f32 row (hidden values), `gate` and `up` hold [top-k][expert width] (gate ends as the product) and `down`
+    /// [top-k][hidden] (Flash: 2560, [10][640], [10][2560]),
     /// each record writing only its rank's spans, so any split of the ten into groups gives the same bytes.
     func encodeGroup(
         _ command: MTLCommandBuffer, input: MTLBuffer, records: [(buffer: MTLBuffer, offset: Int)], ranks: [Int],
@@ -432,40 +437,42 @@ package final class GGUFExpertKernels {
         }
         guard var e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
         defer { e.endEncoding() }
-        try encodeWiden(e, input, into: floats, count: 2560)
+        let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
+        try encodeWiden(e, input, into: floats, count: g.width)
         // Consecutive ranks share a dispatch; a resident-first group of scattered ranks takes one per run.
         let order = ranks.indices.sorted { ranks[$0] < ranks[$1] }
         var runs: [[Int]] = []
         for i in order {
             if let last = runs.last?.last, ranks[i] == ranks[last] + 1 { runs[runs.count - 1].append(i) } else { runs.append([i]) }
         }
-        let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
         for run in runs {
             let at = ranks[run[0]]
             let group = run.map { records[$0] }
             e = KernelProfile.split(e, command)
             try encode(
-                e, g, records: group, input: floats, inputOffset: 0, inputStride: 0, rows: 1, output: gate, outputOffset: at * 640 * 4,
-                outputStride: 640 * 4)
+                e, g, records: group, input: floats, inputOffset: 0, inputStride: 0, rows: 1, output: gate,
+                outputOffset: at * g.outputs * 4,
+                outputStride: g.outputs * 4)
             e = KernelProfile.split(e, command)
             try encode(
-                e, u, records: group, input: floats, inputOffset: 0, inputStride: 0, rows: 1, output: up, outputOffset: at * 640 * 4,
-                outputStride: 640 * 4)
+                e, u, records: group, input: floats, inputOffset: 0, inputStride: 0, rows: 1, output: up, outputOffset: at * u.outputs * 4,
+                outputStride: u.outputs * 4)
             e = KernelProfile.split(e, command)
-            try encodeSwiGLU(e, gate: gate, gateOffset: at * 640 * 4, up: up, upOffset: at * 640 * 4, count: run.count * 640)
+            try encodeSwiGLU(
+                e, gate: gate, gateOffset: at * g.outputs * 4, up: up, upOffset: at * g.outputs * 4, count: run.count * g.outputs)
             e = KernelProfile.split(e, command)
             try encode(
-                e, d, records: group, input: gate, inputOffset: at * 640 * 4, inputStride: 640 * 4, rows: 1,
-                output: down, outputOffset: at * 2560 * 4, outputStride: 2560 * 4)
+                e, d, records: group, input: gate, inputOffset: at * d.width * 4, inputStride: d.width * 4, rows: 1,
+                output: down, outputOffset: at * d.outputs * 4, outputStride: d.outputs * 4)
         }
     }
 
     /// Queued decode's grid for `layer` (`GatheredExpertDecode.deferredWidths`): ggml's threadgroups across gate and up
-    /// (at least 20, the SwiGLU's 640 values in groups of 32), depth 2 when they run as one dispatch, ggml's across down.
+    /// (at least the SwiGLU's expert width in groups of 32: 20 for Flash), depth 2 when they run as one dispatch, ggml's across down.
     func deferredWidths(_ layer: GGUFExperts.Layer) throws -> (product: UInt32, depth: UInt32, down: UInt32) {
         let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
         let product = try max(
-            20, matrices.gatherGroups(type: g.type, width: g.width, outputs: g.outputs),
+            g.outputs / 32, matrices.gatherGroups(type: g.type, width: g.width, outputs: g.outputs),
             matrices.gatherGroups(type: u.type, width: u.width, outputs: u.outputs))
         return (UInt32(product), pairs(layer) ? 2 : 1, UInt32(try matrices.gatherGroups(type: d.type, width: d.width, outputs: d.outputs)))
     }
@@ -481,25 +488,26 @@ package final class GGUFExpertKernels {
         grids: MTLBuffer, offset: Int, floats: MTLBuffer, gate: MTLBuffer, up: MTLBuffer, down: MTLBuffer,
         widenInput: Bool = true
     ) throws {
-        guard gate.length >= 10 * 640 * 4, up.length >= 10 * 640 * 4, ranks.length >= 40 else {
+        let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
+        let topK = ModelLayout.shape.expertsPerToken
+        guard gate.length >= topK * g.outputs * 4, up.length >= topK * u.outputs * 4, ranks.length >= topK * 4 else {
             throw EngineError("GGUF expert decode buffers are too short")
         }
         guard var e = command.makeComputeCommandEncoder() else { throw EngineError("GGUF expert decode encoder unavailable") }
         defer { e.endEncoding() }
-        if widenInput { try encodeWiden(e, input, into: floats, count: 2560) }
-        let (g, u, d) = (layer.parts[0], layer.parts[1], layer.parts[2])
+        if widenInput { try encodeWiden(e, input, into: floats, count: g.width) }
         if pairs(layer) {
             e = KernelProfile.split(e, command)
             try matrices.encodeGatheredPair(
                 e, type: g.type, parts: (g.record, u.record), width: g.width, outputs: g.outputs, records: records, ranks: ranks,
-                grid: (grids, offset), input: floats, outputs: (gate, up), outputStride: 640 * 4)
+                grid: (grids, offset), input: floats, outputs: (gate, up), outputStride: g.outputs * 4)
         }
         for (part, output) in pairs(layer) ? [] : [(g, gate), (u, up)] {
             e = KernelProfile.split(e, command)
             try matrices.encodeGathered(
                 e, type: part.type, part: part.record, width: part.width, outputs: part.outputs, records: records, ranks: ranks,
                 grid: (grids, offset), input: floats, inputOffset: 0, inputStride: 0, output: output, outputOffset: 0,
-                outputStride: 640 * 4)
+                outputStride: part.outputs * 4)
         }
         e = KernelProfile.split(e, command)
         e.setComputePipelineState(swigluRanks)
@@ -511,12 +519,12 @@ package final class GGUFExpertKernels {
         e = KernelProfile.split(e, command)
         try matrices.encodeGathered(
             e, type: d.type, part: d.record, width: d.width, outputs: d.outputs, records: records, ranks: ranks,
-            grid: (grids, offset + 12), input: gate, inputOffset: 0, inputStride: 640 * 4, output: down, outputOffset: 0,
-            outputStride: 2560 * 4)
+            grid: (grids, offset + 12), input: gate, inputOffset: 0, inputStride: d.width * 4, output: down, outputOffset: 0,
+            outputStride: d.outputs * 4)
     }
 
     /// Prefill tiles of one layer, each one record over `rows` gathered bf16 rows in `input`: widened into `output`, gate and
-    /// up into `gate` and `up`, the product into `gate`, down into `output` (f32 [rows][2560], what the scatter reads).
+    /// up into `gate` and `up`, the product into `gate`, down into `output` (f32 [rows][hidden], what the scatter reads).
     /// Stages are separated by barriers, so the tiles of a wave run side by side on a concurrent encoder. Every tile takes
     /// mul_mm, even of 8 rows or fewer: a row then has the same bits however many rows share its expert in a scope, so a
     /// prompt read in parts across a restored prefix equals the same prompt read whole (`gguf_prefill_split_matches_whole`).
@@ -527,7 +535,7 @@ package final class GGUFExpertKernels {
     }
     func encodeTiles(_ e: MTLComputeCommandEncoder, _ tiles: [Tile], layout: GGUFExperts) throws {
         let layers = try tiles.map { try layout.layer(of: $0.record.buffer, offset: $0.record.offset) }
-        for t in tiles { try encodeWiden(e, t.input, into: t.output, count: t.rows * 2560) }
+        for (t, layer) in zip(tiles, layers) { try encodeWiden(e, t.input, into: t.output, count: t.rows * layer.parts[0].width) }
         e.memoryBarrier(scope: .buffers)
         for (t, layer) in zip(tiles, layers) {
             for (part, out) in [(layer.parts[0], t.gate), (layer.parts[1], t.up)] {
@@ -537,7 +545,9 @@ package final class GGUFExpertKernels {
             }
         }
         e.memoryBarrier(scope: .buffers)
-        for t in tiles { try encodeSwiGLU(e, gate: t.gate, gateOffset: 0, up: t.up, upOffset: 0, count: t.rows * 640) }
+        for (t, layer) in zip(tiles, layers) {
+            try encodeSwiGLU(e, gate: t.gate, gateOffset: 0, up: t.up, upOffset: 0, count: t.rows * layer.parts[0].outputs)
+        }
         e.memoryBarrier(scope: .buffers)
         for (t, layer) in zip(tiles, layers) {
             try encode(
@@ -572,19 +582,22 @@ package final class GGUFExpertKernels {
                 width: part.width, outputs: part.outputs, input: source, inputOffsets: starts.map { $0 * part.width * 4 }, rows: rows,
                 output: destination, outputOffsets: starts.map { $0 * part.outputs * 4 }, matrix: true)
         }
-        try encodeWiden(e, input, into: output, count: total * 2560)
+        try encodeWiden(e, input, into: output, count: total * layer.parts[0].width)
         e.memoryBarrier(scope: .buffers)
         try run(layer.parts[0], from: output, to: gate)
         try run(layer.parts[1], from: output, to: up)
         e.memoryBarrier(scope: .buffers)
-        try encodeSwiGLU(e, gate: gate, gateOffset: 0, up: up, upOffset: 0, count: total * 640)
+        try encodeSwiGLU(e, gate: gate, gateOffset: 0, up: up, upOffset: 0, count: total * layer.parts[0].outputs)
         e.memoryBarrier(scope: .buffers)
         try run(layer.parts[2], from: gate, to: output)
     }
 
     /// Whether `encodeFusedTileRun` decodes `layer`'s three types.
+    /// shortcut: the tile is written for Flash's 640 x 2560 experts; another shape takes `encodeTileRun` until the tile's
+    /// shader takes the shape's widths.
     package static func fusesTiles(_ layer: GGUFExperts.Layer) -> Bool {
-        layer.parts.allSatisfy { GGMLMatrixKernels.tileTypes.contains($0.type) }
+        layer.parts.allSatisfy { GGMLMatrixKernels.tileTypes.contains($0.type) } && layer.parts[0].outputs == 640
+            && layer.parts[0].width == 2560
     }
     /// `encodeTileRun` on the fused tile (`gguf_expert_fused_tile`, `GGMLMatrixKernels.encodeTileRun`): gate and up with
     /// SiLU(gate) × up in one dispatch from the bf16 rows (no widen, no SwiGLU pass), the f32 product into `product`, then
@@ -617,13 +630,13 @@ package final class GGUFExpertKernels {
                                        uint i [[thread_position_in_grid]]) {
             if (i < n) { float g = gate[i]; gate[i] = g / (1.0f + exp(-g)) * up[i]; }
         }
-        // gguf_expert_swiglu over the 640 values of each grid row's rank (queued decode: the indirect grid of gate and up,
+        // gguf_expert_swiglu over the GGUF_EXPERT_WIDTH values (Flash: 640) of each grid row's rank (queued decode: the indirect grid of gate and up,
         // at least 20 x records threadgroups of 32).
         kernel void gguf_expert_swiglu_ranks(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
                                              constant uint *ranks [[buffer(2)]], uint3 t [[thread_position_in_grid]]) {
-            // A grid wider than 640 must not touch the next rank's values, and a paired gate and up's depth 2 runs it once.
-            if (t.x >= 640 || t.z != 0) return;
-            uint i = ranks[t.y] * 640 + t.x;
+            // A grid wider than the width must not touch the next rank's values, and a paired gate and up's depth 2 runs it once.
+            if (t.x >= GGUF_EXPERT_WIDTH || t.z != 0) return;
+            uint i = ranks[t.y] * GGUF_EXPERT_WIDTH + t.x;
             float g = gate[i]; gate[i] = g / (1.0f + exp(-g)) * up[i];
         }
         """#

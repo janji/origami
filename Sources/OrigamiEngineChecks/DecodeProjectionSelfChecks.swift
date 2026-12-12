@@ -65,9 +65,11 @@ package enum DecodeProjectionSelfChecks {
             }
         }
         // All GDN projections, QSA query-gate/K/V and HC down; irregular tile
-        // count also checks dispatchThreads' final partially occupied group.
+        // count also checks dispatchThreads' final partially occupied group. (Flash: 2560, 10240 and 6144, ...)
+        let s = ModelLayout.shape
         for (width, n0, n1) in [
-            (2560, 248320, 8), (2560, 10240, 6144), (6144, 2560, 8), (2560, 12288, 512), (10240, 320, 16), (2560, 8, 16),
+            (s.hidden, s.vocab, 8), (s.hidden, s.gdnConv, s.gdnInner), (s.gdnInner, s.hidden, 8),
+            (s.hidden, 2 * s.attentionWidth, s.kvWidth), (s.wide, s.lowRank, 16), (s.hidden, 8, 16),
         ] {
             try autoreleasepool {
                 let x = try buffer(width * 2)
@@ -123,7 +125,7 @@ package enum DecodeProjectionSelfChecks {
         }
         // One row of the 8-a-lane `qmv` schedule (the shared expert's down; HC up's width; a short output) takes
         // projection_qmv8_rows8, bit for bit the reference.
-        for (width, outputs) in [(640, 2560), (320, 10240), (640, 8)] {
+        for (width, outputs) in [(640, 2560), (s.lowRank, s.wide), (640, 8)] {
             try autoreleasepool {
                 let x = try buffer(width * 2)
                 let w = try weights(width, outputs)
@@ -143,7 +145,7 @@ package enum DecodeProjectionSelfChecks {
             }
         }
         // These shapes keep their schedule. Two rows do take tile8 (the MTP verify step; see two_row_projection_matches_one_row).
-        for (rows, width, outputs) in [(3, 2560, 640), (1, 640, 2560), (1, 320, 10240), (1, 128, 8)] {
+        for (rows, width, outputs) in [(3, s.hidden, 640), (1, 640, s.hidden), (1, s.lowRank, s.wide), (1, 128, 8)] {
             try need(
                 try candidate.pinnedProjectionPlan(rows: rows, width: width, outputs: outputs, simdMatrix: true).kernel
                     != "projection_tile8",

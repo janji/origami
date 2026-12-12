@@ -374,7 +374,7 @@ public final class PackStore: @unchecked Sendable {
         source readSource: ExpertReadSource = .automatic
     ) throws {
         // A GGUF record may be read into a smaller size class's slot (`readGGUFExpert` checks it holds the layer's record).
-        guard (0..<ModelContract.layers).contains(layer), (0..<ModelContract.experts).contains(expert),
+        guard (0..<model.shape.layers).contains(layer), (0..<model.shape.experts).contains(expert),
             buffer.count == Self.expertBytes || model.ggufExperts != nil && buffer.count < Self.expertBytes
         else {
             throw EngineError("Invalid expert or record buffer")
@@ -450,10 +450,11 @@ public final class PackStore: @unchecked Sendable {
         for projection in ["gate", "up", "down"] {
             for part in model.quantization.expertParts {
                 let name = "language_model.model.layers.\(layer).mlp.switch_mlp.\(projection)_proj.\(part)"
-                guard let span = tensors[name], span.shape.first == ModelContract.experts, span.length % Int64(ModelContract.experts) == 0,
-                    span.length / Int64(ModelContract.experts) <= Int64(buffer.count - cursor)
+                let experts = model.shape.experts
+                guard let span = tensors[name], span.shape.first == experts, span.length % Int64(experts) == 0,
+                    span.length / Int64(experts) <= Int64(buffer.count - cursor)
                 else { throw EngineError("Missing/inconsistent expert component") }
-                let length = Int(span.length / Int64(ModelContract.experts))
+                let length = Int(span.length / Int64(experts))
                 parts.append((name, cursor..<(cursor + length)))
                 cursor += length
             }
@@ -516,7 +517,8 @@ public final class PackStore: @unchecked Sendable {
     }
 
     public func readPLERow(_ row: Int, into buffer: UnsafeMutableRawBufferPointer) throws {
-        guard (0..<ModelContract.pleRows).contains(row), buffer.count == 100 else { throw EngineError("Invalid PLE row/destination") }
+        let bytes = model.shape.pleRowBytes
+        guard (0..<model.shape.pleRows).contains(row), buffer.count == bytes else { throw EngineError("Invalid PLE row/destination") }
         lock.lock()
         let copy = copies.first { $0.ple != nil }
         let packed = copy?.ple
@@ -524,25 +526,27 @@ public final class PackStore: @unchecked Sendable {
         if let copy, let packed {
             do {
                 try packed.validateIdentity()
-                try Self.readPiece(packed, offset: Int64(row) * 100, into: buffer)
+                try Self.readPiece(packed, offset: Int64(row) * Int64(bytes), into: buffer)
                 try packed.validateIdentity()
                 lock.lock()
-                packedPLEBytes += 100
+                packedPLEBytes += UInt64(bytes)
                 lock.unlock()
                 return
             } catch { disable(copy, "PLE read failed (\(error))") }
         }
         try readOriginalPLESpans(row, into: buffer)
         lock.lock()
-        originalPLEBytes += 100
+        originalPLEBytes += UInt64(bytes)
         lock.unlock()
     }
 
     /// `decode_ple_internal_race`: one PLE row from the checkpoint spans (the model drive),
-    /// the same 100 bytes as the packed row. Not a fallback: it leaves the pack state and
+    /// the same bytes as the packed row. Not a fallback: it leaves the pack state and
     /// `originalPLEBytes` (the fallback proof) unchanged.
     public func readPLERowOriginalRace(_ row: Int, into buffer: UnsafeMutableRawBufferPointer) throws {
-        guard (0..<ModelContract.pleRows).contains(row), buffer.count == 100 else { throw EngineError("Invalid PLE row/destination") }
+        guard (0..<model.shape.pleRows).contains(row), buffer.count == model.shape.pleRowBytes else {
+            throw EngineError("Invalid PLE row/destination")
+        }
         try readOriginalPLESpans(row, into: buffer)
     }
 
@@ -556,7 +560,7 @@ public final class PackStore: @unchecked Sendable {
     public var packedAvailable: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return copies.contains { $0.experts != nil && $0.held == ModelContract.layers * ModelContract.experts }
+        return copies.contains { $0.experts != nil && $0.held == model.shape.layers * model.shape.experts }
     }
 
     /// A read of less than a 16 KiB page (a PLE row or its pieces, an embedding row) that is not 4 KiB-aligned reads
@@ -577,10 +581,10 @@ public final class PackStore: @unchecked Sendable {
     }
 
     private func readOriginalPLESpans(_ row: Int, into buffer: UnsafeMutableRawBufferPointer) throws {
-        let shard = row / ModelContract.pleRowsPerShard
-        let local = row % ModelContract.pleRowsPerShard
+        let shard = row / model.shape.pleRowsPerShard
+        let local = row % model.shape.pleRowsPerShard
         var cursor = 0
-        for (part, length) in [("weight", 80), ("scales", 10), ("biases", 10)] {
+        for (part, length) in model.shape.pleRowParts {
             let name = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_\(shard).\(part)"
             try readTensor(name, row: local, into: UnsafeMutableRawBufferPointer(rebasing: buffer[cursor..<cursor + length]))
             cursor += length
@@ -624,8 +628,7 @@ public final class PackStore: @unchecked Sendable {
 /// (`ModelSource.hotCopyRecordBytes`), read from the GGUF: a copy of a mixed-type GGUF holds and reads no slot padding.
 extension PackStore: HotCopySource {
     package func hotCopyRecordBytes(_ key: Int) -> Int? {
-        model.ggufExperts == nil
-            ? ((0..<(ModelContract.layers * ModelContract.experts)).contains(key) ? Self.expertBytes : nil) : model.hotCopyRecordBytes(key)
+        model.ggufExperts == nil ? model.hotCopyRecordBytes(key).map { _ in Self.expertBytes } : model.hotCopyRecordBytes(key)
     }
     package func readHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) throws {
         if let gguf = model.ggufExperts {

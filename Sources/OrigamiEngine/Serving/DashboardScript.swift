@@ -273,7 +273,8 @@ enum DashboardScript {
         const chosenLevel = () => LEVELS[+$("quality").value] || LEVELS[LEVELS.length - 1];
         // A level the model does not offer (fastest on GLM or DeepSeek) shows as its last, as the server runs it; anything else as exact.
         const levelAt = (name) => { const at = LEVELS.findIndex((l) => l[0] === name); return at >= 0 ? at : LEVEL_LABELS[name] && name !== "exact" ? LEVELS.length - 1 : 0; };
-        const CONTEXTS = [[8192, "8K"], [32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"]];
+        // The plan's context.limit (the model's own) bounds the dial: 256K for Flash, 1M for a model that declares it.
+        const CONTEXTS = [[8192, "8K"], [32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"], [524288, "512K"], [1048576, "1M"]];
         let base = null, memoryStops = [], autoMemory = true, ready = false, kind = "qwen", modelChoice = null, modelInitial = null, initial = null, status = null, launched = [];
         // The dashboard's job (preparing smaller experts, adding a model), models found on this Mac, and the model being added.
         // `jobLive`: the job this page saw running or started (kind and start time), whose end alone chooses or previews anything;
@@ -867,7 +868,7 @@ enum DashboardScript {
           const value = (key) => s.settings[key] ? s.settings[key].value : "";
           const text = value("context"), tokens = parseFloat(text) * (/k$/i.test(text) ? 1024 : 1);
           ready = true; base = null; lastPlan = null; kind = "family"; autoMemory = true;
-          $("context").max = String(CONTEXTS.length - 1);
+          $("context").max = String(CONTEXTS.findIndex((x) => x[0] === 262144));
           $("context").value = String(Math.max(0, CONTEXTS.findIndex((x) => x[0] >= tokens)));
           setLevels(s.quality_levels); $("quality").value = String(levelAt(value("quality")));
           launched = launchedDials(s); setReasoning(s);

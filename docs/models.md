@@ -241,6 +241,22 @@ current token in one step; an accepted draft gives two tokens per step (79% were
 - At temperature 0, replies can differ slightly from plain decode (the two-token step's arithmetic differs). With
   sampling, a rejected draft is replaced by a token drawn so the distribution is unchanged.
 
+## Qwen4-35B-A3B (compatible)
+
+Compatible, not a supported model: Origami is built and measured for the three models above. This one has the same
+architecture as Qwen3.8-Flash-Next in a smaller size (40 layers, 256 experts, 8 per token), so from 3.3.6 it converts
+and runs; `origami setup` does not offer it and its speed and answers are not measured for each release.
+
+```sh
+origami model add Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --name qwen4-35b
+```
+
+Keep both parts of the GGUF side by side. The conversion takes about a minute and writes 14.5 GB (it re-quantizes the
+dense weights to 4-bit, as for every Qwen GGUF; the experts stay in the GGUF). Measured on a 32 GB M2 Pro with unsloth's
+UD-IQ4_XS: ready in 6 s, 13–23 tok/s on short replies. Text only (its vision file is not read). The whole model fits
+in 32 GB of memory, so an engine that holds it there answers faster; choose Origami for it when memory is short.
+Its context goes up to 1,048,576 tokens ([settings](settings.md)); past 262,144 it is kept in a file.
+
 ## GLM-5.3-Flash and DeepSeek-V4.1-Flash
 
 ### Get the files

@@ -92,8 +92,9 @@ public struct OrigamiMemory: Sendable, Codable {
 /// to this Mac's memory, and read policies chosen from the drives that are present.
 public struct OrigamiPlan: Sendable {
     public static let contexts = ConversationGeometry.contexts
-    /// Any context up to this many tokens; the plan serves it on the smallest tier that holds it.
-    public static let maximumContext = 262_144
+    /// Any context up to this many tokens (the longest tier the stores are built for; `make` bounds it by the model's own,
+    /// `QwenShape.servedContext`: 262,144 for Flash); the plan serves it on the smallest tier that holds it.
+    public static let maximumContext = ModelContract.maximumContext
     public let configuration: RuntimeConfiguration
     public let memory: OrigamiMemory
     /// The transient allowance a memory_limit holds besides the owners' budget (`memory`).
@@ -120,14 +121,20 @@ public struct OrigamiPlan: Sendable {
     ) throws -> OrigamiPlan {
         ModelLayout.use(model)
         var notes = host.notes
-        guard (1...maximumContext).contains(requested) else {
-            throw EngineError("context \(requested) is not a token count up to \(maximumContext)", code: "invalid_configuration")
+        let served = ModelLayout.shape.servedContext
+        guard requested >= 1 else { throw EngineError("context \(requested) is not a token count", code: "invalid_configuration") }
+        guard requested <= served else {
+            throw EngineError(
+                "context \(requested) is beyond this model's longest, \(served) tokens (\(served / 1024)K); use \(served) or less",
+                code: "invalid_configuration")
         }
-        // A context above 32K stays in memory when this Mac has room for it (256K too), and goes to the file when it has not.
+        // A context above 32K stays in memory when this Mac has room for it (256K too), and goes to the file when it has
+        // not; above 256K it always goes to the file.
         if forced == nil, requested > 32768 {
+            let file = ConversationGeometry.minimumFileContext
             let candidates =
                 ConversationGeometry.inMemoryContexts.filter { $0 >= requested }.map { ($0, true) }
-                + [(ConversationGeometry.maximumFileContext, true), (ConversationGeometry.maximumFileContext, false)]
+                + (requested <= file ? [(file, true)] : []) + [(contexts.first { $0 >= max(requested, file) }!, false)]
             for (tier, inMemory) in candidates {
                 do {
                     return try make(
@@ -140,8 +147,8 @@ public struct OrigamiPlan: Sendable {
             }
         }
         let context = forced ?? contexts.first { $0 >= requested }!
-        // Only the 262,144 tier can keep its pages in a file, and it does unless planned in memory.
-        let fileBacked = context == ConversationGeometry.maximumFileContext && !forcedInMemory
+        // The tiers from 262,144 keep their pages in a file; 262,144 itself unless planned in memory.
+        let fileBacked = context >= ConversationGeometry.minimumFileContext && !forcedInMemory
         if context != requested { notes.append("context \(requested) tokens, served on the \(context / 1024)K tier") }
         if fileBacked {
             // The key/value cache lives in a file under the prompt cache; the fixed owners (file metadata, 1 GiB
@@ -156,7 +163,7 @@ public struct OrigamiPlan: Sendable {
                     "context_dir \(promptCache.path) is on the drive \(drive), which is not connected; connect it or set context_dir to another folder",
                     code: "insufficient_disk")
             }
-            let needed = ConversationGeometry.fileDiskBytes + ConversationGeometry.durableDiskBytes + 10 * 1_000_000_000
+            let needed = try Self.fileDiskNeeded(context: context)
             let free = availableDisk ?? PromptCache.freeDiskBytes(at: promptCache)
             guard free >= needed else {
                 throw EngineError(
@@ -164,7 +171,7 @@ public struct OrigamiPlan: Sendable {
                     code: "insufficient_disk")
             }
             notes.append(
-                "256K context: key/value cache in a file under \(promptCache.path); decode runs without register attention, early demand, token plan, pre-routing, read-ahead, elastic residency and tail replicas (in-memory contexts only)"
+                "\(context / 1024)K context: key/value cache in a file under \(promptCache.path); decode runs without register attention, early demand, token plan, pre-routing, read-ahead, elastic residency and tail replicas (in-memory contexts only)"
             )
         }
 
@@ -296,13 +303,19 @@ public struct OrigamiPlan: Sendable {
             configuration: configuration, memory: OrigamiMemory(cap: cap, start: startBudget, floor: floor, minimum: minimum), notes: notes)
     }
 
-    /// RAM a context of `context` tokens keeps resident on its tier: every key/value page in memory, or for the
-    /// file-backed tier its page metadata and 1 GiB of staging.
+    /// RAM a context of `context` tokens keeps resident on its tier: every key/value page in memory, or for a
+    /// file-backed tier its pooled index and its staging (1 GiB at 256K).
     public static func contextMemoryBytes(context: Int, fileBacked: Bool? = nil) -> UInt64 {
         guard let tier = contexts.first(where: { $0 >= context }),
             let geometry = try? ConversationGeometry(context: tier, fileBacked: fileBacked)
         else { return 0 }
-        return geometry.arenaBytes + (geometry.fileBacked ? 1 << 30 : 0)
+        return geometry.arenaBytes + geometry.stagingBytes
+    }
+    /// Free disk a file-backed tier needs on the data folder's drive: its key/value file, the saved conversation's quota
+    /// and 10 GB to spare (37 GB for Flash at 256K).
+    public static func fileDiskNeeded(context: Int) throws -> UInt64 {
+        let geometry = try ConversationGeometry(context: contexts.first { $0 >= max(context, ConversationGeometry.minimumFileContext) }!)
+        return geometry.fileDiskBytes + geometry.durableDiskBytes + 10 * 1_000_000_000
     }
     /// The automatic budget: 30% of RAM left to macOS and other apps (at least 4 GB, at most 24 GB), within the working set.
     public static func automaticMemory(host: OrigamiHost) -> UInt64 {
@@ -322,7 +335,7 @@ public struct OrigamiPlan: Sendable {
     /// One layer's experts plus the read window: the least prefill can stream through.
     static let minimumSlots = ConversationPhaseBudget.minimumSlots
     /// Every expert of the model (of the layout `make` last set: a pruned GGUF has fewer).
-    public static var maximumSlots: Int { ModelContract.layers * ModelLayout.routedExperts }
+    public static var maximumSlots: Int { ModelLayout.shape.layers * ModelLayout.routedExperts }
 
     /// Qwen's refusal when its least budget (`needs`) is above the most this Mac allows (`ceiling`): the same opening as
     /// the family engines' (`FamilyRunner.beyondThisMac`), then what would fit.
@@ -338,10 +351,12 @@ public struct OrigamiPlan: Sendable {
 
     /// Where this Mac starts keeping the context's key/value cache in a file on disk, and what that costs.
     public struct ContextPlan: Sendable {
-        /// Requests may use up to `served` tokens; the geometry behind them is `tier`.
-        public let served, tier: Int
+        /// Requests may use up to `served` tokens; the geometry behind them is `tier`; the model takes at most `limit`.
+        public let served, tier, limit: Int
         /// The largest context this Mac keeps in memory with these settings (0 when no in-memory tier fits).
         public let inMemory: Int
+        /// Free disk the file-backed tier needs (`fileDiskNeeded`).
+        public var diskNeeded: UInt64 { (try? OrigamiPlan.fileDiskNeeded(context: tier)) ?? 0 }
         public var paged: Bool { served > inMemory }
         /// What a paged context costs: the M2 Pro 32 GB measurements, scaled to this size where it says "about".
         public var note: String? {
@@ -360,12 +375,14 @@ public struct OrigamiPlan: Sendable {
             return String(
                 format: "Above %dK on this Mac the context's key/value cache is kept in a file on disk, not in memory. "
                     + "Measured on an M2 Pro 32 GB: replies at 1.8 tokens/s at 256K and 1.5–2.6 after 30K (5.6–6.3 in memory)%@; "
-                    + "a full 256K prompt took 67 minutes to read%@; it needs about 37 GB free on the data folder's drive "
-                    + "(52 GB at the peak of a full 256K conversation), and each reply's save is up to %.1f GB (6.8 GB at 259K tokens, 40–115 s).",
-                inMemory / 1024, scaled.0, scaled.1, c * 26_200 / 1e9)
+                    + "a full 256K prompt took 67 minutes to read%@; it needs about %.0f GB free on the data folder's drive%@, "
+                    + "and each reply's save is up to %.1f GB (6.8 GB at 259K tokens, 40–115 s).",
+                inMemory / 1024, scaled.0, scaled.1, Double(diskNeeded) / 1e9,
+                tier == ConversationGeometry.minimumFileContext ? " (52 GB at the peak of a full 256K conversation)" : "",
+                c * 26_200 / 1e9)
         }
         public var report: [String: Any] {
-            ["served": served, "tier": tier, "in_memory_up_to": inMemory, "paged": paged, "note": note ?? NSNull()]
+            ["served": served, "tier": tier, "in_memory_up_to": inMemory, "paged": paged, "limit": limit, "note": note ?? NSNull()]
         }
     }
 
@@ -375,18 +392,19 @@ public struct OrigamiPlan: Sendable {
         storage: OrigamiStorage = .init(), promptCache: URL,
         availableNow: UInt64 = availableMemoryBytes(), footprintNow: UInt64 = processFootprintBytes()
     ) -> ContextPlan {
-        let served = min(max(1, context), maximumContext)
+        ModelLayout.use(model)
+        let served = min(max(1, context), ModelLayout.shape.servedContext)
         // The largest tier this Mac plans in memory: 8K up to 256K.
         let inMemory =
-            (ConversationGeometry.inMemoryContexts + [ConversationGeometry.maximumFileContext]).reversed().first { size in
+            (ConversationGeometry.inMemoryContexts + [ConversationGeometry.minimumFileContext]).reversed().first { size in
                 (try? make(
                     model: model, host: host, context: size, memoryLimit: memoryLimit, expertMemory: expertMemory, storage: storage,
                     promptCache: promptCache,
                     availableNow: availableNow, footprintNow: footprintNow, tier: size, inMemory: true)) != nil
             } ?? 0
         // As `make` serves it: in memory up to what fits here, the file tier above.
-        let tier = served <= inMemory ? contexts.first { $0 >= served }! : ConversationGeometry.maximumFileContext
-        return ContextPlan(served: served, tier: tier, inMemory: inMemory)
+        let tier = contexts.first { $0 >= (served <= inMemory ? served : max(served, ConversationGeometry.minimumFileContext)) }!
+        return ContextPlan(served: served, tier: tier, limit: ModelLayout.shape.servedContext, inMemory: inMemory)
     }
 
     /// The v1 release configuration for `context`, with the read policies that fit the drives present.
@@ -394,7 +412,7 @@ public struct OrigamiPlan: Sendable {
         context: Int, fileBacked: Bool? = nil, storage: OrigamiStorage, promptCache: URL, allowFast: Bool,
         bfloatMatrices: Bool, overrides: [String: Any]
     ) throws -> [String: Any] {
-        let fileBacked = fileBacked ?? (context == ConversationGeometry.maximumFileContext)
+        let fileBacked = fileBacked ?? (context >= ConversationGeometry.minimumFileContext)
         var execution = try JSONSerialization.jsonObject(with: Data(releaseExecution.utf8)) as! [String: Any]
         // The fused compact prefill attention (bit-identical to the split path at every key count, checked to 262,144
         // keys) on every tier from 32K up whose key/value cache is in memory.
@@ -461,10 +479,10 @@ public struct OrigamiPlan: Sendable {
         for (key, value) in overrides { execution[key] = value }
 
         let geometry = try ConversationGeometry(context: context, fileBacked: fileBacked)
-        // 256K: the durable quota the file-KV contract pins (RuntimeConfiguration requires it exactly).
+        // The file tiers: the durable quota the file-KV contract pins (RuntimeConfiguration requires it exactly).
         let snapshot =
             try geometry.fileBacked
-            ? ConversationGeometry.durableDiskBytes
+            ? geometry.durableDiskBytes
             : PagedCheckpointFormat.layout(capacity: context, tokens: context, hasLogits: true).bytes * 2
         let prefix: [String: Any] = [
             "persistent_conversation": true, "memory_bytes": geometry.conversationBytes,
@@ -478,12 +496,12 @@ public struct OrigamiPlan: Sendable {
             "prefix_cache": prefix,
             "quotas": [
                 "snapshot_bytes": snapshot,
-                "spill_bytes": snapshot + geometry.frontierDiskBytes + (geometry.fileBacked ? ConversationGeometry.fileDiskBytes : 0),
+                "spill_bytes": snapshot + geometry.frontierDiskBytes + (geometry.fileBacked ? geometry.fileDiskBytes : 0),
             ],
             "storage": ["integrity": "sampled"],
             "fast": ["allow_opt_in": allowFast, "late_miss_skip_tau": 1.0],
         ]
-        if !fileBacked && context == ConversationGeometry.maximumFileContext { object["context_in_memory"] = true }
+        if !fileBacked && context == ConversationGeometry.minimumFileContext { object["context_in_memory"] = true }
         return object
     }
 }

@@ -10,24 +10,24 @@ public enum StoreBuilder {
 
     /// Bytes a complete pack needs: every expert record plus the PLE table.
     public static func packBytes(_ model: ModelSource) -> UInt64 {
-        UInt64(ModelContract.layers * ModelContract.experts * stride(model)) + UInt64(ModelContract.pleRows * 100)
+        UInt64(model.shape.layers * model.shape.experts * stride(model)) + UInt64(model.shape.pleRows * model.shape.pleRowBytes)
     }
     public static func mirrorBytes(records: Int, _ model: ModelSource) -> UInt64 { UInt64(records * model.quantization.expertRecordBytes) }
     /// Ranked experts available for a mirror.
     public static var maximumMirrorRecords: Int { HotExpertRanking.keys.count }
-    /// Experts most used first (the model's own ranking, else the shipped one), less `skipping`.
+    /// Experts most used first (the model's own ranking, else the shipped one, which is Flash's), less `skipping`.
     public static func ranked(_ ranking: [Int]?, skipping: Set<Int> = []) -> [Int] {
-        (ranking ?? HotExpertRanking.keys).filter { !skipping.contains($0) }
+        (ranking ?? (ModelLayout.shape.isFlash ? HotExpertRanking.keys : [])).filter { !skipping.contains($0) }
     }
     static func stride(_ model: ModelSource) -> Int { (model.quantization.expertRecordBytes + 4095) / 4096 * 4096 }
 
     /// Writes a complete pack into `folder` (created if needed).
     public static func buildPack(model: ModelSource, folder: URL, progress: Progress? = nil) throws {
-        let keys = Array(0..<(ModelContract.layers * ModelContract.experts))
+        let keys = model.shape.expertKeys
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let store = try PackStore(model: model)
         try store.enableConcurrentOriginalSpans(pool: SpanReadPool(threads: 16))
-        let total = keys.count + ModelContract.pleShards
+        let total = keys.count + model.shape.pleShards
         let records = try writeRecords(
             keys, store: store, to: folder.appendingPathComponent("experts.bin"),
             stride: stride(model), header: folder.appendingPathComponent(StoreHeader.fileName(.pack)),
@@ -36,7 +36,7 @@ public enum StoreBuilder {
         try StoreHeader(
             kind: .pack, modelFingerprint: model.fingerprint, quantization: model.quantization, expertFile: "experts.bin",
             recordBytes: model.quantization.expertRecordBytes, stride: stride(model), records: records,
-            pleFile: "ple.bin", pleRowBytes: 100, pleRowCount: ModelContract.pleRows, created: timestamp()
+            pleFile: "ple.bin", pleRowBytes: model.shape.pleRowBytes, pleRowCount: model.shape.pleRows, created: timestamp()
         ).write(to: folder)
     }
 
@@ -54,7 +54,8 @@ public enum StoreBuilder {
         let source = try PackStore(model: model)
         let problems = Problems()
         let counter = Counter()
-        let total = header.records.count + (compareModel && kind == .pack ? ModelContract.pleShards : 0)
+        let shape = model.shape
+        let total = header.records.count + (compareModel && kind == .pack ? shape.pleShards : 0)
         DispatchQueue.concurrentPerform(iterations: 8) { worker in
             var buffer = [UInt8](repeating: 0, count: header.recordBytes)
             var reference = buffer
@@ -75,12 +76,12 @@ public enum StoreBuilder {
         }
         if compareModel, kind == .pack, let pleFile = header.pleFile {
             let ple = try ExactFile(url: folder.appendingPathComponent(pleFile))
-            for shard in 0..<ModelContract.pleShards {
-                for row in [0, ModelContract.pleRowsPerShard / 2, ModelContract.pleRowsPerShard - 1] {
-                    let global = shard * ModelContract.pleRowsPerShard + row
-                    var packed = [UInt8](repeating: 0, count: 100)
+            for shard in 0..<shape.pleShards {
+                for row in [0, shape.pleRowsPerShard / 2, shape.pleRowsPerShard - 1] {
+                    let global = shard * shape.pleRowsPerShard + row
+                    var packed = [UInt8](repeating: 0, count: shape.pleRowBytes)
                     var original = packed
-                    try packed.withUnsafeMutableBytes { try ple.read(offset: Int64(global) * 100, into: $0) }
+                    try packed.withUnsafeMutableBytes { try ple.read(offset: Int64(global * shape.pleRowBytes), into: $0) }
                     try original.withUnsafeMutableBytes { try source.readPLERowOriginalRace(global, into: $0) }
                     if packed != original { problems.add("PLE row \(global) differs from the model") }
                 }
@@ -153,7 +154,7 @@ public enum StoreBuilder {
         return keys.enumerated().map { StoreHeader.Record(key: $1, offset: Int64($0 * stride), sha256: digests.value($0)) }
     }
 
-    /// The PLE table, 100 bytes per row (80 weight, 10 scales, 10 biases), shards in order.
+    /// The PLE table, its rows' parts side by side (Flash: 100 bytes, 80 weight, 10 scales, 10 biases), shards in order.
     static func writePLE(store: PackStore, to url: URL, progress: @escaping @Sendable (Int) -> Void) throws {
         let (temporary, fd) = try createPartial(url)
         defer {
@@ -161,38 +162,41 @@ public enum StoreBuilder {
             unlink(temporary.path)
         }  // a no-op once renamed; otherwise no stale partial stays behind
         _ = fcntl(fd, F_NOCACHE, 1)
-        let rows = ModelContract.pleRowsPerShard
-        guard ftruncate(fd, off_t(ModelContract.pleRows * 100)) == 0 else { throw EngineError("Cannot size ple.bin: errno \(errno)") }
+        let shape = store.model.shape
+        let rows = shape.pleRowsPerShard
+        let (row, parts) = (shape.pleRowBytes, shape.pleRowParts)
+        guard ftruncate(fd, off_t(shape.pleRows * row)) == 0 else { throw EngineError("Cannot size ple.bin: errno \(errno)") }
         let problems = Problems()
         let counter = Counter()
         // Two shards at a time: each holds its three tensors (250 MB) and the interleaved rows (250 MB).
         DispatchQueue.concurrentPerform(iterations: 2) { worker in
-            for shard in Swift.stride(from: worker, to: ModelContract.pleShards, by: 2) where problems.all.isEmpty {
+            for shard in Swift.stride(from: worker, to: shape.pleShards, by: 2) where problems.all.isEmpty {
                 do {
-                    var parts: [[UInt8]] = []
-                    for (part, width) in [("weight", 80), ("scales", 10), ("biases", 10)] {
+                    var banks: [[UInt8]] = []
+                    for (part, width) in parts {
                         var bank = [UInt8](repeating: 0, count: rows * width)
                         try bank.withUnsafeMutableBytes {
                             try store.readTensor("model.layers.1.ple.ple_embedding.ngram_embedding.shard_\(shard).\(part)", into: $0)
                         }
-                        parts.append(bank)
+                        banks.append(bank)
                     }
-                    var output = [UInt8](repeating: 0, count: rows * 100)
+                    let (w0, s0) = (parts[0].bytes, parts[1].bytes)
+                    var output = [UInt8](repeating: 0, count: rows * row)
                     output.withUnsafeMutableBytes { out in
-                        parts[0].withUnsafeBytes { w in
-                            parts[1].withUnsafeBytes { s in
-                                parts[2].withUnsafeBytes { b in
-                                    for row in 0..<rows {
-                                        let base = out.baseAddress! + row * 100
-                                        memcpy(base, w.baseAddress! + row * 80, 80)
-                                        memcpy(base + 80, s.baseAddress! + row * 10, 10)
-                                        memcpy(base + 90, b.baseAddress! + row * 10, 10)
+                        banks[0].withUnsafeBytes { w in
+                            banks[1].withUnsafeBytes { s in
+                                banks[2].withUnsafeBytes { b in
+                                    for r in 0..<rows {
+                                        let base = out.baseAddress! + r * row
+                                        memcpy(base, w.baseAddress! + r * w0, w0)
+                                        memcpy(base + w0, s.baseAddress! + r * s0, s0)
+                                        memcpy(base + w0 + s0, b.baseAddress! + r * s0, s0)
                                     }
                                 }
                             }
                         }
                     }
-                    try output.withUnsafeBytes { try writeAll(fd, $0, at: off_t(shard * rows * 100)) }
+                    try output.withUnsafeBytes { try writeAll(fd, $0, at: off_t(shard * rows * row)) }
                 } catch { problems.add("\(error)") }
                 progress(counter.next())
             }

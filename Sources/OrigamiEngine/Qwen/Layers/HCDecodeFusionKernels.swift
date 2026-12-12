@@ -35,7 +35,9 @@ enum HCDecodeFusionKernels {
     /// Engine geometry of the v2 kernels (the fastest exact variant measured on an M2 Pro: 64.9 vs 155.9 us
     /// per HC): down: 20 SIMD groups (one per chunk) x 4 rows per threadgroup; up: 8 mixed columns per SIMD
     /// group, 4 SIMD groups per threadgroup; injection: the unrolled v2 GEMV.
-    static let downSIMDGroups = 20, downRowsPerThreadgroup = 4
+    /// One SIMD group per 512-value chunk of the wide row (20 at Flash's 10,240).
+    static var downSIMDGroups: Int { ModelLayout.shape.wide / 512 }
+    static let downRowsPerThreadgroup = 4
     static let upColumnsPerSIMDGroup = 8, upSIMDGroupsPerThreadgroup = 4
 
     static let referenceSource = #"""
@@ -95,6 +97,7 @@ enum HCDecodeFusionKernels {
 
             // QMV down (K10240 -> 320, 16 values/lane, group QGROUP) + lookup narrow. Threadgroup = 20 SIMD groups (SIMD group k
             // owns chunk k: lane L reads x[k*512 + L*16, +16)); shape[0] = rows per threadgroup R (320 % R == 0, R <= 8).
+            // (Flash's numbers; SHAPE_WIDE -> SHAPE_LOW_RANK in general, with SHAPE_WIDE / 512 chunks.)
             // Each thread loads its 16 activations and bias sum once, then for each of R rows writes its chunk dot; SIMD
             // group s then adds rows s, s+20, ... in ascending chunk order from +0 and simd_sums, as the reference.
             kernel void hcd_down_act_v2(device const ushort *x [[buffer(0)]], device const uint *words [[buffer(1)]],
@@ -104,7 +107,7 @@ enum HCDecodeFusionKernels {
                 uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                 uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
                 const uint R = shape[0];
-                threadgroup float dots[4 * 640];
+                threadgroup float dots[4 * (SHAPE_WIDE / 16)];
                 const uint lo = sg * 512 + lane * 16;
                 float v[16];
                 device const uint4 *xv = (device const uint4 *)(x + lo);
@@ -112,14 +115,14 @@ enum HCDecodeFusionKernels {
                 const float biasSum = hcd_bias_sum(v, 4);
                 for (uint r = 0; r < R; ++r) {
                     const uint row = tg * R + r;
-                    const uint2 w = *((device const uint2 *)(words + row * 1280 + lo / 8));
-                    const uint index = row * (10240 / QGROUP) + lo / QGROUP;
-                    dots[r * 640 + sg * 32 + lane] = hcd_dot16(w, v, biasSum, scales[index], biases[index]);
+                    const uint2 w = *((device const uint2 *)(words + row * (SHAPE_WIDE / 8) + lo / 8));
+                    const uint index = row * (SHAPE_WIDE / QGROUP) + lo / QGROUP;
+                    dots[r * (SHAPE_WIDE / 16) + sg * 32 + lane] = hcd_dot16(w, v, biasSum, scales[index], biases[index]);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint r = sg; r < R; r += groups) {
                     float result = 0.0f;
-                    for (uint k = 0; k < 20; ++k) result = result + dots[r * 640 + k * 32 + lane];
+                    for (uint k = 0; k < SHAPE_WIDE / 512; ++k) result = result + dots[r * (SHAPE_WIDE / 16) + k * 32 + lane];
                     result = simd_sum(result);
                     if (lane == 0) {
                         const uint row = tg * R + r;
@@ -135,6 +138,7 @@ enum HCDecodeFusionKernels {
             // Lane L: chunk 0 of every row = x[L*8, +8) (word L); chunk 1 (lanes 0-7 in the reference) of the four rows of
             // a column is computed by all lanes (lane L: row L/8, sub-lane L%8) and shuffled to lane L%8 of row L/8.
             // Lane k < cps keeps the four rounded ups of column first + k and runs the verbatim epilogue for it.
+            // At K256 (SHAPE_LOW_RANK 256) the reference has chunk 0 alone: the second chunk is not compiled.
             kernel void hcd_up_mix_v2(device const ushort *x [[buffer(0)]], device const uint *words [[buffer(1)]],
                 device const ushort *scales [[buffer(2)]], device const ushort *biases [[buffer(3)]],
                 constant uint *shape [[buffer(4)]], device float *rawUp [[buffer(5)]],
@@ -145,27 +149,40 @@ enum HCDecodeFusionKernels {
                 uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
                 const uint cps = shape[2];
                 const uint first = (tg * groups + sg) * cps;
-                if (first >= 2560) return;
+                if (first >= SHAPE_HIDDEN) return;
+                #if SHAPE_LOW_RANK == 320
                 const uint s = lane & 7u, rb = lane >> 3;
                 float v0[8], v1[8];
                 device const uint4 *xv = (device const uint4 *)x;
                 hcd_unpack8(xv[lane], v0); hcd_unpack8(xv[32 + s], v1);
                 const float bias0 = hcd_bias_sum(v0, 2), bias1 = hcd_bias_sum(v1, 2);
+                #elif SHAPE_LOW_RANK == 256
+                float v0[8];
+                device const uint4 *xv = (device const uint4 *)x;
+                hcd_unpack8(xv[lane], v0);
+                const float bias0 = hcd_bias_sum(v0, 2);
+                #else
+                #error "hcd_up_mix_v2 is written for a low rank of 320 or 256"
+                #endif
                 float mine[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 for (uint k = 0; k < cps; ++k) {
                     const uint column = first + k;
-                    const uint row1 = rb * 2560 + column;
+                    #if SHAPE_LOW_RANK == 320
+                    const uint row1 = rb * SHAPE_HIDDEN + column;
                     // Word w holds values 8w...8w+7, all in group 8w / QGROUP.
                     const uint g1 = row1 * (320 / QGROUP) + (32 + s) * 8 / QGROUP;
                     const float dot1 = hcd_dot8(words[row1 * 40 + 32 + s], v1, bias1, scales[g1], biases[g1]);
+                    #endif
                     #pragma clang loop unroll(full)
                     for (uint branch = 0; branch < 4; ++branch) {
-                        const uint row = branch * 2560 + column;
+                        const uint row = branch * SHAPE_HIDDEN + column;
                         float result = 0.0f;
-                        const uint g0 = row * (320 / QGROUP) + lane * 8 / QGROUP;
-                        result = result + hcd_dot8(words[row * 40 + lane], v0, bias0, scales[g0], biases[g0]);
+                        const uint g0 = row * (SHAPE_LOW_RANK / QGROUP) + lane * 8 / QGROUP;
+                        result = result + hcd_dot8(words[row * (SHAPE_LOW_RANK / 8) + lane], v0, bias0, scales[g0], biases[g0]);
+                        #if SHAPE_LOW_RANK == 320
                         const float second = simd_shuffle(dot1, branch * 8 + s);
                         if (lane < 8) result = result + second;
+                        #endif
                         const float up = round_bf16(simd_sum(result));
                         if (lane == k) mine[branch] = up;
                     }
@@ -173,15 +190,15 @@ enum HCDecodeFusionKernels {
                 if (lane >= cps) return;
                 const uint column = first + lane;
                 #pragma clang loop unroll(full)
-                for (uint branch = 0; branch < 4; ++branch) rawUp[branch * 2560 + column] = mine[branch];
+                for (uint branch = 0; branch < 4; ++branch) rawUp[branch * SHAPE_HIDDEN + column] = mine[branch];
                 // Verbatim hc_sigmoid_sum4 body (index == column at one row; rawUp[source] == mine[branch]).
                 const uint index = column;
-                const uint token = index / 2560;
+                const uint token = index / SHAPE_HIDDEN;
                 float sum = 0.0f;
                 bool repair = false;
                 #pragma clang loop unroll(full)
                 for (uint branch = 0; branch < 4; ++branch) {
-                    const uint source = token * 10240 + branch * 2560 + column;
+                    const uint source = token * SHAPE_WIDE + branch * SHAPE_HIDDEN + column;
                     const uint key = as_type<uint>(hcd_bf16(mine[branch])) >> 16;
                     const float weight = as_type<float>(uint(sigmoid[key]) << 16);
                     if (shape[0]) captured[source] = weight;
@@ -218,7 +235,7 @@ enum HCDecodeFusionKernels {
                 device float *output [[buffer(2)]], constant uint *shape [[buffer(3)]],
                 device float *injection [[buffer(4)]], device const ushort *table [[buffer(5)]],
                 uint3 block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-                const uint k = 10240, n = 4, groups = 8;
+                const uint k = SHAPE_WIDE, n = 4, groups = 8;
                 uint index = sg * 128 + lane * 4;
                 float sum = 0;
                 device const float *vecRow = vectors + block.y * k;

@@ -67,12 +67,13 @@ package final class PrefillExpertReadAhead: @unchecked Sendable {
     package init(
         loader: SourceExpertLoader, generation: IOScheduler.Generation,
         configuration: ExpertExecutionConfiguration, layers: Int, cacheSlots: (@Sendable (_ sizeClass: Int) -> Int)? = nil,
-        layerClasses: [Int] = Array(repeating: 0, count: 48), routedOnly: Bool = false
+        layerClasses: [Int] = Array(repeating: 0, count: ModelLayout.shape.layers), routedOnly: Bool = false
     ) throws {
         // The cache may run below its configured size when the memory budget is lowered.
         let classes = (layerClasses.max() ?? 0) + 1
         let slots = (0..<classes).map { min(configuration.effectivePrefillCacheSlots, cacheSlots?($0) ?? .max) }.min()!
-        guard (1...48).contains(layers), slots >= 512 + configuration.demandWindow, configuration.demandWindow >= 2 else {
+        guard (1...ModelLayout.shape.layers).contains(layers), slots >= 512 + configuration.demandWindow, configuration.demandWindow >= 2
+        else {
             throw EngineError(
                 "Prefill read-ahead needs \(512 + configuration.demandWindow) cache slots and a demand window of at least 2; "
                     + "the cache has \(slots) slots, the window is \(configuration.demandWindow) (layers \(layers))")

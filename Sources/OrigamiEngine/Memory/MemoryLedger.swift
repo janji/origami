@@ -367,12 +367,12 @@ public final class MemoryLedger: @unchecked Sendable {
 
     /// Counts both prompt and requested continuation before the first state allocation.
     public static func sequenceStateBytes(inputTokens: Int, outputTokens: Int) throws -> UInt64 {
-        guard inputTokens >= 0, outputTokens >= 0, inputTokens <= ModelContract.maximumContext,
-            outputTokens <= ModelContract.maximumContext - inputTokens
+        guard inputTokens >= 0, outputTokens >= 0, inputTokens <= ModelLayout.shape.servedContext,
+            outputTokens <= ModelLayout.shape.servedContext - inputTokens
         else {
             throw EngineError("Requested token reservation exceeds checkpoint context")
         }
-        return UInt64(inputTokens + outputTokens) * 25_344 + 108 * 1_024 * 1_024
+        return UInt64(inputTokens + outputTokens) * UInt64(ModelLayout.shape.attentionBytesPerToken) + 108 * 1_024 * 1_024
     }
 
     /// Execution boundaries ask the governor to recheck. Explicit mode leaves pressure and

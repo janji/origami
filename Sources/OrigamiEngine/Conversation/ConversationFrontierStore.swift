@@ -22,7 +22,7 @@ package final class ConversationFrontierStore {
         package let stagingSlots, stagedSlots, windowWaits, maximumSlotsInUse: Int
         package let windowWaitSeconds, writerSeconds, maximumSlotWriteSeconds, sealWaitSeconds, fsyncSeconds: Double
     }
-    package static let imageBytes: UInt64 = 36 * (48 * 128 * 128 * 4 + 3 * 10240 * 2)
+    package static var imageBytes: UInt64 { UInt64(ModelLayout.shape.gdnLayers * stagingSlotBytes) }
     private let directory: URL, directoryFD: Int32
     package let ledger: MemoryLedger
     package let memoryQuota: CheckpointMemoryQuota?
@@ -41,7 +41,7 @@ package final class ConversationFrontierStore {
     /// drain during the QSA/MoE stages instead of blocking the GDN tile loop.
     package static let defaultStagingSlots = 4
     package static let stagingSlotRange = 4...96
-    package static let stagingSlotBytes = 48 * 128 * 128 * 4 + 3 * 10240 * 2
+    package static var stagingSlotBytes: Int { ModelLayout.shape.gdnStateValues * 4 + 3 * ModelLayout.shape.gdnConv * 2 }
     package static func stagingReservationBytes(slots: Int) -> UInt64 {
         let page = Int(getpagesize())
         return UInt64((stagingSlotBytes + page - 1) / page * page * slots)
@@ -315,7 +315,7 @@ package final class FrontierRecurrentFile: @unchecked Sendable {
     }
     package func retain(layer: Int, state: GDNState) throws {
         try state.validate()
-        guard !sealed, (0..<48).contains(layer), layer % 4 != 3,
+        guard !sealed, (0..<ModelLayout.shape.layers).contains(layer), layer % 4 != 3,
             !scheduled.contains(layer), state.offset == offset
         else { throw EngineError("Recurrent capture layer/frontier differs") }
         guard store.asyncWrites else {
@@ -325,8 +325,8 @@ package final class FrontierRecurrentFile: @unchecked Sendable {
             sections[layer] = (recurrent, tail)
             return
         }
-        let recurrentBytes = 48 * 128 * 128 * 4
-        let tailBytes = 3 * 10240 * 2
+        let recurrentBytes = ModelLayout.shape.gdnStateValues * 4
+        let tailBytes = 3 * ModelLayout.shape.gdnConv * 2
         let slot = store.takeSlot()
         guard state.copyRecurrentBytes(to: UnsafeMutableRawBufferPointer(start: slot, count: recurrentBytes)),
             state.copyConvolutionBytes(to: UnsafeMutableRawBufferPointer(start: slot.advanced(by: recurrentBytes), count: tailBytes))
@@ -358,7 +358,7 @@ package final class FrontierRecurrentFile: @unchecked Sendable {
         let joined = DispatchTime.now().uptimeNanoseconds
         if let failure { throw failure }
         guard !sealed, length == ConversationFrontierStore.imageBytes,
-            Set(sections.keys) == Set((0..<48).filter { $0 % 4 != 3 })
+            Set(sections.keys) == Set((0..<ModelLayout.shape.layers).filter { $0 % 4 != 3 })
         else {
             throw EngineError("Recurrent image is incomplete or failed final publication")
         }
@@ -377,7 +377,7 @@ package final class FrontierRecurrentFile: @unchecked Sendable {
     package func validate(expectedOffset: Int) throws {
         var current = stat()
         guard sealed, expectedOffset == offset, length == ConversationFrontierStore.imageBytes,
-            Set(sections.keys) == Set((0..<48).filter { $0 % 4 != 3 }),
+            Set(sections.keys) == Set((0..<ModelLayout.shape.layers).filter { $0 % 4 != 3 }),
             fstat(fd, &current) == 0, current.st_dev == identity.st_dev, current.st_ino == identity.st_ino,
             current.st_size == identity.st_size, current.st_mtimespec.tv_sec == identity.st_mtimespec.tv_sec,
             current.st_mtimespec.tv_nsec == identity.st_mtimespec.tv_nsec,
@@ -389,7 +389,7 @@ package final class FrontierRecurrentFile: @unchecked Sendable {
     }
     package func withTensors(_ body: (Int, String, UnsafeRawBufferPointer) throws -> Void) throws {
         try validate(expectedOffset: offset)
-        let bytes = 48 * 128 * 128 * 4
+        let bytes = ModelLayout.shape.gdnStateValues * 4
         let scratch = try CheckpointMemoryLease(ledger: store.ledger, bytes: UInt64(bytes), category: "conversation_frontier_read_scratch")
         let pointer = mmap(nil, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
         guard let pointer, pointer != MAP_FAILED else { throw EngineError("Recurrent read scratch allocation failed") }
@@ -433,11 +433,11 @@ package final class FrontierRecurrentFile: @unchecked Sendable {
         var tails: [Int: [UInt16]] = [:]
         try withTensors { layer, name, bytes in
             if name == "recurrent" {
-                recurrent[layer] = try memory.allocateArray(count: 48 * 128 * 128) { count in
+                recurrent[layer] = try memory.allocateArray(count: ModelLayout.shape.gdnStateValues) { count in
                     Array(UnsafeBufferPointer(start: bytes.baseAddress!.assumingMemoryBound(to: Float.self), count: count))
                 }
             } else {
-                tails[layer] = try memory.allocateArray(count: 3 * 10240) { count in
+                tails[layer] = try memory.allocateArray(count: 3 * ModelLayout.shape.gdnConv) { count in
                     Array(UnsafeBufferPointer(start: bytes.baseAddress!.assumingMemoryBound(to: UInt16.self), count: count))
                 }
             }
@@ -483,13 +483,15 @@ public enum ConversationFrontierSelfChecks {
             try require(refused, "Out-of-range frontier staging window \(slots) async=\(asynchronous) was admitted")
         }
         try require(ledger.snapshot().reserved == 0, "Refused staging windows retained ownership")
-        let layers = (0..<48).filter { $0 % 4 != 3 }
+        let layers = (0..<ModelLayout.shape.layers).filter { $0 % 4 != 3 }
         var inputs: [(Int, GDNState)] = []
         for layer in layers {
             let salt = layer * 32771 + 7
             let tailSalt = layer * 19 + 7
-            let recurrent: [Float] = (0..<48 * 128 * 128).map { Float(bitPattern: 0x3e80_0000 | UInt32(($0 * 65537 + salt) & 0x007f_ffff)) }
-            let tail: [UInt16] = (0..<3 * 10240).map { UInt16(($0 + tailSalt) % 65536) }
+            let recurrent: [Float] = (0..<ModelLayout.shape.gdnStateValues).map {
+                Float(bitPattern: 0x3e80_0000 | UInt32(($0 * 65537 + salt) & 0x007f_ffff))
+            }
+            let tail: [UInt16] = (0..<3 * ModelLayout.shape.gdnConv).map { UInt16(($0 + tailSalt) % 65536) }
             inputs.append((layer, try GDNState(offset: 256, recurrent: recurrent, convolutionTail: tail)))
         }
         var expected: [String: String] = [:]
@@ -578,13 +580,13 @@ public enum ConversationFrontierSelfChecks {
             try require(store.snapshot().liveBytes == 0, "Unpublished frontier files leaked their disk charge")
             let file = try store.make(offset: 256)
             var expected: [String: String] = [:]
-            for layer in (0..<48).filter({ $0 % 4 != 3 }) {
+            for layer in (0..<ModelLayout.shape.layers).filter({ $0 % 4 != 3 }) {
                 let state = try GDNState(
                     offset: 256,
-                    recurrent: (0..<48 * 128 * 128).map {
+                    recurrent: (0..<ModelLayout.shape.gdnStateValues).map {
                         Float(bitPattern: 0x3e80_0000 | UInt32(($0 * 65537 + layer * 32771) & 0x007f_ffff))
                     },
-                    convolutionTail: (0..<3 * 10240).map { UInt16(($0 + layer * 19) % 65536) })
+                    convolutionTail: (0..<3 * ModelLayout.shape.gdnConv).map { UInt16(($0 + layer * 19) % 65536) })
                 expected["\(layer).recurrent"] = state.withRecurrentBytes(digest)
                 expected["\(layer).tail"] = state.convolutionTail.withUnsafeBytes(digest)
                 try file.retain(layer: layer, state: state)
@@ -611,14 +613,14 @@ public enum ConversationFrontierSelfChecks {
             try autoreleasepool {
                 let files = try [512, 768].map { try store.make(offset: $0) }
                 var expectedPair: [Int: [String: String]] = [:]
-                for layer in (0..<48).filter({ $0 % 4 != 3 }) {
+                for layer in (0..<ModelLayout.shape.layers).filter({ $0 % 4 != 3 }) {
                     for (index, other) in files.enumerated() {
                         let state = try GDNState(
                             offset: other.offset,
-                            recurrent: (0..<48 * 128 * 128).map {
+                            recurrent: (0..<ModelLayout.shape.gdnStateValues).map {
                                 Float(bitPattern: 0x3f00_0000 | UInt32(($0 * 40503 + layer * 977 + index * 7919) & 0x007f_ffff))
                             },
-                            convolutionTail: (0..<3 * 10240).map { UInt16(($0 * 3 + layer * 29 + index) % 65536) })
+                            convolutionTail: (0..<3 * ModelLayout.shape.gdnConv).map { UInt16(($0 * 3 + layer * 29 + index) % 65536) })
                         expectedPair[index, default: [:]]["\(layer).recurrent"] = state.withRecurrentBytes(digest)
                         expectedPair[index, default: [:]]["\(layer).tail"] = state.convolutionTail.withUnsafeBytes(digest)
                         try other.retain(layer: layer, state: state)

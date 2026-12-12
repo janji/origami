@@ -1,11 +1,12 @@
 import Darwin
 import Foundation
 
-/// Concurrent, joined reads of the 16 n-gram PLE rows per token for one prefill scope or one decode
+/// Concurrent, joined reads of the n-gram PLE rows per token (16) for one prefill scope or one decode
 /// token. Rows are deduplicated and read through the caller's exact row reader (PackStore identity
 /// checks unchanged); bytes are identical to ReferencePLE's, only their timing differs.
 package final class PLERowPrefetch: @unchecked Sendable {
-    package static let rowBytes = 100, rowsPerToken = 16
+    package static var rowBytes: Int { ModelLayout.shape.pleRowBytes }
+    package static var rowsPerToken: Int { ModelLayout.shape.pleHeads }
     private static let maximumStack = 8 * 1024 * 1024
     private static let workerStack = 512 * 1024, dedicatedThreshold = 64
     let tokenRows: [[Int]]
@@ -45,7 +46,7 @@ package final class PLERowPrefetch: @unchecked Sendable {
         read: @escaping @Sendable (Int, UnsafeMutableRawBufferPointer) throws -> Void
     ) throws {
         guard !tokenRows.isEmpty, tokenRows.allSatisfy({ $0.count == Self.rowsPerToken }),
-            tokenRows.joined().allSatisfy({ (0..<320_001_536).contains($0) }), (1...64).contains(workers)
+            tokenRows.joined().allSatisfy({ (0..<ModelLayout.shape.pleRows).contains($0) }), (1...64).contains(workers)
         else {
             throw EngineError("PLE row prefetch geometry differs")
         }
@@ -287,7 +288,7 @@ package final class PLERowPrefetch: @unchecked Sendable {
         return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
     }
 
-    /// Rows of tokens `range` in hash order (16 x 100 bytes per token). Requires a completed wait.
+    /// Rows of tokens `range` in hash order (16 rows of 100 bytes per token for Flash). Requires a completed wait.
     package func packed(tokens range: Range<Int>) throws -> [UInt8] {
         guard joined, range.lowerBound >= 0, range.upperBound <= tokenRows.count, !range.isEmpty else {
             throw EngineError("PLE prefetch packing outside its joined token range")
