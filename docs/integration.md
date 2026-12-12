@@ -76,7 +76,9 @@ Not supported: Responses' `previous_response_id`, server-side tools (web search 
 Responses' `custom` tools (free-form input; refused with a 400 that names the tool: declare it as a function). A
 Responses `reasoning` input item is the next assistant turn's reasoning, as `reasoning_content` is on the chat wire.
 An Anthropic `tool_result` with images passes them to a model that reads images (as a user turn right after the
-results); for one that does not, the result says an image was left out. A reply ended by a `stop` string says so on
+results); for one that does not, the result says an image was left out. On every wire, a model that reads text only
+(GLM, DeepSeek, a Qwen build without a vision tower) gets the line `[an image was left out: this model reads text
+only]` in each image's place, so the request is answered rather than refused. A reply ended by a `stop` string says so on
 the Anthropic wire (`stop_reason` `stop_sequence`, with the string); the other wires say `stop`. A model name selects
 a quality level only as this model's id (or `origami`) and `-<level>`, such as `qwen3.8-flash-next-fast`.
 

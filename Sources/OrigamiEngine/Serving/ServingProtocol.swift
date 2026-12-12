@@ -1253,9 +1253,11 @@ public struct ServingRequest: Sendable {
     }
 
     /// `original`: the client's body before `WireTranslation` (whose tool schemas keep their key order); nil is `data`.
+    /// `vision` false: the model reads text only, so each image becomes a line saying one was left out (an agent's
+    /// turn goes on, and the model can say so) instead of the backend's refusal.
     public static func parse(
         _ data: Data, original client: Data? = nil, model: String = "qwen3.8-flash-next:4bit", contextTier: Int,
-        defaults: ServingDefaults = ServingDefaults(), maximumStructureBytes: Int = 1_024 * 1_024
+        defaults: ServingDefaults = ServingDefaults(), maximumStructureBytes: Int = 1_024 * 1_024, vision: Bool = true
     ) throws -> Self {
         guard contextTier > 0 else { throw ServingFailure("Invalid context tier", status: 503) }
         guard try checkNesting(data) <= maximumStructureBytes else {
@@ -1499,6 +1501,14 @@ public struct ServingRequest: Sendable {
             }
             dropReply = index < original.count - 1 && command(message) != nil
             if !dropReply { messages.append(message) }
+        }
+        if !vision {
+            for index in messages.indices {
+                guard let parts = messages[index]["content"] as? [[String: Any]] else { continue }
+                messages[index]["content"] = parts.map {
+                    $0["type"] as? String == "image_url" ? ["type": "text", "text": WireTranslation.imageLeftOut] : $0
+                }
+            }
         }
         var pending = Set<String>()
         var seenCalls = Set<String>()

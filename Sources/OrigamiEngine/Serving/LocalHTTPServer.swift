@@ -1209,7 +1209,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     WireTranslation.chatBody(JSONSerialization.data(withJSONObject: body), format: .anthropic, vision: vision),
                     original: http.body, model: configuration.model, contextTier: backend.status().contextTier,
                     defaults: configuration.defaults,
-                    maximumStructureBytes: configuration.structureBytes)
+                    maximumStructureBytes: configuration.structureBytes, vision: vision)
                 let tokens: Int
                 do { tokens = try counting.promptTokens(request) } catch { throw ServingFailure.promptEncoding(error) }
                 try response(["input_tokens": tokens], client: client)
@@ -1219,7 +1219,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 WireTranslation.chatBody(http.body, format: format, generate: generate, vision: vision), original: http.body,
                 model: configuration.model,
                 contextTier: backend.status().contextTier, defaults: configuration.defaults,
-                maximumStructureBytes: configuration.structureBytes)
+                maximumStructureBytes: configuration.structureBytes, vision: vision)
             wire = WireWriter(
                 format: format, id: id, created: created, model: parsed.model, includeUsage: parsed.includeUsage, generate: generate,
                 request: parsed)

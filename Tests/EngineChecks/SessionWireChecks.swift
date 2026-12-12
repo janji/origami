@@ -510,6 +510,23 @@ private func wireToolResultImages() throws {
     try check(
         blind.last?["role"] as? String == "tool" && (blind.last?["content"] as? String)?.contains("an image was left out") == true,
         "text only: \(String(describing: blind.last))")
+    // The chat wire: a model that reads text only gets the same line in the image's place, and the request stands.
+    let chat = try JSONSerialization.data(withJSONObject: [
+        "messages": [
+            [
+                "role": "user",
+                "content": [["type": "text", "text": "Hi"], ["type": "image_url", "image_url": ["url": "data:image/png;base64,iVBOR"]]],
+            ]
+        ]
+    ])
+    var urls: [String] = []
+    let kept = try TokenizerStack.normalizeMessages(ServingRequest.parse(chat, contextTier: 8192).messages, images: &urls)
+    try check(urls.count == 1, "vision keeps the image: \(kept)")
+    urls = []
+    let left = try TokenizerStack.normalizeMessages(ServingRequest.parse(chat, contextTier: 8192, vision: false).messages, images: &urls)
+    try check(
+        urls.isEmpty && left.first?["content"] == .string("Hi\n[an image was left out: this model reads text only]"),
+        "text only, chat wire: \(left)")
 }
 
 /// J61: a reply ended by a `stop` string says so on the Anthropic wire (`stop_reason` `stop_sequence` with the string),

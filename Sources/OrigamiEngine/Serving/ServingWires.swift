@@ -14,6 +14,8 @@ public enum WireFormat: String, Sendable {
 /// map are dropped, and anything it cannot express (raw prompts, `previous_response_id`) is a 400.
 package enum WireTranslation {
     static func failure(_ message: String) -> ServingFailure { ServingFailure(message) }
+    /// What stands where an image was, in a prompt for a model that reads text only.
+    static let imageLeftOut = "\n[an image was left out: this model reads text only]"
 
     /// The OpenAI chat body for a request in `format` (`generate`: Ollama's `/api/generate`).
     /// `vision`: the model reads images (a tool result's images then reach it; else the result says one was left out).
@@ -128,7 +130,7 @@ package enum WireTranslation {
                             if vision {
                                 parts.append(try imagePart(image))
                             } else {
-                                result += "\n[an image was left out: this model reads text only]"
+                                result += imageLeftOut
                             }
                         }
                         messages.append([

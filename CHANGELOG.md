@@ -4,6 +4,17 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.6.1 (2026-12-12)
+
+Replies at temperature 0 are unchanged, and saved prompts are kept. Only a request with images for a model that reads
+text only is read differently: it was refused before.
+
+- Changed: a model that reads text only (GLM, DeepSeek, a Qwen build without a vision tower) no longer refuses a
+  request that holds images (`images_unsupported`, a 400 that ended an agent's session when a tool had loaded a
+  picture). Each image becomes the line `[an image was left out: this model reads text only]` in its place, on every
+  wire, so the model answers and can say what it did not see. Checked on the request parser only, not yet on a real
+  agent session.
+
 ## 3.3.6 (2026-12-12)
 
 Replies at temperature 0 are unchanged: the same tokens as 3.3.5 on replayed agent turns of Qwen (four turns of 42K–44K
