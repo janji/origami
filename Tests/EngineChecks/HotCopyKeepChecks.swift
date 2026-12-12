@@ -45,7 +45,11 @@ func hotCopyKeeperKeepsWorkingCopy() throws {
         var attached: [HotCopy?] = [], events: [String] = []
     }
     let record: UInt64 = 16384
-    let keep = HotCopyKeeper.keepFree
+    // The reserve is stated: the fixture names the free bytes itself, and the automatic reserve goes by the capacity of
+    // the drive the check's folder is really on (under 20 GB on a drive smaller than 400 GB).
+    let keep: UInt64 = 20_000_000_000
+    HotCopyKeeper.keepFreeSetting = keep
+    defer { HotCopyKeeper.keepFreeSetting = nil }
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-hot-keep-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
     let source = Source()
