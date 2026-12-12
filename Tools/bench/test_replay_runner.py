@@ -73,7 +73,8 @@ class ReplayRunnerTests(unittest.TestCase):
         table = subprocess.run([sys.executable, str(HERE / "replay_tables.py"), "levels", str(out)],
                                capture_output=True, text=True, check=True).stdout
         self.assertIn("| fast |", table)
-        self.assertRegex(table, r"\| fast \| [0-9.]+ \| \+[0-9.]+% \|")
+        # Against the stub the two legs' speeds differ by noise alone: either sign.
+        self.assertRegex(table, r"\| fast \| [0-9.]+ \| [+-][0-9.]+% \|")
         # A repeated run into the same folder sends nothing again.
         again = self.runner(out, "--legs", str(self.tmp / "legs.md"), "--own-replies")
         self.assertEqual(again.returncode, 0, again.stderr)
