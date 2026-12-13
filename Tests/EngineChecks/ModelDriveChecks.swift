@@ -8,6 +8,7 @@ func modelDriveChecks() -> [(String, () throws -> Void)] {
         ("model_drive_returns_family", { for family in [ModelFamily.glm, .deepseek] { try familyDriveReturns(family) } }),
         ("model_drive_returns_qwen", qwenDriveReturns),
         ("model_drive_swap_never_mixes", modelDriveSwapNeverMixes),
+        ("model_drive_device_error_is_away", modelDriveDeviceErrorIsAway),
     ]
 }
 
@@ -26,6 +27,20 @@ private func withRetry<T>(_ seconds: Double, _ body: () throws -> T) rethrows ->
     ModelDrive.retrySeconds = seconds
     defer { ModelDrive.retrySeconds = saved }
     return try body()
+}
+
+/// A read failing with EDEVERR on a descriptor that still answers `fstat` (a drive macOS is unmounting) counts as the
+/// drive leaving; EIO there stays a bad block.
+private func modelDriveDeviceErrorIsAway() throws {
+    let path = NSTemporaryDirectory() + "origami-drive-check-\(getpid())"
+    let fd = open(path, O_RDWR | O_CREAT, 0o600)
+    defer {
+        close(fd)
+        unlink(path)
+    }
+    let drive = ModelDrive(log: { _ in })
+    try require(drive.gone(fd, generation: 0, code: EDEVERR), "EDEVERR does not count as the drive leaving")
+    try require(!drive.gone(fd, generation: 0, code: EIO), "EIO on a present file counts as the drive leaving")
 }
 
 /// Puts a different file at `url` in place: the same inode, size and modification time, other bytes in the sample a

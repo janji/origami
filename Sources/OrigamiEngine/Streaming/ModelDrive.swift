@@ -7,7 +7,7 @@ import Synchronization
 /// The drive a model's own files are read from, as their open descriptors see it (both engines: Qwen's
 /// checkpoint or GGUF through `PackStore`, GLM's and DeepSeek's GGUF through `FamilyWeights`). A read of one of its
 /// files that fails because the device is gone (the descriptor's `fstat` fails, or the read fails with ENXIO, ENODEV,
-/// EBADF, ENOENT or ESTALE; a bad block on a present drive is not this) marks the drive away: from then on every read
+/// EBADF, ENOENT, ESTALE or EDEVERR; a bad block on a present drive is not this) marks the drive away: from then on every read
 /// of its files fails at once with `drive_away` (sent to clients as `drive_stalled`), while what is in memory and the
 /// hot copies keep serving. While away, reads and a timer (every `retrySeconds`, off the reading thread) try to open
 /// each file again by its path. A reopened file is used only if it is the one first opened: the same size and
@@ -94,9 +94,10 @@ package final class ModelDrive: @unchecked Sendable {
     }
 
     /// Whether `descriptor` (opened under `generation`) lost its device, after a read or `fstat` failed with `code`.
-    func gone(_ descriptor: Int32, generation: UInt64, code: Int32) -> Bool {
+    package func gone(_ descriptor: Int32, generation: UInt64, code: Int32) -> Bool {
         if dead(generation) { return true }
-        if [ENXIO, ENODEV, EBADF, ENOENT, ESTALE].contains(code) { return true }
+        // EDEVERR: a drive macOS is unmounting reads so while `fstat` still answers; a drive still there is reopened at once.
+        if [ENXIO, ENODEV, EBADF, ENOENT, ESTALE, EDEVERR].contains(code) { return true }
         var raw = origami_file_identity()
         return origami_get_identity(descriptor, &raw) != 0
     }

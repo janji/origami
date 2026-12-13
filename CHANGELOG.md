@@ -4,6 +4,17 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.6.2 (2026-12-13)
+
+Replies at temperature 0 are unchanged, and saved prompts are kept.
+
+- Fixed: a model drive that macOS unmounts during a reply was not always seen as gone. Its reads can fail with errno 83
+  (EDEVERR, "Device error") while the file still answers `fstat`; the request then ended with the bare 500 `Inference
+  request failed`, and the status stayed `ready`. Errno 83 now counts as the drive leaving, like ENXIO and the others:
+  the client gets 503 `drive_stalled` saying the model drive is not connected, `/v1/status` says `degraded`, and
+  reading resumes by itself when the drive is back, with no reload. Checked on the classification only, not by
+  unmounting a real drive during a reply.
+
 ## 3.3.6.1 (2026-12-12)
 
 Replies at temperature 0 are unchanged, and saved prompts are kept. Only a request with images for a model that reads
