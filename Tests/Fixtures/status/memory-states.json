@@ -53,7 +53,7 @@
   "words": {
    "mark": "ok",
    "title": "Origami uses 14.9 GB of the 22.6 GB it may use.",
-   "text": "Origami measured this limit on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back. macOS took memory back 23 min ago because the Mac had started to use swap (memory written to disk). Origami has grown back since.",
+   "text": "Automatic uses the 22.6 GB Origami measured on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back. macOS took memory back 23 min ago because the Mac had started to use swap (memory written to disk). Origami has grown back since.",
    "buttons": [
     "Stop measuring by itself",
     "Change the limit…"
@@ -114,7 +114,7 @@
   "words": {
    "mark": "ok",
    "title": "Origami uses 20.4 GB of the 25.4 GB it may use.",
-   "text": "Origami measured this limit on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back. Other apps are using memory, so Origami keeps to 22.3 GB for now (macOS took memory back 40 min ago). It tries more by itself, about 1 GB an hour.",
+   "text": "Automatic uses the 25.4 GB Origami measured on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back. Other apps are using memory, so Origami keeps to 22.3 GB for now (macOS took memory back 40 min ago). It tries more by itself, about 1 GB an hour.",
    "buttons": [
     "Stop measuring by itself",
     "Change the limit…"

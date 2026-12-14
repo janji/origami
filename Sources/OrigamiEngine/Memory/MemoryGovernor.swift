@@ -53,6 +53,9 @@ public final class MemoryGovernor: @unchecked Sendable {
     public var target: UInt64 { min(budgetCap, kept ?? budgetCap) }
     /// The level macOS left Origami lately, or nil: no recent cut, or the user's memory_limit sets the budget.
     public var kept: UInt64? { keeps ? history?.kept(cap: budgetCap, ceiling: memory.cap) : nil }
+    /// Under the user's memory_limit: the level its last cuts left, rising about 1 GB an hour, which the budget climbs
+    /// back to once the squeeze is over without waiting for memory to spare (`MemoryGovernorPolicy.step`).
+    private var regain: UInt64? { keeps ? nil : history?.kept(cap: budgetCap, ceiling: memory.cap) }
     /// What a cut is counted against (`budgetDeficitGBSeconds`, a request's "memory was cut"): the learned start in
     /// automatic mode when there is one, else what the budget climbs to; a budget still growing past its learned start
     /// was not cut.
@@ -201,7 +204,8 @@ public final class MemoryGovernor: @unchecked Sendable {
         history?.observe(fit: MemoryGovernorPolicy.fit(reserved: reserved, available: available, floor: memory.floor))
         let change = policy.step(
             now: ProcessInfo.processInfo.systemUptime, available: available, reserved: reserved,
-            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, learned: learned, kept: kept)
+            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, learned: learned, kept: kept,
+            regain: regain)
         ledger.setOptionalGrowthAllowed(!policy.optionalGrowthInhibited)
         ledger.setOptionalReadsAllowed(!policy.optionalReadsPaused)
         guard let change else {
@@ -219,17 +223,20 @@ public final class MemoryGovernor: @unchecked Sendable {
             grow()
             return
         }
-        apply(change, usable: usable, available: available, footprint: footprint)
+        apply(change, usable: usable, available: available, footprint: footprint, reserved: reserved)
     }
 
     /// A policy decision carried out: the budget set, a cut recorded in the history (the learned start learns from it,
     /// also after growth past it) and trimmed, a growth handed to the engine; each logged.
-    package func apply(_ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64) {
+    package func apply(
+        _ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64, reserved: UInt64? = nil
+    ) {
         ledger.setUsable(change.target)
         if change.target < usable {
             // A cut while the load settles (`settles`: the cache filling beside the first prompt) is the load's own
-            // squeeze, not the level this Mac keeps.
-            if ProcessInfo.processInfo.systemUptime >= remembersFrom {
+            // squeeze, not the level this Mac keeps; nor is one that takes nothing (`reserved` at or under the new
+            // budget: the cache still empty).
+            if ProcessInfo.processInfo.systemUptime >= remembersFrom, reserved.map({ $0 > change.target }) ?? true {
                 history?.trimmed(to: change.target, limit: memory.cap, from: usable)
             }
             if change.reason.isPressure {

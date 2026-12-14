@@ -158,5 +158,8 @@
     "slowed_by": [
       {"fix": "A higher memory limit helps only while macOS and other apps can spare the memory (they have 18.4 GB now): when they run short macOS takes it back, and replies get slower. Measure on the Memory line finds the most this Mac keeps.", "id": "memory_full", "since": null, "text": "The last replies spent about 49% of their writing time waiting for the drive: this conversation uses more of the model than fits in Origami's memory"},
       {"fix": "Use 22.6 GB on the Memory line, or `origami config set memory_limit 22.6GB`.", "id": "memory_limit_low", "since": null, "text": "Your memory limit of 16.0 GB is under the 22.6 GB a measurement found this Mac keeps for Origami"}
-    ] }
+    ] },
+  { "rule": "the hot copy's size set above all the model's experts: it holds nearly all of them and has nothing left to add",
+    "status": {"status": "ready", "experts_from": {"sources": [{"role": "hot", "drive": "internal drive", "state": "ready", "bytes": 65549729792, "budget_bytes": 73000000000, "popularity": {"bytes": 66073182208, "experts": 7679, "held_experts": 7621}}]}},
+    "slowed_by": [] }
 ]

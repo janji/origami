@@ -1139,8 +1139,9 @@ served). Nothing is built before the server listens: a finished copy is opened a
 `HotCopyKeeper.plan`:
 
 - builds when there is no copy;
-- tops up (appends the chosen records it lacks, up to the size, once they reach 1 GB or
-  `POST v1/hot-copy {"build": true}` asks);
+- tops up (appends the chosen records it lacks, up to the size, once they reach 1 GB,
+  `POST v1/hot-copy {"build": true}` asks, or they have waited an hour: the last experts of a model never come to
+  1 GB, and without them a copy is never whole);
 - rebuilds (a new payload beside the copy in use, then the index) only when the size is lowered below the copy (by 10% and 1 GB, or
   with under 80% of its records still chosen); with no room beside it, the copy in use gives back its least-used
   records down to the new size instead (`giveBack`) and serves on; it is never deleted to make room for its rebuild;
@@ -2779,7 +2780,11 @@ swap is fresh, never on a critical event), it lowers the budget and calls the ru
 cache to `max(528 slots, allocated − (reserved − usable))` and releases (and unwires) cold slabs at once. When the
 budget that would leave 1 GB above the floor has stayed at least 0.5 GB above the current one for 20 s with no fresh
 swap, it raises the budget in one step to that value (at most the cap). An explicit `memory_limit` is the cap and the
-start; after a cut, the cut's target is the level that held, and that 20 s regrowth stops there. Automatic mode holds the same way. After 40 s with no
+start; after a cut, the cut's target is the level that held, and that 20 s regrowth stops there (a cut that takes
+nothing, its target at or above what is reserved because the model has just loaded, holds no level and stays out of
+the history: the budget returns to the limit once the pressure is over). Under the user's own limit the held level
+lifts to the level its cuts left (`MemoryHistory.kept`, `regain`) after 40 s of calm with half the floor free.
+Automatic mode holds the same way. After 40 s with no
 pressure, fresh swap or overrun, while free memory is at least the floor + 2 GB (automatic: and fits more than the
 level), the governor raises that level by half its gap to the ceiling, at least 1 GB and at most the free memory above
 the floor + 1 GB (`MemoryGovernorPolicy.raised`), full or not (caches refill slowly), and again every 40 s while that

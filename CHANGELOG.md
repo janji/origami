@@ -4,6 +4,38 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.7 (2026-12-14)
+
+Replies at temperature 0 are unchanged. GLM and DeepSeek read their saved prompts again once after the upgrade (their
+engine's files changed; no arithmetic did). From three days of the DeepSeek Coder serving an agent (ROADMAP 0.22).
+
+- Fixed: with a memory limit (set by hand or measured), a prompt could be refused with "Insufficient memory for this
+  request", and the memory for experts could be emptied when a conversation grew. Pages the engine had just given
+  back were still in the process's footprint and were counted as lasting overhead; they no longer are, and a prompt's
+  working memory waits up to a second for them to leave. The same accounting kept the expert memory 1–3 GB under its
+  target for whole requests.
+- Fixed: a memory-pressure warning while a model had only just loaded (its expert memory still empty) dropped the
+  budget to its minimum and held it there. Such a cut takes nothing, so it is no longer remembered: the budget returns
+  to the limit when the pressure is over.
+- Changed: a limit you set yourself climbs back after a cut as a measured one does, half way at once and about 1 GB
+  an hour after that, without waiting for 6 GB of free memory.
+- Changed: the memory search halves the gap between the highest limit this Mac kept and the lowest it did not, up to
+  twice (it stopped after one step). Its result says "automatic mode uses it" when automatic memory does, instead of
+  a command to run, and Setup's Memory limit line says which figure Automatic uses.
+- Fixed: GLM's and DeepSeek's wait on drive reads was never counted (zero in every record since 3.3.4.1), so the
+  dashboard could not say that a reply waited for the drive or that memory was what slowed it.
+- Fixed: "Slowed by" said "The hot copy holds 65.5 GB of its 73.0 GB" for good when the copy's size was set above all
+  the model's experts. The line now compares with what there is to copy.
+- Changed: the last experts of a hot copy (under 1 GB together) are added after an hour instead of never, so a copy
+  set to hold the whole model does.
+- Changed (GLM, DeepSeek): with every slot taken, a conversation keeps its last saved end before the newest when
+  another saved conversation has not been used for an hour (that one goes instead; only where more than three
+  conversations are kept). A turn that failed or was stopped and comes back changed restarts from that end, not from
+  the system prompt.
+- Changed: after a restart, a conversation read again says why in its record and on the dashboard ("the app changed
+  the start of the conversation after 2,992 tokens"), also when the app changed a single token of it, such as a date
+  in its system prompt.
+
 ## 3.3.6.2 (2026-12-13)
 
 Replies at temperature 0 are unchanged, and saved prompts are kept.

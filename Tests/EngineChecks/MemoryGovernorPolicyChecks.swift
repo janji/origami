@@ -802,3 +802,37 @@ func memoryHeldLevelQuietRecovery() throws {
         restart == 16_350_000_000 && again.rises.count >= 2 && again.rises[1].to == 20_175_000_000 && again.rises[1].time > 51 + 40,
         "A cut during recovery did not start it over: \(restart) \(again.rises.map { "\(Int($0.time)) s \(Double($0.to) / 1e9)" })")
 }
+
+/// A cut that takes nothing (a model just loaded holds less than the least budget) is not a level to hold: once the
+/// pressure is over the budget returns to the limit. A cut of memory in use is held as before, and under the user's own
+/// limit it lifts to the level its cuts left (`regain`) without waiting for memory to spare.
+func memoryCutsThatTakeNothingAndRegain() throws {
+    let gb: UInt64 = 1_000_000_000
+    let cap = 17 * gb
+    /// The budget after `seconds` of calm with 5 GB free (under the 6 GB a held level waits for).
+    func calm(_ policy: inout MemoryGovernorPolicy, from: UInt64, reserved: UInt64, regain: UInt64? = nil) -> UInt64 {
+        var usable = from
+        for now in stride(from: 10.0, through: 200, by: 10) {
+            if let change = policy.step(
+                now: now, available: 5 * gb, reserved: min(reserved, usable), usable: usable, swapouts: 0, pressure: .normal, regain: regain
+            ) {
+                usable = change.target
+            }
+        }
+        return usable
+    }
+    var idle = MemoryGovernorPolicy(mode: .explicit, cap: cap, floor: 4 * gb, minimum: 9_800_000_000, swapouts: 0)
+    let blip = idle.step(now: 0, available: 3 * gb, reserved: 6_400_000_000, usable: cap, swapouts: 0, pressure: .warning)
+    try memoryPolicyRequire(blip?.target == 9_800_000_000, "an idle model's warning: \(String(describing: blip))")
+    let back = calm(&idle, from: 9_800_000_000, reserved: 6_400_000_000)
+    try memoryPolicyRequire(back == cap, "a cut that took nothing held the budget at \(back)")
+
+    var used = MemoryGovernorPolicy(mode: .explicit, cap: cap, floor: 4 * gb, minimum: 9_800_000_000, swapouts: 0)
+    let cut = used.step(now: 0, available: 3 * gb, reserved: 16_500_000_000, usable: cap, swapouts: 0, pressure: .warning)
+    try memoryPolicyRequire(cut?.target == 15_500_000_000, "a cut of memory in use: \(String(describing: cut))")
+    var same = used
+    let held = calm(&same, from: 15_500_000_000, reserved: 15_500_000_000)
+    try memoryPolicyRequire(held == 15_500_000_000, "a held level rose with 5 GB free: \(held)")
+    let regained = calm(&used, from: 15_500_000_000, reserved: 15_500_000_000, regain: 16 * gb)
+    try memoryPolicyRequire(regained == 16 * gb, "the level the cuts left was not regained: \(regained)")
+}

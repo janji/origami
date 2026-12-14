@@ -894,7 +894,80 @@ package enum PrefixReuseSelfChecks {
                 ] && cache.report["restore_lost_tokens"] as? Int == 600 * 5 + 300 + 400,
                 "restore counters: \(counted) \(String(describing: cache.report["restore_lost_tokens"]))")
         }
+        // After a restart no save has been tried since load: a request about to read 1,000 tokens or more again is held
+        // against the saves on disk, and one that changed a single token of a saved conversation (an app's date in its
+        // system prompt) says where, with the tokens equal after it counted as wanted.
+        try autoreleasepool {
+            func open() throws -> PromptCache {
+                try PromptCache(
+                    root: parent.appendingPathComponent("fedcba9876543210"), epoch: "fixture", entries: 3, systemEntries: 0,
+                    entryBytes: PagedCheckpointFormat.layout(capacity: 8192, tokens: 8192, hasLogits: true).bytes * 2,
+                    ledger: ledger, capacity: 8192, minimumFreeBytes: 0)
+            }
+            let saved = (1...3_000).map { $0 }
+            try open().write(image(ledger, ids: saved.map(Int64.init)))
+            let restarted = try open()
+            var request = saved + [9, 9, 9]
+            request[1_200] = 7_777
+            restarted.explainRestore(request, restored: 1_200)
+            let row = restarted.takeRestore()
+            try require(
+                row?["wanted"] as? Int == 3_000 && row?["reason"] as? String == "prefix_differs_at=1200",
+                "one changed token after a restart: \(String(describing: row))")
+        }
         try require(ledger.snapshot().reserved == 0, "Restore-reason fixture leaked a reservation")
+    }
+
+    /// A family conversation's next end with every slot taken (`PromptCache.writeState`): while the other entries are in
+    /// use it replaces its own earlier end, as it always did; an entry not used for an hour goes instead, so the
+    /// conversation keeps its last end before the newest; of two earlier ends the older goes.
+    package static func conversationKeepsPreviousEnd() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        func open() throws -> PromptCache {
+            try PromptCache(
+                root: root, epoch: "fixture", entries: 4, systemEntries: 0,
+                entryBytes: PagedCheckpointFormat.layout(capacity: 8192, tokens: 8192, hasLogits: true).bytes * 2, ledger: ledger,
+                capacity: 8192, minimumFreeBytes: 0)
+        }
+        func chat(_ n: Int, _ count: Int = 600) -> [Int] { (0..<count).map { n * 10_000 + $0 } }
+        func save(_ cache: PromptCache, _ tokens: [Int]) throws {
+            try cache.writeState(tokens: tokens, replacing: cache.extended(by: tokens.map(Int64.init))?.slot, bytes: 0) { folder in
+                try JSONEncoder().encode(FamilyStateFile.Header(epoch: "fixture", tokens: tokens, parts: [], logits: 0, sha256: ""))
+                    .write(to: FamilyStateFile.headerURL(folder))
+            }
+        }
+        func holds(_ cache: PromptCache, _ tokens: [Int]) -> Bool { cache.contains(tokens.map(Int64.init)[...]) }
+        try autoreleasepool {
+            let cache = try open()
+            for n in 1...4 { try save(cache, chat(n)) }
+            try save(cache, chat(1, 700))
+            try require(
+                holds(cache, chat(1, 700)) && !holds(cache, chat(1)) && (2...4).allSatisfy { holds(cache, chat($0)) },
+                "With every other entry in use a conversation's next end did not replace its own earlier one")
+        }
+        // Chat 4 has not been used for two hours.
+        let file = root.appendingPathComponent("index.json")
+        var index = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any] ?? [:]
+        var entries = index["entries"] as? [String: [String: Any]] ?? [:]
+        let stale = PromptCache.prefixHash(chat(4).map(Int64.init)[...])
+        for (key, entry) in entries where entry["prefix"] as? String == stale {
+            entries[key]?["used"] = (entry["used"] as? Double ?? 0) - 7_200
+        }
+        index["entries"] = entries
+        try JSONSerialization.data(withJSONObject: index).write(to: file)
+        try autoreleasepool {
+            let cache = try open()
+            try save(cache, chat(1, 800))
+            try require(
+                holds(cache, chat(1, 800)) && holds(cache, chat(1, 700)) && !holds(cache, chat(4)) && holds(cache, chat(2))
+                    && holds(cache, chat(3)), "An entry unused for two hours did not give its slot to the conversation's previous end")
+            try save(cache, chat(1, 900))
+            try require(
+                holds(cache, chat(1, 900)) && holds(cache, chat(1, 800)) && !holds(cache, chat(1, 700)) && holds(cache, chat(2))
+                    && holds(cache, chat(3)), "Of two earlier ends the older did not go")
+        }
     }
 
     package static func savesPauseOnLowDisk() throws {

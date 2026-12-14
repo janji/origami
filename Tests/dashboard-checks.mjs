@@ -781,7 +781,7 @@ const setupLine = (name) => {
 };
 check(setupLine("automatic, started at the learned start") === "Memory limit: Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then). Origami starts at 14.7 GB, what this Mac usually had free over the last 12 days, and grows while memory stays free."
   && !element("ml-reset").hidden && element("ml-reset").textContent !== "Reset", "Setup: automatic, a stale measurement, and the learned start as a start, with the button that forgets it");
-check(setupLine("the measured limit") === "Memory limit: Origami measured this limit on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back."
+check(setupLine("the measured limit") === "Memory limit: Automatic uses the 22.6 GB Origami measured on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back."
   && element("ml-reset").hidden, "Setup: the measured limit says what measured means");
 check(setupLine("your limit, which this Mac does not keep") === "Memory limit: You set this limit yourself.", "Setup: your own limit");
 run("dashboard = " + keptDashboard);

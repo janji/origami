@@ -36,6 +36,8 @@ public enum SlowReason {
     public struct Parts {
         public var read = 0.0, write = 0.0, gpu = 0.0
         public var waits: [(drive: String, seconds: Double)] = []
+        /// The reply's whole wait on reads: drives busy at once count once.
+        public var wait = 0.0
         public var fresh = 0, restored = 0, lost = 0
         public var why: String?
     }
@@ -66,6 +68,9 @@ public enum SlowReason {
         let all = times.reduce(0) { $0 + $1.1 }
         if late > 0, all > 0 { p.waits += times.filter { $0.1 > 0 }.map { ($0.0, late * $0.1 / all) } }
         p.waits.sort { $0.seconds > $1.seconds }
+        // GLM and DeepSeek: the time the reply spent in fetches (several drives read at once); Qwen: its late wait.
+        p.wait =
+            late > 0 ? late : (counters["decode.drive_activity.wall_seconds.reads"]).map(number) ?? p.waits.reduce(0) { $0 + $1.seconds }
         p.gpu = number(counters["generation.decode_gpu_seconds"] ?? counters["decode.drive_activity.wall_seconds.gpu"])
         let prompt = Int(number(r["prompt_tokens"]))
         p.restored = Int(number(r["cached_tokens"]))

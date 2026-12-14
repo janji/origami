@@ -110,3 +110,19 @@ func deepSeekGenerationBlockCachePhase() throws {
         !candidate.isDecodePhase && candidate.experts.uses == uses,
         "generation purpose leaked through cancellation into a normal prefill")
 }
+
+/// A reply's rows (one a pass, as serving decodes them) run inside the drive-activity window, a prompt's do not: the
+/// counters behind "the reply waited N s for the drive" were zero in every GLM and DeepSeek record up to 3.3.6.2.
+func familyDecodeOpensDriveActivity() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-decode-window-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = try poolModelFixture(.deepseek, in: folder)
+    let model = try DeepSeekModel(weights: FamilyWeights(gguf: GGUFSource(url), device: device), expertBudget: 1 << 20, context: 512)
+    func wall() -> Double { model.experts.driveActivity.snapshot.wall.reduce(0, +) }
+    _ = try model.forward([1, 2, 3])
+    let prompt = wall()
+    _ = try model.forward([4])
+    guard prompt == 0, wall() > 0 else { throw EngineError("decode window: prompt \(prompt) s, reply row \(wall()) s") }
+}

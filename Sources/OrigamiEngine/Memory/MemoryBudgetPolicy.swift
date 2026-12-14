@@ -114,7 +114,7 @@ package struct MemoryGovernorPolicy: Sendable {
     package mutating func step(
         now: TimeInterval, available: UInt64, reserved: UInt64, usable: UInt64,
         swapouts: UInt64, pressure: MemoryPressureLevel, footprint: UInt64 = 0,
-        learned: UInt64? = nil, kept: UInt64? = nil
+        learned: UInt64? = nil, kept: UInt64? = nil, regain: UInt64? = nil
     ) -> Decision? {
         // A reset or unavailable counter must not underflow into a fictitious swap burst.
         if swapouts < sampledSwapouts {
@@ -239,7 +239,9 @@ package struct MemoryGovernorPolicy: Sendable {
             settleUntil = now + interval
             optionalReadsPaused = true
             quietSince = nil
-            held = target
+            // A cut that takes nothing (a model just loaded holds less than the least budget, its cache still empty) says
+            // nothing of what this Mac keeps: regrowth is not held under it.
+            if reserved > target { held = target }
             return Decision(target: target, reason: reason, freshSwap: fresh)
         }
         guard !distressed else { return nil }
@@ -255,8 +257,8 @@ package struct MemoryGovernorPolicy: Sendable {
                 recoveryBackoff -= 1
                 stableSince = now
             }
-        } else if now - stable >= 2 * Self.recoveryInterval, let level = held, usable >= level, let kept, level < min(cap, kept),
-            available >= Self.add(Self.subtract(min(cap, kept), level), floor / 2)
+        } else if now - stable >= 2 * Self.recoveryInterval, let level = held, usable >= level, let kept = regain ?? kept,
+            level < min(cap, kept), available >= Self.add(Self.subtract(min(cap, kept), level), floor / 2)
         {
             // Quiet this long under the level this Mac kept lately: back to it in one go. That level is already half way
             // down from where the squeeze began, so it does not wait for 2 GB to spare, only for the squeeze to be over
@@ -275,6 +277,8 @@ package struct MemoryGovernorPolicy: Sendable {
         }
 
         // `kept` (`MemoryHistory.kept`): the level this Mac kept lately, which no regrowth passes; it rises by itself.
+        // `regain`: the same level under the user's own memory_limit, where it only lifts the held level (above): the
+        // limit stays the top, so free memory still brings it back at once.
         let top = min(cap, kept ?? cap)
         let grown =
             mode == .explicit

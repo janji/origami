@@ -209,7 +209,8 @@ Mac for the running model and context. Too low a limit starves the expert cache;
 
 - It measures three or four limits: your current one, the level that held after cuts (if any), the automatic budget,
   a step between that and the most macOS lets Origami have, and a step below it. For each, the model reloads at that
-  limit, reads a long prompt, then writes a first reply and a repeat.
+  limit, reads a long prompt, then writes a first reply and a repeat. Then the gap between the highest limit kept
+  and the lowest one out is halved, up to twice.
 - A limit that macOS cut for memory pressure, or that made the Mac swap, is out whatever its speed, and higher ones
   are not tried. Only cuts the Mac asks for count (pressure, fresh swap), the same on every model: the model holding
   itself to the limit under test is that limit working. A limit too small for the model to start at is out, and the

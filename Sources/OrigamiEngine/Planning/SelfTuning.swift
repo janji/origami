@@ -539,7 +539,8 @@ extension SelfTuning {
     /// measured, and the command that sets it (`applied`: automatic mode serves with it already).
     public static func memoryText(_ trials: [MemoryTrial], current: UInt64?, automatic: UInt64, applied: Bool = false) -> String {
         func rate(_ trial: MemoryTrial) -> String { String(format: "%.1f tok/s on a repeat", trial.warm) }
-        func near(_ a: UInt64, _ b: UInt64) -> Bool { max(a, b) - min(a, b) < 100_000_000 }
+        // As the dashboard's Memory line: limits within 0.3 GB are the same limit (a dial's step, a rounded 17.0 for 17.1).
+        func near(_ a: UInt64, _ b: UInt64) -> Bool { max(a, b) - min(a, b) < 300_000_000 }
         guard let best = chosenMemory(trials) else {
             let lowest = trials.filter { $0.excluded?.hasPrefix("not tried") != true }.map(\.limit).min()
             return "No memory limit measured ran without cuts or swap on this Mac"

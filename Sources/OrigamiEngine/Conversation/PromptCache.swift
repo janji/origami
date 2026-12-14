@@ -570,9 +570,26 @@ public final class PromptCache {
             for: hash, tokens: ids.count, kind: kind, entries: index.entries, regular: regular, total: slots.count, read: index.read ?? 0)
         // `replacing` (the conversation's earlier, shorter save) is the preferred victim, not an unconditional one: a free
         // slot or this very prompt's entry is taken first, so the earlier save stays while there is room (an edited last
-        // message still finds it); with none free it goes before any other conversation's entry.
+        // message still finds it). With none free the conversation keeps its last end before this one where that costs
+        // no conversation in use: of two earlier ends or more the oldest goes; of one, the pool's stalest entry goes
+        // before it when that one has not been used for `previousEndIdle` (a conversation that is not coming back) and
+        // the pool holds more than the default's entries; else it goes itself, as before. A turn that failed or was
+        // stopped and comes back changed then restarts from that end, not from the system prompt (a family engine's
+        // state cannot be cut back).
         let free = chosen.map { slot in index.entries[String(slot)].map { $0.prefix == hash && $0.tokens == ids.count } ?? true }
-        guard let slot = free == true ? chosen : replaced ?? chosen else {
+        let earlier =
+            replaced == nil
+            ? []
+            : index.entries.compactMap { key, entry -> (slot: Int, tokens: Int)? in
+                guard let slot = Int(key), slot < regular, entry.kind == nil, entry.pinned != true, entry.tokens < ids.count,
+                    entry.holds(ids.prefix(entry.tokens), images: [])
+                else { return nil }
+                return (slot, entry.tokens)
+            }
+        let oldest = earlier.count >= 2 ? earlier.min { $0.tokens < $1.tokens }?.slot : nil
+        let idle = chosen.flatMap { index.entries[String($0)] }.map { Date().timeIntervalSince1970 - $0.used >= Self.previousEndIdle }
+        let spare = regular > Self.defaultEntries && idle == true ? chosen : nil
+        guard let slot = free == true ? chosen : replaced == nil ? chosen : oldest ?? spare ?? replaced else {
             lock.unlock()
             throw EngineError(
                 "Every \(kind == "system" ? "system-prompt" : "prompt-cache") slot is pinned, so this state was not saved; `origami forget <name>` releases one"
@@ -636,6 +653,9 @@ public final class PromptCache {
     /// up to three regular images (where its turn starts, its reply, then its prompt, so the prompt survives) beside
     /// the pins of two kept sessions, so three let `keep` still pin the prompt.
     public static let defaultEntries = 3, entryRange = 3...8
+    /// Seconds without a use after which another conversation's entry gives its slot to a conversation's previous end
+    /// (`writeState`).
+    package static let previousEndIdle = 3_600.0
     /// Regular slots for a tier: 8K keeps eight (its images are small), larger contexts `entries`.
     package static func regularEntries(context: Int, entries: Int = defaultEntries) -> Int { context <= 8192 ? 8 : entries }
     /// The most disk one saved image takes at `context` (a full context's prompt and logits).
@@ -1058,7 +1078,8 @@ public final class PromptCache {
     }
 
     /// A request's restore, once known (`restored` of its `ids` came from saved state, live or on disk): `wanted` is the
-    /// longest prefix of it a save tried since load holds, or the previous request's prompt shares; when more was wanted
+    /// longest prefix of it a save holds (one tried since load, or one on disk when 1,000 tokens or more are read
+    /// again), counting past a single changed token that 1,000 equal ones follow, or the previous request's prompt shares; when more was wanted
     /// than restored, why: `no_entry` (that prompt was never saved), `entry_evicted`, `save_skipped_disk` (no room even
     /// after the hot copies gave back), `save_not_finished`, `save_failed`, `prefix_differs_at=K` (the request leaves
     /// the saved tokens at K), `entry_not_used` (whole, but not restored), or `saved_by_other_build` (a save in a folder
@@ -1071,19 +1092,43 @@ public final class PromptCache {
             while n < end, saved[n] == request[n] { n += 1 }
             return n
         }
+        /// The request's tokens a saved copy holds: their common prefix (`shared`), and when the request changed one
+        /// token there (an app's date in its system prompt) and matches again for 1,000 tokens or more, those as well.
+        func held(_ saved: [Int32]) -> (shared: Int, wanted: Int) {
+            let shared = common(saved)
+            var n = shared + 1
+            let end = min(saved.count, request.count)
+            while n < end, saved[n] == request[n] { n += 1 }
+            return (shared, n - shared - 1 >= 1_000 ? n : shared)
+        }
+        // A prompt about to read 1,000 tokens or more again is also held against the saves on disk (after a restart no
+        // save has been tried since load): their tokens, read outside the lock.
+        var disk: [[Int32]] = []
+        if ids.count - restored >= 1_000 {
+            let longer = lock.withLock {
+                index.entries.filter { $0.value.tokens > restored }.map { Self.id(slot: Int($0.key) ?? -1, prefix: $0.value.prefix) }
+            }
+            disk = longer.compactMap { (try? saved($0))?.tokens.map { Int32(truncatingIfNeeded: $0) } }
+        }
         lock.withLock {
             quietSince = Date()
             var wanted = restored
             var reason: String?
             var words: String?
             for attempt in attempts.reversed() {
-                let shared = common(attempt.ids)
-                guard shared > wanted else { continue }
-                wanted = shared
+                let (shared, upTo) = held(attempt.ids)
+                guard upTo > wanted else { continue }
+                wanted = upTo
                 // A request that leaves the saved tokens could not have restored them whatever became of the save.
                 reason =
                     shared < attempt.ids.count
                     ? "prefix_differs_at=\(shared)" : attempt.fate != .saved ? attempt.fate.rawValue : "entry_not_used"
+            }
+            for tokens in disk {
+                let (shared, upTo) = held(tokens)
+                guard upTo > wanted else { continue }
+                wanted = upTo
+                reason = shared < tokens.count ? "prefix_differs_at=\(shared)" : "entry_not_used"
             }
             let previous = common(previousPrompt)
             if previous > wanted {

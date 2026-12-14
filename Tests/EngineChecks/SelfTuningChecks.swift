@@ -168,6 +168,11 @@ func selfTuningMemoryCalibration() throws {
             "; the automatic budget 24.0GB — 9.7 tok/s on a repeat; set it"), "automatic text")
     try require(
         SelfTuning.memoryText(trials, current: 25_500_000_000, automatic: automatic).hasSuffix("; it is your limit already"), "already set")
+    // A limit within 0.3 GB is the same limit (the dial's 25.4 for a measured 25.5), and automatic memory uses the result.
+    try require(
+        SelfTuning.memoryText(trials, current: 25_400_000_000, automatic: automatic).hasSuffix("; it is your limit already")
+            && SelfTuning.memoryText(trials, current: nil, automatic: automatic, applied: true).hasSuffix("; automatic mode uses it"),
+        "a near limit, or automatic applying the result")
     // A noisy middle trial neither wins nor loses anything (a run on a 32 GB Mac: 21.0 GB 8.5, 22.5 GB 5.0, 24.0 GB 9.0).
     let noisy = [
         trial(21 * gb, 8.55, 8.51), trial(22_500_000_000, 4.96, 5.82), trial(24 * gb, 9.01, 6.0), trial(27 * gb, 4.7, 8.5, "cut 1 time"),

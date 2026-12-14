@@ -588,7 +588,7 @@ enum DashboardScript {
           w.title = lower ? "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b>. It may use up to " + gb(may) + " but holds itself to " + gb(m.budget_bytes) + " for now."
             : "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b> of the " + gb(may) + " it may use.";
           w.who = testing ? "A memory search is running. Origami reloads the model at a few limits to find the most memory this Mac keeps, so these figures change until it ends."
-            : inForce ? "Origami measured this limit on " + onDay(a.measured) + (byItself ? " by itself while the Mac was idle" : "") + ". It is the most memory this Mac kept for Origami without macOS taking any back."
+            : inForce ? "Automatic uses the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + (byItself ? " by itself while the Mac was idle" : "") + ". It is the most memory this Mac kept for Origami without macOS taking any back."
             : yours ? "You set this limit yourself."
             : measuredKind && a.stale ? "Origami chose this limit from this Mac's memory size, because its measurement from " + onDay(a.measured) + " no longer counts (" + staleWhy(a.stale) + ")."
             : "Origami chose this limit from this Mac's memory size, leaving room for macOS and other apps.";

@@ -179,6 +179,9 @@ within the machine's and the GPU's ceilings. Origami starts there and uses what 
 - Real memory pressure, fresh swapping or going over the target lowers the cache allowance. After such a cut it grows
   back to the level that held, then by half the remaining gap (at least 1 GB) every 40 s while there is no pressure
   and free memory stays 2 GB above macOS's share, up to the limit, so another app's squeeze does not cap it for long.
+  On a Mac that never has that much free it still climbs back: to half way between the limit and what the cut left
+  once the squeeze is over, then about 1 GB an hour. A cut while the model has only just loaded (its memory for
+  experts still empty) takes nothing and is forgotten.
   The next start begins at the limit again: earlier cuts never lower it.
 - A limit cut on three different days or more in the last 14 days (one bad evening does not count, however many cuts;
   only cuts under this limit or a lower one) gets a suggestion, in `origami status`, `/v1/status` (`memory_learned.limit_advice`)

@@ -50,6 +50,13 @@ public final class MemoryLedger: @unchecked Sendable {
     private var reserved: UInt64 = 0
     private var highWater: UInt64 = 0
     private var allowances: UInt64 = 0, physicalOverhead: UInt64 = 0
+    /// When owners last gave buffers back (`clock`): their pages leave the footprint a little later (the GPU driver's
+    /// reclamation takes hundreds of ms), so for `reclaimSeconds` after it the footprint above the owners is not
+    /// taken for lasting overhead.
+    private var releasedAt = -Double.infinity
+    package static let reclaimSeconds = 2.0
+    /// Uptime; settable for checks.
+    package var clock: () -> Double = { ProcessInfo.processInfo.systemUptime }
     private let growthAllowed = Atomic<Bool>(true)
     private let readsAllowed = Atomic<Bool>(true)
     private let refusals = Mutex(OptionalRefusals())
@@ -201,7 +208,7 @@ public final class MemoryLedger: @unchecked Sendable {
             throw EngineError("Unknown or already released memory reservation")
         }
         reserved -= entry.bytes
-        if entry.allowance { allowances -= entry.bytes }
+        if entry.allowance { allowances -= entry.bytes } else { releasedAt = clock() }
         retireCacheBytes(entry.bytes, category: entry.category)
         lock.broadcast()
     }
@@ -217,7 +224,7 @@ public final class MemoryLedger: @unchecked Sendable {
         }
         entries[token.id] = Entry(bytes: bytes, category: entry.category, allowance: entry.allowance)
         reserved -= entry.bytes - bytes
-        if entry.allowance { allowances -= entry.bytes - bytes }
+        if entry.allowance { allowances -= entry.bytes - bytes } else if bytes < entry.bytes { releasedAt = clock() }
         retireCacheBytes(entry.bytes - bytes, category: entry.category)
         lock.broadcast()
     }
@@ -280,21 +287,32 @@ public final class MemoryLedger: @unchecked Sendable {
     /// a partial proof bounds overhead above by footprint minus those known-resident bytes.
     package func reconcilePhysicalOverhead(
         footprint: UInt64? = nil, fullyResident: Bool = false,
-        residentOwnedBytes: UInt64? = nil
+        residentOwnedBytes: UInt64? = nil, lowering: Bool = false
     ) {
         guard budgetMode == .explicit else { return }
         lock.lock()
         defer { lock.unlock() }
+        // `lowering` (an admission waiting for released pages to leave the footprint): the observation may only fall.
+        let before = physicalOverhead
+        defer { if lowering { physicalOverhead = min(physicalOverhead, before) } }
         let current = footprint ?? origami_physical_footprint()
         let owned = reserved - allowances
+        // Pages just released still count in the footprint: they may lower the observation, never raise it.
+        let reclaiming = clock() - releasedAt < Self.reclaimSeconds
         let observed = current > owned ? current - owned : 0
         if fullyResident || residentOwnedBytes != nil {
             let resident = fullyResident ? owned : min(owned, residentOwnedBytes!)
             let upper = current > resident ? current - resident : 0
-            physicalOverhead = max(observed, min(physicalOverhead, upper))
-        } else {
+            physicalOverhead = max(reclaiming ? min(observed, physicalOverhead) : observed, min(physicalOverhead, upper))
+        } else if !reclaiming {
             physicalOverhead = max(physicalOverhead, observed)
         }
+    }
+    /// A granted admission's footprint above the owners, kept as overhead unless owners have just released pages.
+    private func noteOverheadLocked(_ current: UInt64) {
+        guard clock() - releasedAt >= Self.reclaimSeconds else { return }
+        let owned = reserved - allowances
+        physicalOverhead = max(physicalOverhead, current > owned ? current - owned : 0)
     }
 
     /// Check and reserve under one lock. Two background/demand allocations must not both spend the same
@@ -320,8 +338,7 @@ public final class MemoryLedger: @unchecked Sendable {
             let current = footprint ?? origami_physical_footprint()
             // Probe first: a denial must not count pages released but not yet reclaimed as lasting overhead.
             guard physicalShortfallLocked(bytes: bytes, current: current) == 0 else { return nil }
-            let owned = reserved - allowances
-            physicalOverhead = max(physicalOverhead, current > owned ? current - owned : 0)
+            noteOverheadLocked(current)
         }
         return try reserveLocked(bytes: bytes, category: category)
     }
@@ -343,8 +360,7 @@ public final class MemoryLedger: @unchecked Sendable {
             // Unmaterialized mandatory owners (for example the two-wave expert floor at startup) must still be
             // fundable after this optional allocation. The usable check above proves the sum cannot overflow.
             guard physicalShortfallLocked(bytes: bytes + retainingBytes, current: current) == 0 else { return nil }
-            let owned = reserved - allowances
-            physicalOverhead = max(physicalOverhead, current > owned ? current - owned : 0)
+            noteOverheadLocked(current)
         }
         return try reserveLocked(bytes: bytes, category: category)
     }

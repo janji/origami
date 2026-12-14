@@ -255,14 +255,18 @@ extension Tuning {
                 }
                 atMinimum = least > 0 && SelfTuning.memorySkipsHigher([from]) && next() >= from.limit
             }
-            let measured = trials.filter { $0.excluded?.hasPrefix("not tried") != true && $0.excluded != SelfTuning.notStarted }.count
+            var measured = trials.filter { $0.excluded?.hasPrefix("not tried") != true && $0.excluded != SelfTuning.notStarted }.count
             let perTrial = Date().timeIntervalSince(started) / Double(max(1, measured))
-            if lower == 0, measured < 4, deadline.timeIntervalSinceNow > perTrial * 1.5 + 60,
+            // The gap between the highest limit kept and the lowest one out is halved, at most twice (to about 1.5 GB).
+            var refined = 0
+            while lower == 0, refined < 2, measured < 5, deadline.timeIntervalSinceNow > perTrial * 1.5 + 60,
                 let limit = SelfTuning.memoryRefinement(trials),
                 limit >= least, !candidates.contains(limit)
             {
                 candidates.append(limit)
                 trials.append(try await measure(limit))
+                measured += 1
+                refined += 1
             }
             // Speed only guards: a kept limit about to be passed over for a lower one is measured once more, and the better
             // of its two results counts (a cut or swap the second time is the Mac's answer, and counts too).
@@ -304,7 +308,10 @@ extension Tuning {
         print("Limit    First reply  Repeat      First token  Cache    Cuts  Swap")
         trials.forEach { print(row($0)) }
         if let discarded { print(row(discarded) + "  (the other of its two tries)") }
-        var text = SelfTuning.memoryText(trials, current: settings.memoryLimit, automatic: automatic)
+        // Automatic memory serves with the result from the reload above: the text says so, not "set it with".
+        var text = SelfTuning.memoryText(
+            trials, current: settings.memoryLimit, automatic: automatic,
+            applied: settings.memoryLimit == nil && saved != nil && SelfTuning.chosenMemory(trials) != nil)
         if atMinimum, SelfTuning.chosenMemory(trials) == nil {
             text +=
                 ". The model needs at least \(SelfTuning.memorySize(least)) to start with this context"

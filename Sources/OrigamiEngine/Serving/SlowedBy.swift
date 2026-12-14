@@ -90,7 +90,7 @@ public enum SlowedBy {
         ),
         ("hot_copy_no_room", [source + "detail"], hotCopyNoRoom),
         ("hot_copy_failed", [source + "detail"], hotCopyFailed),
-        ("hot_copy_short", [source + "bytes", source + "budget_bytes"], hotCopyShort),
+        ("hot_copy_short", [source + "bytes", source + "budget_bytes", source + "popularity.bytes?"], hotCopyShort),
         ("hot_copy_drive_slow", [source + "since_rewrite.high", source + "since_rewrite.share"], hotCopyDriveSlow),
         ("mac_hot", ["mac_now.thermal_state"], macHot),
         ("low_power", ["mac_now.low_power"], lowPower),
@@ -203,7 +203,7 @@ public enum SlowedBy {
         let rows = recent.suffix(5)
         let write = rows.reduce(0) { $0 + $1.write }
         guard write > 0 else { return nil }
-        return min(1, rows.reduce(0) { $0 + $1.waits.reduce(0) { $0 + $1.seconds } } / write)
+        return min(1, rows.reduce(0) { $0 + $1.wait } / write)
     }
 
     private static func finished(_ s: [String: Any]) -> Double? { number((s["requests"] as? [String: Any])?["completed"]) }
@@ -343,11 +343,14 @@ public enum SlowedBy {
         )
     }
 
-    /// The hot copy holding at least 2 GB less than its size.
+    /// The hot copy holding at least 2 GB less than its size, or than all the model's experts when the size is set
+    /// above them (`popularity.bytes`): a copy of every expert has nothing left to add.
     static func hotCopyShort(_ s: [String: Any]) -> Found? {
         guard let hot = hot(s), hot["state"] as? String == "ready", let bytes = number(hot["bytes"]),
-            let budget = number(hot["budget_bytes"]), budget - bytes >= 2e9
+            let set = number(hot["budget_bytes"])
         else { return nil }
+        let budget = min(set, number((hot["popularity"] as? [String: Any])?["bytes"]) ?? set)
+        guard budget - bytes >= 2e9 else { return nil }
         return (
             "The hot copy holds \(size(bytes)) of its \(size(budget))",
             "Nothing to do: it adds the rest by itself after replies.", nil

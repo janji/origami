@@ -506,10 +506,10 @@ package class FamilyRunner: @unchecked Sendable {
     /// Phase boundaries have joined their GPU users. Wired dense/cache buffers prove a conservative
     /// resident subset; unwired state, escaped slabs and prospective scratch never justify lowering
     /// an earlier overhead observation. This samples phases, not each layer/token.
-    private func reconcilePhysicalAdmission() {
+    private func reconcilePhysicalAdmission(footprint: UInt64? = nil, lowering: Bool = false) {
         guard let ledger, ledger.budgetMode == .explicit else { return }
         let resident = UInt64(weights.wiredBytes) + UInt64(experts?.wiredBytes ?? 0)
-        ledger.reconcilePhysicalOverhead(residentOwnedBytes: resident)
+        ledger.reconcilePhysicalOverhead(footprint: footprint, residentOwnedBytes: resident, lowering: lowering)
     }
 
     /// Called only with no encoder. Planning reclaims space from experts before individual allocation admission;
@@ -875,9 +875,11 @@ package class FamilyRunner: @unchecked Sendable {
         if position + rows > stateCapacity { try reserveState(position + rows) }
         return try autoreleasepool {
             let started = Date()
-            // Counter A counts decode only: from here to the pass's end.
-            if generation { experts?.driveActivity.window(true) }
-            defer { if generation { experts?.driveActivity.window(false) } }
+            // Counter A counts decode only (a reply's rows come one a pass; `generation` marks a verified block): from
+            // here to the pass's end.
+            let decode = generation || rows == 1
+            if decode { experts?.driveActivity.window(true) }
+            defer { if decode { experts?.driveActivity.window(false) } }
             try prepareScratch(scratchPlan(rows: rows))
             begin()
             defer {
@@ -1053,17 +1055,19 @@ package class FamilyRunner: @unchecked Sendable {
                 var physical = physicalProbe()
                 let cacheAfterTrim = ledger.cacheReliefSnapshot.cacheOwnedBytes
                 let retired = cacheBeforeTrim > cacheAfterTrim ? cacheBeforeTrim - cacheAfterTrim : 0
-                if physical.shortfall > 0, retired > 0, after <= maximum, pending <= maximum - after,
-                    ledger.physicalAllocationShortfall(bytes: pending, footprint: 0) == 0
-                {
-                    // Metal object retirement can precede the GPU driver's VM reclamation by hundreds of ms.
-                    // Only a proved cache-owner release with a fitting charged envelope may wait. Do not discount
-                    // the reported footprint or allocate against predicted reclamation. Ordinary admission never
-                    // sleeps. A persistent excess still fails after at most 1.023 s of backoff at this boundary;
+                if physical.shortfall > 0, after <= maximum, pending <= maximum - after {
+                    // Metal object retirement can precede the GPU driver's VM reclamation by hundreds of ms, and the
+                    // release may be an earlier step's of this request (the state's growth, a governor trim), not
+                    // this call's: a charged envelope that fits waits for the footprint, with the overhead observed
+                    // before the release reconciled as it falls. Do not discount the reported footprint or allocate
+                    // against predicted reclamation. Ordinary admission never sleeps. A persistent excess still
+                    // fails after at most 1.023 s of backoff at this boundary;
                     // cancellation is checked on both sides of each wait, before any allocation, unless the conversation
                     // has rows: then the wait finishes (as in `admitState`), so a cancel never resets it mid-token.
                     try ReclamationWait.wait(shouldContinue: position > 0 ? { true } : shouldContinue) {
-                        physical = physicalProbe()
+                        let measured = footprint?() ?? origami_physical_footprint()
+                        reconcilePhysicalAdmission(footprint: measured, lowering: true)
+                        physical = (ledger.physicalAllocationShortfall(bytes: pending, footprint: measured), measured)
                         return physical.shortfall == 0
                     }
                     after = ledger.reservedBytes

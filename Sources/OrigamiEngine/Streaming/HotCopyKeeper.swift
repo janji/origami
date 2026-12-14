@@ -47,6 +47,9 @@ package final class HotCopyKeeper: @unchecked Sendable {
     }
     /// A top-up waits for this much more to add unless `Build now` asks.
     package static let topUpBytes: UInt64 = 1_000_000_000
+    /// How long a top-up under `topUpBytes` waits for more to join it before it is made all the same: the last experts
+    /// of a model are few, and without them the copy never holds the model whole. (A variable for checks.)
+    nonisolated(unsafe) package static var topUpWait: TimeInterval = 3_600
     /// `hot_copy_free`: the bytes every copy leaves free on its drive, set by the owner; nil follows each drive's size.
     nonisolated(unsafe) package static var keepFreeSetting: UInt64?
     /// Bytes a copy leaves free on a drive of `capacity` bytes: `hot_copy_free`, else 5% of the drive, at least 5 GB and at
@@ -185,6 +188,8 @@ package final class HotCopyKeeper: @unchecked Sendable {
     private var copy: HotCopy?
     private var rebuildReason: String?
     private var state = "learning", detail: String?, folder: URL?, drive: String?, budget: UInt64 = 0, since: Date?, topUpDue: UInt64 = 0
+    /// Since when a top-up has been due (`topUpWait`).
+    private var dueSince: Date?
     private var progress: (done: Int64, total: Int64, rate: Double)?
     private var swapping = false
     /// Another process has the copy open (`HotCopy.SharedElsewhere`): no swap or give-back changes it meanwhile.
@@ -420,14 +425,19 @@ package final class HotCopyKeeper: @unchecked Sendable {
         }
         let chosen = choose(counts, budget)
         let here = current.map { $0.folder.standardizedFileURL == folder.standardizedFileURL } ?? false
+        let due =
+            current.map { Self.topUp(have: Set($0.keys), heldBytes: UInt64($0.bytes), chosen: chosen, budget: budget, size: size).bytes }
+            ?? 0
+        let waited = lock.withLock { () -> Bool in
+            if due == 0 { dueSince = nil } else if dueSince == nil { dueSince = Date() }
+            return dueSince.map { Date().timeIntervalSince($0) >= Self.topUpWait } ?? false
+        }
         let plan =
             current != nil && !here
             ? (chosen.isEmpty ? .none : .build(chosen))
             : Self.plan(
-                held: current?.keys ?? [], heldBytes: UInt64(current?.bytes ?? 0), chosen: chosen, budget: budget, force: force, size: size)
-        let due =
-            current.map { Self.topUp(have: Set($0.keys), heldBytes: UInt64($0.bytes), chosen: chosen, budget: budget, size: size).bytes }
-            ?? 0
+                held: current?.keys ?? [], heldBytes: UInt64(current?.bytes ?? 0), chosen: chosen, budget: budget,
+                force: force || waited, size: size)
         lock.withLock { topUpDue = plan == .none ? due : 0 }
         let keys: [Int]
         let onto: HotCopy?
