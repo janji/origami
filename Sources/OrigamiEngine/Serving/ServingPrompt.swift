@@ -7,9 +7,9 @@ public enum ServingPrompt {
         var images: [String] = []
         return try encode(request, tokenizer: tokenizer, images: &images)
     }
-    /// The prompt holds one `<|image_pad|>` per image; `images` receives their data URLs in the same order.
+    /// The prompt holds one image token per image (`<|image_pad|>`, or DeepSeek's); `images` receives their URLs in the same order.
     public static func encode(_ request: ServingRequest, tokenizer: TokenizerStack, images: inout [String]) throws -> [Int] {
-        var messages = try TokenizerStack.normalizeMessages(request.messages, images: &images)
+        var messages = try TokenizerStack.normalizeMessages(request.messages, images: &images, imageBlocks: tokenizer.imageToken != nil)
         let instruction: String?
         switch request.toolChoice {
         case .required: instruction = "You must call one of the provided tools."

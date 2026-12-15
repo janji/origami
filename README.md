@@ -45,7 +45,7 @@ server's status as recorded on 2 December 2026. More pictures
 - **Saved prompts.** Follow-ups and repeated prompts reuse the model's saved state, also after a restart, so only
   the first read of a long prompt is slow.
 - **Three APIs, one server.** OpenAI (chat completions and Responses), Anthropic and Ollama, with streaming, tool
-  calls, JSON mode with a schema, images (Qwen) and thinking controls.
+  calls, JSON mode with a schema, images (Qwen, DeepSeek) and thinking controls.
 - **A dashboard in the browser.** Live speed and why a request was slow, memory, drives, models and files, and the
   settings as dials that show what this Mac's memory makes of each move.
 - **Memory that fits your Mac.** An automatic limit that gives way when macOS is short of memory and climbs back;
@@ -67,7 +67,7 @@ server's status as recorded on 2 December 2026. More pictures
 |---|---|---|
 | **Qwen3.8-Flash-Next** | MLX 4-bit builds; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion; published low-bit expert files (GGUF) on the 4-bit model, as they are | Mature: the main, most-tested path. Text and images. |
 | **GLM-5.3-Flash** | GGUF files; FP8 or BF16 safetensors after a one-time conversion | Newer. Text only. Slow on 32 GB. |
-| **DeepSeek-V4.1-Flash** | GGUF files | Newer. Text only. Slow on 32 GB. |
+| **DeepSeek-V4.1-Flash** (1017 and 1214) | GGUF files | Newer. Text, and images with the build's vision projector beside it. Slow on 32 GB. |
 
 Details, conversions and what each format gives you: [docs/models.md](docs/models.md). Each model has its own
 license ([below](#model-licenses)).
@@ -432,7 +432,7 @@ which it stayed usable on checkable tasks ([docs/models.md](docs/models.md#quali
 Use streaming: a long prompt can take minutes before the first word, a stream sends a keepalive every 10 s, and a
 non-streamed request whose client closes its sending side is treated as gone.
 
-Streaming, tool calls, JSON mode (`response_format`, a JSON schema), images (Qwen), thinking controls and the usual
+Streaming, tool calls, JSON mode (`response_format`, a JSON schema), images (Qwen, DeepSeek), thinking controls and the usual
 sampling fields work in every API.
 
 ## Documentation
@@ -475,7 +475,8 @@ publisher's license: read it before you use the model or share it or its output.
 | [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | Z.ai | MIT (Copyright (c) 2026 Z.AI Co., Ltd) |
 | [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | Unsloth | MIT |
 | [lte-ai/GLM-5.3-Flash-Strata-Q2Q3-Experts](https://huggingface.co/lte-ai/GLM-5.3-Flash-Strata-Q2Q3-Experts) (low-bit experts) | lte-ai | MIT; keep the upstream notices it lists (Z.ai, Unsloth, patrickbdevaney, Strata, ggml) when redistributing |
-| [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) and [-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | DeepSeek | MIT (Copyright (c) 2023 DeepSeek) |
+| [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash), [-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) and [-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | DeepSeek | MIT (Copyright (c) 2023 DeepSeek) |
+| [AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (a whole model and its vision projector) | AtomicChat | MIT |
 | [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | Unsloth | MIT |
 | [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) (a whole model, or low-bit experts) | ISTA DASLab | MIT, the base model's |
 

@@ -868,7 +868,26 @@ the file. The parts (folders in section 2: `Family`, `Family/Models`, `Family/St
 - `GLMModel` and `DeepSeekModel` are the forward passes.
 - `FamilyServingBackend` serves either through the same server: one conversation state that continues when a prompt
   extends it (recurrent layers cannot rewind), the tokenizer and template written from the GGUF by `FamilySupport`.
-  A request with images is refused (text only).
+- **Images (DeepSeek).** With the build's vision projector beside the model (`DeepSeekVisionEncoder.find`: a
+  `mmproj*.gguf` of llama.cpp's type `deepseek41v`), a request's images are read as DeepSeek's reference reads them
+  (`inference/image_processor.py` and `vision.py` in the model's repository):
+  - `DeepSeekImage.canvas` plans the picture's canvas (sides in 14-pixel patches, at most 1,024 tokens, a small picture
+    scaled up), Core Graphics fits it on grey, and the patches go through the tower in MPSGraph (`DeepSeekVisionEncoder`:
+    32 RMSNorm blocks with 2-D rotary positions, then the aligner merging 3 x 3 patches). Its output for the reference's
+    own patches matches the reference's rows (`deepseek_vision_reference`, cosine 1.000000 on the real projector); the
+    scaling differs from PIL's, so a whole request is close to the reference, not its bits.
+  - The template gets the message as text and image blocks and writes one image token per image
+    (`normalizeMessages`' `imageBlocks`). `FamilyServingBackend.expandImages` replaces it by the image's span: START,
+    each row of merged tokens with a NEWLINE, END. The model's tokenizer has one id for every position of every image,
+    so a span gets an id above the vocabulary made from the image's sha256 (`DeepSeekImage.token`). Nothing else had to
+    learn about images: the live conversation, saved prompts and tool anchors compare token ids, and Engram already
+    treats an id outside its table as the end of a look-back (the reference's dead token).
+  - In `DeepSeekModel.run` such a token's row is the tower's (`imageSpans`, set for the prompt's read), its Engram rows
+    are zero (the gate then adds nothing), and its experts are picked with the router's image bias
+    (`blk.L.exp_probs_b_vl.bias`; a file without one uses the text bias).
+  - The tower's weights (about 1 GB) and working memory are borrowed from the expert slots for the encode
+    (`NativeServingBackend.withImageRoom`) and given back; images within restored rows are not encoded again.
+  GLM reads text only.
 
 #### Prompt slices and waves
 

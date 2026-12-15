@@ -71,6 +71,8 @@ public final class TokenizerStack: Sendable {
     private let imStart: Int?, imEnd: Int?, systemRole: [Int]
     /// `<|image_pad|>`: one per image in a rendered prompt, expanded to the image's tokens.
     public let imagePad: Int?
+    /// DeepSeek-V4.1-Flash's image token; its template takes images as content blocks (`normalizeMessages`).
+    public let imageToken: Int?
     /// How the served chat formats open a tool call: Qwen's and GLM's `<tool_call>`, DeepSeek-V4.1's `<｜DSML｜ calls>`
     /// (whose marker token comes first: its closing tags follow the opening one) and earlier DeepSeeks'
     /// `<｜tool▁calls▁begin｜>`. `toolCallOpeners` holds those the vocabulary has as one token (`QualityDial.opensToolCall`).
@@ -157,6 +159,7 @@ public final class TokenizerStack: Sendable {
         imEnd = tokenizer.convertTokenToId("<|im_end|>")
         systemRole = tokenizer.encode(text: "system", addSpecialTokens: false)
         imagePad = tokenizer.convertTokenToId("<|image_pad|>")
+        imageToken = imagePad == nil ? tokenizer.convertTokenToId(DeepSeekImage.marker) : nil
         // Round-tripped, so an unknown-token fallback is never taken for a marker.
         toolCallOpeners = Set(
             Self.toolCallMarkers.compactMap { marker in
@@ -250,9 +253,12 @@ public final class TokenizerStack: Sendable {
         var images: [String] = []
         return try normalizeMessages(messages, images: &images)
     }
-    /// Image parts of user messages become `imageMarker`; `images` receives their URLs in prompt order.
-    public static func normalizeMessages(_ messages: [[String: TemplateValue]], images: inout [String]) throws -> [[String: TemplateValue]]
-    {
+    /// Image parts of user messages become `imageMarker`; `images` receives their URLs in prompt order. `imageBlocks`
+    /// (DeepSeek's template, which places the image token itself and refuses it in text): a message with images stays
+    /// a list of text and image blocks.
+    public static func normalizeMessages(
+        _ messages: [[String: TemplateValue]], images: inout [String], imageBlocks: Bool = false
+    ) throws -> [[String: TemplateValue]] {
         guard !messages.isEmpty else { throw EngineError("Chat requires at least one message") }
         var normalized: [[String: TemplateValue]] = []
         var systems: [String] = []
@@ -280,6 +286,10 @@ public final class TokenizerStack: Sendable {
                 // Text between images is joined before neutralizing, so split parts cannot spell a marker.
                 var content = ""
                 var run = ""
+                var blocks: [TemplateValue] = []
+                func text(_ run: String) -> [TemplateValue] {
+                    run.isEmpty ? [] : [.object(["type": .string("text"), "text": .string(typed(run))])]
+                }
                 for part in parts {
                     guard case .object(let value) = part else { throw EngineError("Unsupported content part") }
                     if value["type"] == .string("image_url") {
@@ -287,6 +297,7 @@ public final class TokenizerStack: Sendable {
                         guard let url = PromptImage.url(of: value) else { throw EngineError("Image part without a URL") }
                         images.append(url)
                         content += typed(run) + Self.imageMarker
+                        blocks += text(run) + [.object(["type": .string("image")])]
                         run = ""
                         continue
                     }
@@ -298,7 +309,7 @@ public final class TokenizerStack: Sendable {
                     }
                     run += piece
                 }
-                message["content"] = .string(content + typed(run))
+                message["content"] = imageBlocks && !blocks.isEmpty ? .array(blocks + text(run)) : .string(content + typed(run))
             default: throw EngineError("Invalid chat content")
             }
             if role == "system" || role == "developer" {
@@ -431,7 +442,8 @@ public final class TokenizerStack: Sendable {
         // Qwen's template names its top effort `xhigh` (`high` and `max` are it); a template without it takes `high` and
         // `max` as asked and `xhigh` as `max` (DeepSeek's refuses the name; GLM's reads any unknown level as Max).
         if thinking {
-            let xhigh = template.contains("xhigh")
+            // DeepSeek's 1214 template knows both names and reads `xhigh` as `high`: `max` stays `max` there.
+            let xhigh = template.contains("xhigh") && !template.contains("\"max\"")
             context["reasoning_effort"] =
                 ["high", "max"].contains(reasoningEffort) && xhigh
                 ? "xhigh" : reasoningEffort == "xhigh" && !xhigh ? "max" : reasoningEffort
@@ -537,9 +549,15 @@ public final class TokenizerStack: Sendable {
     /// Jinja's `dict()` as Python has it: a mapping's (or a list of pairs') entries, then the keyword arguments.
     /// swift-jinja's built-in keeps only the keywords, so DeepSeek-V4.1's `dict(msg, content_blocks=…)` lost every
     /// message's role. Without a positional argument it is the built-in. swift-jinja's globals cannot be replaced from
-    /// the context, so a template's `dict(` calls become `_python_dict(` when it is loaded (`pythonDictCalls`).
+    /// the context, so a template's `dict(` calls become `_python_dict(` when it is loaded (`pythonDictCalls`). Python's
+    /// `dict(a, **{k: v})` (DeepSeek's 1214 template; swift-jinja reads `**` as a power, and a literal's bare key as its
+    /// own name) becomes a second argument of pairs.
     static func pythonDictCalls(_ template: String) -> String {
         template.replacingOccurrences(of: #"(?<![A-Za-z0-9_.])dict\("#, with: "_python_dict(", options: .regularExpression)
+            .replacingOccurrences(
+                of: #",\s*\*\*\s*\{\s*([A-Za-z_][A-Za-z0-9_.]*)\s*:\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\}"#, with: ", [[$1, $2]]",
+                options: .regularExpression
+            )
             .replacingOccurrences(of: #"(?<![A-Za-z0-9_.])range\("#, with: "_bounded_range(", options: .regularExpression)
     }
     /// A variable named `call` (`{% for call in message.tool_calls %}`, as Qwen4-35B's template has it): Jinja allows it,
@@ -621,19 +639,21 @@ public final class TokenizerStack: Sendable {
         return .array((0..<count).map { .int(start + $0 * step) })
     }
     static let pythonDict = Jinja.Value.function { arguments, keywords, _ in
-        guard arguments.count <= 1 else { throw EngineError("dict() takes at most one positional argument") }
+        guard arguments.count <= 2 else { throw EngineError("dict() takes at most one positional argument") }
         var merged: OrderedDictionary<ObjectKey, Jinja.Value> = [:]
-        switch arguments.first {
-        case nil: break
-        case .object(let entries)?: merged = entries
-        case .array(let pairs)?:
-            for pair in pairs {
-                guard case .array(let kv) = pair, kv.count == 2, let key = ObjectKey(kv[0]) else {
-                    throw EngineError("dict() takes a mapping or a list of key-value pairs")
+        // A second one is a `**{k: v}` as pairs (`pythonDictCalls`): its entries follow the first's.
+        for argument in arguments {
+            switch argument {
+            case .object(let entries): merged.merge(entries) { $1 }
+            case .array(let pairs):
+                for pair in pairs {
+                    guard case .array(let kv) = pair, kv.count == 2, let key = ObjectKey(kv[0]) else {
+                        throw EngineError("dict() takes a mapping or a list of key-value pairs")
+                    }
+                    merged[key] = kv[1]
                 }
-                merged[key] = kv[1]
+            default: throw EngineError("dict() takes a mapping or a list of key-value pairs")
             }
-        default: throw EngineError("dict() takes a mapping or a list of key-value pairs")
         }
         for (key, value) in keywords.sorted(by: { $0.key < $1.key }) { merged[.string(key)] = value }
         return .object(merged)

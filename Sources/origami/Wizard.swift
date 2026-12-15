@@ -343,7 +343,8 @@ enum Wizard {
                     detail = "never run on a Mac with less than \(build.minMemoryGb ?? 16) GB; " + detail
                 }
                 step.choices.append(
-                    Choice(id: build.id, label: build.label, detail: detail, recommended: build.id == recommended?.id))
+                    // Every build marked so that fits (DeepSeek: one of each release); `recommended`, the first, is the default's.
+                    Choice(id: build.id, label: build.label, detail: detail, recommended: build.recommended == true && fits(build)))
             }
             step.choices.append(
                 Choice(

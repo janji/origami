@@ -2128,10 +2128,16 @@ final class ModelFront: @unchecked Sendable {
     /// Whether every model is listed and chosen by name (`list_models`), or only `origami`.
     private var listsAll: Bool { settings.listModels }
 
-    /// Whether a listed model reads images, without opening it.
-    /// shortcut: by family (Qwen's checkpoints keep their vision tower); read the checkpoint's tensor names if a text-only
+    /// Whether a listed model reads images, without opening it: a DeepSeek GGUF with its vision projector beside it
+    /// (`DeepSeekVisionEncoder.find`, the projector's header only).
+    /// shortcut: Qwen by family (its checkpoints keep their vision tower); read the checkpoint's tensor names if a text-only
     /// Qwen checkpoint is ever listed. The running model's own server answers from its checkpoint.
-    private static func vision(_ row: Row) -> Bool { row.family == .qwen }
+    private static func vision(_ row: Row) -> Bool {
+        guard row.family == .deepseek else { return row.family == .qwen }
+        let target = URL(fileURLWithPath: row.target)
+        return DeepSeekVisionEncoder.find(beside: target.pathExtension == "gguf" ? target.deletingLastPathComponent() : target, hidden: nil)
+            != nil
+    }
 
     /// `/v1/models`, `/api/tags` or `/api/version`: with `all`, every model and, where non-exact levels are allowed, one
     /// `<id>-<level>` per level it offers, as a one-model server lists its own; otherwise `origami` alone, the configured model.

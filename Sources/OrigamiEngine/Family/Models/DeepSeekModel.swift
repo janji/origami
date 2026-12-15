@@ -37,6 +37,8 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         let engram: Engram?
         let router: FamilyWeights.Matrix
         let routerBias: [Float]
+        /// The router's bias for an image's rows (`bias_vl`); nil in a file without one: those rows take `routerBias`.
+        let imageRouterBias: [Float]?
         let shared: FFN
         let ratio: Int
         let freqs: MTLBuffer
@@ -346,13 +348,16 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
                     compressor: compressor, indexer: indexer, engram: engram,
                     router: try weights.matrix("blk.{L}.ffn_gate_inp.weight", layer: l),
                     routerBias: try weights.optionalFloats("blk.{L}.exp_probs_b.bias", layer: l) ?? [],
+                    imageRouterBias: try weights.optionalFloats("blk.{L}.exp_probs_b_vl.bias", layer: l),
                     shared: FFN(
                         gate: try weights.matrix("blk.{L}.ffn_gate_shexp.weight", layer: l),
                         up: try weights.matrix("blk.{L}.ffn_up_shexp.weight", layer: l),
                         down: try weights.matrix("blk.{L}.ffn_down_shexp.weight", layer: l)),
                     ratio: ratios[l], freqs: ratios[l] > 0 ? compressedFreqs : plainFreqs))
         }
-        guard layers.allSatisfy({ [0, geo.experts].contains($0.routerBias.count) }) else {
+        guard
+            layers.allSatisfy({ [0, geo.experts].contains($0.routerBias.count) && [geo.experts, nil].contains($0.imageRouterBias?.count) })
+        else {
             throw EngineError("This DeepSeek-V4.1-Flash GGUF's router bias does not hold one value per expert", code: "model_incompatible")
         }
         self.layers = layers
@@ -441,6 +446,9 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
             return parts
         }
     }
+    /// The rows of the prompt's image spans from the vision tower (`DeepSeekVisionEncoder.encode`), each from the
+    /// position its span starts at; set for a prompt's read and emptied after it.
+    package var imageSpans: [(start: Int, rows: [Float])] = []
     /// The token history feeds the Engram look-back.
     package func restored(_ tokens: [Int]) {
         restorePosition(tokens.count)
@@ -587,15 +595,31 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         var x = try work("streams-a", n * 4 * h)
         var y = try work("streams-b", n * 4 * h)
         let embedded = try work("embedded", n * h)
+        // A token above the vocabulary is a position of an image's span (`DeepSeekImage.token`): its row is the vision
+        // tower's, Engram adds nothing to it, and its experts are picked with the router's image bias.
+        let imageRows = tokens.contains { $0 >= embed.outputs } ? tokens.map { $0 >= embed.outputs } : nil
         for (i, token) in tokens.enumerated() {
-            guard (0..<embed.outputs).contains(token) else { throw EngineError("Token \(token) is outside the vocabulary") }
-            try weights.row(embed, token, into: embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h)
+            let row = embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h
+            if token >= embed.outputs {
+                guard let span = imageSpans.first(where: { position + i >= $0.start && position + i < $0.start + $0.rows.count / h }) else {
+                    throw EngineError("An image was read before it was encoded")
+                }
+                span.rows.withUnsafeBufferPointer { row.update(from: $0.baseAddress! + (position + i - span.start) * h, count: h) }
+                continue
+            }
+            guard token >= 0 else { throw EngineError("Token \(token) is outside the vocabulary") }
+            try weights.row(embed, token, into: row)
         }
         let cols = (ngram - 1) * engramHeads
         var engramBuffers: [Int: MTLBuffer] = [:]
         for (e, l) in engramLayers.enumerated() where l <= through {
             let buffer = try work("engram-rows-\(e)", n * cols * engramDim)
-            try engramRows(tokens, layer: e, into: buffer.contents().bindMemory(to: Float.self, capacity: n * cols * engramDim))
+            let rows = buffer.contents().bindMemory(to: Float.self, capacity: n * cols * engramDim)
+            try engramRows(tokens, layer: e, into: rows)
+            // Zero rows give a zero key and value, so the gate adds nothing (the reference's gate of 0).
+            for (i, image) in (imageRows ?? []).enumerated() where image {
+                (rows + i * cols * engramDim).update(repeating: 0, count: cols * engramDim)
+            }
             engramBuffers[l] = buffer
         }
         // The first attention collapses the streams with the identity (stream 0); each later sublayer with the pre-mix
@@ -721,6 +745,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
                 probability: { v in (v > 20 ? v : log1p(exp(v))).squareRoot() }, normalize: normTopK, scale: routedScale,
                 sum: { $0 + 1e-20 }, limit: swiglu,
                 next: next, keepRows: m > 1 && !returnsAllLogits && l == layers.count - 1 ? m - 1..<m : nil,
+                imageRows: imageRows.map { (layer.imageRouterBias ?? layer.routerBias, Array($0[ffnLo...])) },
                 delayedPost: post, mayDefer: n == 1 && !sourcesOnly && l + 1 < layers.count && layers[l + 1].engram == nil)
             let (grid, group) = grid2(h, m)
             try kernels.dispatch(

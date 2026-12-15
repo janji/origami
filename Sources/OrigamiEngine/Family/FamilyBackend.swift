@@ -295,6 +295,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     private var held: Bool { tuning || ProcessInfo.processInfo.systemUptime < heldUntil }
     /// Builds and grows the hot copy while serving; told the counts after each reply.
     package var keeper: HotCopyPlaces?
+    /// DeepSeek's vision projector (`DeepSeekVisionEncoder.find`); nil: the model reads text only.
+    package var vision: GGUFSource?
+    /// One image of a prompt: where its span of tokens starts, how many, the picture and its canvas (`DeepSeekImage`).
+    fileprivate struct ImageSpan {
+        let start, count: Int
+        let image: PromptImage
+        let canvas: (height: Int, width: Int)
+    }
 
     package init(
         model: FamilyModel, tokenizer: TokenizerStack, stops: Set<Int>, version: String, fastAllowed: Bool,
@@ -336,6 +344,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     public func status() -> ServingStatus {
         var status = ServingStatus(version: version, contextTier: model.contextLimit, ready: true)
         status.fastOptIn = fastAllowed
+        status.vision = vision != nil && tokenizer.imageToken != nil && model is DeepSeekModel
         return status
     }
 
@@ -357,16 +366,17 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         if request.tune?.qwenPairProbe == true {
             throw ServingFailure("qwen_pair_probe is supported only by the Qwen backend")
         }
-        let prompt: [Int]
+        var prompt: [Int]
         var images: [String] = []
+        var spans: [ImageSpan] = []
         let encodingStarted = ProcessInfo.processInfo.systemUptime
-        do { prompt = try ServingPrompt.encode(request, tokenizer: tokenizer, images: &images) } catch {
+        do {
+            prompt = try ServingPrompt.encode(request, tokenizer: tokenizer, images: &images)
+            if !images.isEmpty { (prompt, spans) = try expandImages(prompt, urls: images, cancellation: cancellation) }
+        } catch {
             throw ServingFailure.promptEncoding(error)
         }
         let encodingSeconds = ProcessInfo.processInfo.systemUptime - encodingStarted
-        guard images.isEmpty else {
-            throw ServingFailure("This model reads text only; the request holds images", code: "images_unsupported")
-        }
         request.maximumTokens = try request.outputBudget(promptTokens: prompt.count)
         let system = promptCache == nil ? nil : systemEnd(request, prompt: prompt)
         do { try lockBounded() } catch { throw ServingFailure.from(error) }
@@ -376,7 +386,93 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         busy = true
         tuning = request.tune != nil
         return Prepared(
-            owner: self, prompt: prompt, request: request, cancellation: cancellation, systemEnd: system, encodingSeconds: encodingSeconds)
+            owner: self, prompt: prompt, spans: spans, request: request, cancellation: cancellation, systemEnd: system,
+            encodingSeconds: encodingSeconds)
+    }
+
+    /// Each image token of `prompt` becomes its image's span: as many tokens as the model reads for it, all the
+    /// image's own id (`DeepSeekImage.token`). The pictures are fetched and their headers read; the pixels wait for
+    /// `encodeImages`.
+    private func expandImages(_ prompt: [Int], urls: [String], cancellation: GenerationControl) throws -> ([Int], [ImageSpan]) {
+        guard status().vision, let vision, let marker = tokenizer.imageToken else {
+            throw ServingFailure("This model reads text only; the request holds images", code: "images_unsupported")
+        }
+        let shape = try DeepSeekVisionEncoder.shape(of: vision)
+        // As Qwen's admission: a link may take a minute, and the files wait in memory, bounded like 32 of the largest.
+        var bytes = 0
+        let pictures = try urls.map { url -> PromptImage in
+            try cancellation.check()
+            let image = try PromptImage(url: url)
+            bytes += image.data.count
+            guard bytes <= PromptImage.maximumDecoded * PromptImage.maximumLinkBytes else {
+                throw ServingFailure(
+                    "The images of this request take more than \(PromptImage.maximumDecoded * PromptImage.maximumLinkBytes / 1_048_576) MB",
+                    code: "too_many_images")
+            }
+            return image
+        }
+        var expanded: [Int] = []
+        var spans: [ImageSpan] = []
+        for token in prompt {
+            guard token == marker else {
+                expanded.append(token)
+                continue
+            }
+            guard spans.count < pictures.count else { throw EngineError("The prompt has more image markers than images") }
+            let image = pictures[spans.count]
+            let canvas = try DeepSeekImage.canvas(
+                height: image.height, width: image.width, maximumTokens: shape.maximumTokens, minimumPixels: shape.minimumPixels)
+            let count = DeepSeekImage.tokens(height: canvas.height, width: canvas.width)
+            spans.append(ImageSpan(start: expanded.count, count: count, image: image, canvas: canvas))
+            expanded += repeatElement(DeepSeekImage.token(vocabulary: model.vocabulary, digest: image.digest), count: count)
+        }
+        guard spans.count == pictures.count else { throw EngineError("The prompt has fewer image markers than images") }
+        return (expanded, spans)
+    }
+
+    /// Runs the vision tower on `spans` (the images the prompt still reads; those within restored rows need none) and
+    /// returns their rows for the model. The tower and its working memory are borrowed from the expert slots for the
+    /// encode, as Qwen's (`NativeServingBackend.withImageRoom`).
+    fileprivate func encodeImages(_ spans: [ImageSpan], of total: Int) throws -> [(start: Int, rows: [Float])] {
+        guard let vision, !spans.isEmpty else {
+            if total > 0 { log?("images: \(total) restored with the prompt, none encoded") }
+            return []
+        }
+        try PromptImage.checkDecoding(spans.count, of: total)
+        let patch = DeepSeekImage.patch
+        let working = spans.map { DeepSeekVisionEncoder.workingBytes(patches: ($0.canvas.height / patch) * ($0.canvas.width / patch)) }
+            .max()!
+        let runner = model as? FamilyRunner
+        let ledger = runner?.ledger
+        var encoded: [(start: Int, rows: [Float])] = []
+        func encode(_ borrowed: UInt64) throws {
+            let reservation = try ledger?.reserve(bytes: working, category: "vision-working")
+            defer { if let reservation { try? ledger?.release(reservation) } }
+            let started = Date()
+            let encoder = try DeepSeekVisionEncoder(source: vision, ledger: ledger)
+            for span in spans {
+                let rows = try encoder.encode(
+                    patches: DeepSeekImage.patches(span.image, canvas: span.canvas), rows: span.canvas.height / patch,
+                    columns: span.canvas.width / patch)
+                guard rows.count == span.count * encoder.shape.output else { throw EngineError("Image rows do not match the image tokens") }
+                encoded.append((span.start, rows))
+            }
+            log?(
+                String(
+                    format: "images: %d of %d (%d tokens) encoded in %.1f s, %@", spans.count, total, spans.reduce(0) { $0 + $1.count },
+                    Date().timeIntervalSince(started),
+                    borrowed > 0 ? "\(borrowed / 1_000_000) MB borrowed from the expert slots" : "no room borrowed"))
+        }
+        guard let runner, let ledger else {
+            try encode(0)
+            return encoded
+        }
+        // On the request's own thread before its prompt runs: nothing else touches the slots.
+        try NativeServingBackend.withImageRoom(
+            DeepSeekVisionEncoder.weightBytes(vision) + working, ledger: ledger, trim: { runner.trimExperts(idle: true) },
+            shouldContinue: model.shouldContinue, encode)
+        runner.fitExperts()
+        return encoded
     }
 
     private func finish() {
@@ -765,15 +861,17 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     /// a stream that failed to start) releases it too.
     private final class Prepared: PreparedGeneration, @unchecked Sendable {
         let owner: FamilyServingBackend, prompt: [Int], request: ServingRequest, cancellation: GenerationControl, systemEnd: Int?
+        private let spans: [ImageSpan]
         private let lock = NSLock()
         private var consumed = false
         private let encodingSeconds: Double
         init(
-            owner: FamilyServingBackend, prompt: [Int], request: ServingRequest, cancellation: GenerationControl, systemEnd: Int?,
-            encodingSeconds: Double
+            owner: FamilyServingBackend, prompt: [Int], spans: [ImageSpan], request: ServingRequest, cancellation: GenerationControl,
+            systemEnd: Int?, encodingSeconds: Double
         ) {
             self.owner = owner
             self.prompt = prompt
+            self.spans = spans
             self.request = request
             self.cancellation = cancellation
             self.systemEnd = systemEnd
@@ -920,6 +1018,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             // Rows the conversation continued from were only fed below this (a cancelled read kept at a fed point).
             let fedBefore = owner.historyFed
             retry.note(from: reused)
+            if let deepseek = model as? DeepSeekModel, !spans.isEmpty {
+                deepseek.imageSpans = try owner.encodeImages(spans.filter { $0.start + $0.count > reused }, of: spans.count)
+            }
+            defer { (model as? DeepSeekModel)?.imageSpans = [] }
             let setupEnded = ProcessInfo.processInfo.systemUptime
             let beforePrefillIO = (model as? FamilyRunner)?.experts.counters
             let beforeRows = (model as? FamilyRunner).map { ($0.weights.rowReads, $0.weights.rowReadSeconds) }

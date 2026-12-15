@@ -4,6 +4,33 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.8 (2026-12-15)
+
+Replies at temperature 0 are unchanged (the model-free bitwise checks give the same bits; not replayed on a real
+model). Every saved prompt is read again once after the upgrade (the engines' files changed; no arithmetic did).
+DeepSeek-V4.1-Flash-1214, DeepSeek's release of 2026-12-14, and images for DeepSeek (ROADMAP 0.23).
+
+- New: **DeepSeek-V4.1-Flash-1214** runs. It is the same model as 1017 with new weights, and its GGUF builds carry
+  DeepSeek's own chat template, which 3.3.7 could not read (Python's `dict(a, **{k: v})`): every request to such a
+  build would have failed. The template now renders DeepSeek's own test conversations to the reference's text. Run
+  on AtomicChat's GSQ-RCO IQ2_XXS build (223 GB): text, thinking, a recorded agent turn with 26 tools, and two tool
+  calls in one reply, which this release is trained to make; 12 of 12 scored tasks at `exact`. `origami setup` recommends
+  that build beside the 1017 one, with its checksums.
+- New: **DeepSeek reads images.** Keep the build's vision projector (`mmproj-…gguf`, about 1 GB) in the model's
+  folder or the one above it; the model then takes images on every API as Qwen does, and lists the `vision`
+  capability. A photo or a screenshot becomes up to 1,024 tokens and takes a few seconds on the GPU before the prompt
+  is read; a follow-up turn continues after the image from the saved conversation. Asked to point at something, the
+  model answers with its own markers (`<｜point｜>[[348,513]]<｜/point｜>`, thousandths of the picture). Without the
+  projector an image is still replaced by a line of text. GLM reads text only.
+- Fixed: an Engram file of another release is no longer taken as a build's missing part. ISTA-DASLab's builds share
+  one Engram file named on its own; 1214 has the same tensors as 1017 and other weights, so 1017's file beside 1214's
+  parts would have loaded and written nonsense. A file whose header names another release's number is passed over.
+- Fixed: `max` thinking on a template that knows both `xhigh` and `max` (DeepSeek's own for 1214) asked for `xhigh`,
+  which that template reads as `high`.
+- Fixed: with a memory limit set by hand, an image could be refused with "Insufficient memory for this request" a few
+  megabytes short of the limit (seen with DeepSeek; Qwen's images go through the same code): the experts' memory is
+  now asked for slightly more than is short.
+
 ## 3.3.7 (2026-12-14)
 
 Replies at temperature 0 are unchanged. GLM and DeepSeek read their saved prompts again once after the upgrade (their

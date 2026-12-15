@@ -784,6 +784,7 @@ let tests: [(String, () throws -> Void)] =
         ("family_tool_template_round_trip", familyToolTemplateRoundTrip),
         ("template_continuation_round_trip", templateContinuationRoundTrip),
         ("template_tojson_matches_python", templateToJSONMatchesPython),
+        ("deepseek_1214_prompts_match_reference", deepSeek1214PromptsMatchReference),
         ("stream_output_budget_usage", servingOutputBudgetAndWireUsage),
         ("server_request_admission_lifetime", servingAdmissionDelayedRetirement),
         ("server_health_ledger", servingHealthAndLedgerLifetime),
@@ -1109,7 +1110,8 @@ let tests: [(String, () throws -> Void)] =
     ] + qualityDialChecks() + modelSchedulerChecks() + teacherQualityChecks() + upgradePolicyChecks() + delayedExpertChecks()
     + httpIngressPolicyChecks() + familyShrinkChecks() + hotCopyRefreshChecks() + hotCopyShareChecks() + hotCopyInPlaceChecks()
     + httpMetricsShutdownChecks()
-    + familyPrefetchObservationChecks() + syntheticModelChecks() + familyExpertVariantChecks() + boundedWaitChecks() + modelDriveChecks()
+    + familyPrefetchObservationChecks() + syntheticModelChecks() + deepSeekVisionChecks() + familyExpertVariantChecks()
+    + boundedWaitChecks() + modelDriveChecks()
     + jsonModeChecks() + arithmeticDigestChecks()
     + modelRefreshChecks() + familyOverlapChecks()
     + slowDriveReadsChecks() + diskBudgetCapChecks() + downloadRefusalChecks()

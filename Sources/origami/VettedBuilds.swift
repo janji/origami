@@ -13,7 +13,7 @@
 enum VettedBuilds {
     static let json = #"""
         {
-          "updated": "2026-11-29",
+          "updated": "2026-12-15",
           "models": {
             "qwen": {
               "name": "Qwen3.8-Flash-Next",
@@ -81,7 +81,7 @@ enum VettedBuilds {
               "name": "DeepSeek-V4.1-Flash",
               "builds": [
                 {
-                  "id": "deepseek-iq2xxs", "label": "ISTA-DASLab's GSQ-RCO IQ2_XXS", "recommended": true,
+                  "id": "deepseek-iq2xxs", "label": "ISTA-DASLab's GSQ-RCO IQ2_XXS of the 1017 release", "recommended": true,
                   "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF", "format": "GGUF IQ2_XXS",
                   "files": {
                     "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf": "f356f198561f56df36f7ab92d7238a926646d76de992c34f15bcb939a5f529b9",
@@ -94,6 +94,23 @@ enum VettedBuilds {
                   "class": "native", "exact": true, "bytes": 248828409568, "min_memory_gb": 32,
                   "memory": "6.2 GB always in memory; each expert takes 7-9 MiB",
                   "scores": [{"tasks": "B2's 12 tasks", "passed": 10, "total": 12, "origami": "3.1.8.3", "settings": "the dynamic level, not exact"}]
+                },
+                {
+                  "id": "deepseek-1214-iq2xxs", "label": "AtomicChat's GSQ-RCO IQ2_XXS of the 1214 release, with its vision projector", "recommended": true,
+                  "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "format": "GGUF IQ2_XXS, Engram Q3_K",
+                  "files": {
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf": "6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff",
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00002-of-00007.gguf": "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84",
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00003-of-00007.gguf": "c54e1f6e0b73d74535f59659674de9b6b142611fa8e1d28189b5c1d925c96f6b",
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00004-of-00007.gguf": "fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09",
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00005-of-00007.gguf": "fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417",
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00006-of-00007.gguf": "94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3",
+                    "IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00007-of-00007.gguf": "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e",
+                    "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf": "f64f55130b490ef480df81e86a6cfcdc03e644e0213168428633bc1cca7d1437"
+                  },
+                  "class": "native", "exact": true, "bytes": 223850973948, "min_memory_gb": 32,
+                  "memory": "5.9 GB always in memory; each expert takes 7-9 MiB; reads images",
+                  "scores": [{"tasks": "B2's 12 tasks", "passed": 12, "total": 12, "origami": "3.3.8", "settings": "exact"}]
                 }
               ]
             }

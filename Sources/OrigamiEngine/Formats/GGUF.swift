@@ -125,6 +125,8 @@ package struct GGUFSource: Sendable {
     /// A split set with the parts its names lack found among `others` by header: a file whose `split.no`, `split.count`
     /// and `split.tensors.count` (llama.cpp's split keys) make it a missing part of this set. ISTA-DASLab's DeepSeek builds
     /// share one Engram file, named on its own, as their last part. The set in split order; as given when none is missing.
+    /// A file that names another release of the model than the set's first part (`release`) is passed over: a later
+    /// release has the same tensors and other weights, and its Engram tables under these experts would write nonsense.
     package static func completed(
         _ named: [(file: String, bytes: any ByteSource)], others: [(file: String, bytes: any ByteSource)]
     ) -> [(file: String, bytes: any ByteSource)] {
@@ -132,29 +134,40 @@ package struct GGUFSource: Sendable {
             let tensors = try? splitPlace(named[named.count - 1].bytes)?.tensors
         else { return named }
         var byNumber = Dictionary(named.compactMap { part in splitName(part.file).map { ($0.no - 1, part) } }) { first, _ in first }
+        let release = (try? splitPlace(named[0].bytes))?.release
         for other in others {
             guard let place = try? splitPlace(other.bytes), place.count == count, place.tensors == tensors,
-                (0..<Int64(count)).contains(place.no), byNumber[Int(place.no)] == nil
+                (0..<Int64(count)).contains(place.no), byNumber[Int(place.no)] == nil,
+                release == nil || place.release == nil || place.release == release
             else { continue }
             byNumber[Int(place.no)] = other
         }
         return byNumber.sorted { $0.key < $1.key }.map(\.value)
     }
 
-    /// A file's own place in its split set, from its header's metadata alone; nil when it names none.
-    static func splitPlace(_ source: any ByteSource) throws -> (no: Int64, count: Int64, tensors: Int64)? {
+    /// The release a model's name carries as four digits after a dash (`DeepSeek-V4.1-Flash-1017 Engram tables` → 1017).
+    static func release(_ name: String) -> String? {
+        name.range(of: #"(?<=-)\d{4}(?!\d)"#, options: .regularExpression).map { String(name[$0]) }
+    }
+
+    /// A file's own place in its split set, from its header's metadata alone, and the release its name carries
+    /// (`general.basename`, else `general.name`); nil when it names no place.
+    static func splitPlace(_ source: any ByteSource) throws -> (no: Int64, count: Int64, tensors: Int64, release: String?)? {
         let reader = GGUFReader(source)
         guard try reader.bytes(4) == Data("GGUF".utf8), [2, 3].contains(try reader.integer(UInt32.self)) else { return nil }
         _ = try reader.integer(UInt64.self)
         let keys = try reader.integer(UInt64.self)
         guard keys <= 1 << 16 else { return nil }
         var split: [String: Int64] = [:]
+        var names: [String: String] = [:]
         for _ in 0..<keys where split.count < 3 {
             let key = try reader.string()
-            if let value = try reader.value(try reader.integer(UInt32.self))?.integer, key.hasPrefix("split.") { split[key] = value }
+            let value = try reader.value(try reader.integer(UInt32.self))
+            if let value = value?.integer, key.hasPrefix("split.") { split[key] = value }
+            if case .string(let name)? = value, key == "general.basename" || key == "general.name" { names[key] = name }
         }
         guard let no = split["split.no"], let count = split["split.count"], let tensors = split["split.tensors.count"] else { return nil }
-        return (no, count, tensors)
+        return (no, count, tensors, (names["general.basename"] ?? names["general.name"]).flatMap(release))
     }
 
     /// Header only, from wherever the parts are (a Hugging Face repo by HTTP range): metadata and tensor spans,

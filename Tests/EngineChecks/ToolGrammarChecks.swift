@@ -420,6 +420,66 @@ func templateContinuationRoundTrip() throws {
     try check(family, box.stack!, "ORIGAMI_MODEL (\(family))")
 }
 
+/// DeepSeek-V4.1-Flash-1214's own prompts (Tests/Fixtures/models/deepseek-v4.1-flash-1214): each conversation its
+/// reference encoder is tested with that a request can carry (1, 2 and 5 of its five: tools and a call, plain turns,
+/// two images; 3 and 4 use DeepSeek's own roles and fields), sent as a request, renders through the template its GGUF
+/// builds carry to the reference's text up to the reply it asks for. A conversation that ends with a reply is sent without it
+/// (Origami renders a prompt, the reference a transcript); a call without an id gets the one its result names; an
+/// image's file path becomes a data URL (only the image token's place is rendered).
+func deepSeek1214PromptsMatchReference() throws {
+    let stack = try tinyFamilyTokenizer(
+        String(contentsOf: CheckFixtures.file("models/deepseek-v4.1-flash-1214/chat_template.jinja"), encoding: .utf8),
+        fillerType: 3, fillerTexts: [DeepSeekImage.marker])
+    try grammarAssert(stack.imageToken != nil, "the tokenizer does not find DeepSeek's image token")
+    for number in [1, 2, 5] {
+        let file = try Data(contentsOf: CheckFixtures.file("models/deepseek-v4.1-flash-1214/encoding/test_input_\(number).json"))
+        let input = try JSONSerialization.jsonObject(with: file)
+        var expected = try String(
+            contentsOf: CheckFixtures.file("models/deepseek-v4.1-flash-1214/encoding/test_output_\(number).txt"), encoding: .utf8)
+        let fields = input as? [String: Any] ?? ["messages": input]
+        var messages = fields["messages"] as! [[String: Any]]
+        let thinking = (fields["thinking_mode"] as? String ?? "chat") == "thinking"
+        if messages.last?["role"] as? String == "assistant" {
+            messages.removeLast()
+            let turn = "<｜Assistant｜>"
+            expected = String(expected[..<expected.range(of: turn, options: .backwards)!.upperBound]) + (thinking ? "<think>" : "</think>")
+        }
+        for index in messages.indices {
+            if var calls = messages[index]["tool_calls"] as? [[String: Any]] {
+                for call in calls.indices where calls[call]["id"] == nil { calls[call]["id"] = "call_\(call)" }
+                messages[index]["tool_calls"] = calls
+            }
+            if let parts = messages[index]["content"] as? [[String: Any]] {
+                messages[index]["content"] = parts.map { part -> [String: Any] in
+                    part["type"] as? String == "image_url"
+                        ? ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64,AAAA"]] : part
+                }
+            }
+        }
+        var body: [String: Any] = ["model": "m", "messages": messages]
+        // The tools as the file's text, so their keys keep their order (a dictionary's would be lost): from `"tools":` to
+        // `"messages":`, the key that follows it there.
+        var tools = Data()
+        if fields["tools"] != nil {
+            let text = String(decoding: file, as: UTF8.self)
+            let from = text.range(of: "\"tools\":")!.lowerBound
+            tools = Data(text[from..<text.range(of: "\"messages\":")!.lowerBound].utf8)
+        }
+        // `medium` is what this template reads as DeepSeek's default (75).
+        body["reasoning_effort"] = thinking ? fields["reasoning_effort"] ?? "medium" : "none"
+        let request = try ServingRequest.parse(
+            Data("{".utf8) + tools + JSONSerialization.data(withJSONObject: body).dropFirst(), contextTier: 8192)
+        var images: [String] = []
+        let rendered = try stack.decode(ServingPrompt.encode(request, tokenizer: stack, images: &images))
+        try grammarAssert(
+            rendered == expected,
+            "case \(number) differs from the reference at character \(zip(rendered, expected).prefix { $0 == $1 }.count):\n\(rendered)\n--- reference\n\(expected)"
+        )
+        try grammarAssert(
+            images.count == rendered.components(separatedBy: DeepSeekImage.marker).count - 1, "case \(number): \(images.count) images")
+    }
+}
+
 /// `tojson` renders as transformers' does (`json.dumps(x, ensure_ascii=False)`): the three real templates
 /// (Tests/Fixtures/models) render a tool schema and a past call with nested, out-of-order, escaped and float arguments
 /// exactly as Python does, and the filter's options match it too. The expected texts and hashes come from jinja2 3.x with

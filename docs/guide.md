@@ -182,7 +182,7 @@ Details: [dashboard.md](dashboard.md).
 | Ollama clients | `OLLAMA_HOST=127.0.0.1:11439` |
 
 The model name can be anything: by default every request gets the model chosen in the dashboard. Tool calls, JSON
-mode, images (Qwen) and thinking controls work on every API. One request runs at a time; others wait.
+mode, images (Qwen, and DeepSeek with its vision projector) and thinking controls work on every API. One request runs at a time; others wait.
 
 **Use streaming.** A long prompt can take minutes before the first word. A streamed reply sends a keepalive every
 10 s, so the client knows the server is working. A non-streamed request whose client closes its sending side is

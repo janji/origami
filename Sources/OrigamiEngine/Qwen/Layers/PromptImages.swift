@@ -114,6 +114,8 @@ public struct PromptImage: Sendable {
     ]
     /// The patch grid; the language model sees (rows / 2) x (columns / 2) tokens.
     public let rows, columns: Int
+    /// The source's upright size in pixels (DeepSeek plans its own grid from it: `DeepSeekImage`).
+    public let height, width: Int
     /// The image file as sent or fetched.
     public let data: Data
     /// Images one request may decode (about 800 MB of patches at full size).
@@ -305,13 +307,15 @@ public struct PromptImage: Sendable {
         digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let (_, height, width) = try Self.source(data)
         let (h, w) = try Self.smartResize(height: height, width: width)
+        self.height = height
+        self.width = width
         rows = h / 16
         columns = w / 16
         self.data = data
     }
 
     /// The image source and its upright size, refused unless one of the six formats within `maximumSourcePixels`.
-    private static func source(_ data: Data) throws -> (CGImageSource, height: Int, width: Int) {
+    static func source(_ data: Data) throws -> (CGImageSource, height: Int, width: Int) {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), let type = CGImageSourceGetType(source) as String?,
             Self.formats.contains(type)
         else {

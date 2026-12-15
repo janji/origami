@@ -380,7 +380,10 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
         var lowered: UInt64?
         var released: UInt64 = 0
         if shortfall > 0 {
-            lowered = min(budget, reserved > shortfall ? reserved - shortfall : 1)
+            // A little more than is short: a cache gives back whole slots and the footprint moves by megabytes meanwhile
+            // (a DeepSeek image was refused 9 and 20 MB short of a hand-set limit).
+            let asked = shortfall + 64 << 20
+            lowered = min(budget, reserved > asked ? reserved - asked : 1)
             ledger.setUsable(lowered!)
             // A retired slab's charge goes with its Metal buffer: without this pool the references the trim leaves on
             // this thread would keep both until the request ends, and the reservations below would be refused.

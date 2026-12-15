@@ -865,6 +865,10 @@ enum Commands {
         backend.log = log
         backend.event = event
         backend.usesFile = usesFile
+        if geometry.family == .deepseek, let vision = DeepSeekVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden) {
+            backend.vision = vision
+            log("images: read through \(vision.url(vision.files[0]).path)")
+        }
         backend.earlierUses = uses
         backend.earlierMisses = misses
         let keeper = (model as? FamilyRunner).map { runner in

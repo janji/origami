@@ -7,7 +7,7 @@ Origami runs three mixture-of-experts models. All measurements on this page come
 |---|---|---|
 | Qwen3.8-Flash-Next | MLX 4-bit builds directly; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion | Mature: the main, most-tested path. Text and images. |
 | GLM-5.3-Flash | GGUF files as they are; FP8 or BF16 safetensors after a one-time conversion to GGUF | Newer. Text only. Slow on 32 GB. |
-| DeepSeek-V4.1-Flash | GGUF files as they are (Engram included) | Newer. Text only. Slow on 32 GB. |
+| DeepSeek-V4.1-Flash (1017 and 1214) | GGUF files as they are (Engram included); the build's vision projector for images | Newer. Text, and images with the projector beside the files. Slow on 32 GB. |
 
 Every file linked on this page is published under its publisher's license; the README lists them
 ([Model licenses](../README.md#model-licenses)).
@@ -100,7 +100,8 @@ against the SHA-256 recorded when it was first downloaded; the others are checke
 | | Q2_0 experts (ISTA-DASLab) on the MLX 4-bit build, replies differ | 37.6 GB, plus the 4-bit build | 12 of 14 checkable tasks, 91% of the 4-bit build's next tokens | |
 | GLM | UD-IQ3_XXS (Unsloth), native, pinned | 120.4 GB | B2: 12 of 12 (3.1.8.3, exact, high effort) | yes, from 32 GB; offered, not downloaded by default |
 | | UD-Q4_K_XL (Unsloth), native | 199.7 GB | 10 of 14 checkable tasks (3.1 development build, exact) | |
-| DeepSeek | GSQ-RCO IQ2_XXS (ISTA-DASLab), native, pinned | 248.8 GB | B2: 10 of 12 (3.1.8.3, at the dynamic level) | yes, from 32 GB; offered, not downloaded by default |
+| DeepSeek | GSQ-RCO IQ2_XXS (ISTA-DASLab), the 1017 release, native, pinned | 248.8 GB | B2: 10 of 12 (3.1.8.3, at the dynamic level) | yes, from 32 GB; offered, not downloaded by default |
+| | GSQ-RCO IQ2_XXS with a Q3_K Engram (AtomicChat), the 1214 release, with its vision projector, native, pinned | 223.9 GB | B2: 12 of 12 (3.3.8, exact) | yes, from 32 GB (DeepSeek's newer release; reads images); offered, not downloaded by default |
 
 B2 is the 12-task set of `Tools/bench/quality_tasks.py`; the 14 checkable tasks are the earlier set of 2026-11-14.
 None of these builds was scored beside a higher-precision build of the same model (ROADMAP D1), so the
@@ -270,6 +271,7 @@ gives `hf`) to a drive with room, then register it under a name:
 | GLM-5.3-Flash | [unsloth/GLM-5.3-Flash-GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | `UD-Q4_K_XL/*` (6 files) | 199.7 GB |
 | DeepSeek-V4.1-Flash | [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | `UD-Q4_K_XL/*` (9 files) | 500.7 GB |
 | DeepSeek-V4.1-Flash, 2-bit | [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) | `*IQ2_XXS-0000?-of-00006.gguf` (5 files) and `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` | 248.8 GB |
+| DeepSeek-V4.1-Flash-1214, 2-bit, with images | [AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | `IQ2_XXS-Engram-Q3_K/*.gguf` (7 files) and `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | 223.9 GB |
 
 ```sh
 hf download unsloth/GLM-5.3-Flash-GGUF --include "UD-Q4_K_XL/*" --local-dir /Volumes/MySSD/glm-5.3-flash
@@ -281,7 +283,14 @@ origami model add /Volumes/MySSD/deepseek-v4.1-flash/UD-Q4_K_XL/DeepSeek-V4.1-Fl
 hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF --include "*IQ2_XXS-0000?-of-00006.gguf" \
   --include "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" --local-dir /Volumes/MySSD/deepseek-v4.1-flash-iq2xxs
 origami model add /Volumes/MySSD/deepseek-v4.1-flash-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf --name deepseek-2bit
+
+hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "IQ2_XXS-Engram-Q3_K/*.gguf" \
+  --include "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf" --local-dir /Volumes/MySSD/deepseek-v4.1-flash-1214
+origami model add /Volumes/MySSD/deepseek-v4.1-flash-1214/IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf --name deepseek-1214
 ```
+
+**DeepSeek-V4.1-Flash-1214** (DeepSeek's release of 2026-12-14) is the same model with new weights: its GGUF files load
+as 1017's do, with the chat template they carry. It calls several tools in one reply and reads images (below).
 
 The 2-bit build's replies are its own, not the UD-Q4_K_XL build's. Its card scores it equal to the original model on
 AIME25, GPQA-Diamond and LiveCodeBench; Origami has not scored it. On one 32 GB Mac it needs 6.2 GB of fixed memory
@@ -310,13 +319,22 @@ Other builds than unsloth's load the same way, including these layouts:
 - **A last part named on its own.** ISTA-DASLab's GSQ-RCO DeepSeek builds share one
   `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` as the sixth part of every build. Keep it beside the parts or in the
   folder above them: Origami finds it by the split keys in its header (no link needed). `origami inspect --family
-  <owner/repo>` does the same on the Hub.
+  <owner/repo>` does the same on the Hub. A file whose name in its header carries another release's number than the
+  build's (`…-1017 Engram tables` beside a 1214 build) is passed over: a release changes every weight and no tensor's
+  name or size, so the wrong tables would load and the model would write nonsense.
 - **`split.count` 0 in a single file**, as some converters write: read as one file, as llama.cpp does.
 - **A chat template that refuses a thinking level's name.** ISTA-DASLab's DeepSeek template takes `low`, `high`, `max`
   or a number from 1 to 100, and no `medium`. Such a template gets the level's number on DeepSeek's scale (low 50,
   medium 62, high 75, max 100), else the nearest name it takes, instead of failing the request.
 
-- **Text only.** A request with images is refused.
+- **Images (DeepSeek).** Keep the build's vision projector (`mmproj-…gguf`, llama.cpp's `deepseek41v`, BF16 or F32;
+  about 1 GB) in the model's folder or the folder above it: Origami finds it there at load ("images: read through …"
+  in the log) and the model then takes images as Qwen does (`image_url` parts; the `vision` capability in the model
+  list). An image becomes up to 1,024 tokens (a 1920 x 1080 screenshot: 968); the tower runs on the GPU for a few
+  seconds an image, in memory borrowed from the experts for that time. Without the projector, and for GLM, an image
+  becomes the line `[an image was left out: this model reads text only]`. Asked to point at something, the model
+  answers in its own markers, such as `<｜point｜>[[348,513]]<｜/point｜>` (thousandths of the picture's width and
+  height), which arrive in the reply's text.
 - **GLM-5.3 safetensors** (FP8 or BF16) convert once into a GGUF with 2-bit experts:
   `origami model add <folder>`; add `--expert-bits 4` or `8` for Q4_K or Q8_0 experts.
 - **Context in memory or on disk.** The context stays in memory while it takes up to a quarter of what Origami may

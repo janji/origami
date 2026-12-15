@@ -271,6 +271,29 @@ func modelFamilyGeometry() throws {
         "the last part named on its own: \(try GGUFSource.parts(first).files)")
     report = try ModelCompatibility.check(local: first)
     try require(report.verdict == .runs, "a set completed from the folder above: \(report.verdict) \(report.reason)")
+    // Such a part of another release of the model (the same split keys: a release changes weights, not tensors) is not
+    // this set's; one of the same release is.
+    let later = split.appendingPathComponent("later", isDirectory: true)
+    try FileManager.default.createDirectory(at: later, withIntermediateDirectories: true)
+    for (name, tensors) in [("glm-00001-of-00003.gguf", []), ("glm-00002-of-00003.gguf", Array(parts.dropLast()))] {
+        let own: [(String, Any)] = tensors.isEmpty ? [("general.basename", "GLM-5.3-Flash-1214"), ("split.no", 0)] : [("split.no", 1)]
+        try familyGGUF(keys + own, tensors: tensors, to: later.appendingPathComponent(name))
+    }
+    try familyGGUF(
+        keys + [("general.name", "GLM-5.3-Flash-1017 Engram tables"), ("split.no", 2)], tensors: [parts[parts.count - 1]],
+        to: later.appendingPathComponent("tables.gguf"))
+    let laterFirst = later.appendingPathComponent("glm-00001-of-00003.gguf")
+    // (`shared.gguf` above names no release and still completes it from the folder above.)
+    try require(
+        try GGUFSource.parts(laterFirst).files == ["glm-00001-of-00003.gguf", "glm-00002-of-00003.gguf", "../shared.gguf"],
+        "another release's part: \(try GGUFSource.parts(laterFirst).files)")
+    try FileManager.default.removeItem(at: later.appendingPathComponent("tables.gguf"))
+    try familyGGUF(
+        keys + [("general.name", "GLM-5.3-Flash-1214 Engram tables"), ("split.no", 2)], tensors: [parts[parts.count - 1]],
+        to: later.appendingPathComponent("tables.gguf"))
+    try require(
+        try GGUFSource.parts(laterFirst).files == ["glm-00001-of-00003.gguf", "glm-00002-of-00003.gguf", "tables.gguf"],
+        "the same release's part: \(try GGUFSource.parts(laterFirst).files)")
     let single = root.appendingPathComponent("single.gguf")
     try familyGGUF(
         common + [("glm5-next.block_count", 3), ("glm5-next.attention.head_count_kv", [0, 64, 64]), ("split.count", 0)],

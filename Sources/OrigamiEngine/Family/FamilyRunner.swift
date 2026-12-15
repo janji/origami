@@ -1268,7 +1268,8 @@ package class FamilyRunner: @unchecked Sendable {
         layer l: Int, router: FamilyWeights.Matrix, bias: [Float], shared: FFN, input: MTLBuffer, output: MTLBuffer, rows n: Int,
         probability: @escaping @Sendable (Float) -> Float, normalize: Bool, scale: Float, sum: @Sendable (Float) -> Float, limit: Float,
         next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)? = nil, slice: Int = FamilyRunner.promptSlice,
-        keepRows: Range<Int>? = nil, delayedPost: MTLBuffer? = nil, mayDefer: Bool = false
+        keepRows: Range<Int>? = nil, imageRows: (bias: [Float], rows: [Bool])? = nil, delayedPost: MTLBuffer? = nil,
+        mayDefer: Bool = false
     ) throws {
         let e = g.experts
         let (logits, guess) = try routeAndShared(
@@ -1282,7 +1283,7 @@ package class FamilyRunner: @unchecked Sendable {
         let resident = FamilyRouting.needsResidency(dial) ? experts.resident(layer: l) : nil
         let picks = pickExperts(
             logits: p, rows: n, bias: bias, probability: probability, normalize: normalize, scale: scale, sum: sum, dial: dial,
-            resident: resident)
+            resident: resident, imageRows: imageRows)
         for (r, row) in picks.enumerated() {
             for (expert, weight) in row {
                 rowsOf[expert].append(Int32(r))
@@ -1408,7 +1409,8 @@ package class FamilyRunner: @unchecked Sendable {
     /// `moe`'s routed experts of each row from the router's `logits`.
     private func pickExperts(
         logits p: UnsafeMutablePointer<Float>, rows n: Int, bias: [Float], probability: @escaping @Sendable (Float) -> Float,
-        normalize: Bool, scale: Float, sum: @Sendable (Float) -> Float, dial: QualityDial, resident: Set<Int>?
+        normalize: Bool, scale: Float, sum: @Sendable (Float) -> Float, dial: QualityDial, resident: Set<Int>?,
+        imageRows: (bias: [Float], rows: [Bool])? = nil
     ) -> [[(expert: Int, weight: Float)]] {
         let e = g.experts
         // A prompt's rows split over the performance cores, each row's choice its own; gathered below in row order.
@@ -1422,8 +1424,10 @@ package class FamilyRunner: @unchecked Sendable {
                 var probs = [Float](repeating: 0, count: e)
                 for r in lane * n / lanes..<(lane + 1) * n / lanes {
                     for i in 0..<e { probs[i] = probability(logit[r * e + i]) }
+                    // An image's rows are picked with the router's image bias (DeepSeek's `bias_vl`).
                     rows[r] = FamilyRouting.select(
-                        probs: probs, bias: bias, k: k, dial: dial, resident: resident, normalize: normalize, scale: scale, sum: sum)
+                        probs: probs, bias: imageRows?.rows[r] == true ? imageRows!.bias : bias, k: k, dial: dial, resident: resident,
+                        normalize: normalize, scale: scale, sum: sum)
                 }
             }
         }

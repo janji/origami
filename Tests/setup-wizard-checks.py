@@ -251,6 +251,8 @@ large = host(128, [drive("internal", internal, "internal", 2000), drive("Fast", 
 steps = plan(os.path.join(tmp, "large"), large)
 if steps:
     check(choice(steps["glm"], "glm-ud-iq3xxs").get("recommended") and steps["glm"]["default"] == "skip", "large Mac: GLM's UD-IQ3_XXS recommended, still not downloaded by default")
+    check(choice(steps["deepseek"], "deepseek-iq2xxs").get("recommended") and choice(steps["deepseek"], "deepseek-1214-iq2xxs").get("recommended")
+          and steps["deepseek"]["default"] == "skip", "large Mac: DeepSeek's build of each release is recommended, neither downloaded by default")
     check(steps["context"]["default"] == "auto", "large Mac: the context the memory plan keeps")
     check(steps["hot_copy"]["default"] == "Fast", "large Mac: the hot copy proposed on the second drive")
     check(any("Removable Volumes" in l for l in steps["mac"]["lines"]), "an external drive's limits are said, the permission among them")
