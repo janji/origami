@@ -455,6 +455,9 @@ package enum PrefixReuseSelfChecks {
                 (attempt.error as? EngineError)?.description.contains("Too little free disk") == true,
                 "Low disk did not refuse the save: \(String(describing: attempt.error))")
         }
+        // The writer thread holds the attempt, and with it the image's reservation, until its closure is gone: a moment
+        // after its signal (seen under Thread Sanitizer on a loaded runner).
+        for _ in 0..<500 where ledger.snapshot().reserved != 0 { usleep(10_000) }
         try require(ledger.snapshot().reserved == 0, "Prompt cache disk fixture leaked a reservation")
     }
 
