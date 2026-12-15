@@ -65,6 +65,8 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 |---|---|
 | `ORIGAMI_MODEL` | A model folder for the checks that can also run on a real model (tokenizer, quality dial, group-32 conversion, tool syntax, vision). In `Tests/cli-checks.sh` it is the `model` setting, like the other `ORIGAMI_<SETTING>` variables there. |
 | `ORIGAMI_VISION_REFERENCE` | With `ORIGAMI_MODEL`: a folder with a reference capture of the vision part, to compare against. |
+| `ORIGAMI_DEEPSEEK_MMPROJ` | DeepSeek's vision projector (`mmproj-…gguf`), for the check of its vision tower against the reference. |
+| `ORIGAMI_DEEPSEEK_VISION_REFERENCE` | With `ORIGAMI_DEEPSEEK_MMPROJ`: a folder written by `scripts/deepseek-vision-reference.py` (the reference's patches and output for one image). |
 | `ORIGAMI_IMAGE_LINK` | An image URL, to check fetching a real image link. |
 | `ORIGAMI_FAMILY_GGUF` | A GLM or DeepSeek GGUF for `family_reference_logits`. |
 | `ORIGAMI_FAMILY_REFERENCE` | A folder of `<name>.tokens.json` and `<name>.logits.json` reference logits for `family_reference_logits`. |
