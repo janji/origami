@@ -1076,6 +1076,7 @@ let tests: [(String, () throws -> Void)] =
         ("physical_admission_concurrent_recovery", physicalAdmissionConcurrentReservationsAndRecovery),
         ("physical_admission_released_pages", physicalAdmissionReleasedPagesAreNotOverhead),
         ("memory_cut_takes_nothing_and_regain", memoryCutsThatTakeNothingAndRegain),
+        ("memory_measured_start_grows_with_free_memory", memoryMeasuredStartGrowsWithFreeMemory),
         ("selective_prefill_coverage_policy", selectivePrefillCoveragePolicy),
         ("selective_prefill_routing_cleanup", selectivePrefillRoutingCleanup),
         ("selective_prefill_exact_groups", selectivePrefillExactGroups),

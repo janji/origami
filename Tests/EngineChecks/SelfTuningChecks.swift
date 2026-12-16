@@ -312,4 +312,9 @@ func selfTuningMemoryStaleness() throws {
     try require(
         SelfTuning.memoryText(trials, current: nil, automatic: 24 * gb, applied: true).hasSuffix("; automatic mode uses it"),
         "the applied text still asked for a setting")
+    // Well under the automatic budget the measurement is where automatic memory starts.
+    try require(
+        SelfTuning.memoryText(trials, current: nil, automatic: 30 * gb, applied: true).hasSuffix(
+            "; automatic mode starts from it and uses more while memory stays free"),
+        "a measurement under the automatic budget was not called a start")
 }

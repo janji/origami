@@ -122,6 +122,64 @@
   }
  },
  {
+  "state": "automatic, started at a measurement under the ceiling",
+  "status": {
+   "memory": {
+    "available_bytes": 5200000000,
+    "budget_bytes": 11600000000,
+    "budget_mode": "explicit",
+    "cap_bytes": 24051816858,
+    "floor_bytes": 4294967296,
+    "footprint_bytes": 10900000000,
+    "last_cut": null,
+    "recovery_target_bytes": 11600000000,
+    "reserved_bytes": 11200000000,
+    "start_bytes": 11600000000,
+    "target_bytes": 24051816858,
+    "temporarily_reduced": false
+   },
+   "memory_learned": {
+    "applied": false,
+    "auto_measure": "memory: measured automatically while idle: 11.6 GB",
+    "bytes": 14679362304,
+    "cap_bytes": 24051816858,
+    "days": 12.340277777777779,
+    "in_force": "memory: automatic, starting at the measured 11.6 GB, more while memory stays free",
+    "limit_advice": {
+     "applied": true,
+     "limit_bytes": null,
+     "measured": "2026-12-15T12:00:00Z",
+     "stale": null,
+     "suggested_bytes": 11600000000,
+     "text": "Chosen: …"
+    },
+    "minimum_bytes": 15679362304,
+    "regrowths": 297,
+    "trims": 131
+   }
+  },
+  "saved_settings": {
+   "memory_limit": {
+    "source": "default",
+    "value": "(fitted to this Mac)"
+   },
+   "memory_auto_measure": {
+    "source": "file",
+    "value": "true"
+   }
+  },
+  "job": null,
+  "words": {
+   "mark": "ok",
+   "title": "Origami uses 10.9 GB of the 24.1 GB it may use.",
+   "text": "Automatic starts at the 11.6 GB Origami measured on 15 Dec by itself while the Mac was idle, the most this Mac kept for Origami then. Origami uses more by itself while memory stays free.",
+   "buttons": [
+    "Stop measuring by itself",
+    "Change the limit…"
+   ]
+  }
+ },
+ {
   "state": "your limit, macOS took memory back now, a measurement found more",
   "status": {
    "memory": {
@@ -355,6 +413,66 @@
    "text": "You set this limit yourself. A measurement on 18 Nov found this Mac keeps up to 25.5 GB for Origami without taking memory back.",
    "buttons": [
     "Use 25.5 GB",
+    "Change the limit…"
+   ]
+  }
+ },
+ {
+  "state": "your limit, held far above an earlier measurement",
+  "status": {
+   "memory": {
+    "available_bytes": 5840519168,
+    "budget_bytes": 23500000000,
+    "budget_mode": "explicit",
+    "cap_bytes": 25000000000,
+    "floor_bytes": 4294967296,
+    "footprint_bytes": 22800000000,
+    "last_cut": {
+     "reason": "macOS reports memory pressure",
+     "at": "-22m"
+    },
+    "recovery_target_bytes": 25000000000,
+    "reserved_bytes": 15860526304,
+    "start_bytes": 25000000000,
+    "target_bytes": 25000000000,
+    "temporarily_reduced": true
+   },
+   "memory_learned": {
+    "applied": false,
+    "auto_measure": null,
+    "bytes": 14679362304,
+    "cap_bytes": 22600000000,
+    "days": 12.340277777777779,
+    "in_force": "memory: your limit 25.0 GB (ceiling)",
+    "limit_advice": {
+     "applied": false,
+     "limit_bytes": 25000000000,
+     "measured": "2026-11-18T12:00:00Z",
+     "stale": null,
+     "suggested_bytes": 11600000000,
+     "text": "Chosen: …"
+    },
+    "minimum_bytes": 15679362304,
+    "regrowths": 297,
+    "trims": 131
+   }
+  },
+  "saved_settings": {
+   "memory_limit": {
+    "source": "model",
+    "value": "25GB"
+   },
+   "memory_auto_measure": {
+    "source": "file",
+    "value": "false"
+   }
+  },
+  "job": null,
+  "words": {
+   "mark": "ok",
+   "title": "Origami uses 22.8 GB of the 25.0 GB it may use.",
+   "text": "You set this limit yourself. Other apps are using memory, so Origami keeps to 23.5 GB for now (macOS took memory back 22 min ago). It tries more by itself, about 1 GB an hour.",
+   "buttons": [
     "Change the limit…"
    ]
   }

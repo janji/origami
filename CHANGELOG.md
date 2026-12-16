@@ -4,6 +4,30 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.3.9 (2026-12-16)
+
+Replies at temperature 0 are unchanged, and saved prompts carry over (no engine arithmetic changed; the digests are
+the same). Memory that follows the Mac again after a measurement, and a dashboard that says the right thing about
+it (ROADMAP 0.24).
+
+- Changed: **a measured memory limit well under the automatic one is where Origami starts, not where it must stay.**
+  The memory search measures what the Mac keeps at that hour. Made while another program held half the memory (a
+  second local model), it chose 11.6 GB on a 32 GB Mac, and automatic memory then served with 4.4 GB of experts until
+  the owner set a limit by hand, which held 23.5 GB the same night. A measurement 2 GB or more under the automatic
+  ceiling is now the level Origami starts at and keeps against anything but real memory pressure; while memory stays
+  free it takes more by itself, half the way to the ceiling a step, never more than is free, and gives it back when
+  macOS asks. On unsloth's DeepSeek-V4.1-Flash-1214 UD-IQ1_M with that 11.6 GB measurement the budget was at 17.8 GB
+  45 s after the load and replies ran at 3.7 tok/s against 2.3 on 3.3.8 (same prompts, no hot copy, one pair). A
+  measurement near the ceiling or above it, and a `memory_limit` of yours, work as before.
+- Fixed: **"Slowed by" no longer advises a memory limit far under what the Mac is holding.** With a limit of 25 GB
+  held at 23.5 GB it said "Set it to 11.6 GB" (an earlier measurement) and, in the next line, that 25 GB was "the
+  most this Mac kept". A measurement under what Origami holds now is not shown as a limit this Mac does not keep,
+  on the page's Memory line either, and a limit is called the most this Mac kept only when a measurement says so.
+- Changed: the dashboard's memory strip names its first part "Model, always loaded" (it said "Origami"): it is the
+  part of the model every token needs (attention, shared experts, the output head), kept as the file stores it;
+  6.9 GB for unsloth's UD-IQ1_M build of DeepSeek 1214, 5.6 GB for the 1017 Coder. Origami's own overhead beside it
+  is about 0.2 GB.
+
 ## 3.3.8 (2026-12-15)
 
 Replies at temperature 0 are unchanged (the model-free bitwise checks give the same bits; not replayed on a real

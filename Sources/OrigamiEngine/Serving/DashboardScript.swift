@@ -190,7 +190,7 @@ enum DashboardScript {
         // This Mac's memory as an ASCII strip: Origami's fixed parts, the experts held, the context, and what macOS and other
         // apps keep. When a dial moves, the boundaries re-fold column by column toward their new place.
         // Stopped, the columns Origami held are the freed part.
-        const PARTS = { freed: "Freed by the stop", fixed: "Origami", experts: "Experts held", context: "Context", others: "macOS and apps" }, ORDER = ["freed", "fixed", "experts", "context"];
+        const PARTS = { freed: "Freed by the stop", fixed: "Model, always loaded", experts: "Experts held", context: "Context", others: "macOS and apps" }, ORDER = ["freed", "fixed", "experts", "context"];
         const macGB = (bytes) => Math.round(bytes / GIB) + " GB";
         let strip = { from: null, to: null, start: 0 };
         function stripColumns(split, cols, ram) {
@@ -577,7 +577,9 @@ enum DashboardScript {
           const saved = dashboard && dashboard.saved_settings || {}, explicit = m.budget_mode === "explicit";
           const testing = running() && job.kind === "tune" && /memory limit/.test(job.title || "");
           const measuredKind = !!a && "measured" in a, sugg = a && a.suggested_bytes || 0, near = (x) => Math.abs(may - x) < 3e8;
-          const inForce = measuredKind && a.applied === true && !!sugg && near(sugg);
+          // A measurement under the ceiling is where automatic memory starts (`MemoryGovernor`'s `start`), not its top.
+          const startsAt = measuredKind && a.applied === true && !!sugg && sugg + 3e8 <= may;
+          const inForce = measuredKind && a.applied === true && !!sugg && (near(sugg) || startsAt);
           const yours = saved.memory_limit ? /^\d/.test(saved.memory_limit.value || "") : explicit && !inForce;
           const byItself = /measured automatically while idle/.test(ml.auto_measure || "");
           // As `SlowedBy.memoryShort`: a budget a little under the limit is this Mac's normal state, not a warning.
@@ -588,6 +590,7 @@ enum DashboardScript {
           w.title = lower ? "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b>. It may use up to " + gb(may) + " but holds itself to " + gb(m.budget_bytes) + " for now."
             : "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b> of the " + gb(may) + " it may use.";
           w.who = testing ? "A memory search is running. Origami reloads the model at a few limits to find the most memory this Mac keeps, so these figures change until it ends."
+            : startsAt ? "Automatic starts at the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + (byItself ? " by itself while the Mac was idle" : "") + ", the most this Mac kept for Origami then. Origami uses more by itself while memory stays free."
             : inForce ? "Automatic uses the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + (byItself ? " by itself while the Mac was idle" : "") + ". It is the most memory this Mac kept for Origami without macOS taking any back."
             : yours ? "You set this limit yourself."
             : measuredKind && a.stale ? "Origami chose this limit from this Mac's memory size, because its measurement from " + onDay(a.measured) + " no longer counts (" + staleWhy(a.stale) + ")."
@@ -605,7 +608,7 @@ enum DashboardScript {
           if (lower && m.last_cut) w.lines.push("macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + ". Origami grows back by itself once memory is free again.");
           else if (lower && m.learned_start_bytes && !explicit) w.lines.push("Origami started at " + gb(m.learned_start_bytes) + ", what this Mac usually had free over the last " + Math.max(1, Math.round(ml.days || 0)) + " days. It grows by itself while memory stays free.");
           else if (lower) w.lines.push(explicit ? "macOS was short of memory when the model loaded, so Origami started lower. It grows back to your limit by itself." : "Little memory was free when the model loaded, so Origami started lower. It grows by itself while memory stays free.");
-          else if (keeps) w.lines.push("Other apps are using memory, so Origami keeps to " + gb(m.budget_bytes) + " for now" + (m.last_cut ? " (macOS took memory back " + ago(m.last_cut.at) + ")" : "") + ". It tries more by itself, about 1 GB an hour.");
+          else if (keeps && !startsAt) w.lines.push("Other apps are using memory, so Origami keeps to " + gb(m.budget_bytes) + " for now" + (m.last_cut ? " (macOS took memory back " + ago(m.last_cut.at) + ")" : "") + ". It tries more by itself, about 1 GB an hour.");
           else if (cutAgo < 3600) w.lines.push("macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + ". Origami has grown back since.");
           if (a && !testing) {
             if (!measuredKind && sugg && yours) {
@@ -615,7 +618,8 @@ enum DashboardScript {
               if (!yours) w.measure = "Measure again";
             } else if (measuredKind && !sugg) {
               w.lines.push("A measurement on " + onDay(a.measured) + " found no limit this Mac kept without taking memory back.");
-            } else if (measuredKind && yours && !near(sugg)) {
+            // As `SlowedBy.limitNotKept`: a measurement under what Origami holds now is not this Mac's limit.
+            } else if (measuredKind && yours && !near(sugg) && !(sugg < may && (m.budget_bytes || 0) >= sugg + 1e9)) {
               w.lines.push("A measurement on " + onDay(a.measured) + " found this Mac keeps " + (sugg > may ? "up to " : "only ") + gb(sugg) + " for Origami without taking memory back.");
               w.use = sugg;
             }

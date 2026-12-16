@@ -424,10 +424,25 @@ extension Tuning {
         settings.memoryLimit ?? (advice?["applied"] as? Bool == true ? (advice?["suggested_bytes"] as? NSNumber)?.uint64Value : nil)
     }
 
-    /// The one line saying which memory rule is in force (startup log, `origami status`, the dashboard).
-    static func memoryLine(_ settings: Settings, advice: [String: Any]?) -> String {
+    /// A measured limit under the automatic ceiling (`automatic`) is where automatic memory starts, not its top: the
+    /// model loads with that ceiling as its limit and the governor starts at the measurement (`MemoryGovernor`'s
+    /// `start`), so one measurement made while other apps held memory does not hold Origami down until the next one.
+    static func memoryStart(_ settings: Settings, advice: [String: Any]?, automatic: UInt64) -> (limit: UInt64?, start: UInt64?) {
+        let limit = memoryLimit(settings, advice: advice)
+        guard settings.memoryLimit == nil, let measured = limit, SelfTuning.memoryStarts(measured, under: automatic) else {
+            return (limit, nil)
+        }
+        return (automatic, measured)
+    }
+
+    /// The one line saying which memory rule is in force (startup log, `origami status`, the dashboard); `automatic`: the
+    /// automatic ceiling of a server, which a lower measured limit only starts under (`memoryStart`).
+    static func memoryLine(_ settings: Settings, advice: [String: Any]?, automatic: UInt64? = nil) -> String {
         if let limit = settings.memoryLimit { return "memory: your limit \(OrigamiPlan.gigabytes(limit)) (ceiling)" }
         if let limit = memoryLimit(settings, advice: advice) {
+            if let automatic, SelfTuning.memoryStarts(limit, under: automatic) {
+                return "memory: automatic, starting at the measured \(OrigamiPlan.gigabytes(limit)), more while memory stays free"
+            }
             return "memory: automatic, using the measured \(OrigamiPlan.gigabytes(limit))"
         }
         if let stale = advice?["stale"] as? String {

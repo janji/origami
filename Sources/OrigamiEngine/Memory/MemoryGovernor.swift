@@ -50,12 +50,20 @@ public final class MemoryGovernor: @unchecked Sendable {
     /// What the budget climbs to now: the cap, in either mode (in automatic mode past a learned start too, more carefully:
     /// `MemoryGovernorPolicy.pastLearned`), or the level this Mac kept lately while that is lower (`kept`). A budget
     /// below it is temporarily reduced.
-    public var target: UInt64 { min(budgetCap, kept ?? budgetCap) }
+    /// From a measured start (`startLevel`) the budget rests there, or where free memory has let it grow since.
+    public var target: UInt64 {
+        let top = min(budgetCap, kept ?? budgetCap)
+        return startLevel.map { min(top, max($0, ledger.usableBytes)) } ?? top
+    }
+    /// A measured limit under the automatic ceiling: where the budget starts and what it keeps against anything but
+    /// real pressure; it uses more only while memory stays free (`MemoryGovernorPolicy.init`'s `start`).
+    private let startLevel: UInt64?
     /// The level macOS left Origami lately, or nil: no recent cut, or the user's memory_limit sets the budget.
-    public var kept: UInt64? { keeps ? history?.kept(cap: budgetCap, ceiling: memory.cap) : nil }
+    /// Nor from a measured start: growth past a held level waits for free memory there, so the kept level only lifts it.
+    public var kept: UInt64? { keeps && startLevel == nil ? history?.kept(cap: budgetCap, ceiling: memory.cap) : nil }
     /// Under the user's memory_limit: the level its last cuts left, rising about 1 GB an hour, which the budget climbs
     /// back to once the squeeze is over without waiting for memory to spare (`MemoryGovernorPolicy.step`).
-    private var regain: UInt64? { keeps ? nil : history?.kept(cap: budgetCap, ceiling: memory.cap) }
+    private var regain: UInt64? { keeps && startLevel == nil ? nil : history?.kept(cap: budgetCap, ceiling: memory.cap) }
     /// What a cut is counted against (`budgetDeficitGBSeconds`, a request's "memory was cut"): the learned start in
     /// automatic mode when there is one, else what the budget climbs to; a budget still growing past its learned start
     /// was not cut.
@@ -95,7 +103,7 @@ public final class MemoryGovernor: @unchecked Sendable {
     public init(
         ledger: MemoryLedger, memory: OrigamiMemory, trim: @escaping @Sendable () -> UInt64,
         log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, learns: Bool = false, keeps: Bool = false,
-        initialSwapouts: UInt64? = nil, settles: TimeInterval = 0,
+        initialSwapouts: UInt64? = nil, settles: TimeInterval = 0, start: UInt64? = nil,
         grow: @escaping @Sendable () -> Void = {}
     ) {
         remembersFrom = ProcessInfo.processInfo.systemUptime + settles
@@ -109,12 +117,13 @@ public final class MemoryGovernor: @unchecked Sendable {
         self.grow = grow
         let cap = min(memory.cap, ledger.maximumUsableBytes)
         budgetCap = cap
+        startLevel = start.flatMap { $0 < cap ? $0 : nil }
         // A limit (memory_limit or measured) always starts at itself: earlier cuts only make advice (`limitAdvice`) or
         // a measured limit stale, so one evening of pressure does not slow the next two weeks.
         policy = MemoryGovernorPolicy(
             mode: ledger.budgetMode, cap: cap,
             floor: memory.floor, minimum: memory.minimum, swapouts: initialSwapouts ?? swapoutBytes(),
-            hardCeiling: ledger.ceiling)
+            hardCeiling: ledger.ceiling, start: startLevel)
     }
     /// Under memory_limit: the suggestion when this Mac could not hold it (`MemoryHistory.limitAdvice`), or nil.
     public var limitAdvice: [String: Any]? {
@@ -134,6 +143,16 @@ public final class MemoryGovernor: @unchecked Sendable {
             _ = trim()
             log(
                 "memory: starting at \(OrigamiPlan.gigabytes(start)) instead of \(OrigamiPlan.gigabytes(from)), learned from this Mac's memory use (`memory_limit` sets it instead)"
+            )
+        }
+        if let start = startLevel, start + gb / 4 < ledger.usableBytes {
+            ledger.setUsable(start)
+            ledger.recordCacheReliefRequest(targetBytes: start)
+            _ = trim()
+        }
+        if let start = startLevel {
+            log(
+                "memory: starting at the measured \(OrigamiPlan.gigabytes(start)); it uses more while memory stays free, up to \(OrigamiPlan.gigabytes(budgetCap))"
             )
         }
         if let start = kept, start + gb / 4 < ledger.usableBytes {
@@ -264,7 +283,9 @@ public final class MemoryGovernor: @unchecked Sendable {
             grow()
             note(
                 ledger.budgetMode == .explicit
-                    ? "memory pressure is clear; recovering toward the requested limit"
+                    ? startLevel.map { change.target > $0 } == true
+                        ? "memory has stayed free; growing past the measured start"
+                        : "memory pressure is clear; recovering toward the requested limit"
                     : learned.map { change.target > $0 } == true
                         ? "memory has stayed free; growing past the learned start" : "memory is free again",
                 from: usable, to: change.target)

@@ -57,14 +57,16 @@ public enum SlowedBy {
             ], memoryLow
         ),
         (
-            "memory_limit_not_kept", ["memory.budget_mode", advice + "limit_bytes", advice + "suggested_bytes", advice + "cuts?"],
+            "memory_limit_not_kept",
+            ["memory.budget_mode", "memory.budget_bytes", advice + "limit_bytes", advice + "suggested_bytes", advice + "cuts?"],
             limitNotKept
         ),
         ("warming_up", ["expert_cache.limit_bytes", "requests.completed"], warmingUp),
         (
             "memory_full",
             [
-                "requests.completed", "memory.cap_bytes", advice + "applied", advice + "limit_bytes", advice + "suggested_bytes",
+                "requests.completed", "memory.cap_bytes", "memory.budget_bytes", advice + "applied", advice + "limit_bytes",
+                advice + "suggested_bytes",
                 "mac.memory_bytes",
             ]
                 + waits, memoryFull
@@ -184,9 +186,13 @@ public enum SlowedBy {
         )
     }
 
-    /// `memory_limit` set above what this Mac kept (`limit_advice` from the cuts it took).
+    /// `memory_limit` set above what this Mac kept (`limit_advice` from the cuts it took, or from a measurement). A
+    /// measurement (no `cuts`) is one hour's finding: while Origami holds 1 GB or more above it, this Mac keeps more.
     static func limitNotKept(_ s: [String: Any]) -> Found? {
         guard let (limit, suggested, advice) = limitAdvice(s), suggested < limit else { return nil }
+        if advice["cuts"] == nil, let budget = number((s["memory"] as? [String: Any])?["budget_bytes"]), budget >= suggested + 1e9 {
+            return nil
+        }
         let cuts = (advice["cuts"] as? Int).map { " (cut \($0) times)" } ?? ""
         let value = String(format: "%.1fGB", suggested / 1e9)
         return (
@@ -232,9 +238,18 @@ public enum SlowedBy {
             "The last replies spent about \(percent(wait)) of their writing time waiting for the drive:"
             + " this conversation uses more of the model than fits in Origami's memory"
         let advice = (s["memory_learned"] as? [String: Any])?["limit_advice"] as? [String: Any]
-        let most = advice?["applied"] as? Bool == true || limitAdvice(s).map { $0.1 <= $0.0 + 5e8 } == true
+        // The limit is the most this Mac kept only where the suggestion is the limit: far under it, it is not.
+        let most = advice?["applied"] as? Bool == true || limitAdvice(s).map { abs($0.1 - $0.0) <= 5e8 } == true
         if most {
             guard wait >= 0.35 else { return nil }
+            // Automatic memory started at a measurement under its ceiling and is still under it: it takes more by itself.
+            if advice?["applied"] as? Bool == true, let budget = number(m["budget_bytes"]), budget + 2e9 < may {
+                return (
+                    text,
+                    "Nothing to set: Origami takes more memory by itself while it stays free, up to \(size(may))."
+                        + " Quitting other apps frees it.", nil
+                )
+            }
             return (
                 text,
                 "Nothing to change: \(size(may)) is the most this Mac kept for Origami without macOS taking memory back, which is slower still."

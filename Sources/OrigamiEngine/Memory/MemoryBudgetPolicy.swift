@@ -83,10 +83,14 @@ package struct MemoryGovernorPolicy: Sendable {
     private static let swapWindow: TimeInterval = 10
     private static let swapBurst: UInt64 = 64 * 1_024 * 1_024
 
+    /// `start`: a level under the cap the budget begins at (a measured limit under the automatic ceiling). It is held
+    /// like the level a cut left: the budget passes it only after 40 s quiet with free memory to spare.
     package init(
-        mode: MemoryBudgetMode, cap: UInt64, floor: UInt64, minimum: UInt64, swapouts: UInt64, hardCeiling: UInt64? = nil
+        mode: MemoryBudgetMode, cap: UInt64, floor: UInt64, minimum: UInt64, swapouts: UInt64, hardCeiling: UInt64? = nil,
+        start: UInt64? = nil
     ) {
         let targetCap = min(cap, hardCeiling ?? cap)
+        held = start.flatMap { $0 < targetCap ? $0 : nil }
         self.mode = mode
         self.cap = targetCap
         self.hardCeiling = hardCeiling ?? cap

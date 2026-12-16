@@ -496,8 +496,9 @@ enum Commands {
         let history = Tuning.memoryHistory(settings)
         // A measured memory limit (`origami tune --memory`): shown, and without memory_limit served with unless stale.
         nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: tuning.key)
-        let memoryLimit = Tuning.memoryLimit(settings, advice: measuredMemory)
-        log(Tuning.memoryLine(settings, advice: measuredMemory))
+        let automaticMemory = OrigamiPlan.automaticMemory(host: host)
+        let (memoryLimit, memoryStart) = Tuning.memoryStart(settings, advice: measuredMemory, automatic: automaticMemory)
+        log(Tuning.memoryLine(settings, advice: measuredMemory, automatic: automaticMemory))
         // The tier serving `context`: in memory when this Mac has room, the file tier above (the plan's own choice).
         let contextPlan = OrigamiPlan.contextPlan(
             model: model, host: host, context: settings.context, memoryLimit: memoryLimit, expertMemory: settings.expertMemory,
@@ -543,7 +544,7 @@ enum Commands {
             ).merging([
                 // As a memory_limit (`tune --memory` tries it), not the owners' budget the governor keeps.
                 "minimum_bytes": loaded.plan.minimumLimit,
-                "in_force": Tuning.memoryLine(settings, advice: measuredMemory),
+                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: automaticMemory),
                 "auto_measure": Tuning.autoMeasureLine(settings) ?? NSNull(),
             ]) { $1 }
             report["memory_pressure_cuts"] = loaded.governor.pressureCuts
@@ -642,7 +643,7 @@ enum Commands {
                     mtpWeights: settings.mtpWeights, promptCacheEntries: settings.promptCacheEntries,
                     gpuKeepAlive: settings.gpuKeepAlive,
                     memoryHistory: history, learnsMemory: memoryLimit == nil, keepsMemory: settings.memoryLimit == nil,
-                    stage: { deferred.stage = $0 }, log: log)
+                    memoryStart: memoryStart, stage: { deferred.stage = $0 }, log: log)
                 // Names this build in its saved prompts' folder, as the family engines' do: `origami cache` and the
                 // storage map tell this build's folder from another build's by it (`SavedPrompts.whyUnreadable`).
                 FamilySetup.markEpoch(
@@ -780,8 +781,8 @@ enum Commands {
         let history = Tuning.memoryHistory(settings)
         let tuningModel = FamilySupport.key(gguf)
         nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: Tuning.key(model: tuningModel, context: context))
-        let memoryLimit = Tuning.memoryLimit(settings, advice: measuredMemory)
-        log(Tuning.memoryLine(settings, advice: measuredMemory))
+        let (memoryLimit, memoryStart) = Tuning.memoryStart(settings, advice: measuredMemory, automatic: physical / 10 * 7)
+        log(Tuning.memoryLine(settings, advice: measuredMemory, automatic: physical / 10 * 7))
         let ceiling = min(memoryLimit ?? physical / 10 * 7, hostCeiling)
         let floor = physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
         let ledger = try MemoryLedger(
@@ -909,6 +910,11 @@ enum Commands {
             ledger.setUsable(learned)
             runner.fitExperts()
         }
+        // A measured limit under the automatic ceiling: the pool starts there (`Tuning.memoryStart`), before the warm-up.
+        if let runner = model as? FamilyRunner, let memoryStart, memoryStart + 250_000_000 < ledger.usableBytes {
+            ledger.setUsable(memoryStart)
+            runner.fitExperts()
+        }
         // Saved prompts in Qwen's prompt cache, one folder per epoch: the engine's arithmetic (shared by the builds whose
         // canary matches, `PromptCanary`), the GGUF (its tokenizer and template included), the effective expert
         // representation and the context. The support files written from the GGUF at each start do not enter it.
@@ -963,7 +969,7 @@ enum Commands {
                     cap: ceiling, start: ledger.usableBytes, floor: ledger.availableFloorBytes,
                     minimum: leastBytes),
                 trim: { backend.trimExperts() }, log: log, history: history, learns: learnsMemory,
-                keeps: settings.memoryLimit == nil, initialSwapouts: initialSwapouts, settles: 120)
+                keeps: settings.memoryLimit == nil, initialSwapouts: initialSwapouts, settles: 120, start: memoryStart)
         }
         governor?.start()
         var http = LocalHTTPConfiguration()
@@ -1014,7 +1020,7 @@ enum Commands {
             report["memory_learned"] = history.summary(
                 cap: ceiling, minimum: leastBytes, applied: learnsMemory, advice: measuredMemory ?? governor?.limitAdvice
             ).merging([
-                "in_force": Tuning.memoryLine(settings, advice: measuredMemory),
+                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: physical / 10 * 7),
                 "auto_measure": Tuning.autoMeasureLine(settings) ?? NSNull(),
             ]) { $1 }
             report["memory_pressure_cuts"] = governor?.pressureCuts ?? 0
@@ -1325,7 +1331,7 @@ enum Commands {
         let live = DashboardState.status(port: UInt16(clamping: settings.port), key: settings.apiKey)
         let running = (live["tuning"] as? [String: Any])?["key"] as? String
         let measured = Tuning.memoryAdvice(settings, key: running)
-        let line = Tuning.memoryLine(settings, advice: measured)
+        let line = Tuning.memoryLine(settings, advice: measured, automatic: ProcessInfo.processInfo.physicalMemory / 10 * 7)
         // The loaded model's own line when a server answers (it may not be the configured model).
         let auto = (live["memory_learned"] as? [String: Any])?["auto_measure"] as? String ?? Tuning.autoMeasureLine(settings)
         let learned = history.summary(

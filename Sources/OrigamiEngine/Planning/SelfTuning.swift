@@ -535,6 +535,10 @@ extension SelfTuning {
         return nil
     }
 
+    /// Whether a measured limit is where automatic memory starts, not its top: 2 GB or more under the automatic ceiling
+    /// (nearer, it is the limit itself, as a limit's margin under its ceiling is).
+    public static func memoryStarts(_ measured: UInt64, under automatic: UInt64) -> Bool { measured + 2_000_000_000 < automatic }
+
     /// The plain-language result: the limit chosen with its repeat's speed, the current limit (or the automatic budget) as
     /// measured, and the command that sets it (`applied`: automatic mode serves with it already).
     public static func memoryText(_ trials: [MemoryTrial], current: UInt64?, automatic: UInt64, applied: Bool = false) -> String {
@@ -561,7 +565,9 @@ extension SelfTuning {
         }
         return text
             + (applied
-                ? "; automatic mode uses it"
+                // Under the automatic budget a measured limit is where automatic memory starts (`MemoryGovernor`'s `start`).
+                ? memoryStarts(best.limit, under: automatic)
+                    ? "; automatic mode starts from it and uses more while memory stays free" : "; automatic mode uses it"
                 : current.map { near($0, best.limit) } == true
                     ? "; it is your limit already" : "; set it with `origami config set memory_limit \(memorySize(best.limit))`")
     }

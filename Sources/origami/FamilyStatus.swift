@@ -301,7 +301,8 @@ final class FamilyStatus: @unchecked Sendable {
         }
         if held < 2 * snapshot.routedExperts { notes.append("that leaves too little memory for the experts: this model would not start") }
         let split: [[String: Any]] = [
-            ["part": "fixed", "label": "Origami", "bytes": m.fixed], ["part": "experts", "label": "Experts held", "bytes": experts],
+            ["part": "fixed", "label": "Model, always loaded", "bytes": m.fixed],
+            ["part": "experts", "label": "Experts held", "bytes": experts],
             ["part": "context", "label": "Context", "bytes": state],
             ["part": "others", "label": "macOS and other apps", "bytes": ram > cap ? ram - cap : 0],
         ]

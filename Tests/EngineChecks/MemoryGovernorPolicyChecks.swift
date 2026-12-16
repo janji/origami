@@ -836,3 +836,52 @@ func memoryCutsThatTakeNothingAndRegain() throws {
     let regained = calm(&used, from: 15_500_000_000, reserved: 15_500_000_000, regain: 16 * gb)
     try memoryPolicyRequire(regained == 16 * gb, "the level the cuts left was not regained: \(regained)")
 }
+
+/// A measured limit under the automatic ceiling is where the budget starts (`MemoryGovernorPolicy.init`'s `start`), not
+/// its top: it stays there while other apps hold the rest, grows into memory that is really free, and after a cut
+/// below it returns once memory is free again.
+func memoryMeasuredStartGrowsWithFreeMemory() throws {
+    let gb: UInt64 = 1_000_000_000
+    let cap = 24 * gb
+    let start = 11_600_000_000 as UInt64
+    /// The budget after 200 s of calm from `from`, on a Mac with `free` bytes free while the budget is at the start.
+    func calm(_ policy: inout MemoryGovernorPolicy, from: UInt64, free: UInt64) -> UInt64 {
+        var usable = from
+        for now in stride(from: 10.0, through: 200, by: 10) {
+            let taken = usable > start ? usable - start : 0
+            if let change = policy.step(
+                now: now, available: free > taken ? free - taken : 0, reserved: usable, usable: usable, swapouts: 0, pressure: .normal)
+            {
+                usable = change.target
+            }
+        }
+        return usable
+    }
+    var busy = MemoryGovernorPolicy(mode: .explicit, cap: cap, floor: 4 * gb, minimum: 9 * gb, swapouts: 0, start: start)
+    let rested = calm(&busy, from: start, free: 5 * gb)
+    try memoryPolicyRequire(rested == start, "a measured start rose with 5 GB free: \(rested)")
+    // 12 GB free: half the gap to the cap (6.2 GB) is free with the floor and 1 GB to spare; the next step is not.
+    var free = MemoryGovernorPolicy(mode: .explicit, cap: cap, floor: 4 * gb, minimum: 9 * gb, swapouts: 0, start: start)
+    let grown = calm(&free, from: start, free: 12 * gb)
+    try memoryPolicyRequire(grown == 17_800_000_000, "a measured start with 12 GB free ended at \(grown)")
+    let cut = free.step(now: 300, available: 2 * gb, reserved: grown, usable: grown, swapouts: 0, pressure: .warning)
+    try memoryPolicyRequire(cut?.target == 16_800_000_000, "a warning past the measured start: \(String(describing: cut))")
+    // At or above the cap a measurement is the limit itself, as before.
+    var whole = MemoryGovernorPolicy(mode: .explicit, cap: cap, floor: 4 * gb, minimum: 9 * gb, swapouts: 0, start: cap)
+    let top = calm(&whole, from: cap, free: 5 * gb)
+    try memoryPolicyRequire(top == cap, "a measurement at the cap did not stay there: \(top)")
+    // The level a squeeze left (23 GB after 25 to 21) lifts the budget back but does not cap a measured start: growth
+    // past a held level waits for free memory there. The load starts at the measurement.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-start-policy-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let history = MemoryHistory(file: folder.appendingPathComponent("memory-history.json"), identity: "fixture")
+    history.trimmed(to: 21 * gb, limit: 26 * gb, from: 25 * gb)
+    let ledger = try MemoryLedger(ceiling: 26 * gb, transientMargin: gb, availableFloor: 4 * gb, budgetMode: .explicit)
+    let governor = MemoryGovernor(
+        ledger: ledger, memory: OrigamiMemory(cap: 26 * gb, start: 25 * gb, floor: 4 * gb, minimum: 8 * gb),
+        trim: { 0 }, log: { _ in }, history: history, keeps: true, start: 24 * gb)
+    governor.start()
+    try memoryPolicyRequire(
+        ledger.usableBytes == 24 * gb && governor.kept == nil && governor.target == 24 * gb,
+        "a measured start after a squeeze: \(ledger.usableBytes) (kept \(String(describing: governor.kept)), target \(governor.target))")
+}

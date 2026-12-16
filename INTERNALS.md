@@ -2865,7 +2865,14 @@ dashboard's Reset deletes it.
 
 **The measured limit.** `origami tune --memory` saves `memory@<model>@<context>` in tuning.json. Without
 `memory_limit`, a serving model whose own entry is current (`Tuning.memoryAdvice`) serves with its fastest limit exactly
-as if it were `memory_limit` (the ceiling and start, cut on real pressure, held and probed). It is stale
+as if it were `memory_limit` (the ceiling and start, cut on real pressure, held and probed) when that limit is within
+2 GB of the automatic ceiling or above it. A lower one is only where the budget starts (`Tuning.memoryStart`, from
+3.3.9): the model loads with the automatic ceiling as its limit and the governor holds the budget at the measurement
+as it holds the level a cut left (`MemoryGovernorPolicy.init`'s `start`), so it passes it only after 40 s quiet with
+memory to spare (free memory at the floor plus 2 GB), half the gap a step and never more than is free, and gives it
+back on pressure or swap. A search made while another app held half the Mac (a second local model: 11.6 GB chosen on
+a 32 GB Mac on 2026-12-15, where a hand-set 25 GB held 23.5 GB that night) then no longer holds Origami down until
+the next search. `memory.recovery_target_bytes` is the measurement, or where the budget has grown to. It is stale
 (`SelfTuning.memoryStaleness`), shown but not applied, for another Mac, memory size, model or context, or past
 `recheckAge` (90 days). Cuts below it do not make it stale (until 3.3.4 cuts on three days did, and loads then started
 at the learned budget): the kept level above answers them. `Tuning.memoryLine` says which rule is in force: the startup
