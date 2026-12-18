@@ -408,8 +408,8 @@ package enum FastLateMissSkipSelfChecks {
     }
 
     /// W16a: `isExactTimeline` over 20,000 decode rows, then over the same rows plus 100 new ones, as a growing
-    /// conversation's next turn asks. The second call takes at most 5 ms, and a fast row at an already-checked start
-    /// is still refused.
+    /// conversation's next turn asks. The second call takes at most a tenth of the first (about 4 ms against 0.63 s on
+    /// an M2 Pro; a fixed bound failed on a slower CI runner), and a fast row at an already-checked start is still refused.
     package static func exactTimelineMemo() throws {
         let epoch = "origami-native-memo-" + UUID().uuidString
         let prefill = try PrefillReadSchedule(promptTokens: 300, computeTile: 256, readScope: 256).checkpointSegments(
@@ -430,6 +430,8 @@ package enum FastLateMissSkipSelfChecks {
         try Check.require(
             try first.exact && second.exact && !FastLateMissSkip.isExactTimeline(swapped, arithmeticEpoch: epoch),
             "The exact-timeline memo changed a verdict")
-        try Check.require(second.seconds <= 0.005, "A second exact-timeline check took \(second.seconds) s")
+        try Check.require(
+            second.seconds <= first.seconds / 10,
+            "A second exact-timeline check took \(second.seconds) s against the first's \(first.seconds) s")
     }
 }
