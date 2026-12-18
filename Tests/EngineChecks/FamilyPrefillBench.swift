@@ -11,14 +11,14 @@ import OrigamiEngine
 /// only its last row's experts). DeepSeek: window-only with Engram, a ratio-2 key/value and index source, a ratio-2 reader,
 /// a ratio-1 source with the candidate blocks, a ratio-1 index source, a ratio-1 reader, and a last layer.
 /// Prints, per run after a warm-up, wall time and the engine's counters (GPU busy, GPU and read waits, command buffers);
-/// with `profile` ("fine", or "layer" for a class per layer and step) one more run with `FamilyGPUProfile`: GPU seconds,
+/// with `profile` ("fine", "layer" for a class per layer and step, or "late": fine for the prompt's last call only) one more run with `FamilyGPUProfile`: GPU seconds,
 /// dispatches, host encode seconds, weight bytes and rows per dispatch by kernel class. With `decode` (or `decode-layer`)
 /// instead, decode tokens after the prompt (`familyDecodeBench`). `pairs` (GLM, default 1): KDA and DSA MoE layer pairs
 /// (more layers outgrow the pool, so decode then reads). The model is deleted at the end.
 func familyPrefillBench(_ arguments: [String]) throws {
     guard let name = arguments.first, ["glm", "deepseek"].contains(name) else {
         throw EngineError(
-            "Usage: engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer|decode|decode-layer][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
+            "Usage: engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer|late|decode|decode-layer][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
         )
     }
     let tokens = arguments.count > 1 ? Int(arguments[1]) ?? 2_500 : 2_500
@@ -38,15 +38,27 @@ func familyPrefillBench(_ arguments: [String]) throws {
         let runner = model as! FamilyRunner
         var rng = SyntheticBenchRNG(state: 0xBE7C_0001)
         let prompt = (0..<tokens).map { _ in Int(rng.next() % UInt64(weights.geometry.vocab)) }
-        func read() throws -> (wall: Double, timing: FamilyRunner.Timing) {
+        // `late` profiles only the prompt's last call, of 2,048 rows (`fine` keeps every call's samples and fails above
+        // ~2,500 tokens), and prints a digest of its logits.
+        func read(lastCall: FamilyGPUProfile? = nil) throws -> (wall: Double, timing: FamilyRunner.Timing) {
             try model.reset()
             try runner.beginPrefill()
             let before = runner.timing
             let started = Date()
             var first = 0
+            let lateFirst = lastCall == nil ? prompt.count : max(0, prompt.count - 2_048)
             while first < prompt.count {
-                let last = min(prompt.count, first + runner.promptRows)
-                _ = try model.forward(Array(prompt[first..<last]))
+                let last = min(first < lateFirst ? lateFirst : prompt.count, first + runner.promptRows)
+                if let lastCall, last == prompt.count {
+                    print("profiled call: rows \(first) ..< \(last)")
+                    runner.profile = lastCall
+                }
+                let logits = try model.forward(Array(prompt[first..<last]))
+                if lastCall != nil, last == prompt.count {
+                    var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+                    for v in logits { hash = (hash ^ UInt64(v.bitPattern)) &* 0x100_0000_01b3 }
+                    print("logits digest \(String(hash, radix: 16)) (\(logits.count) values)")
+                }
                 first = last
             }
             let wall = Date().timeIntervalSince(started)
@@ -62,7 +74,7 @@ func familyPrefillBench(_ arguments: [String]) throws {
         print(
             "\(name): \(weights.geometry.layers) layers, \(tokens) tokens in calls of \(runner.promptRows), "
                 + "pool \(runner.experts.slotCount) slots (\(runner.experts.poolBytes >> 20) MB) for \(routed >> 20) MB of experts")
-        _ = try read()
+        if runs > 0 || profiling != "late" { _ = try read() }
         for run in 0..<runs {
             runner.resetLongestBuffer()
             let (wall, t) = try read()
@@ -110,8 +122,9 @@ func familyPrefillBench(_ arguments: [String]) throws {
             return profiling == "layer" ? "\(layer)\(part)" : "\(layer)\(part) | \(what)"
         }
         let (cpu0, gpu0) = device.sampleTimestamps()
-        runner.profile = profile
-        let (wall, t) = try read()
+        let late = profiling == "late"
+        runner.profile = late ? nil : profile
+        let (wall, t) = try read(lastCall: late ? profile : nil)
         runner.profile = nil
         let (cpu1, gpu1) = device.sampleTimestamps()
         // Both timestamps are in nanoseconds on Apple GPUs; the ratio corrects a GPU clock that is not.

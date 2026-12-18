@@ -1,8 +1,9 @@
 # Environment variables (`ORIGAMI_*`)
 
-Experiment switches are temporary: each one either becomes the default or is deleted by the release it names, and the
-open ones are parked in [ROADMAP.md](../ROADMAP.md) section 7 with the measurement that decides them. Settings are permanent; use `origami config` for them rather than
-variables where you can.
+Experiment switches are temporary: each one either becomes the default or is deleted by the release it names. The open
+ones are decided in [ROADMAP.md](../ROADMAP.md), or parked with the measurement that decides them in section 7 of the
+[3.3.9 roadmap](https://github.com/janji/origami/blob/v3.3.9/ROADMAP.md). Settings are permanent; use `origami config`
+for them rather than variables where you can.
 
 Status: **setting** is a supported user setting; **experiment** is an opt-in trial that may change replies or speed
 and is not yet proven; **debug** is for measuring or checking the engine and should stay at its default otherwise;

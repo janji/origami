@@ -305,7 +305,7 @@ public final class SourceExpertLoader: @unchecked Sendable {
             hotInternal: { store.hasHotExpert($0) }
         ) { key, source, destination in
             if source == .internalSSD {
-                try store.readInternalExpert(key, into: destination)
+                try store.readInternalExpert(key, into: destination, room: ExpertSlotShape.slotBytes(record: destination.count))
             } else {
                 try store.readExpert(layer: key.layer, expert: key.expert, into: destination, source: .packed)
             }

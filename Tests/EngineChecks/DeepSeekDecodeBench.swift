@@ -16,7 +16,8 @@ import Synchronization
 /// family engine does not use; `cpu-spin` one more thread (user-interactive) spinning on the CPU throughout; `qos-ui`,
 /// `qos-ut` and `rt` give this thread user-interactive or utility QoS or a real-time policy; `router-spin` polls the
 /// router's buffer instead of waiting for it; `early` compares `FamilyRunner.runsResidentFirst` off and on in place of the
-/// overlap (with real reads: the layer's other experts resident, run while the reads go on) ("-": none).
+/// overlap (with real reads: the layer's other experts resident, run while the reads go on); `noguess` leaves out the next
+/// layer's guess (its mixes and router), to price it; `q4dense` makes the dense Q6_K tensors Q4_K ("-": none).
 /// Model-free: weights live in a few rotating sets (about 2 GB); these are synthetic operator timings, not production
 /// throughput or quality measurements. Engram table I/O and the expert-cache policy are not represented. Mirror
 /// changes to `DeepSeekModel.run` for n = 1 here.
@@ -89,6 +90,8 @@ func deepSeekDecodeBench(_ arguments: [String]) throws {
     bench.readMode = readMode
     bench.spinBound = spinBound
     bench.routerSpin = options.contains("router-spin")
+    bench.noGuess = options.contains("noguess")
+    bench.q4Dense = options.contains("q4dense")
     let early = options.contains("early")
     let compared = early ? "resident first" : "overlap"
     for p in contexts {
@@ -169,6 +172,10 @@ final class DeepSeekDecodeBench {
     var overlap = true, readMicros: UInt32 = 0, readMode = "", spinBound: UInt64 = 0, routerSpin = false
     /// `FamilyRunner.runsResidentFirst`: with real reads (`readFile`), the experts not read run while the reads go on.
     var early = false
+    /// `noguess`: the next layer's guess (its mixes, collapse, norm and router) is not encoded, to price it.
+    var noGuess = false
+    /// `q4dense`: the dense Q6_K tensors (not the routed experts) as Q4_K, to price smaller dense weights.
+    var q4Dense = false
     var readFile: ExactFile?
     private var readTarget: MTLBuffer?, readCount = 0
     private var readScheduler: IOScheduler?
@@ -374,9 +381,10 @@ final class DeepSeekDecodeBench {
         let resolved = name.replacingOccurrences(of: "{L}", with: "\(l)")
         guard let t = gguf.tensors[resolved], let width = t.shape.last else { throw EngineError("The header lacks \(resolved)") }
         let outputs = t.shape.dropLast().reduce(1, *)
-        let key = "\(name)/\(t.type)/\(width)x\(outputs)/\(set ?? l % sets)"
+        let type = q4Dense && t.type == 14 ? 12 : t.type
+        let key = "\(name)/\(type)/\(width)x\(outputs)/\(set ?? l % sets)"
         if let m = weights[key] { return m }
-        let m = try matrix(t.type, width: width, outputs: outputs)
+        let m = try matrix(type, width: width, outputs: outputs)
         weights[key] = m
         return m
     }
@@ -620,7 +628,7 @@ final class DeepSeekDecodeBench {
             try collapse(Ref(x), pre: Ref(attnPre), out: Ref(ffnIn))
             try rms(Ref(ffnIn), try vector("norm-h", h), Ref(ffnIn), n: h, "hidden")
             var guessIn: MTLBuffer?
-            if l + 1 < layers {
+            if l + 1 < layers && !noGuess {
                 let guessPre = try work("guess-pre", 4)
                 let guess = try work("guess-in", h)
                 try mixes(
@@ -688,7 +696,7 @@ final class DeepSeekDecodeBench {
         try dispatch(
             heads % 8 == 0 ? "attend_values_heads8" : "attend_values_heads", [Ref(scores), Ref(ringBuffer), Ref(second), Ref(sel), Ref(o)],
             ints: [Int32(heads), Int32(d), Int32(selected), 0, 0, Int32(heads * d), Int32(d), Int32(ring)], floats: [0],
-            grid: MTLSize(width: (d + 63) / 64, height: 1, depth: heads % 8 == 0 ? heads / 8 : heads),
+            grid: MTLSize(width: ((heads % 8 == 0 ? d / 4 : d) + 63) / 64, height: 1, depth: heads % 8 == 0 ? heads / 8 : heads),
             group: MTLSize(width: 64, height: 1, depth: 1), as: "attend_values \(selected)")
         try rope(Ref(o), dim: d, vectors: heads, first: start, inverse: true, "out")
         let perGroup = heads / groups * d

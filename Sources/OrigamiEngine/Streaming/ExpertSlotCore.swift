@@ -21,7 +21,7 @@ package final class ExpertSlabStorage {
     /// The owner's own slab object (`init(buffer:retaining:)`), released with this storage.
     private let owner: AnyObject?
     deinit {
-        if wiredBytes > 0 { _ = origami_unwire_pages(buffer.contents(), wiredBytes) }
+        if wiredBytes > 0 { _ = autoreleasepool { origami_unwire_pages(buffer.contents(), wiredBytes) } }
     }
     package init(buffer: MTLBuffer, ledger: MemoryLedger, reservation: MemoryLedger.Reservation) {
         self.buffer = buffer

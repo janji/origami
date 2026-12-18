@@ -132,7 +132,7 @@ they check because they inject faults through its `fileprivate` file descriptors
 `QSAFilePageSelfChecks`); the rest of the checks are in `Tests/EngineChecks`.
 
 **One shared streaming core, later.** `Streaming/` holds the pieces both engines already share and is where the
-shared expert-streaming core will grow (`ROADMAP.md`, item S1). Today each engine still has its own expert cache and
+shared expert-streaming core will grow (item S1 of the 3.3.9 roadmap). Today each engine still has its own expert cache and
 read path: `Qwen/Streaming` (slabs, packs, the hot copy and replicas; section 6; the IO scheduler it uses is in `Streaming/`) and `Family/Streaming`
 (pools, the hot copy, guesses and read-ahead; section 4, Family engines).
 
@@ -2091,7 +2091,10 @@ prediction by its margin over the eleventh logit (`decode_prerouting_margin`, 0.
 on the real model it halved the wrong guesses read, cut model-drive bytes per token by 12% with or without a hot copy,
 and left time per token unchanged on a healthy drive) and issues
 prefetch-priority reads (two extra lanes per drive, 20 records). Predictions change only which records are read early,
-never which records execute.
+never which records execute. The stage costs about 5.3 ms of GPU a token, so it is skipped while the last 8 tokens
+averaged at most 12 reads for demand (window misses plus predictions demand used) and resumes inside the first token
+whose own count passes 12 (`prerouting_skipped` counts the skipped targets). On a warm turn (~1.5–2 demand reads a
+token) pre-routing off was 5.3 ms a token faster; on a cold one (68.5) on saved 9–14 ms, so it pays from about 21.
 
 **Read hygiene** (`decode_prerouting_read_hygiene`). A prefetch job runs with an `IOReadPriority` token;
 `SpanReadPool` workers take the first non-deferrable item before a deferrable one, and promotion to demand clears the

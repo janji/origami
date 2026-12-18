@@ -406,4 +406,30 @@ package enum FastLateMissSkipSelfChecks {
             try !FastLateMissSkip.isExactTimeline(exact, arithmeticEpoch: epoch + "-other"),
             "Another epoch's decode rows were taken as exact")
     }
+
+    /// W16a: `isExactTimeline` over 20,000 decode rows, then over the same rows plus 100 new ones, as a growing
+    /// conversation's next turn asks. The second call takes at most 5 ms, and a fast row at an already-checked start
+    /// is still refused.
+    package static func exactTimelineMemo() throws {
+        let epoch = "origami-native-memo-" + UUID().uuidString
+        let prefill = try PrefillReadSchedule(promptTokens: 300, computeTile: 256, readScope: 256).checkpointSegments(
+            arithmeticEpoch: epoch)
+        let decode = try (300..<20_400).map { try PrefillReadSchedule.decodeSegment(start: $0, arithmeticEpoch: epoch) }
+        func timed(_ segments: [CheckpointSegment]) throws -> (exact: Bool, seconds: Double) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let exact = try FastLateMissSkip.isExactTimeline(segments, arithmeticEpoch: epoch)
+            return (exact, Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+        }
+        let first = try timed(prefill + decode.prefix(20_000))
+        let second = try timed(prefill + decode)
+        FileHandle.standardError.write(
+            Data(String(format: "exact timeline: 20,000 decode rows %.4f s, then +100 rows %.4f s\n", first.seconds, second.seconds).utf8))
+        var swapped = prefill + decode
+        swapped[prefill.count + 500] = try PrefillReadSchedule.decodeSegment(
+            start: decode[500].start, arithmeticEpoch: FastLateMissSkip.timelineEpoch(epoch, quality: .lateMissSkip))
+        try Check.require(
+            try first.exact && second.exact && !FastLateMissSkip.isExactTimeline(swapped, arithmeticEpoch: epoch),
+            "The exact-timeline memo changed a verdict")
+        try Check.require(second.seconds <= 0.005, "A second exact-timeline check took \(second.seconds) s")
+    }
 }

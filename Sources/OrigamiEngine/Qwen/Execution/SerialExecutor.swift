@@ -1589,6 +1589,7 @@ extension SerialExecutor {
         let prerouting = earlyDemand == nil ? nil : schedule.prerouting
         // Read hygiene (nil when off): cancels the still-queued unrouted predictions at adoption.
         let cancelUnrouted = prerouting == nil ? nil : execution.preroutingCancelUnrouted()
+        prerouting?.beginToken()
         var sharedPreencoded = false
         var nextSharedPreencoded = false
         func closePrerouted() {
@@ -1675,7 +1676,7 @@ extension SerialExecutor {
         /// Layer `target`'s MoE HC + router over `afterAttentionBF16` (the row of layer target-1), encoded after
         /// every exact-demand signal of `command`. Missing plan weights are counted, never replaced.
         func stagePrerouting(_ command: MTLCommandBuffer, afterAttentionBF16: MTLBuffer, target: Int) throws {
-            guard let prerouting, target < maximumLayers else { return }
+            guard let prerouting, target < maximumLayers, !prerouting.skips() else { return }
             guard prerouted.count < 2, !prerouted.contains(where: { $0.target == target }) else {
                 throw EngineError("Pre-routing exceeded its two-batch boundary")
             }
@@ -1881,6 +1882,7 @@ extension SerialExecutor {
                     throw error
                 }
                 stagedRequests.removeAll()
+                prerouting?.recordMisses(kept.count - window.residentAtRequestCount)
                 // The window now holds its own handles for every demanded record; the
                 // prediction is scored against this authoritative routing and released.
                 if let index = prerouted.firstIndex(where: { $0.target == layerIndex }) {

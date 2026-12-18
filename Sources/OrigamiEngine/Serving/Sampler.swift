@@ -122,6 +122,12 @@ public struct ReferenceSampler: Codable, Sendable {
         // Greedy: the one-hot masses' argmax is the penalized logits' argmax, so skip building them.
         let p = parameters.sanitized()
         if p.temperature == 0 { return try Self.argmax(Self.penalized(logits, p, generated)) }
+        if p.topK > 0 && p.topK <= 64 && p.topK < logits.count { return try sparseNext(Self.penalized(logits, p, generated), p) }
+        return try nextFull(logits: logits, parameters: parameters, generated: generated)
+    }
+
+    /// `next` through the whole vocabulary's masses; the sparse branch must match it bit for bit.
+    package mutating func nextFull(logits: [Float], parameters: SamplingParameters, generated: [Int: Int] = [:]) throws -> Int {
         let probabilities = try Self.masses(logits: logits, parameters: parameters, generated: generated)
         let draw = Float(random.uniform())
         var cumulative: Float = 0
@@ -135,6 +141,71 @@ public struct ReferenceSampler: Codable, Sendable {
         let threshold = draw * cumulative
         let first = draw == 0 ? cdf.firstIndex(where: { $0 > 0 }) : cdf.firstIndex(where: { $0 >= threshold })
         return first ?? cdf.count - 1
+    }
+
+    /// `next` for 0 < k ≤ 64 at a temperature above 0 (`values` penalized), touching only the top-k survivors after two
+    /// passes over the vocabulary. Every other entry is -inf after the cut: it adds exactly +0 to each index-order sum
+    /// the full path makes (or that sum is NaN either way), and the CDF steps only at survivors. So masses, draw and
+    /// random state are the full path's.
+    private mutating func sparseNext(_ values: [Float], _ p: SamplingParameters) -> Int {
+        let t = p.temperature
+        // x / t rounds monotonically, so the k-th largest scaled value is the k-th largest raw one scaled, and the
+        // survivors (scaled ≥ threshold) are the raw values ≥ the lowest float that still scales to the threshold.
+        let raw = Self.kthLargest(values, p.topK)
+        let threshold = raw / t
+        var lowest = raw
+        var steps = 0
+        while steps < 8 && lowest > -.infinity && lowest.nextDown / t >= threshold {
+            lowest = lowest.nextDown
+            steps += 1
+        }
+        var survivors: [Int] = []  // ascending, so position order is index order
+        survivors.reserveCapacity(p.topK + 8)
+        values.withUnsafeBufferPointer { v in
+            if steps < 8 {
+                for i in v.indices where v[i] >= lowest { survivors.append(i) }
+            } else {  // an overflow or underflow merges many floats: scale each one
+                for i in v.indices where v[i] / t >= threshold { survivors.append(i) }
+            }
+        }
+        func argmax(_ x: [Float]) -> Int { x.indices.reduce(0) { x[$1] > x[$0] ? $1 : $0 } }
+        // The full path's fallback: the raw greedy token, which the cut always keeps.
+        let greedy = survivors[argmax(survivors.map { values[$0] })]
+        var masses = survivors.map { values[$0] / t }
+        let maximum = masses[argmax(masses)]
+        for i in masses.indices { masses[i] = expf(masses[i] - maximum) }
+        let total = masses.reduce(Float(0), +)
+        let draw = Float(random.uniform())
+        guard total.isFinite && total > 0 else { return greedy }
+        for i in masses.indices { masses[i] /= total }
+        if p.topP < 1 {
+            let sorted = masses.indices.filter { masses[$0] > 0 }.sorted { a, b in
+                masses[a] != masses[b] ? masses[a] > masses[b] : a < b
+            }
+            var cumulative: Float = 0
+            for i in sorted {
+                let current = masses[i]
+                cumulative += current
+                if cumulative - current >= p.topP { masses[i] = 0 }
+            }
+        }
+        if p.minP > 0 {
+            let cutoff = masses.max()! * p.minP
+            for i in masses.indices where masses[i] < cutoff { masses[i] = 0 }
+        }
+        var cumulative: Float = 0
+        let cdf = masses.map {
+            cumulative += $0
+            return cumulative
+        }
+        guard cumulative.isFinite && cumulative > 0 else {
+            let top = argmax(masses)
+            return masses[top] > 0 ? survivors[top] : 0
+        }
+        let target = draw * cumulative
+        if draw != 0 && target <= 0 { return 0 }  // index 0's CDF, zero or not, already reaches it
+        let first = draw == 0 ? cdf.firstIndex(where: { $0 > 0 }) : cdf.firstIndex(where: { $0 >= target })
+        return first.map { survivors[$0] } ?? values.count - 1
     }
 
     /// Speculative check of a one-token greedy draft (draft distribution one-hot at `draft`): accepted with probability

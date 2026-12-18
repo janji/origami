@@ -343,6 +343,82 @@ package enum DecodePreroutingSelfChecks {
         try Check.require(ledger.snapshot().reserved == 0, "Miss-accounting fixture leaked")
     }
 
+    /// The skip rule changes only which batches are staged. A simulated decode (4 layers, 3 experts each; a cold token,
+    /// warm tokens, then two tokens whose experts all miss) hands out the same records with the rule on and off; with
+    /// it on, staging stops after `skipTokens` tokens averaging at most the threshold and resumes inside the token whose
+    /// own misses pass it.
+    package static func skipRule() throws {
+        let ledger = try MemoryLedger(ceiling: 600_000_000, transientMargin: 1_000_000)
+        try autoreleasepool {
+            guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+                throw FixtureUnavailable(description: "Metal unavailable")
+            }
+            let kernels = try ReferenceKernels(pinnedUnary: true, ledger: ledger)
+            let hc = try FusedHCDecode(arithmetic: kernels.arithmetic, ledger: ledger)
+            let dense = try PinnedDenseLinear(ledger: ledger)
+            let selector = try BatchedTopIndices(ledger: ledger)
+            let fixture = try Fixture(device: device)
+            let row = (0..<10240).map { BF16.encode(Float(($0 * 73 + 5) % 1009 - 504) / 29) }
+            guard
+                let input = row.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }
+                )
+            else { throw EngineError("Pre-routing fixture input allocation failed") }
+            let configuration = ExpertExecutionConfiguration(
+                mode: .slabPackedPreferred, cacheSlots: 40, slotsPerSlab: 2, demandWindow: 4, readConcurrency: 2)
+            let warm = DecodePrerouting.skipTokens + 2
+            func run(threshold: Int) throws -> (records: [UInt8], staged: [[Int]], skipped: UInt64) {
+                let execution = try ExpertExecution(
+                    device: device, ledger: ledger, configuration: configuration, prerouting: true, packedAvailable: { false }
+                ) { key, _, bytes in
+                    bytes.initializeMemory(as: UInt8.self, repeating: UInt8(truncatingIfNeeded: key.layer * 64 + key.expert))
+                }
+                // Margin 64 gates every guess: no read is issued, so the miss counts are deterministic.
+                let owner = try DecodePrerouting(
+                    device: device, ledger: ledger, listener: listener(), hc: hc, dense: dense, selector: selector, margin: 64)
+                owner.skipThreshold = threshold
+                try execution.beginSequence()
+                try execution.beginDecodePhase()
+                var records: [UInt8] = []
+                var staged: [[Int]] = []
+                for token in 0..<(warm + 2) {
+                    owner.beginToken()
+                    let experts = token < warm ? [0, 1, 2] : [3 * token, 3 * token + 1, 3 * token + 2]
+                    var batches: [Int: DecodePrerouting.Batch] = [:]
+                    var targets: [Int] = []
+                    for layer in 0..<4 {
+                        let window = try execution.makeWindow(layer: layer, experts: experts)
+                        owner.recordMisses(experts.count - window.residentAtRequestCount)
+                        if let batch = batches.removeValue(forKey: layer) { owner.adopt(batch, actual: experts) }
+                        for key in window.keys { try window.consume(expert: key.expert) { records.append($0.bytes[0]) } }
+                        if layer < 3, !owner.skips() {
+                            let command = queue.makeCommandBuffer()!
+                            batches[layer + 1] = try owner.stage(
+                                command: command, afterAttentionBF16: input, moeHC: fixture.hc, router: fixture.router,
+                                target: layer + 1, operation: { _, _, _ in DecodePrerouting.Issue() }, discard: { _ in })
+                            command.commit()
+                            command.waitUntilCompleted()
+                            targets.append(layer + 1)
+                        }
+                    }
+                    staged.append(targets)
+                }
+                try execution.finishSequence()
+                return (records, staged, owner.counts.batchesSkipped)
+            }
+            let off = try run(threshold: 0)
+            let on = try run(threshold: 8)
+            try Check.require(
+                off.records == on.records && off.records.count == (warm + 2) * 12, "The skip rule changed the records the layers consumed")
+            try Check.require(
+                off.staged.allSatisfy { $0 == [1, 2, 3] } && off.skipped == 0, "Without the rule a target was skipped: \(off.staged)")
+            // Tokens 0..<8 fill the history (the cold one read 12); 8 and 9 skip; 10 and 11 resume at layer 2 (9 misses > 8).
+            let expected = Array(repeating: [1, 2, 3], count: DecodePrerouting.skipTokens) + [[], [], [3], [3]]
+            try Check.require(on.staged == expected && on.skipped == 10, "Skip rule staged \(on.staged), skipped \(on.skipped)")
+        }
+        for _ in 0..<2_000 where ledger.snapshot().reserved > 0 { Thread.sleep(forTimeInterval: 0.001) }
+        try Check.require(ledger.snapshot().reserved == 0, "Skip-rule fixture leaked")
+    }
+
     /// An adopted prediction whose read still runs when decode ends (it started before adoption, so read hygiene
     /// cannot cancel it) is kept and joined by the next phase change, which would otherwise refuse with
     /// `expert_phase_busy` and fail a finished reply.

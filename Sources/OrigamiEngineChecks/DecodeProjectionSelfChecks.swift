@@ -69,7 +69,7 @@ package enum DecodeProjectionSelfChecks {
         let s = ModelLayout.shape
         for (width, n0, n1) in [
             (s.hidden, s.vocab, 8), (s.hidden, s.gdnConv, s.gdnInner), (s.gdnInner, s.hidden, 8),
-            (s.hidden, 2 * s.attentionWidth, s.kvWidth), (s.wide, s.lowRank, 16), (s.hidden, 8, 16),
+            (s.hidden, 2 * s.attentionWidth, s.kvWidth), (s.hidden, s.kvWidth, s.kvWidth), (s.wide, s.lowRank, 16), (s.hidden, 8, 16),
         ] {
             try autoreleasepool {
                 let x = try buffer(width * 2)

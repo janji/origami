@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Opt-in fast decode (NUMERIC, never exact), one of the quality dial's levels (`QualityDial`): the configuration may
 /// only allow it (`fast.allow_opt_in` with `fast.late_miss_skip_tau`; `allow_fast` in the CLI settings), and a request
@@ -90,12 +91,28 @@ package enum FastLateMissSkip {
     /// True when every decode row of `segments` carries the exact decode signature of `arithmeticEpoch` (prefill
     /// rows are always exact). An exact request reuses only such timelines.
     package static func isExactTimeline(_ segments: [CheckpointSegment], arithmeticEpoch: String) throws -> Bool {
-        // shortcut: rehashes every decode row per check (O(decode rows): each exact disk restore, and in memory on
-        // fast-allowing configurations only); memoize per start offset if long conversations show the cost.
+        // An exact decode row's digest depends only on its start and the epoch (24 µs to hash), so each is hashed once
+        // a process. shortcut: about 150 bytes a decode start ever seen, at most one per context position; drop
+        // the oldest epochs if many models are served in one process.
+        var known = exactDecodeDigests.withLock { $0[arithmeticEpoch] ?? [:] }
+        var fresh: [Int: String] = [:]
+        var exact = true
         for segment in segments where segment.phase == .decode {
-            let exact = try PrefillReadSchedule.decodeSegment(start: segment.start, arithmeticEpoch: arithmeticEpoch)
-            guard exact.dispatchSHA256 == segment.dispatchSHA256 else { return false }
+            var digest = known[segment.start]
+            if digest == nil {
+                digest = try PrefillReadSchedule.decodeSegment(start: segment.start, arithmeticEpoch: arithmeticEpoch).dispatchSHA256
+                fresh[segment.start] = digest
+            }
+            if digest != segment.dispatchSHA256 {
+                exact = false
+                break
+            }
         }
-        return true
+        known = [:]  // drop this copy, so the merge below updates the shared table in place
+        if !fresh.isEmpty {
+            exactDecodeDigests.withLock { [fresh] in $0[arithmeticEpoch, default: [:]].merge(fresh) { kept, _ in kept } }
+        }
+        return exact
     }
+    private static let exactDecodeDigests = Mutex<[String: [Int: String]]>([:])
 }

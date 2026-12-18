@@ -35,6 +35,8 @@ public struct DecodePreroutingCounts: Codable, Sendable {
     public var predictionsFailed: UInt64 = 0
     /// Targets skipped because the token weight plan had no weights for them.
     public var weightsUnavailable: UInt64 = 0
+    /// Targets not staged because the skip rule held (recent tokens read almost nothing).
+    public var batchesSkipped: UInt64 = 0
     /// Bytes of issued predicted reads, and of those not demanded, that reached a drive (read
     /// hygiene's cancelled-while-queued reads excluded).
     public var bytesPredictedRead: UInt64 = 0, bytesPredictedFalse: UInt64 = 0
@@ -299,6 +301,16 @@ package final class DecodePrerouting {
     private weak var second: Batch?
     private var value: UInt64 = 0
     package private(set) var counts: DecodePreroutingCounts
+    /// Skip rule (exact: pre-routing only starts reads). Staging costs ~5.3 ms of GPU a token (W9, warm smoke turn: off
+    /// 50.4–51.1 ms against on 55.9–56.1, ~1.5–2 demand reads a token); cold (68.5 demand reads, ~38 guesses used) on
+    /// saved 9–14 ms, ~0.25 ms per demand read, so it pays from ~21 a token. Skip while the last `skipTokens` tokens
+    /// averaged at most `skipThreshold` demand reads (below break-even for the estimate's error); resume within the
+    /// token whose own count passes it. 0 never skips.
+    package var skipThreshold = 12
+    package static let skipTokens = 8
+    private var recentMisses: [Int] = []
+    private var tokenMisses: Int?
+    package private(set) var skipping = false
     let threshold: Float
 
     /// `hc`, `dense` and `selector` are the schedule's own helpers, so the
@@ -367,6 +379,28 @@ package final class DecodePrerouting {
 
     func recordWeightsUnavailable() { counts.weightsUnavailable += 1 }
 
+    /// Serial owner, before a decode token's first layer: closes the previous token's count and decides the skip.
+    package func beginToken() {
+        if let last = tokenMisses {
+            recentMisses.append(last)
+            if recentMisses.count > Self.skipTokens { recentMisses.removeFirst() }
+        }
+        tokenMisses = 0
+        skipping =
+            skipThreshold > 0 && recentMisses.count == Self.skipTokens
+            && recentMisses.reduce(0, +) <= skipThreshold * Self.skipTokens
+    }
+    /// Demanded records a layer's window found outside memory (adopted predictions add their hits at adoption).
+    package func recordMisses(_ count: Int) {
+        tokenMisses = (tokenMisses ?? 0) + count
+        if skipping, tokenMisses! > skipThreshold { skipping = false }
+    }
+    /// True (and counted) when the skip rule holds for this target.
+    package func skips() -> Bool {
+        if skipping { counts.batchesSkipped += 1 }
+        return skipping
+    }
+
     /// Serial owner: compare the prediction with the authoritative sorted ten
     /// keys of its target layer. With read hygiene, `cancelUnrouted` first receives
     /// the issued requests outside the route (after the target window already holds
@@ -403,6 +437,7 @@ package final class DecodePrerouting {
             counts.bytesPredictedRead += UInt64(outcome.issue.issued * PackStore.expertBytes)
             let hits = outcome.issue.requests.filter { demanded.contains($0.key.expert) }.count
             counts.predictedHits += UInt64(hits)
+            recordMisses(hits)  // reads the prediction made for demand still count toward the skip rule
             counts.predictedFalse += UInt64(outcome.issue.requests.count - hits)
             counts.bytesPredictedFalse += UInt64((outcome.issue.requests.count - hits) * PackStore.expertBytes)
             let unrouted = outcome.issue.requests.filter { $0.key.layer == batch.target && !demanded.contains($0.key.expert) }

@@ -128,14 +128,17 @@ public final class PackStore: @unchecked Sendable {
     /// read), else from the model's spans: the same bytes either way. A copy whose drive is gone gives way to another
     /// copy, then to the spans. A copy holds a GGUF record without the slot's padding (`ModelSource.hotCopyRecordBytes`),
     /// which is zero as `GGUFExperts.prepare` leaves it. A GGUF record's buffer may be a smaller size class's slot.
-    package func readInternalExpert(_ key: ExpertKey, into buffer: UnsafeMutableRawBufferPointer) throws {
+    /// `room`: the bytes writable from `buffer`'s start (a cache slot or a replica record holds its record rounded up to
+    /// 4 KiB, `ExpertSlotShape.slotBytes`); the copy's record is then read to its 4 KiB end, whole pages (W6).
+    package func readInternalExpert(_ key: ExpertKey, into buffer: UnsafeMutableRawBufferPointer, room: Int? = nil) throws {
         guard buffer.count == Self.expertBytes || model.ggufExperts != nil && buffer.count < Self.expertBytes else {
             throw EngineError("Hot copy record buffer differs")
         }
         let index = key.layer * ModelContract.experts + key.expert
         let held = model.ggufExperts == nil ? buffer.count : model.hotCopyRecordBytes(index) ?? 0
+        let pages = max(held, min(room ?? buffer.count, ExpertSlotShape.slotBytes(record: held)))
         if (1...buffer.count).contains(held), let copies = hotLock.withLock({ hotCopies }), copies.holds(index),
-            (try? copies.read(index, into: UnsafeMutableRawBufferPointer(rebasing: buffer[..<held]))) != nil
+            (try? copies.read(index, into: UnsafeMutableRawBufferPointer(start: buffer.baseAddress, count: pages), record: held)) != nil
         {
             memset(buffer.baseAddress! + held, 0, buffer.count - held)
             hotLock.withLock {

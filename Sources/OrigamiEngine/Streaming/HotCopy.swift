@@ -188,21 +188,26 @@ package final class HotCopy: @unchecked Sendable {
         UInt32(crc32(0, bytes.baseAddress?.assumingMemoryBound(to: Bytef.self), uInt(bytes.count)))
     }
 
-    /// Record `key` (`into.count` bytes, as a slot holds it), checked against its checksum on its first read since
-    /// open. A record that does not match is dropped: this read and every later one throw, so the caller reads the
-    /// same bytes from the model's own files. A read that fails stops every read for `retryDelay` seconds (they throw at
-    /// once); the first read after that reopens the copy off its thread, and reads use it again once its file reads.
-    package func read(_ key: Int, into: UnsafeMutableRawBufferPointer) throws {
+    /// Record `key` (the first `record` bytes of `into`, as a slot holds it; all of `into` when nil), checked against
+    /// its checksum on its first read since open. Bytes of `into` past the record are read from the slot's zero padding,
+    /// up to the slot's end: an uncached read whose length is not a multiple of 4 KiB reads its tail through the file
+    /// cache, and a whole-page read skips that (W6). A record that does not match is dropped: this read and every later
+    /// one throw, so the caller reads the same bytes from the model's own files. A read that fails stops every read for
+    /// `retryDelay` seconds (they throw at once); the first read after that reopens the copy off its thread, and reads
+    /// use it again once its file reads.
+    package func read(_ key: Int, into: UnsafeMutableRawBufferPointer, record: Int? = nil) throws {
+        let record = record ?? into.count
+        precondition((0...into.count).contains(record), "A hot-copy record longer than its buffer")
         // The slot stays pinned until this read and its check are done: `replace` rewrites a slot only once none is.
-        let (slot, expected) = try pinnedRead(key, at: 0, into: into)
+        let (slot, expected) = try pinnedRead(key, at: 0, into: into, record: record)
         guard let expected else { return checking.withLock { unpinLocked(slot) } }
-        try check(key, expected, UnsafeRawBufferPointer(into), unpinning: slot)
+        try check(key, expected, UnsafeRawBufferPointer(rebasing: into[..<record]), unpinning: slot)
     }
 
     /// Reads bytes `at ..<` of `key`'s slot with the slot pinned (still pinned on return; unpinned when it throws): the
-    /// slot, and its checksum when the key's first-read check is due.
-    private func pinnedRead(_ key: Int, at: Int, into: UnsafeMutableRawBufferPointer) throws -> (Int, UInt32?) {
-        let (file, slot, offset, expected, unchecked) = try checking.withLock {
+    /// slot, and its checksum when the key's first-read check is due. `into` past `record` is read only within the slot.
+    private func pinnedRead(_ key: Int, at: Int, into: UnsafeMutableRawBufferPointer, record: Int) throws -> (Int, UInt32?) {
+        let (file, slot, offset, expected, unchecked, room) = try checking.withLock {
             guard let slot = slotOf[key], !retired else { throw EngineError("The hot copy holds no record \(key)") }
             if disabledUntil != nil {
                 reopenIfDueLocked()
@@ -210,8 +215,12 @@ package final class HotCopy: @unchecked Sendable {
             }
             guard !rejected.contains(key) else { throw EngineError("Hot-copy record \(key) failed its checksum") }
             pins[slot, default: 0] += 1
-            return (opened, slot, slotOffsets[slot], slotSums[slot], slotSums[slot] != nil && !verified.contains(key))
+            return (
+                opened, slot, slotOffsets[slot], slotSums[slot], slotSums[slot] != nil && !verified.contains(key),
+                Int(slotBytes[slot]) - at
+            )
         }
+        let into = UnsafeMutableRawBufferPointer(rebasing: into[..<max(record, min(into.count, room))])
         reads.begin()
         var read = 0.0
         defer { reads.end(bytes: read) }

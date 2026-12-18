@@ -469,10 +469,11 @@ package enum QwenBench {
     }
 
     package static func run(_ arguments: [String]) throws {
-        guard let mode = arguments.first, ["prefill", "decode", "shared-pair"].contains(mode) else {
-            throw EngineError("Usage: engine-checks --bench-qwen <prefill [tokens] [waves] [MMA floor] [even]|decode|shared-pair>")
+        guard let mode = arguments.first, ["prefill", "decode", "shared-pair", "hc-tree"].contains(mode) else {
+            throw EngineError("Usage: engine-checks --bench-qwen <prefill [tokens] [waves] [MMA floor] [even]|decode|shared-pair|hc-tree>")
         }
         if mode == "shared-pair" { return try sharedPairBench() }
+        if mode == "hc-tree" { return try hcTreeBench() }
         KernelProfile.startFromEnvironment()  // `ORIGAMI_KERNEL_PROFILE=1`: decode prints the token's kernels
         let f = try fixture(mmaMinRows: arguments.count > 3 ? Int(arguments[3]) ?? 192 : 192)
         if mode == "prefill" {

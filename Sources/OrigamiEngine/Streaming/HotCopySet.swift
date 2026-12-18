@@ -101,16 +101,16 @@ package final class HotCopySet: @unchecked Sendable {
 
     /// Record `key` into `into` from the store expected to finish first, then from each other store holding it; the
     /// index of the store that read it. Throws when none did (none holds it, or each failed): the caller reads the
-    /// model's own files.
+    /// model's own files. `record`: as `HotCopy.read`.
     @discardableResult
-    package func read(_ key: Int, into: UnsafeMutableRawBufferPointer) throws -> Int {
+    package func read(_ key: Int, into: UnsafeMutableRawBufferPointer, record: Int? = nil) throws -> Int {
         var tried = Set<Int>()
         var failure: Error?
         while let index = claim(key, bytes: into.count, excluding: tried) {
             tried.insert(index)
             let started = DispatchTime.now().uptimeNanoseconds
             do {
-                try stores[index].read(key, into: into)
+                try stores[index].read(key, into: into, record: record)
                 let seconds = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
                 lock.withLock {
                     lanes[index].inFlight -= 1

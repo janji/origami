@@ -30,8 +30,13 @@ import Foundation
 /// contract(off)`, from_bf16, round_bf16) and FusedHCDecode.handoffSource (hc_decode_key), with MSL 3.1, safe
 /// math and precise functions, exactly as FusedHCDecode compiles the current QMV and handoffs.
 /// HCDecodeFusionSelfChecks compares every stored word of the fused row with the eight-dispatch row (also under group 32).
-enum HCDecodeFusionKernels {
+package enum HCDecodeFusionKernels {
     static let downV2Name = "hcd_down_act_v2", upV2Name = "hcd_up_mix_v2", injectionV2Name = "hcd_injection_lookup_v2"
+    /// The fused row library's text as FusedHCDecode compiles it (same options: MSL 3.1, safe math, precise functions),
+    /// for model-free benches that add kernels beside it.
+    package static var librarySource: String {
+        ModelLayout.metalDefines + ReferenceKernels.expertFusionMetalSource + FusedHCDecode.handoffSource + referenceSource
+    }
     /// Engine geometry of the v2 kernels (the fastest exact variant measured on an M2 Pro: 64.9 vs 155.9 us
     /// per HC): down: 20 SIMD groups (one per chunk) x 4 rows per threadgroup; up: 8 mixed columns per SIMD
     /// group, 4 SIMD groups per threadgroup; injection: the unrolled v2 GEMV.

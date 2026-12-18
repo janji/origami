@@ -51,7 +51,8 @@ public final class ExpertBuffer: @unchecked Sendable {
         length = PackStore.expertBytes
     }
     public var bytes: UnsafeMutableRawBufferPointer {
-        UnsafeMutableRawBufferPointer(start: buffer.contents().advanced(by: offset), count: length)
+        // `contents()` autoreleases the slab's buffer: a caller's pool would keep a retired slab charged (W18).
+        autoreleasepool { UnsafeMutableRawBufferPointer(start: buffer.contents().advanced(by: offset), count: length) }
     }
 }
 

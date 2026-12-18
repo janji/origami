@@ -414,7 +414,11 @@ package class FamilyRunner: @unchecked Sendable {
         trimWanted = false
         trimLock.unlock()
         let target = poolTarget()
-        if target != experts.budget { experts.setLimit(bytes: target, why: limitReason) } else { experts.rebalance() }
+        if target != experts.budget || experts.limitsBehind {
+            experts.setLimit(bytes: target, why: limitReason)
+        } else {
+            experts.rebalance()
+        }
     }
     /// `fitExperts` if a trim arrived while the request ran, or the budget grew back (automatic: by 256 MB or more; a long reply
     /// squeezed early would otherwise keep its few slots to the end): called where no GPU work uses an expert slot and
@@ -425,7 +429,7 @@ package class FamilyRunner: @unchecked Sendable {
         let wanted = trimWanted
         trimLock.unlock()
         let hysteresis: UInt64 = ledger?.budgetMode == .explicit ? 0 : 256_000_000
-        if wanted || poolTarget() > experts.budget + hysteresis { fitExperts() }
+        if wanted || experts.limitsBehind || poolTarget() > experts.budget + hysteresis { fitExperts() }
     }
 
     /// Startup/maximum first-slice allowance. Once a forward plan is available only its actual page-rounded scratch

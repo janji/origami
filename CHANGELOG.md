@@ -4,6 +4,27 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.4.0 (2026-12-18)
+
+Replies at temperature 0 are unchanged (every change is exact), but all three arithmetic digests changed, so saved
+prompts are read again once. From ROADMAP's 2026-12-16 plan (W5, W6, W10, W16a, W18).
+
+- Faster: **Qwen pauses pre-routing while nothing is being read.** Guessing the next layer's experts costs about 5 ms
+  of GPU a token and pays only when experts are read. It now pauses while the last 8 tokens averaged 12 reads or
+  fewer, and resumes inside the first token above that. A warm repeated turn went from 56 to 52.5 ms a token; a cold
+  one is unchanged.
+- Faster: Qwen's key and value projections run as one paired dispatch (bit for bit the same).
+- Faster: sampling at temperature > 0 with top-k up to 64 looks only at the top candidates: about 1.5 ms less a
+  token, the same draws.
+- Faster: Qwen's hot-copy reads end on a 4 KiB boundary, so no tail read goes through the file cache (0.08–0.19 ms a
+  read in the bench).
+- Faster: the exact-timeline check remembers what it has already checked (about 0.5 s sooner first word at 70K+
+  cached tokens).
+- Fixed: **memory taken by a cut now really leaves.** A retired slab of expert cache stayed allocated (but no longer
+  wired) until its thread's autorelease pool drained, so a cut took the budget but not the memory (1.47 GB on average
+  on DeepSeek-1214 in production). A cut that arrived while a guessed read hung was never applied. The front process
+  grew without bound (2.0 GB after 39 hours) for the same autorelease reason.
+
 ## 3.3.9 (2026-12-16)
 
 Replies at temperature 0 are unchanged, and saved prompts carry over (no engine arithmetic changed; the digests are

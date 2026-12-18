@@ -834,6 +834,8 @@ package final class FamilyExperts: @unchecked Sendable {
             shrank = "The expert cache went from \(OrigamiPlan.gigabytes(before)) to \(OrigamiPlan.gigabytes(after)): \(why)."
         }
     }
+    /// The limits of `budget` wait for a guessed read that did not return (`applyLimits`): the next fit applies them.
+    package private(set) var limitsBehind = false
     /// Why the cache last gave records back (`setLimit`'s `why`), one plain line for status; nil until it has.
     package private(set) var shrank: String?
 
@@ -943,13 +945,16 @@ package final class FamilyExperts: @unchecked Sendable {
     }
 
     private func applyLimits(_ next: [Int]) {
-        guard next != limits else { return }
+        limitsBehind = next != limits
+        guard limitsBehind else { return }
         settle(keeping: [])
         for (key, guess) in inFlight {
-            // A read that does not return keeps its slot: the pool keeps its size until it lands (a later call).
+            // A read that does not return keeps its slot: the pool keeps its size until it lands (`limitsBehind`: the
+            // next fit applies it, as the budget already says the new size).
             guard landed(key, guess) else { return }
             _ = land(key)
         }
+        limitsBehind = false
         // Callers have joined every GPU consumer of the slots.
         releasePins(keeping: 0)
         var retired: [ExpertSlabStorage] = []
@@ -1613,7 +1618,8 @@ package final class FamilyExperts: @unchecked Sendable {
                     try probe?(part == -1 ? .internalSSD : .externalSSD, false)
                     deliveredFromHot = try Self.read(
                         part, layer: layer, expert: m.expert, of: e, bank: bank, files: files, hot: hot,
-                        into: storage.buffer.contents() + base)
+                        // `contents()` autoreleases the slab's buffer: a reader thread's pool would keep a retired slab (W18).
+                        into: autoreleasepool { storage.buffer.contents() } + base)
                 } catch {
                     // A hedged record's failed read is its race's to settle (the replica may still deliver it).
                     if let hedges, hedges.races[i] != nil {
@@ -2470,7 +2476,7 @@ package final class FamilyExperts: @unchecked Sendable {
                                 do {
                                     let deliveredFromHot = try Self.read(
                                         part, layer: layer, expert: expert, of: e, bank: bank, files: files, hot: hot,
-                                        into: target.storage.buffer.contents() + target.offset)
+                                        into: autoreleasepool { target.storage.buffer.contents() } + target.offset)
                                     if deliveredFromHot {
                                         lock.lock()
                                         guess.deliveredFromHot = true

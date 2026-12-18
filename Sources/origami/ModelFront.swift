@@ -648,7 +648,8 @@ final class ModelFront: @unchecked Sendable {
             FileHandle.standardError.write(Data(out.utf8))
         }
         var pending = Data()
-        while case let chunk = handle.availableData, !chunk.isEmpty {
+        // The thread lives as long as the child: each read's autoreleased data is drained with it, not at the child's end.
+        while case let chunk = autoreleasepool(invoking: { handle.availableData }), !chunk.isEmpty {
             pending.append(chunk)
             guard let last = pending.lastIndex(of: UInt8(ascii: "\n")) else { continue }
             relay(pending[...last])
@@ -710,19 +711,22 @@ final class ModelFront: @unchecked Sendable {
         defer { requests.leave() }
         Thread.detachNewThread { [weak self] in
             var measured = Date()
-            while true {
+            // A thread that never ends never drains its autorelease pool: each pass's settings read and checks would
+            // stay for the server's life (ROADMAP W18: the front grew to 2 GB of small allocations in a day and a half).
+            while autoreleasepool(invoking: { () -> Bool in
                 // Every 5 s at most, so `idle_unload_minutes` set meanwhile counts (a quarter of it when shorter); the
                 // memory measurement looks once per `AutoMeasure.every`.
                 let unload = (self.flatMap { try? Settings.load(flags: $0.flags) })?.idleUnloadMinutes.map { $0 * 60 }
                 Thread.sleep(forTimeInterval: min(AutoMeasure.every, 5, unload.map { max(0.25, $0 / 4) } ?? .infinity))
-                guard let self, !self.isStopped else { return }
+                guard let self, !self.isStopped else { return false }
                 self.checkModelDrive()
                 if let unload { self.unloadIfIdle(after: unload) }
                 if Date().timeIntervalSince(measured) >= AutoMeasure.every * 0.99 {
                     measured = Date()
                     self.measureIfIdle()
                 }
-            }
+                return true
+            }) {}
         }
         var poller = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
         while !isStopped {

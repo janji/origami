@@ -504,6 +504,7 @@ let tests: [(String, () throws -> Void)] =
         ("decode_prerouting_adopts_in_flight_read_without_duplication", DecodePreroutingSelfChecks.adoptionWithoutDuplication),
         ("decode_prerouting_drops_without_spare_slot", DecodePreroutingSelfChecks.dropWithoutSpareSlot),
         ("decode_prerouting_counters_absent_when_off", DecodePreroutingSelfChecks.countersAbsentWhenOff),
+        ("decode_prerouting_skip_rule_keeps_records_and_resumes_on_misses", DecodePreroutingSelfChecks.skipRule),
         ("decode_prerouting_slot_override_evicts_only_cold_records", DecodePreroutingSlotOverrideSelfChecks.evictsOnlyColdRecords),
         ("decode_prerouting_slot_override_width_and_adoption", DecodePreroutingSlotOverrideSelfChecks.widthAndAdoption),
         ("decode_prerouting_read_hygiene_cancel_releases_exact_admission", DecodePreroutingReadHygieneSelfChecks.cancelReleasesExactly),
@@ -524,6 +525,7 @@ let tests: [(String, () throws -> Void)] =
         ("fast_late_miss_skip_configuration_and_report", FastLateMissSkipSelfChecks.configurationAndReport),
         ("fast_opt_in_request_mode_and_report", FastLateMissSkipSelfChecks.requestModeSelection),
         ("fast_opt_in_conversation_timeline_rule", FastLateMissSkipSelfChecks.conversationTimelineRule),
+        ("exact_timeline_memo", FastLateMissSkipSelfChecks.exactTimelineMemo),
         ("prefill_ple_overlap_scope_race_exact_and_disjoint", PrefillPLEOverlapSelfChecks.scopeRaceExactAndDisjoint),
         ("prefill_ple_overlap_join_poll_and_tail_rows", PrefillPLEOverlapSelfChecks.joinPollAndTailRows),
         ("prefill_ple_overlap_configuration_and_report", PrefillPLEOverlapSelfChecks.configurationAndReport),
@@ -913,6 +915,10 @@ let tests: [(String, () throws -> Void)] =
         ("family_prompt_read_ahead", familyPromptReadAhead),
         ("family_glm_short_turn_read_ahead", { try familyShortTurnReadAhead(.glm) }),
         ("family_deepseek_short_turn_read_ahead", { try familyShortTurnReadAhead(.deepseek) }),
+        ("family_glm_cut_memory_leaves", { try familyCutMemoryLeaves(.glm) }),
+        ("family_deepseek_cut_memory_leaves", { try familyCutMemoryLeaves(.deepseek) }),
+        ("family_cut_after_hung_guess", familyCutAfterHungGuess),
+        ("expert_cache_cut_memory_leaves", expertCacheCutMemoryLeaves),
         ("family_command_split", familyCommandSplit),
         ("family_hot_copy", familyHotCopy),
         ("family_read_counters_after_grow", familyReadCountersAfterGrow),
@@ -1039,6 +1045,7 @@ let tests: [(String, () throws -> Void)] =
         ("sampler_matches_full_sort_reference", samplerMatchesFullSortReference),
         ("sampler_fallback_penalty_and_nan", samplerFallbackKeepsPenaltyAndRefusesNaN),
         ("sampler_frequency_penalty_by_hand", samplerFrequencyPenaltyByHand),
+        ("sampler_sparse_matches_full_path", samplerSparseMatchesFullPath),
         ("serving_stop_literal_match", stopSequenceMatchesLiterally),
         ("vision_npy_header_versions", visionNpyHeaderVersions),
         ("vision_encoder_tensor_table", visionEncoderRefusesMismatchedTensors),
@@ -1163,6 +1170,13 @@ if arguments.first == "--bench-gather-width" {
 }
 if arguments.first == "--bench-gather-tiles" {
     do { try gatherTileBench(Array(arguments.dropFirst())) } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+if arguments.first == "--bench-sampler" {
+    do { try samplerBench(Array(arguments.dropFirst())) } catch {
         FileHandle.standardError.write(Data("\(error)\n".utf8))
         exit(1)
     }

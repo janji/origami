@@ -84,7 +84,8 @@ package final class FamilySlabStorage {
         self.buffer = buffer
         bytes = buffer.length
         let started = Date()
-        let wired = Self.wire(buffer.contents(), buffer.length)
+        // `contents()` autoreleases the buffer; drained here, or the caller's pool would keep a retired slab (W18).
+        let wired = autoreleasepool { Self.wire(buffer.contents(), buffer.length) }
         wiring.allocated(bytes: buffer.length, wired: wired, wireSeconds: max(0, Date().timeIntervalSince(started)))
         owner = FamilySlabOwner(
             ledger: ledger, reservation: reservation, wiring: wiring, bytes: buffer.length, wiredBytes: wired ? buffer.length : 0)
@@ -93,7 +94,7 @@ package final class FamilySlabStorage {
     deinit {
         // Never call munlock for a failed wire: munlock can succeed on unwired memory and hide another slab's bytes.
         if owner.wiredBytes > 0 {
-            let success = Self.unwire(buffer.contents(), owner.wiredBytes)
+            let success = autoreleasepool { Self.unwire(buffer.contents(), owner.wiredBytes) }
             owner.wiring.unwired(bytes: owner.wiredBytes, success: success)
             if success { owner.wiredBytes = 0 }
         }

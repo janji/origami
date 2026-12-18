@@ -324,7 +324,8 @@ Common problems and their fixes: [troubleshooting.md](troubleshooting.md). Every
 
 ## Planned for later
 
-These are ideas waiting for a measurement, not promises. The full list is in [ROADMAP.md](../ROADMAP.md) section 7.
+These are ideas waiting for a measurement, not promises. What is measured next is in [ROADMAP.md](../ROADMAP.md); the
+full list is section 7 of the [3.3.9 roadmap](https://github.com/janji/origami/blob/v3.3.9/ROADMAP.md).
 
 - Testing on other Macs: 16 and 24 GB under real load, M1, M5, 64 GB or more.
 - Mixing exact and low-bit experts in one reply, and speculative decoding, where they pay.
@@ -333,4 +334,4 @@ These are ideas waiting for a measurement, not promises. The full list is in [RO
 - Smaller speed-ups that still need measuring: kernel fusions, GPU keep-alive power use.
 
 Also planned: a signed binary and a Homebrew tap, and built-in TLS
-(parked in [ROADMAP.md](../ROADMAP.md) section 7, each with what reopens it).
+(parked in the same section, each with what reopens it).

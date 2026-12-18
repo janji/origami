@@ -254,3 +254,85 @@ func samplerFrequencyPenaltyByHand() throws {
         else { throw EngineError("frequency_penalty 0 changed the sampler's output") }
     }
 }
+
+/// W5: the top-k-first branch of `next` (0 < k ≤ 64) against the full-vocabulary draw, at Qwen's and DeepSeek's
+/// vocabularies, with heavy tails, ties at the threshold, signed zeros, ±inf, overflowing temperatures and penalties:
+/// the token and the generator state agree after every one of 2,400 draws.
+func samplerSparseMatchesFullPath() throws {
+    var generator = SplitMixStream(seed: 1217)
+    func random(_ n: Int) -> Int { Int(generator.uniform() * Double(n)) }
+    func pick<T>(_ options: [T]) -> T { options[random(options.count)] }
+    var draws = 0
+    for vocabulary in [248_320, 129_280] {
+        for trial in 0..<40 {
+            let kind = trial % 8
+            let logits = (0..<vocabulary).map { _ -> Float in
+                switch kind {
+                case 0: return Float(tan(Double.pi * (generator.uniform() - 0.5)))  // Cauchy: heavy tails
+                case 1: return Float(random(9) - 4) / 2  // few levels: ties at the threshold
+                case 2: return random(5) == 0 ? -.infinity : Float(generator.uniform() * 30 - 20)
+                case 3: return random(100_000) == 0 ? .infinity : Float(random(3))
+                case 4: return pick([-0.0, 0.0, 1, -1, Float.leastNormalMagnitude / 4, -Float.leastNormalMagnitude / 4])
+                case 5: return random(1000) == 0 ? pick([3e38, -3e38] as [Float]) : Float(generator.uniform() * 2e4 - 1e4)
+                case 6: return Float(generator.uniform() * 8 - 4) + (random(20_000) == 0 ? 12 : 0)
+                default: return random(64) == 0 ? Float(random(4)) + 8 : -.infinity
+                }
+            }
+            var p = SamplingParameters()
+            p.temperature = pick([1e-38, 1e-6, 0.05, 0.6, 0.7, 1, 1.5, 100, 3e38])
+            p.topP = pick([1, 0.95, 0.8, 0.1, 1e-7])
+            p.topK = pick([1, 2, 20, 40, 63, 64])
+            p.minP = pick([0, 0, 0.05, 1])
+            p.presencePenalty = pick([0, 0, 1.5, 1e30])
+            p.frequencyPenalty = pick([0, 0, 0.5, .infinity])
+            var generated: [Int: Int] = [:]
+            var sparse = ReferenceSampler(seed: pick([0, 7, .max, UInt64(random(1 << 30)) << 30]))
+            var full = sparse
+            for _ in 0..<30 {
+                let token = try sparse.next(logits: logits, parameters: p, generated: generated)
+                guard token == (try full.nextFull(logits: logits, parameters: p, generated: generated)),
+                    sparse.random.state == full.random.state
+                else { throw EngineError("Sparse sampler differs: vocabulary \(vocabulary), kind \(kind), \(p)") }
+                generated[token, default: 0] += 1
+                draws += 1
+            }
+        }
+    }
+    guard draws >= 2_000 else { throw EngineError("Too few sparse draws: \(draws)") }
+}
+
+/// `--bench-sampler [calls]`: median ms per `next` at 248,320 and 129,280 for greedy, the sparse branch (top-k 20,
+/// top-p 0.95, temperature 0.6) and the full path, on uniform and heavy-tailed logits.
+func samplerBench(_ arguments: [String]) throws {
+    let calls = arguments.first.flatMap(Int.init) ?? 400
+    for vocabulary in [248_320, 129_280] {
+        var generator = SplitMixStream(seed: 5)
+        let uniform = try ReferenceSampler.syntheticLogits(vocabulary: vocabulary, seed: 3)
+        let cauchy = (0..<vocabulary).map { _ in Float(tan(Double.pi * (generator.uniform() - 0.5))) }
+        for (name, logits) in [("uniform", uniform), ("cauchy", cauchy)] {
+            var p = SamplingParameters()
+            (p.temperature, p.topK, p.topP) = (0.6, 20, 0.95)
+            var greedy = p
+            greedy.temperature = 0
+            var sampler = ReferenceSampler(seed: 9)
+            func median(_ body: () throws -> Int) rethrows -> Double {
+                var times: [Double] = []
+                var sink = 0
+                for _ in 0..<calls {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    sink &+= try body()
+                    times.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+                }
+                if sink == -1 { print(sink) }
+                return times.sorted()[calls / 2]
+            }
+            let g = try median { try sampler.next(logits: logits, parameters: greedy) }
+            let s = try median { try sampler.next(logits: logits, parameters: p) }
+            let f = try median { try sampler.nextFull(logits: logits, parameters: p) }
+            print(
+                String(
+                    format: "vocabulary %d %@: greedy %.4f ms, sparse %.4f ms, full %.4f ms, sparse - greedy %.4f ms",
+                    vocabulary, name, g, s, f, s - g))
+        }
+    }
+}

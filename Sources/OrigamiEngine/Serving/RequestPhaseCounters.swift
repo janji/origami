@@ -76,7 +76,7 @@ package struct RequestPhaseCounters {
                     "prerouting_false": Double(p.predictedFalse), "prerouting_covered": Double(p.coveredDemand),
                     "prerouting_dropped_no_slot": Double(p.predictionsDroppedNoSlot),
                     "prerouting_refused_queue": Double(p.predictionsRefusedQueue),
-                    "prerouting_gated": Double(p.predictionsGated),
+                    "prerouting_gated": Double(p.predictionsGated), "prerouting_skipped": Double(p.batchesSkipped),
                 ]) { $1 }
             }
             if let reads = timing.reads {

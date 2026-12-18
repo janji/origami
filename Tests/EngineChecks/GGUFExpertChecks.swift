@@ -366,7 +366,8 @@ func ggufExpertManifestBounds() throws {
 /// The hot copy of GGUF experts (`HotCopy.qwenKeeper`, a low-bit variant's): a record in the copy is its layer's own
 /// bytes, not the cache slot's (the largest layer's), an expert the pruned GGUF lacks has none, and
 /// `PackStore.readInternalExpert` fills a slot with the same bytes from the copy as from the GGUF (the slot's padding
-/// zeroed over what it held), counting the copy's reads and bytes; a key the copy lacks is read from the GGUF.
+/// zeroed over what it held), counting the copy's reads and bytes; a key the copy lacks is read from the GGUF. Given a
+/// slot's room, a copy read is whole 4 KiB pages (W6): the record's CRC still matches, and the bytes equal the GGUF's.
 func ggufExpertsHotCopyMatchesGGUF() throws {
     let root = CheckFixtures.scratch.appendingPathComponent("gguf-hot-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -386,13 +387,16 @@ func ggufExpertsHotCopyMatchesGGUF() throws {
             && model.hotCopyRecordBytes(10) == nil && model.expertsLocation.path == path,
         "a copy's record is not its layer's own bytes")
     func read(_ store: PackStore, _ key: Int, original: Bool = false) throws -> [UInt8] {
-        var slot = [UInt8](repeating: 0xff, count: PackStore.expertBytes)
-        try slot.withUnsafeMutableBytes {
+        var slot = [UInt8](repeating: 0xff, count: ExpertSlotShape.slotBytes(record: PackStore.expertBytes))
+        try slot.withUnsafeMutableBytes { whole in
+            let record = UnsafeMutableRawBufferPointer(rebasing: whole[..<PackStore.expertBytes])
             original
-                ? try store.readExpert(layer: key / ModelContract.experts, expert: key % ModelContract.experts, into: $0, source: .original)
-                : try store.readInternalExpert(ExpertKey(layer: key / ModelContract.experts, expert: key % ModelContract.experts), into: $0)
+                ? try store.readExpert(
+                    layer: key / ModelContract.experts, expert: key % ModelContract.experts, into: record, source: .original)
+                : try store.readInternalExpert(
+                    ExpertKey(layer: key / ModelContract.experts, expert: key % ModelContract.experts), into: record, room: whole.count)
         }
-        return slot
+        return Array(slot[..<PackStore.expertBytes])
     }
     let source = try PackStore(model: model)
     let copy = try HotCopy.write(
@@ -404,9 +408,15 @@ func ggufExpertsHotCopyMatchesGGUF() throws {
     let expected = try (keys + [3]).map { try read(serving, $0, original: true) }
     try ggufRequire(Set(expected).count == 4 && expected[2][small...].allSatisfy { $0 == 0 }, "the fixture's records do not differ")
     serving.attachHotCopy(HotCopy.open(folder: copy.folder, identity: PackStore.hotCopyIdentity(model), source: serving))
+    let held = keys.map { model.hotCopyRecordBytes($0)! }
+    try ggufRequire(held.contains { $0 % 4096 != 0 }, "no record of the fixture ends inside a page")
+    let before = serving.attachedHotCopy!.file.readBytes
     for (index, key) in keys.enumerated() {
         try ggufRequire(try read(serving, key) == expected[index], "record \(key) from the copy differs from the GGUF's")
     }
+    let pages = serving.attachedHotCopy!.file.readBytes - before
+    try ggufRequire(
+        pages == UInt64(held.map { ExpertSlotShape.slotBytes(record: $0) }.reduce(0, +)), "copy reads took \(pages) bytes, not whole pages")
     let status = serving.status()
     try ggufRequire(
         status.hotCopyReads == 3 && status.hotCopyBytes == UInt64(2 * layout.layers[0].bytes + small),

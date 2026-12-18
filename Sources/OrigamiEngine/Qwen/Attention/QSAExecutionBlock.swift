@@ -209,8 +209,17 @@ package final class QSAExecutionBlock {
                 output: s[output], partials: s.optional(partial), plan: plan, simdMatrix: simdMatrix)
         }
         try project(w.queryGate, input: inputBF16, output: .qsaQG, partial: .qsaQPartial, width: hidden, count: 2 * width)
-        try project(w.key, input: inputBF16, output: .qsaKey, partial: .qsaKPartial, width: hidden, count: 512)
-        try project(w.value, input: inputBF16, output: .qsaValue, partial: .qsaVPartial, width: hidden, count: 512)
+        // One row: key and value in one tile8 dispatch (each the one-matrix kernel's bits), as the shared gate and up.
+        if try tileRows != 1
+            || !kernels.encodePairedDecodeProjection(
+                command, input: inputBF16, width: hidden,
+                first: .init(words: w.key.words, scales: w.key.scales, biases: w.key.biases, rows: 512), firstOutput: s[.qsaKey],
+                second: .init(words: w.value.words, scales: w.value.scales, biases: w.value.biases, rows: 512),
+                secondOutput: s[.qsaValue])
+        {
+            try project(w.key, input: inputBF16, output: .qsaKey, partial: .qsaKPartial, width: hidden, count: 512)
+            try project(w.value, input: inputBF16, output: .qsaValue, partial: .qsaVPartial, width: hidden, count: 512)
+        }
         try dense.encodeRows(
             command, input: inputFP32, weights: w.index, output: s[.qsaIndexQK], partials: s.optional(.qsaIndexPartial),
             rows: tileRows, width: hidden, outputs: 640, outputBF16: true)

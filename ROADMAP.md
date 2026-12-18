@@ -1,962 +1,778 @@
 # Origami roadmap
 
-The single work queue for Origami: everything to test or build next, most urgent first. Work top to bottom; inside a tier, entries are ordered by value per effort. When an entry ships, delete it here and mention it in CHANGELOG.md.
-IDs: H = phase 0, S = foundations, F = faster with identical output, N = opt-in (changes output), R = reliability, P = release, O = 3.5 optimization waves. Size is relative effort for agent-driven work, where most of the time goes into validation: S = hours, M = a day or two, L = several days. "Audit O29" and similar refer to entries in the 2.4.x audit queue.
+The single work queue. Since 2026-12-16 it holds one plan: only what is worth testing toward the owner's speed goals.
+Cheap gates come first, real-model tests sit in two grouped windows, and nothing is built before its gate passes. A
+failed gate closes its item in one line. With agents in parallel the plan takes about 19–23 hours of wall clock if the
+gates fall as the audit expects, and up to about 31 if every gate passes. The owner allows more than 24 hours when it
+pays (2026-12-16).
+
+The earlier queue and its records are the 3.3.9 roadmap: `git show e91e1ae:ROADMAP.md` (tag `v3.3.9`). The IDs that
+code, docs and the changelog cite are found there: S1, R2, C5, D4, N7, O1–O17, and sections 0.5–0.24, 7 and 8. Older
+IDs (R14, R19) are in earlier history: `git log -S'R14' -- ROADMAP.md`.
+
+The audit behind this plan is in `~/origami-335-kit/audit-20261216/`; its README lists the files. It had:
+
+- 18 analysts and 3 strategists;
+- a skeptic for each of 32 candidates, and a second one for the 21 that the first kept;
+- a critic;
+- an independent review by Antigravity (Gemini 4 Neon). Its 47 new or conflicting findings were checked the same way,
+  and 5 were kept.
+
+On 2026-12-17 the owner asked whether all available memory is claimed and swap avoided. The answer is the memory
+part of section 1, with items W18 and W19; its records are `findings/ram-study.md` in the same folder. That study was
+cut short by a usage limit: it rests on measured outputs and a read of the code, and no skeptic has checked it.
+
+Every number below comes from there.
 
 ## 0. Rules of the road
 
-**Where time goes today** (M2 Pro, 32 GB: the only Mac that has ever run Origami)
-- DeepSeek in real use: 0.55 tok/s at ~59K context, median 142 s to the first token. 89% of the time is generation, and nearly all of that is waiting for expert reads. The GPU is a small share.
-- About 47% of loaded bytes come from the external drive, which sat at a hard 125 MB/s cap 38–74% of the time (the SSD slowing down on heavily read blocks; see H1).
-- GLM: ~0.48 tok/s at 8K; 78% of loads come from the external drive and RAM cache hits are only ~2%. Qwen: ~7.5 tok/s, about 1.5x SlotStream.
-- DeepSeek usage counters (12M expert uses): the RAM cache (~1,000 records of 18.8 MB) covers ~45% of uses; ~2,000 records ~62%; ~3,500 records 75%; ~6,350 records (RAM plus a ~100 GB fast copy) 90%. So a ~100 GB fast copy on the internal SSD would cut the external drive's share from ~40% to ~10%.
+**Goals** (owner, 2026-12-16; ideals to aim at, not gates)
+
+| | Exact | Not exact, comparable in intelligence |
+|---|---|---|
+| Qwen3.8-Flash-Next | 15 tok/s | 20 tok/s |
+| GLM-5.3-Flash | 8 tok/s | 10 tok/s |
+| DeepSeek-V4.1-Flash | 8 tok/s | 10 tok/s |
 
 **Rules**
-- The drive is fixed and the fast copies are grown; timings taken before 2026-11-10 are not trustworthy.
-- Exact by default. "Output unchanged" means identical tokens, logits and state. Anything that changes output is opt-in and needs its quality measured on checkable tasks.
-- Measure carefully: one benchmark at a time. Never compare single runs that differ by less than ~50% unless the read test shows the drive healthy. Prefer bytes read per device, cache misses and interleaved A/B/A/B repeats. Use production-like settings: automatic memory and a large fast copy.
-- Stop spending effort on: cache eviction policy, draft/speculative decoding (until the drive is fixed), megakernels, expert substitution, delta loading, decode read coalescing, lossless compression of expert bytes. Reasons are in sections 7 and 8.
-- Keep experiments small. No evidence folders in the repo.
-- Every experiment switch either becomes the default or is deleted within one release. There are 60 environment switches today.
-- Keep all three models advancing together. The shared streaming core (S1) is what makes that cheap.
-- This file is the only queue.
 
-## 0.5 Where the time goes (measured 2026-11-12 to 2026-11-17)
+1. **Phases in order, tracks side by side.**
+   - Inside a phase, agents work in parallel on files that do not overlap.
+   - Timed runs share one slot: one bench, replay or leg at a time, and no compile while it runs (the kit's lock).
+   - Each item's result goes into its State.
+2. **Exact by default:** identical tokens, logits and state.
+   - A change that changes replies is opt-in. It must pass the owner's bar of 2026-12-08: at least 10% faster than
+     exact, and at most 1 point of exact's next tokens lost per 8% of speed.
+   - The bar is measured along exact's reply, on replayed agent turns:
+     - at least 2,900 scored positions over 7 turns per leg;
+     - a reply cap of 2,048;
+     - every position of a reference whose `reasoning_closed_by` is set left out (the think closer still forces at
+       1,024 thinking tokens, or on a repeat);
+     - every reference run first, then the exact agreement leg, then the own-reply speed legs as exact, level, exact,
+       level;
+     - at most 1% of the positions where exact was at least 0.9 sure may flip.
+   - A level that passes then runs **B2**, the 12 checkable tasks. It passes at 11 of 12 or more, with `agent_ci` and
+     the four code tasks among them, and no reasoning after `</think>`.
+   - B2 screens for breakage; it cannot prove comparability (12/12 against 10/12 is p 0.48).
+   - Another build of a model is judged on B2, and the owner chooses.
+3. **Decide on counters, never on tok/s.** tok/s moved 6–23% between loads of one build.
+   - These repeat within 0.5%:
+     - Qwen's kernel ms, `decode_gpu_union_seconds − decode_armed_stall_seconds` (CV 0.2% with the hot copy, ~0.5%
+       without);
+     - misses and bytes per drive along an equal memory path (within 0.1%);
+     - the Family's decode-only GPU time, `phase_counters.decode.drive_activity.wall_seconds.gpu`. The serve log's
+       per-reply seconds include prompt work.
+   - These are noisier:
+     - Qwen's host ms: CV 6.7%, because it tracks misses. Less 0.85 ms per layer-0 miss, it is good to ~0.14 ms;
+     - stall per miss: 2.3% with the copy;
+     - the Family's read wait per MB per drive: 4–13%.
+   - So:
+     - a kernel change needs one load per arm;
+     - a host change, judged as kernel + host at equal misses, needs one load to see 3% and 2–4 loads to see 1 ms;
+     - a read change needs about 9 legs per arm to see 3% on Qwen, with the copy state fixed;
+     - a Family read change needs a replay (W7) before any live pair.
+4. **Pin what moves** (the owner's word, W1).
+   - One explicit `memory_limit` per model, below what the window's Mac holds that day without a cut.
+   - The same hot-copy state in every leg of a comparison, with the test folder's memory history set aside.
+   - Nothing else loaded: Pi paused, llama-swap's 35B unloaded, production stopped.
+   - `origami refresh --model <name>` right before each DeepSeek window (280 s or more), and each leg's model-drive slow
+     share recorded.
+   - A leg with a memory cut or swap is discarded. A change to memory planning gets one more leg in automatic mode.
+5. **Window safety.**
+   - The kit's `guard.sh` runs throughout.
+   - A new binary reads the model drive only as the kit's launchd job behind the launcher. Started from a shell, it
+     raises the Removable Volumes dialog, which hangs the drive for production too.
+   - Nothing compiles during a timed run.
+   - Production's data folder is never written without the owner's yes (W1b).
+6. **Gate before build, and rank the builds.** This is the plan's own rule, derived from the audit's "about 1% of a
+   token for a few hours".
+   - Build an item only when its gate shows about 1% of a token or more for each 2–3 hours of build. For first word,
+     the line is 1 s a turn or 5% of a long prompt.
+   - Phase C builds what passed in order of gain per build hour. An item that clears the rule is built even past 24
+     hours.
+   - A kernel change is shown bit for bit first: a twin kernel compared with memcmp, as `--bench-gather-tiles` and
+     `gguf_queued_decode_matches_joined` do.
+   - Until a live counter confirms it, a bench gain counts live at 0.16–0.59 of itself on Qwen (B6; c1b925c kept 0.19)
+     and at 0.5–1.0 on the Family's critical path.
+   - Nothing on the non-exact path is built before the drop leg (W11) passes.
+7. **One release.** A change to a file the arithmetic digest covers makes that engine's saved prompts read again once.
+   `QualityDial.swift` is covered for every engine, and `GGMLMatrixKernels.swift` for Qwen's GGUF and the Family.
+   - So changes ship together: the digest, one full suite, one release build, one deployment, one push (W20, W21).
+   - Merge, deployment and the push are the owner's.
+8. **Experiment switches** become the default or are deleted within one release (`docs/switches.md`). Three are
+   overdue:
+   - `origami_thinking_only`, closed by arithmetic: 85–94% of a level's loss is in thinking;
+   - `origami_tune.delayed_experts`, closed by measurement: it lost 5–7 points and was slower than exact;
+   - `origami_tune.family_short_read_ahead`, which W16b uses first as its A/B key.
 
-Kept as the record behind the entries below, not as a queue. The ideas in it that were not built (items 5, 9 and 10, and the leftovers of 11a and 11b) are parked with section 7.2 and reopen with a real-model round on a healthy drive.
+   Deleting them (about 190 references in 20 files) is housekeeping for the release W20 makes. It is not a speed item.
+9. **Do not retest without new evidence.** Each of these was closed with numbers on 2026-12-16 or before. Reasons and
+   reopen lines are in the audit folder. A killed candidate had one skeptic; *contested* means one skeptic kept it and
+   the other killed it.
+   - **Levels:**
+     - every Qwen skip level: with the copy, the read wait is 31 of 96 ms, so removing all of it is +42%. That is worth
+       5.3 points, against 7.3–13.6 lost;
+     - levels scoped to thinking;
+     - importance-ordered half experts;
+     - fewer experts per token;
+     - drafting and batched forced tokens;
+     - early exit;
+     - the substitute level: 111–127 ms, closed by O52;
+     - background reads for the drop level, which need 5.1–6.5 GB/s for 3–4%.
+   - **Qwen host and kernels:**
+     - host bookkeeping: memory probes, eviction scans (*contested*), hit pinning, file checks, keep-alive waits, the
+       readout tail and the GDN pool drain. Each is under 1% of a token, and the whole menu is at most 2.8 of the
+       8.6 ms;
+     - the late tile, the down lanes and the 65K step;
+     - BF16 router and index weights: 1.1–1.6 ms, counting the ~94 slots they free, for 5–8 h of build. That is under
+       rule 6, though both of Antigravity's skeptics kept it;
+     - the second pre-routing guess: about 1% of a token for more than 10 h.
+   - **Memory:**
+     - limits near the ceiling, which swap or get cut;
+     - a lower automatic floor, until W19 measures it;
+     - wiring the cache: already done, see section 1;
+     - lossless compression of experts in memory: the quantized bytes are near random. The bound is 0.6% on the 1214
+       and 2.3% on Qwen;
+     - cache admission by expert size: at most 1.4% fewer misses on the 1214, and Qwen's nine size classes are in;
+     - a threshold on swap cuts: the cuts after a swap increase under 64 MiB cost about 0.1 GB on average;
+     - shrinking while idle: a loaded model is idle 8% of its loaded time, and an unload already returns 17 GB;
+     - Qwen's planned bounds and the `max_tokens` hold (*contested*): the room join found no Qwen tokens with 2.5 GB of
+       headroom on this Mac;
+     - Qwen memory legs (*contested*);
+     - the measured-start margin and growth gate: under 0.1%;
+     - the Family overhead ratchet;
+     - the phantom bounds.
+   - **Reads:**
+     - decode records split or aligned on Qwen: measured −4% and −8% on two drives;
+     - aligned reads on the Family: at most 1.1% realistic, 2.5% bound. They reopen only through W7's variant;
+     - demand-first on the Family: tried twice;
+     - guesses fired at demand submission: tried three times;
+     - more lanes, chunking and coalescing;
+     - a purgeable expert tier;
+     - a drive refresh as a speed item. It stays maintenance: −6 to −9 ms for about an hour.
+   - **Family kernels:**
+     - the values and indexer parts of F-kernels;
+     - the single-row cleanups and the guess moved off the router wait (*contested*), unless W3 reopens them.
+   - **First word:**
+     - the split of Qwen's short-turn prompts: 0.4–1.25 s for 6–10 h;
+     - the prior save wait, whose stated mechanism does not hold.
+   - **Builds:**
+     - the Qwen Coder prune: about 0 (−3% to +3%) at the same memory. It reopens if the owner asks for a coding build;
+     - a GLM prune download;
+     - lower-bit Qwen builds (owner, 2026-12-08).
+   - **Other:**
+     - branch `3.5`'s items as built;
+     - exact cache policy;
+     - the hot copy's ranking, which already puts the most-missed experts first;
+     - new counters (*contested*): the records already give what the gates read;
+     - a harder task set than B2 (*contested*). It reopens only if the owner names a margin (W1g).
 
-A day and a half of 3.1 work went into the shared core, cleanup and reliability; the only speed gained in code is prompt reading on GLM and DeepSeek (17–28%). Decode is unchanged. On the healthy drive the old premise ("nearly all time is waiting for reads") no longer holds everywhere: decode on GLM and DeepSeek reads 3.6 and 2.7 GB per token at about 3 GB/s, one drive's ceiling; prompt reading runs at 1.7–3 GB/s, below what the drives can deliver, and one kernel change cut GLM's first token 78 → 63 s at the same bytes; Qwen decodes at 2.1 GB/s, below the ceiling. Work in this order, and start no speed item without a breakdown that shows what it can gain:
+## 1. Where the time goes, and what the goals need
 
-Measured 2026-11-12 with the standard benchmark (production-size copies, clean drive; times less slow seconds):
+**A written token today** (M2 Pro, 32 GB; other apps hold 8–10 GB, so Origami gets 17–24 GB).
 
-| | 2,500-token prompt | 200-token decode | 7,700-token prompt |
+| Build, setting | tok/s | A token | With nothing read |
 |---|---|---|---|
-| GLM | 50 s at a 21.5 GB limit: GPU busy 40 s, read wait 3 s. 78 s at 30 GB: memory pressure turns prompt read-ahead off (read wait 39 s) | 1.15 tok/s: read wait 80%, GPU wait 19%; both drives busy all the time at 2.2 and 1.5 GB/s, under their ceilings; 3.4 GB read per token at a 38% cache hit rate | 176 s: GPU busy 121 s, read wait 57 s |
-| DeepSeek | 104 s: read wait 54 s, GPU busy 42 s, host and unwaited GPU work 33 s | 1.52 tok/s: read wait 73%, GPU wait 25%; drives at 1.8 and 1.3 GB/s | 158 s: GPU busy 88 s, read wait 57 s |
-| Qwen (20 GB copy) | 34 s: GPU busy about 28 s | 7.3 tok/s at about 73% GPU use | 62 s at 91% GPU use |
+| Qwen IQ3_XXS: agent turn at ~43K tokens, sampled, hot copy, 24.4 GB cap (3.3.9 kernels) | 10.5–10.6 | ~94.5 ms = kernels ~52 + stall ~31 + host 8.6 + sampler 2.4. The stall is 4.2 + 0.379 ms × ~70 reads (52.7 used experts, 17.3 wrong guesses) | 63.3–63.7 ms |
+| Qwen IQ3_XXS: short warm prose, greedy, no copy, 13.4 GB of cache (kit, 16 Dec) | 13.25 | 75.5 ms = 48.2 + stall 22.9 on 28 misses + 3.9 + 0.4 | 54–56 ms |
+| Qwen IQ3_XXS as production stands (no Qwen copy) | 7.4–9.9 | a miss costs 0.53–1.04 ms instead of 0.38 | |
+| DeepSeek 1214 UD-IQ1_M: 3.3.9, 104 GB copy, 25 GB, ~50K tokens | 4.41–4.43 | ~226 ms = reads 131 + GPU wait 85 + host 8 + 1. GPU work is 108–116 ms; the shared and resident experts run under the reads | ~100 ms near 0K; ~108.5 at 48K |
+| DeepSeek 1017 Coder IQ2_XXS (production 12–13 Dec, copy, 13.8 GB of experts) | 5.08 (5.39 at 16–17 GB) | ~197 ms = reads ~102 + GPU wait ~86 + host ~9. GPU work is ~111 ms | ~113 ms |
+| GLM UD-IQ3_XXS (3 Dec, 70 GB copy; no GLM build is on the drive now) | 1.6–2.4 | GPU ~116 ms + reads ~300 ms | 125–129 ms (GPU 116–120 + host ~9) |
 
-The copies buy +46% decode speed on GLM, +35% on DeepSeek, +15–24% on Qwen, and 18–21% on prompts. Raising GLM's limit to 30 GB bought nothing in decode and cost 57% on the prompt.
+Production's 1214 copy was 97 GB on 16 Dec. At 0.40 ms a token per GB, that is about 2.9 ms more than the 104 GB base,
+so window legs measure their own base.
 
-So: first-token time is mostly GPU work on all three models; decode on GLM and DeepSeek is reads on two drives that are both below their ceilings, then GPU wait. In this order:
+**What bounds each build.**
 
-1. (Shipped: prompt read-ahead survives memory pressure. A request that starts under memory pressure still decodes with a small cache until pressure clears — 0.93 against 1.17 tok/s on GLM in one run; the cache should regrow toward its budget once it is safe. S.)
-2. **Prompt reading on GLM and DeepSeek is bound by reads and the GPU, not by host work.** Shipped: grouped expert runs, the faster attention-value kernel, honest timing notes (the "host time" was a full GPU queue and read waits that were not counted; the request thread computes 1–2% of the time). A 2,500-token DeepSeek prompt reads about 180 GB with the model drive busy over 90%. Long prompts now read each layer once (the prompt borrows working memory from the cache). Levers left, in order: (a) **check the decode after a long prompt**: memory pressure cut the budget during the 7,700-token prompt on both models (cache 14.2 → 12.3 GB on DeepSeek, 10.0 → 9.5 GB on GLM afterwards), and GLM's GPU time rose 14 s in the one run; measure a long prompt followed by a decode and lower the loan's cap (half of the cache today) if the cache does not come back. S. (b) more of each model on the internal drive (item 7). (c) price the kernels behind the few 26–43 ms command buffers so they split (layer 0 KDA on GLM, expert and dense buffers on DeepSeek). S. Opt-in candidate: route DeepSeek's runs of 8 rows or fewer through the larger kernel (17% of its prompt GPU time; changes sums). Decode guesses: ranks are judged by the reads they start (DeepSeek waste 40 → 24 GB per 200 tokens at the same speed) and GLM's guess is on by default (about 12% less decode time with slow-drive seconds left out — confirm on a freshly refreshed drive). Scored on real routing traces: the cross-layer guess names 61–69% of misses; the previous token's routing and usage counters name almost none (those experts are in memory); a learned correction was not estimated (the trace has no hidden states).
-3. **Decode reads: move bytes to the copy drive.** Measured on the real files (burst replay): the engine already reads each layer's records at the drives' ceilings (internal 3.2–4.2 GB/s, external 2.9–3.0 GB/s), and splitting records into chunks or a contiguous layout changes nothing (0.90–1.04x). What bounds a layer is the external drive, which takes 15 ms while the copy drive finishes in 9 ms and waits. A split where both finish together would cut decode read wait by about a third: that needs a larger share of misses held by the copy (larger copies: F11) or another fast drive (F10).
-4. **DeepSeek's 33 s of host time** in a 104 s prompt: find it.
-5. **Qwen's GPU work** (prefill and decode are GPU-bound): profile, then Qwen's exact fusions (parked, section 7).
-6. Decode GPU wait (175 ms per token on GLM and DeepSeek): dispatch count (F8; the keep-alive's rest is parked in section 7).
-7. A second fast drive or larger copies (F10, F11); memory (N5); the opt-in modes (N4: on Qwen the fast modes read a third of the bytes at 10 and 9 of 14 tasks correct against 12).
+- **Qwen.** The stall is the bytes of every read at the internal SSD's ~3.3 GB/s (3.2–3.4), through one drive. A
+  quarter of those bytes are wrong guesses.
+  - Each GB of expert cache saves 2.0–3.8 ms.
+  - The kernels run at memory bandwidth for the dense weights, and are compute-bound for the IQ experts.
+  - The 8.6 ms of host time has no item: its whole menu is bounded at ~2.8 ms.
+- **DeepSeek.** The GPU work on the critical path (77 ms: attention, mixes, routers, missed experts) and the reads run
+  one after the other. About 107–110 ms of the 226 ms token is attacked by no item:
+  - ~89 ms of drive work that both drives would need even running together. Only fewer bytes a token move it: more
+    memory, or the Coder build;
+  - 10–13 ms of the missed experts' IQ1_M kernels. W3's per-kind table decides whether an exact IQ1_M item enters the
+    next plan;
+  - 8 ms of host time.
+- **The copies on the internal SSD.** Production has no Qwen copy.
+  - It rebuilds at Qwen's next load by taking about 22 GB from the idle DeepSeek copy.
+  - That costs DeepSeek about 8.8 ms a token until its copy regrows, and the regrowth re-reads hot blocks from the
+    throttling model drive.
+  - The owner's serving mix decides. The bytes are in the records (`hot_copy_expert_bytes`).
 
-From a survey of other SSD-streaming engines (2026-11-14; ds4/DwarfStar, Slotstream, InferSSD, oMLX, Strata, DeepInfer-Mac, TensorFold, flash-moe, llama.cpp, and the offloading papers): where numbers are comparable, none decodes faster than Origami at exact 4-bit output on a similar Mac (Qwen 7.3 tok/s here against 4.1–6.2 on 32 GB Macs elsewhere; DeepSeek 1.52 against 1.2–1.35 on a 24 GB Mac); faster figures come from 2–3-bit packs, fewer experts, or Macs with much faster drives. Their self-reported numbers were not reproduced. Queued from it:
+**Where the Mac's memory is** (17 Dec, production serving the 1214 at an explicit 25 GB limit)
 
-8. **Run each expert once per prompt call**, not once per 2,048-row slice (ds4, Strata, oMLX use 4,096–8,192-row chunks; Strata measured 700 → 1,100 prompt tok/s). Exact if the matrix kernel's per-row sums do not depend on the row count: test that bitwise first. Part of item 2.
-9. **A learned correction to the next-layer guess** (Slotstream: a per-layer linear correction lifted agreement 0.73 → 0.80 and cut decode reads 9%, identical output). Could make GLM's guess worth turning on. Needs captured hidden states and routing; limited by drives already at their ceilings. M.
-10. **Agent turns on a long saved prompt** (two days of real agent traffic on Qwen at `faster`, 2026-11-22 to 24; conversations to 98K tokens, 97–99% of each prompt restored). Every turn still waits 18–30 s for its first token: reading the 0.7–1.9K new tokens touches 200–400 of each layer's 512 experts while the cache holds about 15% of the model, so a turn reads 52–75 GB, a quarter to 40% of it from the model drive. First lever: the whole model on the copy drive (F11; a full Qwen copy is about 68 GB). Then measure, not yet done: (a) replies under about 800 tokens miss 90–100 experts per token against about 60 in long replies — whether the prompt read displaces the reply's experts (the reuse policy is reset at each decode start) needs an A/B on the real model with identical output; (b) a server that is unloaded when idle (an on-demand gate) starts every load with an empty Qwen cache — a warm-up at load like the Family engine's was not built, since the first prompt read fills the cache anyway. Seen 2026-11-24 with the whole model on the copy drive: (c) one agent conversation (20–35K tokens, two images) wrote 6.1–6.8 tok/s for nine minutes, replies of 1,000–1,600 tokens included, with about half the writing time waiting for the hot copy and 72% of expert reads from memory, where short prose prompts on the same load write 13 tok/s at 88% (cache 13.4 GB of a 21.6 GB budget). 3.1.7.1 says so on the page (`memory_full`); what such a conversation routes to, and whether more of the budget can go to the cache, is not measured. M.
-11. Opt-in: **published calibrated low-bit experts.** `faster` and `fastest` skip experts (10/14 and 9/14 tasks on Qwen); `expert_bits 2` is Origami's own uncalibrated requantisation. Measured on Qwen (2026-11-14, only the experts swapped, 40 prompts, exact = 12/14 tasks): ISTA GSQ-RCO **IQ3_XXS** 12/14, 94.9% next-token agreement, 17% fewer bytes per token; ISTA **Q2_0** 12/14, 91.2%, 65% fewer bytes, records half the size (1.38 MB against 2.76 MB); `expert_bits 2` 90.0%, larger and 1.5x slower prompt kernels than 4-bit. Every GGUF type runs 20–30% faster than 4-bit in prompt kernels and the same at decode. Both files match our checkpoint. Order:
-    - a. Shipped for Qwen: queued decode for GGUF experts and `origami model add <experts.gguf> --base <model>` (Q2_0: 12/14 tasks, about 14 tok/s warm). The hot copy for this mode shipped in 3.1.2 (records of each layer's own size). On the real IQ3_S file (2026-11-20, one request, 2,517 prompt tokens and 220 written, saved prompts cleared): the same reply with and without the copy; a 6 GB copy (2,872 records) served 12% of expert reads and the model drive's share fell from 41% to 29%; a 40 GB copy holds 19,554 of the 24,576 records. Speed not measured: compare decode speed and bytes per drive with and without it, drive healthy. Left: per-layer slot sizes for mixed-size files (IQ3_XXS stalls 23 ms per token on reads); MTP for this mode; a variant added with `model add --base` does not take its base's `hot_copy` size; `model list` shows the variant's size as the base's; a base whose router is stored quantised is refused rather than compared; no model-free check covers the server's status JSON. One open point: reading a queued group's record count inside the kernel gave stale values in layers whose ten experts were all cached, cause not understood; the count now comes from the indirect grid like the 4-bit kernels.
-    - b. GLM and DeepSeek: `model add <experts.gguf> --base <model>` shipped. **First real file, GLM with Strata's experts-only Q2_K/Q3_K file (2026-11-15):** pairs with `--yes` and loads; same checkpoint (same-expert correlation 0.96–0.99 against 0.00 for a different expert); 12 of 14 tasks against exact's 10 (noise at this size, no loss shown); 92.0% next-token agreement; with NO fast copy it decodes at 1.14–1.30 tok/s and reaches first token in 39–47 s, against 0.8–0.98 tok/s and 54–70 s for exact with its 70 GB copy (drive throttling during the runs); twice the cache slots. **With a 20 GB fast copy (clean drive):** 1.73–1.88 tok/s and 39 s to first token, against 1.19 tok/s and 56 s for exact with its 70 GB copy, and 1.03–1.19 tok/s for the variant with no copy; replies identical with and without the copy; the copy covered 52% of uses counted on the benchmark's own prompts, so real traffic will gain less. Shipped since: counts seeded from the base, refresh carries a variant and rewrites its experts file, status shows both files. Left: while a Qwen variant's refresh is unfinished nothing stops a server from starting its base; DeepSeek needs 115–132 GB (63 GB free on the model drive); drop Origami's own requantiser as a tier source.
-    - c. **The mixed mode: design (2026-11-16; nothing built).** Each expert has two records: the exact one and a published low-bit one (Qwen: 2.76 MB and 1.38 MB). Rule per token and layer, experts ranked by gate weight: the top expert is always exact (wait for it); any other expert uses its exact record if that is in memory, else its low-bit record if that is in memory, else a READ of the low-bit record once the experts ranked above it carry 0.6 of the weight, otherwise a read of the exact record. Nothing is skipped at this level (skipping stays in `faster`/`fastest`). An expert served low-bit gets its exact record read in the background at read-ahead priority, so experts used often become exact and only the cold tail stays low-bit. What it needs: (1) the cache holding both formats — a second slot size class in the shared slot core (the Family cache already runs several classes), with the class sizes set from miss statistics; (2) one layer command running a 4-bit group and a GGUF-kernel group with the reduction in rank order (Qwen's queued path can already run GGUF kernels on records the GPU looks up); (3) the read path choosing the file per expert; (4) a dial level, named so nobody takes it for exact. Costs to state plainly: replies then depend on what happens to be in memory, so two runs of the same prompt can differ; and the gain on Qwen is bounded by what is already measured (exact about 10 tok/s, all-low-bit 14). **Offline estimate (2026-11-16, recorded traces replayed through a simulated cache; scripts in the session scratch folder `mixed-estimate`):** with the background read of the exact record the mode is SLOWER than exact on all three models (Qwen −6 to −14%, GLM −25 to −32%, DeepSeek −14 to −25%): those reads load drives that are already busy and push other records out. **Drop the background promotion.** Without it, at the 0.6 threshold and nine tenths of the cache for exact records: Qwen +17 to +27% at 97.2–98.5% agreement, GLM +25% at 96.3–97.8%, DeepSeek +25 to +44% at 96.9–98.4% — speed clears the bar, agreement sits on it. A low-bit record in memory is used at any rank but the top, so a third to a half of uses go low-bit, not only a cold tail. Weak points: agreement is interpolated linearly from the all-low-bit figure (if errors add up otherwise Qwen falls to 95–96%); the Qwen trace is one prompt repeated; the GLM speed model is 10–18% generous; DeepSeek's low-bit size and read share are assumed. With a cache twice the size the Qwen gain mostly disappears. **Next, before building the cache work:** one real measurement of agreement — a hook that runs only the experts below the 0.6 line at rank 1 or lower through the low-bit kernel, everything in memory, at thresholds 0.4 / 0.6 / 0.8, against exact output on the 40 prompts. Build (1)–(4) only if that shows 97% or better at a threshold that keeps the predicted 15%.
-      - **Stage A measured on Qwen (2026-11-16; branch `mixed-stage-a`, not merged; switch `ORIGAMI_MIXED_EXPERTS`; 40 prompts forced along exact's replies, no hot copy, 24 GB).** Agreement with exact: 96.3% / 97.6% / 98.0% at the 0.4 / 0.6 / 0.8 weight line (0.8 on 12 prompts only: the drive dropped), all low-bit 91.3%: as the offline estimate said. Speed is half of exact (3.6 against 7.3 tok/s) with twice the bytes read (445 against 237 MB per token at 0.6). Two causes in the counters: the 1 GB low-bit cache holds about 740 records and hit 31% of 985K low-bit uses (680K reads of 1.4 MB), and exact misses did not fall (293K against 335K) because read-ahead still fetches the exact record of experts that end up low-bit (`prerouting_false` 180K against 67K) and the exact cache is 1 GB smaller. Open question before any slice B: an expert is needed exact at one token and low-bit at another, so the mode may widen the working set instead of shrinking it. With a 4 GB low-bit cache the 0.6 line still read 408 MB per token at 4.3 tok/s (exact 237 and 7.3). **Parked** (see section 7): the all-low-bit variant is the fast option.
-Checked and closed again: lossless coding of the 4-bit records (order-0 entropy of sampled hot-copy records: 7.68 of 8 bits on DeepSeek, 7.79 on GLM, so at most 3–4% saved; the 33% claimed elsewhere is for another weight format).
+- **Origami's memory is wired.** The expert slabs and the dense weights are locked with mlock, so macOS can neither
+  compress nor swap them. When this Mac swaps, the pages are other apps'.
+  - Qwen wires only on a Mac with 8 GB more than its cap: yes on 32 GB, no on 16 and 24 GB. That is a question for a
+    test on the 16 GB Air, in the next plan.
+- **The 32 GB:**
+  - Origami's engine holds 21–23 GB.
+  - Everything else has 12.8 GB of footprint, but only 3.5 GB of it is resident. The other 9.3 GB sits compressed or
+    swapped.
+  - Free memory is about zero. The compressor occupies 1.8–5 GB, and works at 30 MB/s while Origami serves.
+  - Nothing was swapped out in a 7-minute sample; 2.4 GB of swap was in use.
+- **The largest other owners:**
+  - 22 Claude Code sessions: 4.6 GB, 2.7 GB of it resident;
+  - macOS itself: 2.4 GB;
+  - Origami's front process: 1.35 GB, nearly all compressed;
+  - other services: 1.2 GB;
+  - the colima VM: 1.1 GB.
+- **The governor already claims what the Mac holds.**
+  - The budget averaged 21.1 GB of the 25 GB limit over 16.8 hours of work.
+  - Above 22 GB a squeeze begins every 17–21 minutes. At 21–22 GB one begins every two hours.
+  - The explicit limit held 2.6 GB more than automatic mode would have, and speed rose with it (W19).
+- **A cut takes the budget but not the memory** (W18).
+  - 68 of 70 cuts freed 0.0 GB at once.
+  - On average 1.47 GB of the 1214's expert slabs sat unwired but still allocated: neither cache nor free memory.
+- **What a GB of expert cache is worth:**
+  - Qwen: 2–4%;
+  - the DeepSeek Coder: about 7% (+0.257 tok/s);
+  - the 1214: 1–2.5% (+0.035 to +0.105 tok/s).
 
-12. **Qwen decode: half of each token is not GPU work** (measured on the real model 2026-11-14, split now in the request log). Per token, warm: kernels 53 ms, GPU stalled on late expert reads 44 ms, host-only gaps 13 ms; the first decode after a prompt adds 30 ms. Floor with no read waits: about 65 ms (15 tok/s). Qwen is the owner's daily driver, so in this order:
-    - a+b. One cause: **a memory limit the Mac cannot hold** (30 GB on a 32 GB Mac swaps; 25.77 GB gives 92–105 ms per token against 174–177). Shipped: the limit is a ceiling, recovery returns to the level that held, the limit this Mac can keep is suggested. `origami tune --memory` measures the fastest limit the Mac keeps (Qwen here: 25.5 GB; 27 GB was cut and swapped). Measured after the 2026-11-15 drive refresh: Qwen 24.0 GB (10.0 tok/s repeat; 25.5 GB the same within 3%), GLM 22.5 GB (1.3 tok/s), DeepSeek 22.5 GB (1.9–2.1 tok/s); 24 GB swapped on GLM and DeepSeek, 27 GB on Qwen. Only cuts macOS asks for count as cuts. Left: each limit is measured once, so repeat close calls; the first decode of a session at a too-high limit still collapses until history has three cuts; a hard-killed tune leaves the server at the trial limit until reload; GLM refuses to start below about 21 GB (one layer group gets fewer than its 16 slots) and says so only in the log; a saved result with no suggestion hides the level-that-held advice. S. Production's limits were set to the measured values on 2026-11-15. Shipped: automatic mode uses the measured limit, holds and climbs back after pressure, and marks a measurement stale. Left: run `tune --memory` in production's data folder for each model, then remove the explicit limits there (the owner's call); `memory_auto_measure` shipped (opt-in; proven on Qwen: starts by itself, a mid-run request is answered in 10.6 s and stops it, backs off a day) and the calibration now picks the highest kept limit (Qwen: 25.5 GB); not yet tried on GLM, DeepSeek or on battery; Cancel on an automatic run leaves the line saying "measuring" until the next try; a real squeeze by another app has only been checked model-free.
-    - c. **Starting reads earlier does not pay (2026-11-15, routing trace of 500 tokens and real-model A/B).** Reads are bound by latency (about 2.9 ms each), not by the drive's throughput, and a layer waits if any one of its reads is late: 69 of the late reads per token had already been guessed and started, 28 had not. A two-layers-ahead guess covers 64% of reads and started 17 per token earlier, but its extra router cost 6 ms of kernels per token and removed under one waiting layer: net loss. The same layer's previous-token routing covers 0% (those experts are in memory); co-occurrence two layers back 12%. What is left: lower latency per read (the internal copy: 1.5 ms against 2.3–2.9), and layers 0 and 1 (7–8 ms of GPU idle per token: layer 0 has no guess, layer 1's matches 47%): a token-to-layer-0 table covers 31% of layer-0 late reads (at most 1 ms); keeping both layers' experts in memory would cost 2.8 GB of cache worth more than it saves — not done.
-    - d. Copy size: 40 GB serves 85% of misses from the internal drive, 60 GB 99% (10 GB 29%, 20 GB 52%). A copy read takes 1.5 ms against 2.3 ms: 60 GB is worth 2–4 ms over 40 GB.
-    - e. Host-only gaps: shipped the greedy sampler shortcut (0.15 ms per token). The 3 ms readout is 2 ms of output projection that cannot be skipped. `decode_prerouting_margin` 0.1 is the default (12% fewer bytes per token, same speed).
+**What each goal needs on this Mac**
 
-Process: at most two agents at once; one full suite and one real-model round per batch of merges; sanitizer runs and repeat loops only for concurrency changes; roadmap and changelog once per batch.
-
-## 0.7 3.1 is complete: nothing is left to build (2026-11-18)
-
-Everything queued for 3.1 has shipped or been decided against; CHANGELOG.md says what shipped, sections 7 and 8 what was parked or closed and why. There is no queue left: what was not built is parked in section 7, each entry with what reopens it. The journey audit (J1–J91) and the outside review of 2026-11-17 are closed: every finding was fixed, decided or is listed below. A structured review of the whole 3.1 diff (pr-agent, twelve areas, then a second pass over its own fixes) ran on 2026-11-18: 47 findings, 38 real and fixed (most with a check that fails without the fix), 7 shown not real, 2 kept as decided (where the `tool_choice` instruction sits, section 7; GLM and DeepSeek closing the think block before `max_tokens`, the owner's decision of 2026-11-17).
-
-The final build was deployed on the development Mac on 2026-11-18 (the owner's word and permission; where and how to roll back: `AGENTS.local.md`). What 3.1 still needs is the owner's hands, nothing else:
-
-- **Release.** 3.1.1 is the release (section 0.8): the changelog is dated and the README has the clone address. Left for the owner: make the repository public and tag v3.1.1.
-- **A replug test** (audit J37): `stat -f '%d %i'` on a model file, replug the drive with another drive plugged in first, `stat` again. If the device number changes, nothing breaks (the volume UUID is noted per path and `origami relink` rebinds), but say so here.
-- **`origami relink` on a real renamed drive** (checked with stand-in folders only).
-- **The dashboard, live** (owner's order of 2026-11-15): a hot copy build from the page and its health line; a real download from the Add form; the page's macOS permission notice on a fresh binary and its "why was this slow" line on a real slow request (both were seen on the deployed build on 2026-11-18 in `/health` and `origami status`, the same data and rules; the page itself was not looked at).
-- **After a day of real use:** read the counters named in the limits review (sections 5 and 6 of the owner's copy) and redo the per-phase sum per model; no code is queued.
-
-## 0.8 3.1.1: a second Mac (2026-11-20)
-
-An M1 MacBook Air (16 GB, macOS 27, Command Line Tools 27 with Swift 6.4) with Qwen on an exFAT portable SSD over USB 3 (0.6 GB/s) installed 3.1.1 from the README and runs it: 0.8–1.3 tok/s, 15–23 s to the first word, 142–159 s for a 4,650-token prompt (the README's table). What that Mac showed is fixed in 3.1.1 (CHANGELOG.md): the crash of a Swift 6.4 build on its first request, the hot copy and prompt reuse on exFAT, the empty reply when the model process dies, the early `origami refresh` advice, the unbounded scan for other processes, two download notes and three checks. Left:
-
-- **Report the compiler fault to Swift.** A Void closure that only copies bytes, passed through a `rethrows` helper and specialized, ends in a tail call to `memmove` with a temporary in x21 (Swift 6.3.3 and 6.4, arm64, `-O`). `Tests/error-register-check.py` finds it in a binary; a ten-line reproducer is still to write. S.
-- **GLM and DeepSeek on a 16 GB Mac** were not run (200 and 500 GB of files). *Reopens when* someone has them on such a Mac.
-- **`context_dir` set by hand to an exFAT folder** still means no reuse at all (the in-memory frontier keeps an unlinked file there, which exFAT does not report as unlinked); `doctor` now says so. Keeping that file on the Mac's own drive would end it. S.
-- **`legacyOriginal`**, the expert mode that is the configuration default and that `ExpertExecution` refuses, is still in the planner's checks (25 places). Cleanup only. S.
-- The first request after a start takes about a minute on that drive even for 20 tokens (every expert is read once at 0.6 GB/s); nothing is queued for it.
-
-## 0.9 3.1.2: a hot copy for GGUF experts (2026-11-20)
-
-Shipped (CHANGELOG.md; the record behind it is in 0.5, item 11a). Seen at its deployment:
-
-- **A hard link made to a model file gives the model another identity.** The fingerprint binds each file's change time (`LocalModelIdentity.file`), and `ln` changes it: a low-bit variant whose experts file was hard-linked into another folder lost its counts, saved prompts, memory measurement and would have lost its hot copy (all keyed by the fingerprint; the files stay on disk under the old key). Removing the link changes it again. Either leave the change time out when size, modification time, birth time and inode are unchanged, or re-key what the old fingerprint owns at the next start, as `origami refresh` does. S.
-
-## 0.10 3.1.3: the next turn does not wait for the saves (2026-11-21)
-
-Shipped (CHANGELOG.md). Found by a comparison with Strata v0.2.17 on 2026-11-20, which answered a repeated 8K prompt in 1.2 s against Origami's 5.1 s: the time was the wait for the previous reply's prompt-cache saves. Left:
-
-- **A save put off can be skipped.** It keeps its image only while the conversation does, so a state the next request's growth evicts (an older snapshot, such as the system prompt's) is not written, and a later new chat reads that part again. *Reopens when* a request's record shows such a loss (`restore_fallbacks`).
-- **GLM and DeepSeek** save through `PromptCache.writeState` inside the request and are unchanged; whether their next turn waits is not measured. S.
-- **A new chat right after a reply** still waits for the saves (it may need them from disk, and its growth may evict what they hold).
-
-## 0.11 3.1.4: the first Mac from outside (2026-11-22)
-
-A user ran 3.1.3 on a Mac Studio M4 Max with 128 GB and reported it (issue #1 on GitHub; the README has the numbers): the first M4, the first Mac that keeps every one of Qwen's experts in memory, the first build with Swift 6.4.2. Shipped from it (CHANGELOG.md): no automatic hot copy there, a memory search that neither chooses between limits holding the same experts nor goes on above them, a readable report. Left:
-
-- **`swift build -c release` failed there** with "Could not initialize build system" (Command Line Tools 27.2, where SwiftPM's default build system is the new one); `--build-system native` built it. Not reproduced: the Command Line Tools 27.0 build with the default, and 26 has only the native one. The README names the fallback. *Reopens when* someone has 27.2 at hand: find what the new build system needs (Xcode?) and whether the manifest can ask for the native one.
-- **`origami doctor` for GLM and DeepSeek** does not know whether every expert fits in memory without the loaded model, so on such a Mac it says a hot copy will be built where the server says none is needed (`FamilySetup.rows`, marked `shortcut:`). S.
-- **Not measured:** the cold start on that Mac without a hot copy against with one (the rule above assumes the difference is minutes, once per start), and anything on 64 or 96 GB.
-
-## 0.12 3.1.5: an upgrade no longer empties the saved prompts (2026-11-22)
-
-Three upgrades in three days each emptied the saved prompts: the owner's next turn of a 50,000-token conversation was read again in nine minutes, on a model that had started with its smallest cache because other apps held memory, and nothing on the page said either. Shipped: saved prompts keyed on a digest of the arithmetic sources with a canary per folder (F2, in place of the per-entry replay first designed); the live "Slowed by" list; old saved prompts shown and removed from the dashboard; permission messages that name the program macOS asks about. What is left:
-
-- **The canary's coverage.** Its probe (Qwen: 600 prompt tokens and 3 decode steps; GLM and DeepSeek: 16 and 2) does not reach long-context attention, a context kept in files, images, or the batched per-expert prompt kernel of GLM and DeepSeek; those are guarded by the digest alone. Widen it only if a digest miss is ever found.
-- **A build replaced before its first two idle minutes** leaves saves no later build can check (they stay in its folder and go by the usual rules).
-- **`origami cache` and the storage map** say "usable by this build" for a folder that still waits for its canary check; `PromptCanary.notCheckedYet` has the words.
-- **"Slowed by":** helper programs show under their process names ("node", "python3.14"), and the memory line is long with three apps named.
-- **`origami refresh` drops the model's saved prompts** ("they cannot be re-stamped"): the key holds the model files' identity, which a rewrite changes. Seen on 2026-11-22 (nothing of value lost that day). Key them on the weights' content so a refresh carries them over, as it does the hot copy and the usage counts.
-- **Memory that grows past the learned start** (3.1.6): on the real model, watch whether the budget climbs when memory frees, whether macOS cuts it back, and whether the learned start keeps learning from those cuts.
-- **The launcher** is described for this Mac only; `origami service install` still installs `origami` itself as the job's program, so an upgrade there asks for the permission again.
-
-## 0.13 3.2: hypotheses under test (from 2026-11-26)
-
-The owner's order of 2026-11-26: one testable hypothesis per idea, each aiming at a gain (a weak feature is first made
-useful, e.g. used only where it wins, and dropped only if that fails); tests quick, offline first; results written here
-as they come. Base: 3.1.8.1 as on GitHub. What production showed on 24–25 Nov: DeepSeek IQ2_XXS 5.0 tok/s against 1.5
-for Q4; Qwen exact with the full copy 7.3 tok/s above 20K context and 16–27 s to the first word for 200–2K new tokens
-(the internal drive at 3.2 GB/s: bound by bytes per turn); DeepSeek read 7–34K tokens again six times; 26 budget
-growth steps and 36 cuts in five hours; `tune` 0 gains in 14 runs.
-
-How tests run: offline before live (logs, headers, traces, `Tools/bench/split_reads.py`); live tests replay one fixed
-agent conversation, A/B/A/B, judged by bytes per drive, misses per token and the time split, replies identical where
-output must not change; Qwen first (its full copy leaves the model drive alone), DeepSeek IQ2 to confirm; test servers
-run as a second launchd job through the launcher, own port and data folder. Production records requests in
-`~/origami-requests` since 2026-11-26 (owner's say; applies from its next load).
-
-**3.2.1 is in production since 2026-11-28 (afternoon)** (`engines/origami-3.2.1`, code of main d943eff; on GitHub as v3.2.1, public b47bd7c; v3.2.0 is d684898): 3.2.0 plus C7's file-cache fix, B8', C1'', C6's default, D5, E6, and split reads removed. Against 3.2.0 on the same cold Qwen turn, two pairs: 10.1 against 8.4–8.9 tok/s, no budget cuts against one per leg, tokens identical (when both builds restore the same saved prefix). A 47.8K prompt from nothing (355 s), then 495 and 900 tokens at 10.6–10.7 tok/s; DeepSeek and GLM loaded and answered. Roll back to 3.2.0: `local.inference.origami.plist.before-3.2.1-20261128`; to 3.1.8.3: `….before-3.2.0-20261128`.
-
-**Found 2026-11-28 (cause and fixes: section 0.14):** a Qwen turn whose prompt is partly restored from a save and partly read gives different tokens (from the 12th reply token in the case seen) than the same prompt read whole from nothing; with the same restore on both sides tokens match. "Exact" should hold across the restore boundary; no check compares the two. First step: an engine check that reads a prompt whole and in two parts across a save and compares state.
-
-**(Worked on 2026-11-28 evening: results in section 0.14.)** **Left for the next release, in order of expected gain:** B6 (Qwen's kernels at a third of memory bandwidth, 57% of a token; needs per-kernel GPU timestamps first), C7's follow-ups (Qwen slots rounded to 16 KiB so reads land in the slot; PLE pieces as 4 KiB direct reads, 12.6 → ~3 GB a 24K prompt read from the model drive), B7 for GLM and DeepSeek (8% bound), D4's native-types path (the owner's rework), storing the quality with each Family save (C2), the restore-boundary finding above. Blocked on the owner: D1 (reference builds), D2 (a 64 GB Mac), E7 and C6's same-drive copy (the M1 Air).
-
-**3.2.0 was in production from 2026-11-28 08:45 local** (`engines/origami-3.2.0`, main 10f71ef; not on GitHub): C1', C2, C4, C7's page, E1–E5, E8, E9. Checked live on Qwen IQ3_XXS: no permission prompt, every log line timed, aliases answer, a 47.8K-token prompt read from nothing (372 s) then 1,500 tokens at 9.6 tok/s, the next turn restored 49,269 of 49,304 tokens (first word 3.2 s). Roll back: copy `local.inference.origami.plist.before-3.2.0-20261128` over the plist, `launchctl bootout` / `bootstrap`.
-
-**Production's Qwen changed on 2026-11-26 (~18:54 UTC):** the owner replaced the MLX 4-bit model with ISTA-DASLab's GSQ-RCO IQ3_XXS experts (records 1.36–2.33 MB by layer against 2.76 MB), and C5 for it is built as 3.1.8.2 (on GitHub as v3.1.8.2; its result is in C5's row). Deployed at 21:16 local, it stopped the model process (signal 5) as the first reply began after a prompt read: the reply's memory preparation counted each slab macOS would not lock as a full-size one, and with smaller size classes the count went below zero (`ExpertExecution.prepareDecodeSlabs`). Production went back to 3.1.8.1 at 21:32 (IQ3_XXS with one slot size); 3.1.8.3 with the fix is on `main` (ed45167, slabs counted by their own bytes), deployed at 22:40 local and on GitHub as v3.1.8.3: it read a 45.6K-token conversation from nothing (saves from 3.1.8.1 do not carry over), then served replies on 48–61K-token conversations without a fault, 8.1–9.4 tok/s, 2–38 s to the first word (to 23:14 local). No check covered several size classes together with wiring fallbacks, the gap a synthetic Qwen model (S3) would close. Later the same evening the old model's 68 GB hot copy and its saved prompts were deleted, and, on the owner's word (a variant made with `model add --base` keeps reading its base's non-expert files), the default became a standalone IQ3_XXS folder: the 4-bit model's 2,783 non-expert tensors copied byte for byte (~36 GB) beside the IQ3_XXS experts (`/Volumes/GLM52DRIVE/Models/llm/mlx/qwen3.8-flash-next-iq3xxs/`, experts read from ISTA's 47 GB file, hot copy 45 GB). The 4-bit model itself was deleted at the deployment. So live Qwen tests run on IQ3_XXS as production does; a comparison with the 4-bit model needs it downloaded again; offline figures above taken on the 4-bit model (B1's 2.76 MB records, C1's memory owners, B6's 53 ms kernel split) are re-checked on IQ3_XXS in the live round.
-
-Status: **open**, **offline: …**, **live: …**, **kept** (goes to the 3.2 build list), **dropped**.
-
-Tools for the live round: `Tools/bench/quality_tasks.py` (B2), `Tools/bench/split_reads.py` (B1, now also all-from-A under concurrency), and `ORIGAMI_ROUTE_DUMP=<file>` with `Tools/bench/route_dump.py` (every prompt row's and decode token's experts, weights and in-memory mask, both engines) on branch `route-dump-main`, kept off `main` because its hooks sit in files the arithmetic digest covers (outputs unchanged; the stored digest is stale on that branch).
-
-| ID | Hypothesis | Quickest test | Status |
+| Goal | Verdict | This plan, if every gate passes | Every surviving item (critic) |
 |---|---|---|---|
-| A1 | The low-bit builds are now bound by GPU or bytes per turn, not drive speed | one replayed turn per model (Qwen IQ3_XXS on 3.1.8.2, DeepSeek IQ2_XXS, GLM UD-IQ3_XXS) with the request log's time split (GLM IQ3's first load); plus, on Qwen, the same short reply decoded warm (its experts all in memory) against cold, so the drive's share and Origami's own (kernels, host gaps) are measured, not estimated | **live 2026-11-28 (production 3.1.8.3, one real 27.7K agent turn with 3.2K new tokens replayed; recipe in the run's notes): supported for Qwen and DeepSeek, partly for GLM.** Qwen IQ3_XXS (full hot copy, first built tonight: its first build had died with the drive on 27 Nov, so that day's traffic read the model drive): a token ≈100 ms = kernels 58 (57%, the same in every run) + waiting for late experts 33–38 (33%) + host gaps 10 (22–27 on the first reply after a prompt read); 7.9–9.9 tok/s; first word 32 s for 3.2K new tokens, 40 GB read at ~1.25 GB/s, far under the SSD's speed: bound by bytes and per-layer work. The cache holds ~6,100 of 24,576 experts (11.3 GB after pressure cuts at nearly every turn), so even a repeated reply misses ~100 times a token; 17.3 GB gave 74. DeepSeek IQ2_XXS: 203 ms = GPU busy 112 (55%) + waiting for reads 91 (45%), 4.7–4.9 tok/s; prompt read 91–95% GPU (24K in 363 s). GLM UD-IQ3_XXS (first loads): prompt read 97% GPU; decode 1.5 tok/s before its hot copy (82% waiting on the model drive), 2.4 with the 70 GB copy (72% waiting, both drives ~2.2 GB/s): bound by bytes per token. |
-| A2 | Agreement with the stored reference tokens is enough to recommend IQ2/IQ3 | stored reference prompts, top-1 agreement; then B2 | **live 2026-11-28: partly; references are missing.** GLM UD-IQ3_XXS agrees on 377 of 400 tokens (94.3%) with llama.cpp's greedy reply on the old Q4_K_XL (one prompt, itself 4-bit; misses are near-ties). Qwen and DeepSeek have no usable reference: the source models and the stored prompts are gone. B2 on 3.1.8.3 (`~/origami-h2-test/b2-20261128/`): Qwen 8/12 (exact, max; 3 of the 4 a task fault, see B2), DeepSeek 10/12 (dynamic, its entry's default), GLM 12/12 (exact, high; 38.5 min). A recommendation against full precision needs a higher-precision build of each model on the drive (D1). |
-| B1 | Split reads help as a shared queue: a prompt read's whole records spread over both drives cut first-word time 30–40%; or splitting large (7–9 MiB) records pays | `split_reads.py` replay of one layer's prompt read: internal only / queue on both / records split (repeat at IQ3_XXS's 1.36–2.33 MB records: smaller reads lean on latency); then one live pair | **offline 2026-11-26: supported** (`split_reads.py`, internal copy against the model drive, uncached, both drives idle and healthy at 2.2–2.9 GB/s single reads). Prompt-read shape, whole records spread over both drives against all from the copy: Qwen 2.76 MB records 4.1 against 7.0 ms for 8 in flight, 14.9 against 26.7 ms for 32 (1.7–1.8x); DeepSeek IQ2 8.65 MB records 11.3 against 20.6 ms for 8 (1.8x). One record split in two: Qwen 0.80 against 1.1 ms, DeepSeek 1.70 against 2.84 ms (27–40% sooner). The drives do give the gain; the 3.1.8 decode test lost it in the engine (staging copy, thread hand-off, a third of reads refused as unhealthy). Next, live: one replayed Qwen turn (500–1K new tokens) with the prompt read's queue spread over both drives, on and off twice; watch the model drive's slow share (a prompt read would put ~25–35 GB per turn on it). **Live 2026-11-28: dropped.** The shared-queue form has nothing to win: A1 shows prompt reads are not drive-bound on any of the three (Qwen reads at ~1.25 GB/s from a 3 GB/s copy, DeepSeek and GLM are 91–97% GPU). On GLM's decode, the one place that waits on reads (72% of a token), `ORIGAMI_SPLIT_READS=1` off/on/off/on: replies identical, the same 1.05 GB a token, GPU idle 133 against 126 ms a token (−4%), only ~3% of reads split; tok/s swung more between the two off legs (1.79, 2.84) than between off and on. Neutral, so the switch goes (section 0's rule). **Split reads deleted 2026-11-28 (main, ee4cfd1, −2,600 lines; 3.2.1);** `Tools/bench/split_reads.py` stays. |
-| B2 | A harder task set (~12 tasks: code, long-form, long tool results) runs in under 20 min per model | runs and scores the current models as expected | **built 2026-11-26** (`Tools/bench/quality_tasks.py`, self-test passes, no model run yet): 12 tasks scored without a judge: 4 code (trace; 3 run against hidden tests in a sandboxed subprocess), 3 long tool results (logs, file listing, CSV; ~3.5–4.8K tokens each), 2 math, 2 constrained long-form, 1 agent tool call. ~15K prompt tokens per model; at 5 tok/s about 21 min at low effort (worst case with every cap used ~100 min). `--compare` gives per-task agreement between two runs. Next: one run per model to calibrate the caps. **First run 2026-11-28, Qwen IQ3_XXS on 3.1.8.3 (exact, max effort): 8/12 in 24.3 min**, no cap hit (code_duration used 3,020 of 3,072: code caps raised to 4,096). The three tool-result tasks failed by design: with the tool list in the request the model called a tool again instead of reading the given output; they now send no tool list. |
-| B3 | Short replies miss more experts because the prompt read pushes the reply's out (C1' names one cause); keeping them gives +20–30% on replies under 800 tokens, same output | trace of one turn, cache simulated with and without; live only if ≥15% fewer misses | **offline 2026-11-28 (route dump of a live Qwen turn, cache simulated at 12,288 slots): below the bar.** Reply misses a token with the prompt read's cache as today / C1'-size (+1,400 slots) / kept at full size: 34.7 / 32.3 / 30.2 (−7% / −13%); first 100 tokens 50.9 / 43.9 / 38.2 (−14% / −25%); after them 26. So the prompt read costs a reply's first hundred tokens ~12 extra misses each and nothing later; C1' is the whole lever. No separate build. |
-| B4 | Experts with ~90% of a prompt read's routing weight are well under half of those touched: an opt-in prompt dial halves first-word time at ≥97% agreement | weight-coverage curve from the same trace; then B2 | **offline 2026-11-28: false, dropped.** Routing weight is flat: 90% of a prompt row's weight needs 88% of its 10 experts on Qwen (96% of 6 on DeepSeek), and rows keeping only that set still read 95% (99%) of each layer's touched experts. A prompt dial has nothing to skip. |
-| B5 | If GPU wait is over 40% of a token (A1), drafting pays on DeepSeek IQ2 | verifier cost probe on IQ2 | **2026-11-28: not started, parked.** A1: DeepSeek's host waits on the GPU ~45% of a token (over the bar, an approximate figure: overlapping command buffers are summed), but the other 45% is expert reads, which a verify step over several drafted tokens multiplies; drafting stays on the stop list (section 0) until reads are under a third of a token. |
-| B6 | Qwen's decode kernels run at ~40% of memory bandwidth (53 ms for ~4.3 GB per token, ~80 GB/s of 200, the 2026-11-14 split in item 12); a per-kernel profile on today's setup finds the kernels far below bandwidth, and fixing the worst (F9's fusions first: gate+up in one expert kernel, the readout in the last layer's command with GPU argmax) brings kernels toward 30 ms, +25–30% decode, exact | one warm 200-token decode with GPU time and bytes per kernel (Metal counters or a capture); bitwise check per change | **2026-11-28, from existing counters (3.2.0, 200-token decode): supported, not built.** Kernels 54.7–58 ms a token for 3.2–3.6 GB touched: 59–66 GB/s, about a third of the M2 Pro's 200 GB/s. Qwen has no per-kernel times (Family logs them per command label); a profile needs GPU timestamps per encoder and bytes per kernel first. The largest remaining exact lever (57% of a token); next release. |
-| B7 | Running the experts already in memory while the missing ones load saves decode time, exact (fixed summation order). Qwen already does this with one late group per layer (`SerialExecutor.swift`, "resident first"), so its gain from finer late groups is bounded by the late experts' own compute (~0.1 ms each); for GLM and DeepSeek, if a layer still waits for every expert (check the code first), resident-first could hide much of their ~175 ms per token of GPU wait | offline: from the route dump, misses per layer × per-expert kernel time bounds the gain per engine; build only where the bound is over 5% of a token | **2026-11-28: Qwen dropped (under the bar); Family kept, not built.** Qwen: 0.64 misses a layer a token; finer late groups bound at ~3% of a token (the dump counts 31 misses a token, the engine's counter 62–66: 6.6% at most). GLM and DeepSeek already run resident experts first in the same order (`FamilyRunner.runGroupedDecodeExperts`, `FamilyExperts.fetch`); the next layer's attention waits for all misses. What is left is the late experts' own compute: 66 misses × ~0.26 ms ≈ 17 ms of DeepSeek's 203 ms token, 8%. |
-| B8 | Qwen's ~13 ms per token of host gaps between GPU work is mostly command-buffer count and encoding; fewer, larger buffers (F8's idea, on Qwen) halve it, exact | the B6 profile's host timeline per token, split by cause | **2026-11-28: false as stated; a narrower lever found.** 97.5 command buffers a token, 96% of layers encoded ahead while the GPU works: the ~8–10 ms of host gaps are ~3 ms end-of-token readback, 2–3 ms window time and residency-set rebuilds, not buffer count or encoding. The 22–27 ms a token on the first reply after a prompt read is one Metal residency-set rebuild of 2.0–2.7 s (`WholeExecutionSchedule.swift` ~382). **B8':** change only the buffers that moved, or rebuild outside the token path: ~2 s off each turn's reply. **B8' built 2026-11-28 (main, 4d4c8b7; 3.2.1):** the set is emptied between requests, so every reply made the whole decode cache resident again; it is now built on another thread as the reply begins, and tokens that start meanwhile take the joined path (the one 256K uses). Not incremental: Metal already makes only added buffers resident. Fixture check; the live gain is read from `decode_residency_seconds`. **Live 2026-11-28: shipped in 3.2.1.** Residency time on the token path 2.3–3.6 s → 0.001 s (the build off the path takes 0.2–1.0 s); host gaps 18–24 → 8–10 ms a token; the first 10 and 100 tokens no slower. |
-| C1 | Qwen sizes working memory for 128K when a conversation uses 30K; sizing to use frees 3–5 GB of cache, +10–15% decode in long conversations | memory plan at 32K against 128K, model-free; then one live pair | **offline 2026-11-26: false as stated, a narrower lever found.** Decode keeps only the key/value pages in use (`QSAPages.swift`, `ConversationGeometry.swift`); 128K against 32K frees 0.3 GB (no `max_tokens`) to 0.9 GB (32K `max_tokens`). Of the 7.75 GB that is not cache at 128K: weights 2.96, key/value held 1.90, snapshots ≤0.98, reply workspace 0.54, HTTP 0.42, other 0.96. **But the prompt read's cache limit assumes all 3.59 GB of 128K key/value storage is in use** (`OrigamiPlan.swift` 269/281, `SerialExecutor.swift` 573–581): 10.0 GB against 12.3 GB of real room, so every turn shrinks the cache from ~14 to 10 GB and drops ~1,400 experts the reply then reads back. That fits B3's short-reply misses. **C1' (exact, sizes only):** base that limit on the storage held; expected +1.7–2.3 GB during the prompt read and fewer misses in a reply's first hundreds of tokens. Live: a 28K replayed turn (1.5K new, `max_tokens` 2048) at 32K against 128K, warm, A/B/A/B, reading `prompt_cache_slots`, hits and misses for the first 300 reply tokens and the rest, bytes per drive; then the fix at 128K before and after. **Built 2026-11-28 (main, from `3.2-c1p` 066d62a):** the limit's ceiling counts only the key/value storage held plus what the request can add; 12.41 → 14.89 GB (+2.48 GB) at 128K for 28K + 1.5K new + 2,048 reply on a simulated 32 GB Mac, the old value at a full context, owners within the budget over a sweep (`plan_prompt_cache_lends_unused_arena`). GLM and DeepSeek already size their state to use. Live pair pending (`phase_counters.prompt_cache_slots`). **Live 2026-11-28 (3.1.8.3 against 3.2.0, Qwen 128K, a 27.7K turn with 3.1K new, 5 legs each, fresh loads): pass bar not met on this Mac.** The prompt read's cache does rise ~2.7 GB (11.2 → 13.8–14.2 GB reading 24K from nothing), but macOS then reported memory pressure in every 3.2.0 leg (6 budget cuts of 3–8 GB in 5 legs against 1 in 5), so the turn ran with 4,560–5,237 prompt-read slots against 5,288 and 75–88 reply misses a token against 69–74 (replies 2–5% slower). It still read ~30% fewer expert bytes in the turn's prompt read (28 against 40 GB) and the first word came 4–6 s sooner (31–34 against 38 s; the prompts differ by 45 tokens, C2). Tokens identical on a request without tools. Next: lend the room only while the Mac has it free. **C1'' built 2026-11-28 (main, babec70; 3.2.1):** the loan is capped by the Mac's free memory above the governor's floor and its 1 GB margin, read once per prompt read; at the floor the limit is the old one. **In 3.2.1 live:** `prompt_cache_slots` 6,403 against ~5,970 on 3.2.0, with no cut; its own share of 3.2.1's gain was not separated from C7's fix. |
-| C2 | DeepSeek's re-reads come from the client changing earlier turns, not missing saves; a server-side match fixes them | the records' `prompt_restore` (`wanted`, `reason`) on the next real re-read | **offline 2026-11-28: partly supported; the main cause is Origami's own rendering.** 131 Qwen turns of 26–27 Nov (requests log and the Pi agent's session logs) and DeepSeek's 25 Nov log: no re-read came from a missing save. Qwen: 112 turns restored everything, 19 read part of the previous reply again; 12 of the 19 follow an `edit` tool call (12 of 12 such calls), departing 21–62 tokens after the thinking, where the call's list argument starts: the template library's `tojson` (swift-jinja) sorts keys, writes compact JSON, escapes `/` and non-ASCII, and Python's, which the models learned, does not. DeepSeek's 20:34 and 20:38 re-reads are the same; 20:19 (33.6K tokens, 499 s) followed the client's compaction. DeepSeek's re-reads are larger than needed because at dynamic quality a prompt that continues fast reply rows is never saved (`FamilyBackend.save`, `guard historyQuality.isExact`). 18 of the 19 are logged as `save_not_finished`, a wrong label (`PromptCache.explainRestore` reports an unfinished save before checking the match). Build: a Python-like `tojson` in the template context (`TokenizerStack.encodeNormalized`), which also changes how tool schemas are written, so B2's tool tasks decide; the label fix. Not explained: Qwen's tool-call snapshot was not used on the 12 edit turns; 6 mismatches inside plain text. **Built 2026-11-28 (main, b906c9c, 5750cf0):** `tojson` writes what transformers' does (key order, `", "` and `": "`, no `\/`, no escaped non-ASCII), and tool calls are served with nested argument keys in the model's order (the second loss: they were sorted on the way out); all three templates render as jinja2 does (`template_tojson_matches_python`), a reply with an edit call feeds back token for token. A mismatch is logged as `prefix_differs_at=K`. Qwen's tool-call snapshot was in fact used (restores stop where `<tool_call>` opens). The Family exact-only save guard stays: saves carry no record of the quality they were computed at; storing it with each save is the next step. Tool schemas render differently once, so saves with tools miss once. Gate: B2's scores on the 3.2 build against 3.1.8.3's. **Live 2026-11-28, 3.2.0 in production: gate passed.** B2 on Qwen 9/12 against 8/12 on 3.1.8.3 (11 tasks agree, `tool_files` fail → pass, `agent_ci` passes, `code_duration` fails on both). A three-step conversation with an `edit`-shaped call: 3.1.8.3 restored 466 of 628 tokens (`prefix_differs_at=519`), 3.2.0 622/647, 706/743 and 834/859 with no mismatch. |
-| C3 | Slower growth after a cut gives fewer cuts and less cache lost, with no extra swap | replay `memory-history.json` through the governor policy, now against held growth | **offline 2026-11-26: weak.** The rule already backs off (60 s free before a step, the wait doubles after a cut within 10 min). 25 Nov 15:00–21:00 UTC, DeepSeek automatic: 34 cuts in 12 episodes, 24.1 GB; 4 of 12 began within 2 min of a step (chance ~15%), only 19:00–19:12 clearly caused by growth (1.6 GB); the two largest (−7.7 and −5.5 GB) look like other apps. Replay (`memory-history.json` and the log; reproduces the real 12 episodes and 24 GB): a 10-min hold cuts episodes 12 → 9 and costs 1.4 budget GB-hours of 87; holding 1 GB under the level cut from for an hour 8–9 episodes, −6.3 GB-h. Best-case figures. Not worth building without a live check, which needs hours of real traffic (1-h blocks A/B/A/B, expert bytes per token): parked unless the cuts grow. Found: every cut line says "retired 0.0 GB" while the cache did shrink (15.4 → 9.7 GB after 18:57). |
-| C4 | A digest per engine and saves keyed on weights' content would have kept every saved prompt through the 3.1.x upgrades and refreshes | per release, changed files against the arithmetic each engine uses | **kept** (offline 2026-11-26). One digest covers all engines: of the 6 deployed releases since 3.1.5, two changed it (3.1.8: split-read routing in `FamilyWeights.swift`, `PackStore.swift`, level names in `QualityDial.swift`; 3.1.8.1: header lookup in `GGUF.swift`): none changes arithmetic and none touches Qwen, yet both dropped every saved prompt (Qwen's 23K conversation read again in 181 s on 25 Nov). Refreshes dropped them three more times (22 Nov twice, 24 Nov). 3.1.8.2 changes the digest again (C5: slot classes and the GGUF kernels' record bounds), so its deployment drops IQ3_XXS's saved prompts too. Build: a digest per engine (Qwen MLX, Qwen GGUF variant, Family), read-routing and parsing code moved out of covered files, and saves re-keyed by `refresh` as the hot copy is. **Built 2026-11-28 (main, from `3.2-c4`):** three digests (Qwen MLX 116 files, Qwen GGUF 122, GLM/DeepSeek 36; lists in `scripts/arithmetic-digest.py`), each save keyed on its engine's; a refresh that read every byte back unchanged moves Qwen's saves to the new fingerprint; an upgrade from 3.1.8.3 adopts the old folders for an engine whose covered files are unchanged (the canary still decides): in 3.2.0 that holds for GLM and DeepSeek, not Qwen (C1' and E4 edit `SerialExecutor.swift`). Not built: moving parsing and read-routing code out of covered files (each named file mixes it with code that can change bits; moving it changes every digest, so it waits for a release that changes them anyway). |
-| C5 | Per-layer slot sizes for mixed-format builds fit 15–30% more experts in the same memory | header script: slot waste now against per-layer sizes | **offline 2026-11-26:** false for GLM and DeepSeek (slots are already sized per record size: 0.00% and 0.07% waste; 1,464 DeepSeek slots at 12.6 GB as the log shows). True for Qwen's GGUF variants: one slot size, the largest layer's, leaves ~25% of slot memory unused; per-layer sizes would hold ~1.34x the experts (from INTERNALS.md's record sizes; no Qwen GGUF file is on the drive now). Kept only if a Qwen low-bit build is recommended (D1). Also: Qwen's GGUF read counter adds the slot size instead of the bytes read. **Built in 3.1.8.2 (2026-11-26; the owner put ISTA's IQ3_XXS in production the same day):** up to three slot sizes chosen from the file's layer sizes (IQ3_XXS: 1.56/1.97/2.33 MB, padding 23.7% → 4.8%, ~1.25x the records), the limit split by layers' bytes, eviction, transient slots and the GPU table per class, the prompt read-ahead held per class; one size when the memory cannot give each class a layer plus the demand window (`cache_size_classes`). Not yet measured on the real model: hit rate and decode speed against 3.1.8.1 on the same replayed turn. |
-| C6 | The three remaining Family switches can each become the default (same-drive copy, lazy workspace, idle overhead) | one interleaved pair each; lazy workspace at a 12 GB limit, then the M1 Air | **offline 2026-11-28 (code read):** all three are off by default, change only sizes or where bytes are read, output identical. `ORIGAMI_FAMILY_SAME_DRIVE_HOT_COPY`: not exercised here (the copy is on another drive); `ORIGAMI_FAMILY_LAZY_STARTUP_WORKSPACE`: one row of workspace at load instead of 1.6 GB, test at a 12 GB limit; `ORIGAMI_FAMILY_REFRESH_IDLE_OVERHEAD`: acts only with an explicit memory limit, so does nothing in production (`family_idle_overhead_refreshes 0`). Live pairs pending. **Live 2026-11-28, DeepSeek at an explicit 12 GB:** lazy startup workspace: 654 slots against 380–388 right after load (+2.3 GB), the same 512–633 after one prompt read, replies identical: becomes the default. Idle-overhead refresh: ran (overhead 0.41 → 0.34 GB, cache +60 MB, hits unchanged): neutral, deleted. (At 12 GB a 4.4K prompt from nothing failed with `insufficient_memory` in 4 of 6 legs with and without either switch.) Same-drive hot copy: needs a Mac whose models and copy share one drive (the M1 Air); not tested. **Built 2026-11-28 (main, adb22e1, 5bae13e; 3.2.1).** Live on 3.2.1 at production's settings: DeepSeek 942 slots right after load, GLM 1,499; both answered a 4K prompt from nothing (5.2 and 2.0 tok/s). |
-| C7 | "May still grow by" is mostly memory Origami could use but does not: part is held back after pressure and returns only when other apps free it, but the gap between the budget and what is in use goes unused while the expert cache sits at its limit; giving it to the cache adds ~1,000+ slots (+20–25% cache) and fewer reads, exact. (Owner, 2026-11-26: the Now tab always shows a large "may still grow by".) First reading, production 3.1.8.1, Qwen IQ3_XXS writing, 2026-11-26: cap 24.05 GB, budget 20.21 (`temporarily_reduced`), reserved 19.14, in use 17.76, Mac free 5.77; expert cache 11.2 GB = its limit, hit rate 67%. The page's 6.2 GB is cap minus in use (`DashboardScript.swift`, `flow-mem`): 3.8 GB is the pressure cut, 1.1 GB budget not reserved, 1.4 GB reserved not in use. Its "left to macOS 10.3 GB" counts what the cap leaves, not what is free | read-only: poll `/v1/status` memory and `expert_cache` once a minute for a day of real use (running since 2026-11-26 20:50 local, `~/origami-h2-test/c7-memory-poll/`; the 19:23 UTC cut says "memory is short (3.8 GB free)"); per minute, which gap holds the room and why (pressure cut, learned start, owners' reservations, cache limit below budget); then name the owner of reserved-not-used and the rule that keeps the cache limit under the budget. Page fix either way: show the budget and why it is below the cap | **offline 2026-11-28: false as stated.** 179 loaded minutes of the day's poll (141 serving): "may still grow by" has a median of 5.2 GB = 2.8 GB budget held under the cap after cuts, 1.1 GB budget not reserved, 2.3 GB reserved and not in use; but the Mac had no room to give: free memory a median 5.7 GB against a 4.3 GB floor. Safe extra for the cache ≈0.4 GB median (about 200 slots, +3%), not +20–25%. The cache limit sits under the budget because `ConversationPhaseBudget.expertBytes` subtracts owners' maxima at 128K (snapshots 0.98, HTTP 0.42, reply workspace 0.54 GB; `ExpertCache.configureGrowthLocked`), which is C8's lever. Kept: the page fix (`DashboardScript.swift` 1644–1647: budget, held back and why, free; "left to macOS" from what is free) and the ledger's per-owner totals in the status. **Built 2026-11-28 (main, from `3.2-c78`):** the Now tab's bar shows Origami's use, free, and other apps and macOS, with "may still grow by X within its budget of Y" and "Z of its limit held back: why" under it; `/v1/status` `memory.owners` lists reserved bytes per owner. A live reading still names who holds the reserved memory that is not in use. **Live reading 2026-11-28 (3.2.0, Qwen):** reserved-not-in-use is bounds with no buffer behind them: in a prompt read the prefill workspace limit 1.46 GB, an MoE reserve 1.43, the decode workspace 0.54 (always), a read limit 0.48; with the budget cut to 14.45 GB they left the cache 1.21 GB (656 slots) during a 24K prompt read. `owners_without_buffer` stays empty, so it flags none of them. Not in any ledger: the Mac's file cache grew 2.1 → 14.4 GB during the prompt read while 12.6 GB of non-expert data came from the model drive; that fits the timing of the pressure cuts (C1'). **Cause found and fixed 2026-11-28 (main, 3821ebe; 3.2.1):** the file cache was filled by Qwen's own expert reads from the hot copy, not by non-expert data (the model drive's 12.6 GB is the PLE rows, 16 KiB per piece, uncached). macOS keeps everything past the first 1 MiB of an uncached read whose buffer or offset is not 4 KiB-aligned; Qwen's cache slots sit at `index × recordBytes` (`ExpertSlotCore.swift`), its records are ~1.74 MB, so ~0.7 MB of every expert read stayed cached (12.3 GB in a 24K prompt read). The shared exact-read helper now issues such a read in pieces of at most 1 MiB (same bytes; `unaligned_uncached_reads_leave_no_file_cache`); GLM and DeepSeek slots were already aligned. Next: round Qwen's slot size up to 16 KiB (reads straight into the slot); PLE pieces as 4 KiB direct reads (12.6 → ~3 GB per 24K prompt read from the model drive). **Live 2026-11-28 (3.2.0 against 3.2.1, two pairs): shipped.** File cache growth in the 24K setup read +5.2/+5.7 GB → +0.2 GB; budget cuts one per leg → none (pressure level 2 → 1); expert cache in decode 13.9 → 18.2 GB (~7,500 → ~9,800 slots); reply misses a token 90–92 → 64–69; 8.4–8.9 → 10.1 tok/s (+14–20%). |
-| C8 | Origami's own memory, everything that is neither model weights nor expert cache, shrinks by 1 GB or more, and each GB freed goes to the expert cache (~500 IQ3_XXS slots), exact. (Owner, 2026-11-26: "Origami's memory footprint, 1.8 GB at the moment".) Measured the same evening on 3.1.8.1 serving Qwen IQ3_XXS (`footprint`): the front 24 MB, the launcher 1 MB, the model process 18 GB: GPU buffers 14 GB (weights ~3 GB and the 11.2 GB cache), untagged VM 2.8 GB, malloc 0.7 GB (large 412 MB, small 297 MB). C1's ledger names candidates: snapshots ≤0.98 GB, reply workspace 0.54, HTTP buffers 0.42, other buffers ~0.96 | read-only first: `vmmap --summary` and the status ledger side by side to name the owner of every 100 MB outside the GPU buffers; then cut the largest (sizes from use, not maxima; free after the request) with a check each, and measure the cache's slots and hit rate before and after | **offline 2026-11-28 (code read), ranked by GB per risk:** HTTP buffers planned at their 0.42 GB maximum while ~0.16 GB is reserved (+0.25 GB, low risk); reply workspace, a 512 MiB bound kept for the process's life (up to +0.4 GB, medium); "other" fixed amounts and checkpoint scratch (+0.1–0.2 GB); the snapshot quota (0.98 GB) ranks last, cutting it costs re-reads. Live `vmmap` at idle, prompt read and decode pending. **2026-11-28: HTTP cut not built:** the HTTP server's buffers live in a ledger of their own, and the expert cache has no way to give room back when a large body arrives; connecting them means trimming the cache mid-reply, not small. The reply workspace is a bound with no buffer behind it; sizing it from use needs a measured peak per decode step first. **Live 2026-11-28 (`vmmap`, 3.2.0 Qwen):** outside the GPU buffers: 2.8–3.3 GB of shared memory in 16–19K regions, ~90% swapped out (the key/value page arena, which never gives pages back); malloc large 460 MB (320–460 freed but kept), small 250 MB, other 130–180 MB. At idle 6.6 GB of the expert cache itself sat compressed. Nothing here gives 1 GB safely; the room is in C7's bounds and the file cache. |
-| D1 | Setup can recommend the right published low-bit build per Mac size | A1, A2, B2, and the planner on simulated 16/32/64 GB Macs | **2026-11-28: blocked on reference builds.** A1 and B2 give each low-bit build's speed and score, but a recommendation per Mac size needs each model's higher-precision build measured beside it, and those files were deleted (≈100 GB downloads each; the owner reworks Qwen's GGUF serving, D4). |
-| D2 | Macs with 64 GB+ are GPU-bound and gain from fusions and drafting | an hour on a rented Mac (owner's account) | **blocked:** needs a 64 GB+ Mac (the owner's account). |
-| D3 | The four refused Hub layouts are each under a day | only when someone asks | **parked** until someone asks, as the test says. |
-| D4 | Qwen runs any GGUF as published: its non-expert weights read in their stored types (as Qwen's GGUF experts and the whole Family engine already are), not converted into Origami's 4-bit affine layout, so no build is quantized twice. Today `model add <qwen.gguf>` converts everything but low-bit experts to 4-bit group 64 (docs/models.md): ISTA's IQ3_XXS (header read 2026-11-26) stores attention, shared experts, `ssm_out` and the embedding in IQ3_S/IQ4_XS/Q4_K/Q5_K/Q6_K chosen by GSQ-RCO's calibration, the output in Q5_K, routers and `hc_*` in BF16; converting them re-quantizes 3–6-bit weights onto a 4-bit grid (lossy, and the Q5_K/Q6_K ones lose precision). Production's standalone IQ3_XXS sidesteps it with the 4-bit MLX model's non-expert weights, which is a mix ISTA did not calibrate. Expected: same speed (similar sizes), closer to the published model | offline: per tensor, RMS error of the converted weights against the GGUF's own dequantized ones (Origami's gguf reader, no model run); live: next-token agreement with llama.cpp on the same file, and B2's tasks for native, converted and production's mixed build | **offline 2026-11-28: the double quantization is material; the native path is not built (the owner's rework).** 50 non-expert tensors of ISTA's IQ3_XXS file, relative RMS error (the 4-bit MLX build as reference: the file's BF16 tensors convert to exactly its values, so both come from the same weights): today's conversion adds ~10% to every tensor whatever its stored type: Q6_K ~2% → 11%, Q5_K 4% → 10%, Q4_K 8% → 13%, IQ4 9–10% → 14%, IQ3_S 16% → 19%. Production's mixed build sits at ~11% on every tensor: native types would be closer for the Q4_K–Q6_K and IQ4 tensors, worse for IQ3_S. Effect on answers not measured. Size of the native path: one choke point (`encodePinnedProjection` / `qlinearPinnedBF16` in `ReferenceKernels.swift`, a ggml branch through `GGMLMatrixKernels`), the fused paths switched off for such weights, ~8 loader functions, ~4 CPU row readers; outputs would not be bit-identical to today's; llama.cpp's `out_proj` column order is a risk. |
-| D5 | Origami loads every popular published build of the three models without a lossy conversion, and says so where it cannot: a matrix per model of format → native / converted exactly / converted lossy / refused, from the Hub survey of 2026-11-25 (`~/origami-h2-test/model-survey-20261125/`); `model add` names a lossy conversion and its measured cost before doing it; docs/models.md carries the matrix. Known lossy paths today, all Qwen (its fixed 4-bit affine layout): GGUF non-expert weights (D4), MLX 2- and 8-bit builds and FP8 experts (all re-quantized to 4-bit); Family reads GGUF natively | the survey's repos run through `model add --dry-run`-style classification (headers only), then one load per lossy class; a check per format in the matrix | **built 2026-11-28 (main, ac7f31b; ships in 3.2.1):** one header check classes every build as native / quantized once / lossy / refused; `model add` and `model replace` name a lossy conversion and its measured cost (Qwen GGUF: ~9–16% per tensor; others "not measured") and convert only with `--lossy` or a yes; the dashboard's Add shows the same line; `docs/models.md` carries the matrix (every quantized Qwen GGUF is lossy today; GLM and DeepSeek GGUF are native). Of the survey: Qwen GGUF 171 lossy, 3 quantized once, 22 refused. Open: one real load per lossy class. |
-| E1 | Model aliases (qwen, glm, deepseek): replacing a model breaks no client | CLI check: request by alias before and after a replace | **kept, built 2026-11-28 (main, 40b8450):** `qwen`, `glm`, `deepseek` go to the default model if it is of that family, else the one added last; an exact registered name wins; shown in `/v1/models`, `model list` and the Models view. CLI check: a request by alias before and after a replace. |
-| E2 | `model replace` keeps settings, copy size and presets without stopping the server; a low-bit variant can be made standalone (its own non-expert files) so its base can go, which on 2026-11-26 was done by hand | CLI check with fixture models | **kept, built 2026-11-28 (main, d832e73):** `origami model replace <name> <source>` keeps the entry's settings, presets and default while the server runs (a loaded model reloads after the current reply) and lists the old files' hot copy, saved prompts and counts with how to remove each; `origami model standalone <name>` copies a Qwen variant's base files byte-checked and refuses without room (GLM/DeepSeek variants refused: they read the base's GGUF itself). CLI checks with fixtures; no real model used. |
-| E3 | Request history survives unloads at under 1 ms per request | stub server unload/reload | **kept, built 2026-11-28 (main, 915cbb5):** the list was the model process's own; the front now reads it before it stops a model process and shows those requests before the new process's (50 kept). Nothing added per request; a status read +0.36 ms with 50 rows. A request still running at Stop is not kept. |
-| E4 | Every log line has a timestamp | a grep in `cli-checks` | **offline 2026-11-26: kept.** 1,840 of production's 19,436 log lines (9.5%) have no time: everything the model process writes itself (cache regrowth, skipped saves, wiring fallbacks, failed requests). The busiest of them, "expert cache grew back by N slabs mid-reply" (1,489 lines), is noise for a reader. **Built 2026-11-28 (main, afe750a):** the front stamps the model process's lines where it relays them (never twice); regrowth is one line per reply; a grep in `cli-checks`. Changes a digest-covered file (`SerialExecutor.swift`). |
-| E5 | After a power cut the server loads within 10 s of the drive mounting | a disk image attached after start | **offline 2026-11-26: kept.** A start whose drive is not mounted fails with "not connected: connect it, then reload" (`ModelFront.swift`, the `Stores.check` before a start) and nothing tries again when the drive mounts; on 25 Nov after the power cut production stayed so until the next deployment. Build: after that failure, watch the volume's mount and start once it is readable. **Built 2026-11-28 (main, 94921a8):** after that failure the front watches `/Volumes` (a file-system notification) and starts once the path opens: 1.1 s after a disk image mounts in the check; Stop ends the wait; `/health` says it is waiting. |
-| E6 | `tune` gains when it measures the levers that move speed (memory limit, copy size, quality level) on a real turn | list what its 14 runs compared; rebuild only if A1 shows one lever over 5% | **offline 2026-11-26:** `tune` compares only GPU keep-alive, next-layer guesses, spinning and prompt group/slice sizes, knobs H3 found neutral; 14 runs: 0 wins (5 already fastest, 3 too noisy, 6 aborted or incomplete). Its candidates are exhausted. Next: A1 says whether memory limit, copy size, quality level or context moves a real turn by over 5%; if not, `tune` keeps only `--memory`. **A1, 2026-11-28:** two levers move a real turn by over 5%: the memory the cache gets (17.3 against 11.3 GB: 74 against ~110 misses a token on Qwen, ~7% of a token) and the hot copy (GLM +56%). Quality level and context were not measured. So `tune` keeps `--memory`; the neutral knobs go. **Built 2026-11-28 (main after 3.2.0, 294b450; ships in 3.2.1):** `origami tune` is the memory search (`--memory` means the same; `--tradeoffs true` stays) and prints one line when a larger hot copy would help; the switch comparison and all that existed only for it are deleted (−1,500 lines: `--recheck`, `--undo`, `--review`, the dashboard's Re-check and Undo, `not_tuned`); older saved results are ignored. |
-| E7 | `service install` with the launcher: an upgrade on another Mac asks for no permission | install and upgrade on the M1 Air, read the permission log | **blocked on the owner:** not built. It needs `service install` to place a launcher, then a first install on the M1 Air, where someone at that Mac allows Removable Volumes once, and an upgrade after it. |
-| E8 | The Models view's file rows say whose they are: every row in "Other files" and "Saved prompts" names the model it belongs to (a removed or replaced model by its last name, with "removed" or "replaced by …" and the date), never a bare fingerprint, and an unused row says what deleting it loses. Seen 2026-11-26 after the IQ3_XXS swap (owner's screenshot): "Hot copy · unused · 68.0 GB" and "Saved prompts · active · 6.5 GB" under "Other files" with no model named, and "095819e9fbd1 · usable by this build · 6 conversations" (the replaced 4-bit Qwen; that copy and those saves were deleted by hand later that evening) next to "qwen3.8-flash-next-iq3xxs" | dashboard check with a fixture of a replaced model: each row shows a model name, the replaced one marked so; keep the last name per fingerprint when a model is removed | **kept, built 2026-11-28 (main, cdf6245):** the last name per fingerprint is kept in `former-models.json` (`ModelRegistry.retire`, called on remove, replace-by-add and refresh); rows read "older (replaced by newer 2026-11-26)" or "(removed …)", files older than the record "from a model no longer registered · fingerprint"; an unused row says what deleting it loses. Dashboard check. |
-| E9 | A model's size on the Models view is what it reads: a model whose experts come from a GGUF outside its folder counts that file too (or the part it reads). Seen 2026-11-26: the standalone IQ3_XXS Qwen shows 36 GB (its folder: non-expert weights, mostly the 32 GB PLE table) while it reads ≈79 GB (35.8 GB folder + 42.9 GB of experts from ISTA's 47 GB file; ≈83 GB on disk with the ~4 GB of ISTA's own non-expert weights it does not use); the 4-bit model showed 104 GB because its experts were in its folder | dashboard check with a fixture model whose experts file sits outside its folder: the size shown includes it, and Delete says which files go | **kept, built 2026-11-28 (main, 47f6f83):** a Qwen folder whose experts come from an outside GGUF counts the part of that file it reads (from `gguf-experts.json`), on the Models view and in `/v1/models`; Delete lists what goes and what stays and never deletes a file another registered model reads. Left: a GLM/DeepSeek `--base` variant still shows its base's size; a linked Qwen variant overstates. |
+| Qwen 15 exact, agent turns | **No path on 32 GB.** It needs 3–19 misses a token, which takes 21–34 GB of expert cache; this Mac gives 15–20 | ~11.0 tok/s (10.8–11.4) | ~11.3 (10.8–12.0) |
+| Qwen 15 exact, warm repeated short prose (w339), greedy, Qwen's copy back | **Borderline.** It holds only if the no-miss floor is at most 55.3 ms (W9). This is one narrow workload: short real conversations (under 8K tokens) run 82.6 ms with the copy | ~14.7–15.1 (14.6–15.4) | 15.1–15.4 (14.7–16.1) |
+| Qwen 20, comparable | **No path.** With nothing read a token takes 53–64 ms, and no Qwen level can pass the bar | exact's | exact's |
+| DeepSeek 8 exact | **No path.** The 1214 would need 51–88 GB of experts in memory plus a ~15 ms GPU cut, or 153–282 GB without the cut | 1214 ~4.7 (4.5–5.1); 1017 Coder ~6.1 (5.7–6.9) | 1214 ~4.75 (4.5–5.4); Coder ~6.2 (5.7–7.2) |
+| DeepSeek 10, comparable | **Reachable on speed; quality decides.** A 5–30% chance of passing: 8.1–15.7 points expected lost, against an allowance of 14.4–17.9 | drop level 9.4–9.9; with Q4 dense, 10.5–11.2 | the same |
+| GLM 8 and 10 | **No path.** With nothing read a token takes 125–129 ms, and no build is on the drive | Family items measured on DeepSeek apply to GLM by shared code | |
 
-## 0.14 After 3.2.1: the open items worked offline and live (2026-11-28, evening)
+"This plan" leaves out three things the critic counted and this plan does not build: copy-aware read-ahead (W14 hands
+it to the next plan), the second pre-routing guess, and the BF16 weights (both in rule 9).
 
-Nothing here is on `main` or deployed: the code waits on local branches for the owner's word. `next-t1` (0e1084a) = main + the exactness fixes + C7's follow-ups + the Family save quality; `next-t2` (7fc1595) = that + B6 (the profile switch and four prototypes). Both ran live as the launchd job on Qwen IQ3_XXS (and `next-t2` on DeepSeek) in a test window; production is back on 3.2.1. Each changes the arithmetic digests, so a deploy reads every model's saved prompts again once.
+Neither column counts W18, which was found after the critic wrote. If its gate passes, it is worth about 1–4% on the
+1214 and 4–5% on the Coder. Qwen is unknown until the gate.
 
-| Item | Result |
+## 2. The plan
+
+| Phase | Wall clock | What | Production |
+|---|---|---|---|
+| 0 | minutes | The owner's word (W1) | serving |
+| A | 0–5 h | Code in about ten parallel tracks: the kit (W2); the DeepSeek benches (W3, W4's twins, W13's pack); the sampler (W5); the replays (W6, W7); the test branch (W8, two agents); the first-word benches (W16a, W16c); the HC prototype (W17); the memory check and its fix (W18). W19's poll starts beside production | serving; compiles allowed |
+| Quiet runs | 5–8.5 h | The model-free timed runs, one at a time: W3, W4, W5's timing, W6, W7, W13, W16a, W16c, W17. The model-free builds that pass are written meanwhile and compiled between runs: W5, W6, the memo (W16a) and the reorder (W16c) | stopped (W1a) |
+| Window 1 | 8.5–13 h (to 14.5 h with B2 and the Coder) | DeepSeek first, right after the refresh: the drop leg (W11) and its B2 if it passes, the diagnostic load (W14), D1's legs (W16b). Then Qwen (W9). Then the Coder's tasks (W15) | stopped |
+| C | from 8.5 h | Builds whose gates passed, in the four tracks below. Builds gated by the quiet runs are written during window 1 and compiled after it; builds gated by window 1 start after it | serving; release build at `nice` |
+| Release | ~1 h after the last build | W20 | serving |
+| Window 2 | 2.5–4 h | W21: the full suite, then DeepSeek legs after the refresh, then Qwen legs | stopped |
+| End | ~19–23 h (up to ~31 h) | Results into this file and the changelog; the owner decides merge, deployment and push | |
+
+**Phase C's tracks.** No two tracks share a file. Within a track, the items run in order of gain per build hour
+(rule 6).
+
+| Track | Items in order |
 |---|---|
-| Restore boundary (found 2026-11-28) | **Cause found, two fixes, both proven live.** (1) In a prompt read with GGUF experts, an expert with 8 rows or fewer in a read scope ran ggml's `mul_mv`, larger groups `mul_mm` (half-precision activations), so a row's bits depended on how many rows of its scope chose the same expert; a restore moves the scopes. Fix (`restore-gap` a02c7a0): every prompt-read tile takes `mul_mm`; check `gguf_prefill_split_matches_whole`. Live: 768 restored + rest read = read whole, 225/225 and 300/300 reply ids (it split at token 12 before). This changes today's bits for small groups; the other direction (all `mul_mv`) is unmeasured. (2) A continuation from a point that is not a multiple of 256 still differed (setup then turn against one read: token 8): a prompt's short last tile gets other bits than a full 256-row tile (`QuantizedSchedule.swift` 34–46 and the MLX tail kernels). Fix (9e3812f): an exact request continues a prompt-read state only at a multiple of 256, else backs up to the last one and reads up to 255 tokens again (~1 s on average, only for such turns); check `prefill_continuation_whole_read_tiles`. Live: 238/238 ids, the log shows "24576 of 27730 restored". **Limit that stays:** rows written while decoding a reply are computed by other kernels than prompt-read rows, so a turn continued after a reply is never bit-equal to the same text read whole; closing it means reading every reply again as prompt (~2 s per 300 tokens). Not built; the owner's call. Not built either: kernels independent of tile size (replaces the pinned dispatch order). No end-to-end fixture exists (S3, a synthetic Qwen). |
-| B6 | **Profile built; four exact prototypes; the gain is small.** `ORIGAMI_KERNEL_PROFILE=1` (temporary; `b6-kernel-profile`): GPU time, encoders and bytes per kernel and per command label, in the request record and the serve log; exact with it on (live, 300/300 ids). Its first two live runs lost their numbers: the record passed the writer's 128 KB limit and was dropped without a word; dd385d6 makes any dropped record write a log line (small, can go to main alone). Live profile, 126-token reply on IQ3_XXS, ms a token with ~10 µs of profile cost per encoder still inside: routed experts ~16 (gate+up 8.2 at 50–82 GB/s, down 6.6 at 41–48 GB/s, the rest small), hyper-connection rows 9.5 (up 3.9, down 2.9, injection 2.7), GDN projections 5.9 + 4.0 (107–145 GB/s), attention 3.8, router 3.7 (137 GB/s), top-10 selection 2.8, readout 2.2 (161 GB/s), ~500 small encoders 3.0. No kernel dominates: the time is many narrow, compute-bound kernels (IQ codebook decoding), not dispatch count and not one slow reader. Prototypes, each with a bitwise check: the shared expert's gate and up in one dispatch (4.3 → 2.2 ms standalone), its down on a wider kernel (3.1 → 1.6), a queued GGUF group's gate and up in one dispatch (−2 to −4), ggml's own grid widths (within noise). **Live, all four: kernels 57.2 → 53.9 and 56.6 → 53.6 ms a token (−3 ms, ~3% of a token), tokens identical.** The hypothesis's 30 ms is not reachable by fusions; what is left is a re-tiled IQ kernel (estimated −6 to −8 ms, not built) and the hyper-connection injection fused into its down kernel (−1 to −2). GPU argmax readout not built (≤1 ms; the sampler needs the logits for penalties, JSON mode and logprobs). Standalone timings are only good while no other program uses the GPU (`kapitsa` made them 2–4× slower for hours). |
-| C7 follow-ups | **PLE: proven live.** Each tiny uncached PLE piece made the file cache pull a 16 KiB page; `PackStore.readPiece` reads the 4 KiB blocks around it (`c7-followups` 2371df1; check `ple_pieces_read_as_aligned_blocks`, which counts whole-device bytes and failed once beside other disk work: give it a tolerance before main). Live: 3.1–3.6 GB from the model drive per 24K prompt read (12.6 before). **Slots: built (ff01de2), rounded to 4 KiB, not 16** (all a direct read needs; the 4-bit records already are): a record lands in its slot as one read instead of 1 MiB pieces through the file cache; device bytes do not drop; 10–20 fewer slots of ~9,800 in the same budget; the hot copy on disk is unchanged. Live: no fault, no budget cut, file cache +0.2–0.4 GB per prompt read, 9.7–10.6 tok/s; its own gain was not separated from the rest. |
-| B7 for GLM and DeepSeek | **Dropped on the code, not measured.** Family already runs the resident experts while the missing ones load and the late ones as one batch; the only exact lever left (each late expert as its read lands) is worth ~2% of a token (at most ~4%) after the extra command buffers. Reopens if a route dump shows layers with a miss averaging 3.5 misses or more. |
-| Quality with each Family save (C2) | **Built, proven live on DeepSeek** (`family-b7-quality` 88ef577): a save from fast rows carries its dial signature in the header (absent = exact, so old saves read as before) and is restored only by a request at that level. Live: after a fast reply and a restart the next fast turn restored 4,681 of 4,697 tokens; an exact request on the same prompt refused that save, restored the exact 4,532 and read the rest. |
+| **Qwen** | W10's selected parts |
+| **Copy reads** | W6 (from the quiet runs), then W7. Both change `HotCopy.swift`'s read path |
+| **Family kernels** | W4, then W16c's staging. If W12 runs, the staging waits for it: both touch `DeepSeekModel.swift` |
+| **Family levels and first word** | W16b's D1, then W12 (both touch `FamilyRunner.swift`), then W13 once W7 has merged (both touch `FamilyWeights.swift`) |
 
-Checks: the full suite on `next-t2` at 7fc1595, which holds everything above: 810 checks, 0 failures, 4 skipped; `cli-checks` and the error-register check passed. (`next-t1` ran the full suite before the continuation fix: 805, 0 failures; only its touched checks after.)
+W18's fix is built in Phase A, right after its gate, and merges before any other Family build starts. It touches
+`FamilyWeights.swift` and `FamilyRunner.swift`, which W7, W12, W13 and D1 also change.
 
-**On `main` since 2026-11-29 (the owner's word):** everything in the table (`next-t2`), the exactness fixes as built (`mul_mm` for small prompt-read groups; replies are not read again as prompt), and `ORIGAMI_KERNEL_PROFILE` kept as a debug switch. Not released, not deployed.
+## 3. The items
 
-**The re-tiled expert kernel (2026-11-29, `iq-kernel` c1b925c, on `main`): exact, and worth under 1 ms live.** IQ4_NL and Q2_0 queued expert matrices on a 4 × 8 tile instead of ggml's 2 × 2 and 2 × 8: standalone on a quiet GPU a whole expert token 18.0–18.3 → 13.9–14.5 ms, IQ4_NL down about halved; bitwise check over all seven production types (`gguf_queued_decode_matches_joined`). Live A/B/A/B on Qwen IQ3_XXS (same prompts read from nothing): tokens identical (234/234, 225/225), kernels 54.3 → 53.6 and 54.5 → 53.7 ms a token, replies 9.94 / 9.92 and 10.36 / 10.30 tok/s: at the edge of noise. Tried and dropped, bit-equal and no faster: other tiles for the IQ2/IQ3 gate and up, the hyper-connection injection fused into its down kernel, a one-group top-10. Why the −6 to −8 ms estimate failed: the IQ gate and up kernels are not memory-bound (5–10% faster with every matrix in the GPU's caches), the fixed per-row order leaves no cheap re-tiling, and the live profile overstates small kernels by its own ~10 µs per encoder. **So B6 is closed: Qwen's ~54 ms of kernels a token has no cheap exact gain left** (all of B6 together: about −4 ms of 57). A reply token today is 54 ms kernels + 32–36 ms GPU waiting for late experts (64–76 misses a token) + 9 ms host: the next lever is the waiting, not the kernels.
+Each item has a **State**: open, passed, failed (closed in one line) or built.
 
-**The waiting for late experts (2026-11-29, `late-experts`, on `main`): one exact rule, +4% on Qwen replies.** Pre-routing looks one layer ahead, so its reads start beside the layer's own late reads and both share the internal SSD (a read 1.7 ms under that load, ~0.75 ms alone); ~28 late layers a token stall the GPU ~1.2 ms each. Rule: no prediction read starts on a drive while a needed read runs there (`IOScheduler`, counter `demand_first_deferrals`; check `demand_first_reads_defer_predictions`). Live off/on/off/on on Qwen IQ3_XXS, the same prompt from nothing each leg, 219/219 tokens identical in all legs: 10.10 / 10.27 → 10.59 / 10.62 tok/s, a token 97.6 / 95.9 → 93.0 / 92.8 ms, stall 34.1 / 32.8 → 30.1 / 30.5, a read 1.76 / 1.68 → 1.53 / 1.56 ms. The prediction gate off on top: no gain (10.65 tok/s) and twice the wrong reads (15 → 30 a token): the gate stays. Simulated on the route dump and not built: two layers ahead (≤2 ms), more reads at once (0), prefetching what the previous token used (0: 0.03% of misses were used one token earlier). The drive's bandwidth is the floor (15–24 ms would stay with every miss predicted, by the timing model). **GLM and DeepSeek: tried and taken out.** Exact mode, before/after ×2 each, tokens identical: DeepSeek 3.89 / 4.22 → 3.94 / 4.16 tok/s with the first word 4–8% later; GLM's repeats differ more than the builds. Their scheduler is as before.
+### Phase 0
 
-**3.2.2 is in production and on GitHub since 2026-11-29** (`engines/origami-3.2.2`, main 9280631, binary e8c80f16…; public e8affdd, tag and release `v3.2.2`): everything in this section. Release build with warnings as errors; the full suite (811, 0 failures, 4 skipped) and every CI check script pass. Live against 3.2.1 on Qwen IQ3_XXS, the same two prompts (replies differ, as the exactness fix changes small prompt-read groups): 9.84 → 10.88 and 9.79 → 9.91 tok/s; kernels 58.8 / 58.1 → 52.9 / 53.1 ms a token; model drive per 24K prompt read 12.97 / 12.70 → 3.55 / 3.55 GB; no budget cut on either. Roll back to 3.2.1: `local.inference.origami.plist.before-3.2.2-20261129`.
+**W1 · The owner's word** (minutes; (f) after Phase A)
 
-**Answered (kept for the record):** a release and deployment of `main`; earlier questions, answered 2026-11-29: which of these go to `main` for the next release (all are exact; B6's profile switch is temporary and must be deleted or made permanent within one release); `mul_mm` for small prompt-read groups as the meaning of "exact" for GGUF Qwen; whether replies should be read again as prompt so a continued turn equals a whole read. **Next exact lever on Qwen:** a re-tiled IQ expert kernel. Still blocked: D1, D2, E7, C6's same-drive copy; D4 is the owner's rework.
+- **(a) Production stopped:**
+  - for the quiet runs and window 1, one block of about 8 h (up to 10 h with B2 and the Coder);
+  - for window 2, 2.5–4 h;
+  - Pi paused and the 35B unloaded throughout.
+- **(b) Hot copies in the windows.**
+  - **Qwen has no copy anywhere.** Its 43 GB copy and the 1214's 97 GB copy do not both fit on the internal SSD: 58 GiB
+    was free on 16 Dec, and each copy leaves 5% of the drive free by default. So Qwen runs with `hot_copy` off in both
+    windows. W9 and W21 measure kernels, host, the no-miss floor and the sampler, and none of these needs the copy. W6
+    is confirmed by production's counters after deployment.
+  - **The 1214, option 1: a clone** into the kit's store, `cp -cpR <production's copy folder> <kit store>`, on the same
+    APFS volume.
+    - A clone takes no room, but a failed clone falls back to a full copy: check free space right after.
+    - Check that HotCopy attaches the clone. It keys on `index.json` identity, the record checksums and the payload's
+      modified time (`HotCopy.swift:291–293`).
+    - Set `hot_copy` to the copy's size and `hot_copy_keep` on, so the keeper neither grows nor shrinks it.
+    - Check free space after each leg, because a swapped entry un-shares blocks.
+    - Delete the clone when the windows end.
+  - **The 1214, option 2: production's store,** with production stopped. This writes to production's data folder
+    (rule 5), so it needs the owner's yes.
+  - Either way, record the copy size for each leg.
+- **(c) Memory limits.**
+  - Qwen at a limit the window's Mac holds, about 20–22 GB; the owner names it.
+  - The 1214 at 25 GB.
+  - The Coder at 17 GB.
+  - AGENTS.md's "Measuring speed" gets the same rule.
+- **(d) Refresh:** `origami refresh --model <the 1214's name>` before each DeepSeek window. It takes 280 s or more, and
+  refuses while a server answers.
+- **(e) The DeepSeek build question,** decided before W15.
+  - The 1017 Coder writes 16–24% faster than the 1214 at the 20–22 GB this Mac gives, and up to 37% faster as served.
+  - That holds only with the Coder's whole 66 GB copy on the internal SSD. Production runs it with `hot_copy` off, and
+    without the copy it about ties the 1214. Its copy would take room from the 1214's.
+  - Against it: no images, the older weights, and half the experts (a prune). It also puts several tool calls in one
+    reply 2 times in 320, against the 1214's 13 in 108.
+  - If the 1214 stays, W15 is skipped.
+- **(f) After Phase A, with W17's price:** may sums in a new order count as the new exact, as 3.3.1's prompt kernels
+  did?
+- **(g) What "comparable" means.** B2 is a breakage screen. If the owner wants a level or a build judged more finely,
+  they name a margin first. Then a finer task measure reopens: M-task-set, 2–4 h of build plus 2.6–16 h of window per
+  comparison.
+- **(h) The other apps' memory.** Origami's cache is wired, so every GB another app keeps resident is a GB of experts
+  read from the drive instead.
+  - The largest owner is the Claude Code sessions: 22 of them hold 2.7 GB resident. The owner's `/free-ram` skill
+    closes the idle ones.
+  - A GB is worth 2–4% on Qwen, about 7% on the Coder and 1–2.5% on the 1214.
+  - What to close, and when, is the owner's call.
+- **(i) Two days of production in automatic mode,** for W19. It costs the 1214 about 2–7% while it runs.
+- **State:** answered 2026-12-17: scope as far as the night goes; production is the owner's to stop; Qwen ~21 GB, flexible; the 1214 stays (W15 skipped); idle Claude Code sessions may be closed (`/free-ram idle` freed 0 MB); (f) answered by W17's failure; (g) not asked; (i) not understood, re-asked in the report; merge, deployment and push wait for the owner.
 
-## 0.145 First in line: Qwen's prompt speed, to Splash's level (owner, 2026-11-29)
+### Phase A, the quiet runs and Phase C
 
-Splash for M1/M2 1.7.3-m1.1 reads prompts 1.4–2 times faster than 3.2.2 on this Mac with the same IQ3_XXS file (table below) and writes 13.8–16.6 tok/s against 13.3–13.5. The owner wants Origami at least level. Work in this order, on branch `prefill-speed` (worktree `origami-3.0-speed`); every step keeps the output's bits and is judged on the prompt-length series below (`~/origami-h2-test/shootout-20261129/scale.py`) and the kernel profile, not on single wall times.
+**W2 · The kit decides on counters** (2–4 h; kit only, no engine file)
 
-| # | Step | Why | State |
+- **`kit.py`:**
+  - pins `memory_limit` and the copy state for each model;
+  - saves `/v1/status` before and after each leg (memory, `memory_pressure_cuts`);
+  - keeps one saved-prompt folder per arm.
+- **`replay_tables.py` prints:**
+  - for Qwen: kernel ms; host − 0.85 × layer-0 misses a token; stall per miss; misses; and bytes and latency per
+    drive;
+  - for the Family: `decode.drive_activity.wall_seconds.gpu` per identical turn, and read wait per MB per drive.
+- **Flags:**
+  - kernel ms more than 2–3% off the same binary's in the same copy state, which means another GPU user;
+  - a drive whose latency per device is off the binary's other legs (`reads_*_seconds/count` on Qwen; drive bytes over
+    busy seconds on the Family);
+  - `model_drive_slow_reads` off the binary's other legs.
+- **Runners for window 1:**
+  - the levels runner: cap 2,048, references first, positions left out when `reasoning_closed_by` is set,
+    `prompt_cache_entries` 8, `memory_limit` 25GB, `allow_fast` true, and the test server's dial at `late_miss drop`.
+    Requests that name no `origami_mode` run that dial;
+  - 4–6 DeepSeek replay turns of 439–1,000 new tokens for W16b. The kit has one now (d01, 520 new tokens);
+  - a live multi-turn loop that feeds the model's own replies back, for W14.
+- **Already checked on the kit's records:** kernel ms has a CV of 0.2% over six loads, and misses agree within
+  0.02–0.08% along equal memory paths.
+- **Live check, in W9:** the unprofiled 60/200 reply, run twice, agrees on kernel ms and misses within 0.5%, with no
+  pressure cut. If misses differ by more than 1%, find what moved before deciding anything on misses.
+- **State:** built 2026-12-17 in the kit (`kit.py` pins and status snapshots, `replay_tables.py` counters and flags, `window1.sh`); proven on the stub. Two kit bugs found live and fixed: the 1214's copy sits in `<store>/hot/`. W16b's runner read the whole 27.7K-token prompt in every arm (4.6 min each) instead of short calls: fix it before W16b runs again.
+
+**W3 · DeepSeek decode bench on the 1214's real shapes** (2.5 h; it runs in the quiet runs)
+
+- **Prepare:**
+  - Python copies the 5 shards' header bytes into full-length sparse files on the internal SSD, so the binary never
+    opens the model drive.
+  - Fix the attention grid at `Tests/EngineChecks/DeepSeekDecodeBench.swift:691` to
+    `((heads % 8 == 0 ? d / 4 : d) + 63) / 64`, as `DeepSeekModel.swift` dispatches it.
+  - Add a `noguess` option that skips the guess's dispatches (`:622–631`, `:802–804`).
+- **Run:**
+  - `engine-checks --bench-deepseek-decode <clone shard 1> 1024,8192,32768,65536`;
+  - the same again with `0 keepalive`;
+  - the guess on against `noguess`, A/B/A/B, at `1024,8192,49152 0 keepalive`.
+- **Calibrated** if plain GPU is 95–103 ms at 1K, 101–109 at 32K and 107–115 at 64K. If it misses by more than 10%, W4
+  and W13 are decided on W14's live profile instead of the bench.
+- **Decides,** from the GB/s per kind (bytes from the headers):
+  - W4: it opens if the bytes-weighted Q6_K rate is under 120 GB/s, or `q_b` alone is under 100. It closes at 130 or
+    more;
+  - W13's GPU part;
+  - W12's guess cut;
+  - two reopenings, under rule 6:
+    - the guess moved off the router wait, if `noguess` saves 6.5 ms a token or more (3.5 h of build);
+    - the single-row cleanups, if they sum to 4.5 ms a token or more (5.5 h of build);
+  - from the IQ1_M kind's rate, whether an exact IQ1_M item enters the next plan.
+- **State:** passed 2026-12-18 (calibrated: 98.7 / 102.5 / 105.5 ms at 1K / 32K / 64K; with keepalive all in band). Q6_K byte-weighted 157 GB/s (`q_b` 154). `noguess` saves 3.1–3.4 ms; single-row cleanups ~1 ms: both reopenings stay closed. The file has no IQ1_M tensors: its IQ1_S runs at 37–39 GB/s against 57–73 for IQ2, ~16 ms a token, ~7.5 ms recoverable: an exact IQ1_S item for the next plan. Bench options in b43610b.
+
+**W4 · Family matrix rows** (exact; gate ~1 h in the quiet runs, then a 3–4 h build)
+
+- **Gate** (only if W3 opens it):
+  - A scratch build adds `ORIGAMI_MV_GATHER` twins: `q6_K_r4` and `q6_K_r8`, and also `q5_K_r2` and `q5_K_r4` if the
+    Coder matters.
+  - Q6_K: run `engine-checks --bench-gather-tiles 14 1280 32768 2x4,2x8`, then the same tiles at `8192 5120`,
+    `4096 1024` and `5120 1280`.
+  - Q5_K: run `13 1280 32768 2x2,2x4`, then the same at `8192 5120` and `4096 1024`.
+  - The bench always includes the default tile. It interleaves the tiles encoder by encoder, and refuses a tile that
+    changes bits.
+  - **Pass:** the best bit-equal tile cuts byte-weighted ms by 10% or more. That is 4 ms a token or more on the bench,
+    and 2–4 ms live.
+- **Build** (3–4 h):
+  - the twin rows go into the table, with an old-against-new bitwise check in `GGMLMatrixChecks.swift`;
+  - W3's bench runs before and after, with equal digests;
+  - both GGUF digests change (Qwen's GGUF and the Family's), although Qwen's arithmetic does not.
+- **Confirm** (W21): GPU wait down 3 ms a token or more, with tokens equal.
+- **Expected:**
+  - the 1214: 0–10 ms (median 1.5–4), bound 20 ms;
+  - the Coder: 2–17 ms (median 4.5–11), bound 27 ms.
+- **State:** failed 2026-12-18: W3's Q6_K rate is 157 GB/s, at or above the 130 close line. Not built.
+
+**W5 · Sparse exact sampler** (2.5 h; all engines; built in Phase A, since `Sampler.swift` is outside the digest)
+
+- **Gate and build:** a top-k-first branch in `ReferenceSampler.next`, for 0 < k ≤ 64 with k below the vocabulary and a
+  temperature above 0. It comes with a timing and a differential check:
+  - at least 2,000 draws at vocabularies of 248,320 and 129,280;
+  - heavy tails, ties at the threshold, and ±inf among them;
+  - the token and `random.state` compared on every draw.
+- **Pass:** identical draws, and sparse minus greedy at most 0.15 ms at 248,320. Kill above 0.5 ms.
+- **Confirm** (W21): `generation − decode_wall` at most 0.65 ms a token on sampled Qwen replies (2.33 today), and at
+  most 0.5 ms on DeepSeek.
+- **Expected:**
+  - Qwen: −1.5 to −1.8 ms on sampled traffic (1.4–1.7%);
+  - DeepSeek: 0.15–0.35%;
+  - 0 at temperature 0.
+- **State:** built 2026-12-18 (5eb00a9): sparse − greedy 0.128–0.144 ms at 248,320 (line 0.15), a draw 1.86 → 0.35 ms; `sampler_sparse_matches_full_path` equal on 2,400 draws. Confirm in W21.
+
+**W6 · Qwen copy reads without the tail read** (exact; a 0.5–1 h replay, then a 3 h build)
+
+- **Gate:** `python3 -B Tools/bench/split_reads.py F F --record N --rounds 300 --concurrent C`, against `--record`
+  rounded up to 4 KiB (R4), interleaved N, R4, N, R4.
+  - N is 1,561,616, 1,971,216 and 2,329,616. C is 1 and 2.
+  - F is a file of 8 GB or more on the internal SSD that nothing else reads, outside the model drive and production's
+    data folder.
+  - It runs in the quiet runs, with no build or other bench running.
+  - **Pass:** the median drops by 0.05 ms or more at concurrency 1, in both repeats, for 2 of the 3 sizes; and by
+    0.04 ms or more at concurrency 2. Anything less is a kill.
+  - If rounding to 16 KiB beats 4 KiB by 0.03 ms or more, re-plan.
+- **Build** (3 h, right after the gate):
+  - the copy's read length is rounded up to 4 KiB;
+  - the CRC stays over the record's own bytes, and the padding memset stays;
+  - one check;
+  - Qwen's digests change.
+
+  W6 goes in before W7, which changes the same read path.
+- **Confirm:** production's `reads_hot_seconds / reads_hot_count` after deployment, against 3.3.9's. The windows run
+  Qwen without a copy (W1b), so they cannot confirm it.
+- **Expected:** −0.7 to −2.1 ms on Qwen agent turns with the copy (0.6–1.9%). Soft ceiling −3.3 ms; bound −8.0.
+- **State:** built 2026-12-18 (75bc1d1): median −0.089 to −0.188 ms at concurrency 1 (all sizes, both repeats), −0.079 to −0.150 at 2; 16 KiB no better. Confirm from production's counters after deployment.
+
+**W7 · DeepSeek two-drive split** (exact; a 3.5–4 h replay, then a 6–9 h build)
+
+- **Gate:** an engine-faithful replay, written in Python (~3 h). It runs in the quiet runs, with the model drive's slow
+  share recorded, and whether a refresh ran.
+  - Record counts per waiting layer follow a negative binomial: mean 1.325, k 5, at least one.
+  - Keys are weighted by production's misses, so the model drive's hot blocks are hit.
+  - 54% of layers have a copy guess in flight.
+  - Copy parts are read as aligned uncached reads. GGUF parts are read as serial unaligned pieces of at most 1 MiB, as
+    `ExactIO.c` reads them.
+  - Arm A is today's `IOScheduler.earliestSource`. Arm B splits the byte range at a point rounded to 16 KiB.
+  - A variant reads a 4 KiB-aligned superset per part. It reopens Family aligned reads if it reads a record 12% faster
+    or more.
+  - The arms run A/B/A/B in blocks of 50 layers.
+  - **Fidelity:** arm A within ±15% of production's per-record times (copy 4.24 ms, model drive 4.84 ms) and of its
+    span ratio. If arm A misses, the replay cannot decide, and W7 is not built.
+  - **Pass:** arm B at least 0.40 ms under arm A per waiting layer, in both halves, which is 11 ms a token or more. Arm
+    B's p99 may be at most arm A's plus 1 ms.
+- **Build** (6–9 h, after W6 merges):
+  - a demand record held in the copy is read as two byte ranges, and published when every job ends;
+  - the split point sits beside `IOScheduler.earliestSource` in `Streaming/`;
+  - the model drive's latency is learned from single reads. With the latency learned today (10.07 ms on the 104 GB
+    copy), the split would rarely apply to a lone record;
+  - a split record's GGUF tail is hedged from the copy when it is late. Hedges rescue 0.03–0.31 slow reads a token on
+    throttled nights;
+  - unverified and GGUF-only records stay whole;
+  - one check that the split bytes equal a whole read;
+  - the Family's digest changes.
+- **Confirm** (W21): at least 8 ms a token less, in both pairs. Each arm is 4 replays of 128 tokens at the window's copy
+  size, with identical replies. Record the read wait per waiting layer, the time only one drive is busy, and each
+  device's busy time.
+- **Expected:**
+  - the 1214: −5 to −20 ms (2–9%), with about one chance in three of 3 ms or less;
+  - the Coder: −5 to −15 ms;
+  - bound: −35 ms.
+- **State:** failed 2026-12-18 on fidelity: arm A 5.43 ms on the copy (production 4.24, +28%) and 7.69 on the model drive (4.84, +59%); B − A was −0.50 / −0.38 ms anyway. The aligned variant read 7.1% faster (line 12%): Family aligned reads stay closed. Replay kept in `Tools/bench/` (22392d6).
+
+**W8 · One test branch for window 1** (never shipped as is; 6–8 h over two agents)
+
+- **The drop knob:** `QualityDial.LateMiss.drop`, plus a branch in `FamilyRouting.select` that keeps only resident
+  chosen experts. With none resident, the shared expert runs alone. `Settings.swift:748` accepts it, and Qwen refuses
+  it. One check covers three cases:
+  - exact and the named levels select exactly as before;
+  - drop never keeps a non-resident expert;
+  - a layer with none resident runs the shared expert alone.
+- **A mass line m on the drop knob** (0.5–1 h), for W14's follow-up leg.
+- **D1:** the Family prompt guess extended to calls of up to 2,048 rows, through a guess threshold of 2,049 rows.
+  `readAheadRows` itself does not change.
+  - Guessed experts are read in wave order, capped at the wave, because calls of 439–2,000 rows run two waves.
+  - Per request, `origami_tune.family_short_read_ahead: false` gives these calls 3.3.9's behaviour. That is D1's A arm.
+- **The Family GPU profile in serving** (3–4 h). `FamilyGPUProfile` already hooks every dispatch for the prefill bench
+  (`FamilyRunner.profile`). A load-time switch turns it on for decode, and puts the ms per kernel class into the request
+  record.
+- **State:** built 2026-12-18 on branch `3.4-test` (d309394, f3db08a, 1418c61; never shipped): drop knob and mass line, D1, `ORIGAMI_FAMILY_GPU_PROFILE`. Not merged: W11 failed and W16b is undecided.
+
+**W9 · Qwen in window 1** (~1 h; 3.3.9, `hot_copy` off, the limit from W1c)
+
+- **Load 1, profiled** (`ORIGAMI_KERNEL_PROFILE=1`):
+  - a 200-token reply after a 60-token prompt;
+  - kit turns q00 (42.5K tokens) and q12 (73.5K), each read once and then decoded from the restored prompt.
+- **Load 2, unprofiled:**
+  - the 60/200 reply twice (W2's live check);
+  - the 12-09 smoke turn twice. The second run gives the no-miss floor.
+- **Pre-routing,** unprofiled: the smoke turn as A, B, A, B, with the server restarted for each setting. B is
+  `ORIGAMI_EXECUTION='{"decode_next_layer_prerouting":false,"decode_prerouting_slot_override":false,"decode_prerouting_read_hygiene":false}'`.
+  - A leg counts only with at most 2 misses a token, identical tokens, and the same number of pre-encoded layers a
+    token.
+  - Record A's join wait per pre-encoded layer.
+  - Record pre-routing's issued, used and wrong guesses. They price the wrong-guess bytes, a quarter of Qwen's reads.
+- **Pass lines.** Each selects one part of W10. The profile's own cost comes off first: +3.3–3.9 ms of GPU and ~8.9 ms
+  of host a token.
+  - **Floor:** at most 55.3 ms means Qwen 15 on warm short prose is within reach. 58 ms or more closes it.
+  - **Select:** the top-512 path (mask, chunk, merges, expand) at 3.5 ms a token or more at 43K selects the
+    one-dispatch select. The new kernel recovers the path's time less 0.6–1.2 ms, and rule 6 needs about 2–2.8 ms for
+    its 5–7 h.
+  - **Injection:** 10 µs a dispatch or more selects the a+b pair, with the injection moved after the signal.
+  - **Router hand-off:** the router's wait over its pre-signal span, at 75 µs or more per late pre-encoded layer,
+    selects the latency probe.
+    - That line is rule 6's level for 5–8 h of work.
+    - The audit's own line was 40 µs, and 52–75 µs was measured on 3.2.1–3.3.0.
+    - Under 40 µs closes it.
+  - **Concurrency:** k, v, index, a, b and the injection together at 2.5 ms a token or more select the concurrency
+    probe.
+  - **Pre-routing:** turning it off makes the turn at least 3 ms faster in both pairs, which selects the pre-routing
+    skip. This is expected to fail, which closes it.
+- **State:** run 2026-12-18 (3.3.9, 21 GB, no copy; `~/origami-335-kit/runs/w34-window1/TABLES.md`). Floor 56.3 ms: undecided (55.3–58), 50.4–51.1 ms with pre-routing off. Select ~1.4 ms: closed. Injection ~7.7 µs a dispatch: closed. Router hand-off: not in the tables, not read. Concurrency ~2.9 ms against 2.5: borderline, on an unchecked kernel mapping; not built. Pre-routing: passed, off was 5.65 and 4.75 ms faster on the warm run, slower on the cold one (68–79 misses).
+
+**W10 · Qwen kernels the legs select** (exact; Phase C; Qwen digests; each part with its bitwise check)
+
+| Part | Selected by | Build | Expected |
 |---|---|---|---|
-| P1 | Read a prompt layer's experts as its tiles are routed, not after the whole layer is routed; then on both drives at once (hot copy and originals) | Reads sit in the critical path: wall time is 7–10 s over GPU time at every prompt length, and the internal drive is at its ceiling with 4 lanes | **Shipped in 3.3.0.** Cold, s to the first token against 3.2.2: 15.7/20.1 at 1.1K tokens, 16.6/21.4 at 1.8K, 26.8/30.9 at 3.5K, 45.4/49.3 at 6.7K (Splash: 9.7, 11.2, 16.8, 38.0). Wall time is now 3–4 s over GPU time. Left: the layer command joins every record before any expert runs (the selective path's ready groups are not used with the read-ahead), and a 1.1K-token prompt still waits 1.3 s for reads |
-| P2 | The expert kernel's fixed cost: about 0.15 ms for each expert a prompt uses (3 s a prompt) | Paid whatever the rows per expert; it doubles the GPU cost per token on prompts under 2K tokens | **Part done on `prefill-speed` (for 3.3.1):** a wave's tiles run back to back with one dispatch per stage (`encodeTileRun`, 7 dispatches a run instead of 7 a tile; replies equal 3.3.0's on four prompts). Expert GPU time a token at 1.1K tokens 4.28 → 2.90 ms (cold first token 15.7 → 14.2 s); nothing at 6.7K (1.67 → 1.61). So two thirds of the fixed cost is not dispatches: a tile always computes 32 rows however few are live, and dequantizes its weights once per 32 rows. Next: skip the 8-row blocks past a tile's live rows in `kernel_mul_mm_impl`. Also tried and dropped: running a layer's already-read experts before its late ones (two parts, or ready groups of 16): no gain or a loss at every length |
-| P3 | The per-token kernels: 5.0–5.9 ms of GPU a token against Splash's 4.1 | The rest of the gap above 4K tokens. Candidates from Splash's source (same precision class as ours): gate and up in one expert pass, attention's three steps in one kernel, GDN operands staged per 16 tokens. Each needs its own kernel profile; the first trial (below) went the wrong way | **Shipped in 3.3.1 (2026-11-30, the owner's word), on in the serving plan for GPUs with bfloat matrices; replies at temperature 0 change there.** Ported from Splash (Apache-2.0, noted in THIRD_PARTY_NOTICES): the fused routed-expert tile (`gguf_expert_fused_tile`), the fused sparse attention (`fused_sparse_prefill_attention`), the staged GDN scan (`gdn_staged_scan`); same bits: the dense kernel without its SIMD-group barriers (`quantized_mma_one_barrier`, −8%) and the small FP32 matmuls in registers (`dense_splitk_registers`). GPU a prompt token at 6.7K tokens 5.85 → 4.77 ms. Also `prefill_device_tail`: a prompt's ragged last tile (and a short prompt's remainder) runs the device path padded to 256 rows instead of the host reference path, about 4 s a prompt. Cold first token, Splash / 3.3.0 / candidate: 1.1K 9.7 / 15.7 / 8.5 s; 1.8K 11.2 / 16.6 / 10.8; 3.5K 16.8 / 26.8 / 19.8; 6.7K 38.0 / 45.4 / 37.2; 14K 66.1 / 100.1 / 81.7. Quality tasks 12 of 12 (3.3.0: 12 of 12). Full suite 819, 0 failures. Tried and left off: Splash's whole dense layout with interleaved K (`quantized_mma_interleaved`, +1%: the tile is bound by its MMAs at about 3.4 TFLOPS), staged GDN inputs alone (slower), a 64-row expert tile (1–3% slower on Apple8; branch `k-tile64`, not merged). Open: the 3.5K and 14K lengths (GPU 4.7 against 4.1 ms a token); the M1 run of the new kernels; QSA-layer tail rows are not proven equal to their full-tile bits; the hyper-connection glue (est. 0.06–0.08 ms) |
-| P4 | Writing: several verified rows a step | Splash's lead in writing is its drafter (2.4–2.8 tokens a cycle, not exact). Needs a second row far cheaper than today's 0.7 of a step | open, after P1–P3 |
-
-Splash 1.7.3-m1.1 read a fresh 7.7K-token prompt in 36 s where 3.2.2 took 54 s, and wrote 13.8–16.6 tok/s against 13.3–13.5 (same IQ3_XXS file, this Mac). Its code suggested four prompt-read changes and drafting. Tested on the real model:
-
-| Idea from Splash | Result |
-|---|---|
-| Read ahead on the first long prompt after a load | **On branch `prefill-speed`** (`PrefillReadPolicy` starts open). Three valid pairs, prompt tok/s: 146 against 136, 147 against 134, 134 against 136; in one load the first prompt costs 7.5 ms a new token and later ones 6.9. (A fourth pair was void: another agent's 35B load cut Origami's budget to 14.4 GB mid-run, and the scope rightly stayed selective.) Gain 0–10%. |
-| All of a layer's experts in fewer dispatches | Closed: `expert_layer_waves` 2 against 8 gives 56.8 against 57.2 s. The time is in the kernels, not in the wave structure. |
-| A wider read engine | Closed for prompts: `io_queue_depth` 16 against 4 gives 57.6 against 57.2 s. |
-| Whole-prompt commands instead of 256-row tiles | Not built (the 256-row tile is fixed in many places). Bounded by wall time less GPU time, which is about nil once read-ahead runs. |
-| GPU keep-alive off during prompts | No effect (56.2 against 57.2 s). |
-| Dense 4-bit kernel: activations loaded straight from the rows (Splash's operand path) instead of the threadgroup copy | Closed: bit for bit equal, but 25–40% slower per kernel on this GPU (2560x10240: 0.73–0.84 against 0.59 ms a token). Reverted. |
-| Drafting with several verified rows | Not built. Splash's cycle of several rows costs about two of Origami's steps; Origami's measured second row costs 0.7 of a step (section 8), so it needs cheaper rows first. |
-
-**Prompt time against prompt length, same prompts, each from a fresh start** (2026-11-29 evening; seconds to the first token):
-
-| Prompt tokens | Splash | 3.2.2 | Branch `prefill-speed` (first scope open, coverage bar 0.5) |
-|---|---|---|---|
-| 1,132 | 9.7 | 20.1 | 19.7 |
-| 1,783 | 11.2 | 21.4 | 16.5 |
-| 3,522 | 16.8 | 30.9 | 26.7 |
-| 6,707 | 38.0 (32–35 on a second prompt) | 49.3 | 45.5 |
-| 14,172 | 66.1 | 100.1 | not run |
-
-What the two engines' own counters say:
-- **A fixed cost per prompt: every expert is read once.** A 1.1K-token prompt already routes nearly all 24,576 experts. 3.2.2 reads 33–41 GB for any of these prompts and its wall time is 7–10 s more than its GPU time at every length: the reads wait for the layer's routing and the GPU waits for them. Splash reads the same bytes at about 3 GB/s from the Thunderbolt drive while its GPU works (59% of its reads at 1.1K tokens were made ahead, from the next layer's router run on this layer's input).
-- **`io_queue_depth` 8 and 16 change nothing at 1.1K tokens** (19.7 and 20.1 against 19.7 s): the internal drive is at its ceiling with 4 lanes. More bytes a second need the second drive (the originals on the external drive beside the hot copy), not more lanes.
-- **The coverage bar of 0.75 ends read-ahead on prompts under about 5K tokens** (their layers route 70–85% of the experts). At 0.5 the scope stays open: −23% at 1.8K, −14% at 3.5K, −8% at 6.7K; at 1.1K tokens it reads 52 GB instead of 41 and gains nothing. With whole-layer read-ahead a prompt cannot be faster than 41.8 GB at the drive's speed (about 14 s).
-- **Per token**, Splash's GPU work is about 4.1 ms from 1.8K to 14K tokens (no gain from longer prompts, so its 8,192-row commands are not where its speed is); Origami's is 5.0–5.9 ms plus about 3 s a prompt of expert dequantization (0.15 ms for each expert used, whatever the rows).
-
-So the gap at 7K tokens (about 15 s) is half fixed cost and half kernels; under 4K tokens it is mostly fixed cost. The queue above follows from this.
-
-**Where the prompt time is** (`ORIGAMI_KERNEL_PROFILE`, 8K prompt, GPU ms a prompt token): attention, router, shared expert and GDN command 4.0–4.3 (the 4-bit dense matrix kernel 2.3 of it, attention values 0.6, GDN 0.4), routed experts 1.5–1.7, mixing 0.1. The prompt read is GPU-bound: Origami spends about 6 ms of GPU a token where Splash's whole wall time is 4.7. Beating Splash on prompts needs about a third off the kernels, first the dense matrix kernel and the expert `mul_mm`; no scheduling change gets there.
-
-**What Splash's kernels do differently** (read in its source; the same precision class as ours on M1/M2: half weights, BF16 activations, FP32 sums): fewer passes and less memory traffic. Candidates left, none measured: routed experts with gate and up in one pass and no separate widen, SwiGLU and scatter passes (the GGUF expert path is not bit-pinned to a reference, but tokens must stay equal); attention's query-key, softmax and values in one kernel; 512–2,048 rows a command; GDN operands staged per 16 tokens. Estimated 0.85–1.8 ms a token together against the 2.2 needed; the first exact trial above went the wrong way, so each needs its own kernel profile before it is believed.
-
-## 0.15 Next: a first-time setup wizard (owner, 2026-11-29)
-
-**On `main` since 2026-11-29 (owner's word), not released.** The owner's choices: no measured speeds in the list, the exact 4-bit Qwen recommended everywhere, builds without a score left out (six builds listed). **First real run on the M1 Air (16 GB, macOS 27, internal SSD + exFAT USB T7, a network share), scratch settings:** built there in 8 min; survey, plan, the run, the test request ("it answered in 15 s"), a real Hub download stopped at 2.4 GB and resumed, and `origami update --check` against the real GitHub API ("3.2.2 is the newest release") all worked. It found five faults, fixed on `wizard-fixes` (1926714, f513a87) and confirmed there in a second run: setup copied all experts (93 GB) onto the internal drive after the step had said "20-40 GB" (now only the hot copy; a full copy is its own named choice with its size); the Qwen download already on the T7 was not noticed (now "already on Samsung T7: use it", the default); a network share was offered as a drive (now named, never offered); the hot copy was proposed on the model's own drive (now never); progress lines repeated without a terminal. **Still not verified:** start at login from the wizard (answered no on the owner's laptop), the pick-by-number prompt, the dashboard pages in a browser, a download to its end, the update notice with a newer release really out. What follows describes the first build of the same day:
-
-**Built 2026-11-29, offline, on branch `features` (238b27c = main + `setup-wizard` + `update-check`); not on `main`, not released.** Terminal wizard and the dashboard's "Set up this Mac…" from one step list; eight builds listed (`Sources/origami/VettedBuilds.swift`; two "not yet scored"); custom builds checked from their headers; the update-check question. Checks: `Tests/setup-wizard-checks.py` (synthetic Macs, a stub Hub), the CLI contract (704), the full suite on the merged tree (811, 0 failures, 4 skipped), no arithmetic digest changed. **Not verified:** a real first run on a clean Mac, a real download, the real drive survey, `service install` from the wizard, the number prompt for a repo of several builds, the dashboard page in a browser. For the owner: the list carries speeds measured on named Macs (labelled), the pinned SHA-256s come from the download folders of November, and the exact 4-bit Qwen is the recommended one everywhere.
-
-One guided first run that does everything a new Mac needs, with good defaults so that pressing Return all the way gives a working server. Today `origami setup` finds or downloads Qwen only, and the dashboard's first-run view lists found models; the rest is separate commands and docs.
-
-- **What it covers:** this Mac's memory and drives looked at first; which of the three models fit and which build of each (size, speed and quality in one line each); the downloads (resumable, with the space they need checked before they start); where models, hot copies, saved prompts and request records live, with a drive proposed for each (the fastest with room; an external drive's limits said plainly); context size, memory and quality defaults for this Mac; starting at login; the permission macOS will ask for (Removable Volumes), said before it appears; a first test request at the end.
-- **Choosing the build of each model:** for every model the wizard offers a short list of vetted builds (different quantizations and formats: MLX and GGUF, from the 4-bit builds down to the low-bit ones), each with its trade-off in one plain line: download size, memory it needs, expected speed on this Mac, measured quality against the reference, and whether Origami runs it natively or converts it (and what a lossy conversion costs, D5's classes). One is marked as recommended for this Mac. "Vetted" means: the file hashes are pinned, the build has been loaded and scored (B2's tasks) by a named Origami version, and the list lives in one data file that a release updates. A **custom** choice takes a Hugging Face repository or a local file or folder, runs D5's header check, says native / converted / lossy / refused before anything is downloaded, and is marked "not vetted" from then on.
-- **Shape:** the same steps in the terminal (`origami setup`) and on the dashboard's first-run view, from one shared description of the steps; every step skippable and repeatable later; nothing destructive without a yes; safe to run again on a Mac that is already set up (it shows what is there and changes nothing by default).
-- **Checks:** a model-free check that walks the wizard with scripted answers on a synthetic host (small Mac, large Mac, no second drive, drive without room, download interrupted and resumed), plus the command-line contract. Then one real first run on a Mac that has never had Origami (the M1 Air, E7).
-- **Open:** which build is the recommended one per memory size, and the quality figures for the list (need D1/D2 and one scored load per listed build; a build without a score is not listed as vetted); whether it downloads GLM and DeepSeek by default or only offers them.
-
-## 0.16 Next: an update check (owner, 2026-11-29)
-
-**Built 2026-11-29, offline, on branch `features` (with 0.15).** The check (latest release, at start and once a day, cached, silent on failure, drafts and pre-releases ignored), the line in `status`, `doctor` and on the Now tab, `update_check`, and `origami update` (`--check` asks now), which prints the source-checkout commands: nothing installs by itself until the ready-made binary is decided. Checks: `Tests/update-check-checks.py` (39, a stub feed). **Not verified:** a request to the real GitHub API; the page in a browser.
-
-Origami looks on GitHub for a newer release, shows it on the dashboard and gives the command that updates.
-
-- **The check:** the latest release of the public repository (GitHub's releases API, no account, nothing about this Mac sent), at most once a day and at start, never during a request; the answer is cached, and a failed or offline check says nothing and costs nothing. One setting turns it off (`update_check`), and the wizard (0.15) asks.
-- **What the user sees:** on the dashboard a quiet line "3.x.y is available" with the release's own summary, whether it will read saved prompts again (the release says when its arithmetic changed), and the exact command to copy; the same line in `origami status` and `origami doctor`. Nothing installs by itself.
-- **The command:** `origami update` (or the printed lines, for a source checkout): fetches the tagged release, builds or installs it beside the running one, checks it (version, the error-register check on a release build), switches at the next idle moment and keeps the previous build as the roll-back with the command to return to it. Under launchd it goes through the fixed launcher, so macOS asks for no new permission.
-- **Checks:** a stub release feed (newer, same, older, malformed, unreachable, rate-limited) drives the dashboard and CLI checks; the update itself on a scratch install with a scratch data folder.
-- **Open:** how releases are installed for users who did not build from source (a notarized binary would need an Apple Developer ID). No pre-release channel for now (owner, 2026-11-29).
-
-## 0.17 3.3.2: the dashboard redesigned (owner, 2026-12-01)
-
-**Built 2026-12-01 on branch `dashboard-redesign`, merged to main; not deployed, not pushed (the owner looks first).**
-The owner's order: beautiful and extremely usable; the crane in characters, large; a glowing game look; drawn graphs;
-the least text; hierarchy; the user's workflow first; every action obvious and reactive. Replies are unchanged.
-
-- **What changed:** one dark look (the light theme is gone); the crane is the state; the speed in pixel digits with a
-  trace of the last replies; the last request, the expert reads and the memory as drawn panels; "Slowed by" only while
-  something slows; Health's explanations and a request's figures fold away; the model's name is the model menu; with
-  no request yet, the address and model to copy; a button at work names what it does; results as notices at the top
-  right; the page's own question dialog in place of the browser's. The visual system is in [DESIGN.md](DESIGN.md).
-- **Checks:** `Tests/dashboard-checks.mjs` (the dialog, the busy word, the digits, the bars) with the control and
-  command-line checks. Looked at in Chrome at 1440 and 390 px in every state, against a stand-in API fed with recorded
-  status and request records.
-- **Open:** not yet looked at in Safari or on a real phone or iPad. Health > Memory and the Memory panel both say what
-  Origami uses. The Models view's file groups all stand open. No time axis on the speed trace.
-- **Redone 2026-12-01 on branch `dashboard-console`** after the owner's review ("a glowing effect put on the old one";
-  text that moved the page on hover): a status rail on every tab, chamfered panels, the speed as bars on a grid, Health's
-  memory line in the Memory panel, Setup's memory across the top with the dials as tiles, file groups folded, a
-  three-step first run, explanations behind **?** only. Merged and deployed as 3.3.2 on the owner's order, not pushed. Still
-  open: Safari and a real phone or iPad.
-
-## 0.18 3.3.4: memory that matches the Mac (owner, 2026-12-02)
-
-A review of production (3.3.3 and 3.3.3.1, 21 hours of Pi traffic: a supervisor with sub-agents, efforts from none to
-xhigh; 557 requests, 321K tokens written) and the owner's order: fix what the review found, at the root.
-
-**What the review measured.** No failed request, GPU or drive error since 3.3.3. First word 2.2 s at the median on a
-restored turn (528 of 557 prompts restored in full). Writing 9.7 tok/s at the median, 84% of all serving time; 38% of
-writing time waits for experts (the cache holds 30% of the model, 17% of lookups miss); 11.7 tok/s under 8K tokens of
-conversation, 9.2 above 70K. New prompt text is read at about 180 tok/s (each sub-agent starts with a 14.8K-token
-document: 80–90 s).
-
-**Memory (built).** The Memory warning was constant because its target was not one this Mac holds: 25.4 GB measured
-while idle in three 35 s trials, while with agents at work other apps hold about 10 GB. Each return to the full budget
-was cut after a median of 12 minutes (two steps of 2.2 GB, 8–12 s apart), and cuts on a third day would have made the
-measurement stale and started every load at the learned 15.7 GB (10.4 against 13.5 tok/s when that happened on
-30 November). Built: the level this Mac kept (`MemoryHistory.kept`: half way between a squeeze's ends, 1 GB higher
-an hour) caps the start and regrowth of a limit the user did not set, and after a cut the budget returns to it within
-a few minutes of quiet (before, it waited at the bottom for 2 GB to spare: 16 minutes at 17.9 GB on 2 December, and
-without end in the test window); cuts no longer make a measurement stale; memory is
-listed under "Slowed by" only under 85% of the limit and 1 GB under the kept level, and "replies wait for the drive"
-at the most memory this Mac kept only from 35% of the writing time (at 20% it showed 93% of the time: the five-reply
-share was 26% at the median, 37% at the 99th percentile). Checks: `memory_kept_level_caps_regrowth`,
-`self_tuning_memory_staleness`, three fixture cases.
-- **A small speed gain, a larger loss avoided.** Writing was 10.4 tok/s at the full budget, 9.4 about 2 GB under it,
-  8.9 at 2.5–4.5 GB under. The kept level buys the minutes after each squeeze (back half way at once), fewer squeezes
-  for the rest of the Mac, and no 15.7 GB start; it costs up to 1 GB for an hour or two after a squeeze, when memory
-  would have been free sooner.
-- **Looked at and left:** the second cut step 8 s after the first (the pressure level was still raised, and 5.3 GB was
-  available after both against a 4.3 GB floor: not proven unneeded); the 1.1 GB of budget no owner reserves and the
-  footprint 0.7–2 GB under the reservations (bounds for memory outside the ledger; using them would only move the
-  point where macOS pushes back on a Mac that is short, as this one is with agents at work).
-
-**Live, 2026-12-02 (test window, the final binary as the launchd job):** two squeezes made with 1.5–3 GB of data macOS
-cannot compress. Cut 24.4 → 21.3 → 20.2 GB; the next load said "starting at 22.5 GB instead of 24.4 GB" and listed
-nothing under Slowed by. A second squeeze cut 22.5 → 19.4 → 18.3 GB; 2 min 46 s after the last cut the budget was
-back at the kept 20.0 GB, with nothing listed again. Saved prompts carried over (the canary check, 10 s). The test's
-four cuts were removed from the history afterwards (backup `memory-history.json.before-3.3.4-test-cleanup-20261202`).
-Not seen live: the kept level rising over hours, and a day of real agent traffic under it.
-
-**Found while deploying: a busy server never writes its saved prompts' canary.** 3.3.3.1 served seven hours of
-back-to-back agent turns without two idle minutes with the model loaded (`PromptCache.canaryIdle`; the gate unloads an
-idle model first), so its folder had no canary and 3.3.4 could not check it and started its own folder: every saved
-conversation would have been read again. Worked around by loading 3.3.3.1 idle for two minutes before the swap. Open:
-write the canary at the first save, or at unload, instead of waiting for an idle spell.
-
-**Engine speed: nothing exact and cheap is left, as sections 0.14 and 0.145 found.** Considered against this traffic:
-the waiting for late experts (the drive's bandwidth is the floor; prediction variants closed in 0.14), a cache warm-up
-at load (the first two replies after a load miss no more than later ones: 80 against 92 a token), the file tier for
-long conversations (it turns off the decode read-ahead), F6 and the learned next-layer correction (each needs a routing
-trace first), P2's dead-row skip (agent turns of 100–1,000 new tokens are bound by reading about 13 GB, not by the
-kernel). Open and worth a trace: replies under 400 tokens miss 93 experts a token against 81 in longer ones (the turn's
-prompt read displaces them), about 3 s a turn.
-
-**Saved prompts under a supervisor with sub-agents.** Production now keeps 8 conversations (`prompt_cache_entries`;
-3 had the supervisor read 13K tokens again after a reload). Each sub-agent start read its 2K-token prompt again
-(12–16 s). **Fixed in 3.3.4.1; the review's first reading was wrong** (it blamed Pi's tool declarations because
-`tools_sha256` changed on every spawn; that hash was made from JSON with unordered keys and changed on every request).
-The cause, found by the Savior session from the saved token blocks: a system snapshot put off by the next request kept
-its image only weakly and was never written (`PrefixReuseController.persistConversation`). 3.3.4.1 keeps it until
-saved (check `prompt_cache_saves_deferred`), hashes with sorted keys, lets a tool call that ends inside an empty parameter stand
-(`tool_call_empty_parameter_stands`; one such reply ended the supervisor's turn on 2 December), and samples tool calls
-of thinking requests with the tools set (`ServingRequest.toolCallSampling`, the way the dynamic levels decode calls
-exact).
-The supervisor waits 7–12 s for the sub-agent's last save when it resumes (`prior_save_wait`; F7's rule, four times a
-day here).
-
-## 0.19 3.3.5: the queue (owner, 2026-12-08)
-
-The owner's orders of 2026-12-08, after a recap of production: one release with every fix and gain the recap named,
-the levels that change replies among them, done as quickly as it can be: tracks side by side, two test windows, no step
-that decides nothing. This section is the queue. Nothing in it is built except item 2, which is written and has never
-been compiled.
-
-**What production showed** (3.3.4.1, the Pi agent's traffic of 2–3 December; stopped with no model loaded since
-3 December 19:59Z). No failed request and no crash.
-- **Qwen IQ3_XXS, exact, 128K:** 349 replies in 6.6 hours, 169K tokens. Writing 8.9 tok/s at the median before the
-  drive refresh of 3 December, 9.9 after. First word by new prompt tokens: 2.5 s under 100, 5–6 s for 100–500, 10 s
-  for 500–2K, 21–27 s for 2–8K, 100–115 s from 8K (about 140 tok/s). Writing is 77% of serving time, prompt reading
-  22% (the 18 prompts with 8K or more new tokens alone 10%). A token is 109 ms before the refresh: 45 stalled on late
-  experts, 53 of kernels, 11 of host work (108 misses); 97 ms after it: 32, 56 and 9 (73 misses). 51% of the tokens
-  written are thinking, and 336 of 349 replies carry a tool call.
-- **DeepSeek IQ2_XXS, dynamic, 64K:** 25 replies, 4.8 tok/s; first word 6.5 s under 100 new tokens, 20 s for 100–500,
-  36 s for 500–2K, 96 s for 2–8K, about 5 minutes for 27–29K.
-- **GLM UD-IQ3_XXS, exact, 64K:** 8 replies, 1.6–2.4 tok/s; first word 16–21 s even for 64–850 new tokens, 54–74 s
-  for 3–5K, 206 s for 12K.
-- **The kept memory level (0.18) in real use:** 10 cuts in 18 hours, loads starting at 19.0–23.5 GB instead of 24.4 GB.
-
-**The bar for anything that changes replies** (owner, 2026-12-08). At least 10% faster than exact, and at most 1 point
-of exact's next tokens lost for every 8% of speed gained: +10% may lose 1.25 points, +16% 2, +40% 5. Both figures come
-from the same requests: replayed agent turns, exact's greedy reply as the reference (`origami_return_tokens`), each
-level decoded along it in the same load (`origami_teacher_tokens`). The bar decides items 15–20, their gates, and
-which of today's levels each model keeps offering (N4). A level that passes is scored once on the 12 checkable tasks
-before it is offered, as this project's rules ask; one that fails is dropped in one line.
-
-**How the work runs** (this release sets 0.5's "at most two agents" aside)
-- **Five tracks side by side,** each in its own worktree on files the others do not touch, merged into branch `3.3.5`
-  as their own checks pass (`--only`). Builds take turns (`/tmp/origami-agents-build.lock`).
-- **Two test windows,** scripted and tried against a stub server beforehand, then run unattended: test binaries as a
-  second launchd job through the launcher, with their own port and data folder (0.13). Each model is loaded as few
-  times as its comparisons allow. Window 1 needs only tracks A and D and the kit; B and C go on beside it. Nothing
-  compiles while a window runs; the tracks write and analyse meanwhile.
-- **One of each:** one full suite (the merged tree, before window 2), one release build, one deployment, one push, one
-  pass over this file and the changelog per window. Results go into the tables here, not into reports.
-- **One upgrade cost:** every change to a file the arithmetic digests cover ships in this release (items 2, 5 and 15
-  at least), so each model reads its saved prompts again once. C4's leftover (0.13) waited for such a release; it is
-  not in this scope.
-- **A gate before a build:** an item whose gain is unsure is built only if a measurement that costs no window of its
-  own says so. The three large items (14, 19, 20) never hold the release: what is ready ships, the rest follows.
-- **From the owner:** before window 1, the two settings below (they change what is measured) and the word for both
-  windows; in window 2, the word to deploy and push.
-
-| Track | Items | Before window 1 | Window 1: measure | Between the windows | Window 2: confirm and ship |
-|---|---|---|---|---|---|
-| **A · GLM and DeepSeek** (`family-speed`) | 2 | The first build; the Family checks; bitwise checks for (a), (b) and (c) on the synthetic models | 3.3.4.1, candidate, 3.3.4.1, candidate on replayed turns of 100–4K new tokens, each model | Fix what the pairs show | One pair more only if the code changed |
-| **B · Front, files, install** (no engine file) | 3, 4, 6, 7, 13 | Each with its fixture check | none | Merge | none |
-| **C · Qwen's conversations** | 1, 5, 8, 9 | Each with its fixture check; 9's check run against the old code, where it must fail | 9: a large image late in a long conversation that has to borrow room | Merge | 5: a supervisor's resume after a sub-agent's reply; 1: the deployment itself |
-| **D · Levels that change replies** (Qwen's decode) | 15–20 | 15 behind its knob; the diagnostics build (the candidate plus the route dump of `route-dump-main`, the kernel profile and 20's lens probe; never shipped) | The bar for 15 at two or three settings and for 17's levels, every level along exact's reply in one load; 16 from the same replies split by part; 19's pair probe; 20's lens probe | Apply the bar and drop what failed; 18 if the dump passes its gate; 15 and 16 finished | The bar once more for each level that ships, and its 12 tasks |
-| **E · Measuring** (no engine code) | 10, 11, 12, the kit | The kit: a replay set from the request records and the agent's session logs, the runner, and the script that turns a window into these tables (November's kits went with `~/origami-h2-test`); 11 | The route dump of the replayed turns (10, 18); kernel profiles of a 3.5K and a 14K prompt from nothing (12) | 10 and 12 decided from the dump and the profiles; 12's kernels with standalone bitwise checks | 12: one pair |
-| **Background** | 14 | Starts when a track is free | none | Goes on | Ships when done |
-
-**Window 1** (about four hours): Qwen on the diagnostics build, one load (dump, lens probe, pair probe, kernel
-profiles); Qwen on the candidate, one load (the levels, the image); then DeepSeek and GLM, four loads each, 3.3.4.1 and
-the candidate in turn, the candidate's loads also running that model's levels. **Window 2** (about two hours), on the
-release build: one Qwen pair against 3.3.4.1 (speed no worse; tokens equal at exact unless item 12 changed a kernel's
-sums), the levels that ship, the supervisor's resume, then the deployment and the push.
-
-| # | What | Why (measured 2–3 December unless said) | Expected | Size | State |
-|---|---|---|---|---|---|
-| 1 | **The canary is written at the first save or at unload**, not only after an idle spell | A build that never has two idle minutes with the model loaded writes no canary (`PromptCache.canaryWhenIdle`), so the next build cannot check its saves and starts a folder of its own (0.18; worked around by hand at the 3.3.4 deployment) | No upgrade reads the saved conversations again: about 13 minutes for one of 110K tokens | S | built 2026-12-09: the probe also runs once at the stop (after the last request and save, only if saves exist and no canary does); check `prompt_cache_canary_at_stop`. Window 2 confirms a real stop |
-| 2 | **The six GLM and DeepSeek changes** (branch `family-speed`, written 2026-12-03): (a) a prompt call under `readAheadRows` runs the next layer's router for every row and reads the experts it picks ahead (`FamilyRunner.guessRows`, `guessesAhead`); (b) an expert's consecutive slice pieces of more than 8 rows run as one run (`FamilyRunner.expertRuns`); (c) token embeddings stay in the file, one row read per token, and their bytes go to the expert slots (`FamilyWeights.Rows`); (d) automatic memory no longer cuts on one small swap increment, and cuts in the first 120 s after a load stay out of the history (`MemoryGovernor(settles:)`); (e) conversation state grows by 4,096 positions, not by doubling (`grownCapacity`); (f) the Drive tile's `model_drive_slow_reads` moves into `readCounterNotes()` | First word on short turns: 20–36 s for 100–2K new tokens on DeepSeek and 16–21 s for 64–850 on GLM, where Qwen takes 5–10 s. Short turns read at 3.8 GB/s where long prompts reach 5.6 (four read-only investigations of 3 December) | Short turns up to a third sooner if reads are the bound; fewer needless memory cuts. Every gain is unproven, and so is (b)'s claim of equal bits | written; M to prove | built 2026-12-09 (no fix needed to compile): replies bit-equal on the synthetic models for (a), (b) and (c) ((b) across 428 real joins, end-to-end references unchanged); (d), (e), (f) checked. The request key `origami_tune.family_short_read_ahead` (temporary) compares (a) on and off in one load. Waiting for the A/B/A/B pairs on the real models: the model drive dropped off the bus before them |
-| 3 | **`prompt_cache_entries` on the dashboard** | A supervisor with sub-agents needs more than the default 3 (0.18); production's 8 took a hand edit of `config.json`, as `/v1/config` does not take the key | Agent setups keep the supervisor's conversation: 13K tokens, about 90 s, were read again each time it was lost | S | built: `/v1/config` takes the key (3 to 8) and the dashboard sets it as "Conversations kept"; it applies at the next reload and the page says so |
-| 4 | **Request records without the dashboard's polls** | 28,153 of 3 December's 28,561 records are `GET /v1/status` and `/health` (849 MB in eight days). A finished generation record also carries its 180 counters twice (`phase_counters`, `partial_phase_counters`) when no work was partial | About a hundredth of the lines; failed and refused requests stay recorded | S | built: no line for a status or health poll that succeeded, nor for one a stopped server answered 503; a finished request carries its counters once. Failed and refused requests stay recorded |
-| 5 | **A supervisor does not wait for its sub-agent's last save** | 17 of 318 Qwen requests waited over 2 s for the previous reply's saves, the longest 14.8 s (`prior_save_wait`): only a request that continues the conversation in memory puts the saves off (`NativeServingBackend`, `finishSaves(deferring:)`), and a supervisor that resumes is another conversation. F7's reopening condition is met | Up to 15 s sooner on each resume | M | built: another conversation puts the saves off unless one of them can serve its prompt; every put-off image is kept until written, and growth that needs their room waits for them (`prompt_cache_saves_put_off_for_another_conversation`). GLM and DeepSeek need no part: their saves run inside the request (31 replies of 2–3 December finished in 0.04–0.09 s, the next turn queued 0 s). Window 2: the supervisor's resume |
-| 6 | **A model's start keeps its port** | 2026-12-03 02:36:53Z: "Cannot listen on 127.0.0.1:56150 … Address already in use". The front asks the kernel for a free port, closes it and passes the number to the model process (`ModelFront.freePort`); another program took it in between. `origami start`'s retry loaded the model 3 s later | No failed start from this race (seen once) | S | built: the front starts the model again on a new port when the first was taken, up to three starts |
-| 7 | **A hard link no longer gives a model another identity** (0.9) | `LocalModelIdentity.file` binds the change time, which `ln` moves: on 2026-11-20 it cost a variant its counts, saved prompts and memory measurement | Counts, saved prompts, the memory measurement and the hot copy survive a link made or removed | S | built: each file's first-seen change time is pinned in `file-stamps.json` while path, inode, size, modification and birth time are unchanged, so an untouched file keeps its 3.3.4.1 identity. `origami refresh` now keeps the identity too. A crash this brought (the stamps path set on every settings read without a lock; the front died in 4 of 8 starts) was found by the dashboard checks and fixed before any release |
-| 8 | **`context_dir` on exFAT reuses prompts** (0.8) | The in-memory frontier keeps an unlinked file there, which exFAT does not report as unlinked; `doctor` says so and nothing more | Prompt reuse with the context folder on an exFAT drive | S | built: a start-up probe finds a folder that cannot keep unlinked files and puts the frontier files on the Mac's own drive; prompts are reused while the model stays loaded. Checked on a real exFAT disk image |
-| 9 | **The image fix of 3.3.3, proven** | Its cause was inferred: the new check was never run against the old code, and no image has yet had to borrow room on the real model | The "Insufficient memory" on a large image in a long conversation is known fixed, or its real cause found | S | open. The 3.3.3 check passes on the code before the fix (and with either half of the fix alone), so it proves nothing and the cause is unknown; two candidates are untested (slabs busy during the trim, the governor's growth racing the reservation). The log now says how much room an image borrowed. Window 1's image turn decides |
-| 10 | **Short replies: a trace, then a decision** | 61% of Qwen's replies are under 400 tokens; they write 8.7 against 9.5 tok/s and miss 116 experts a token against 93 (76 against 71 after the drive refresh). B3's simulation (0.13) put the cause on the turn's prompt read and the gain below its bar | At most about 2% of all writing time (a quarter of the tokens, 8% slower); 2–3 s on a short turn | S for the trace | trace done (window 1, 6 short replies, 1,409 tokens): 31% of a short reply's misses are experts the turn's own prompt read pushed out, 52% were never in memory, 17% went during the reply; 80 misses a token in the first 50 tokens against 42 after. The cause: a short turn's broad read-ahead pins nearly the whole cache, so its first misses evict the previous reply's records. Fix built (exact; `prefill_read_ahead_keeps_reply_records` fails without it): a prompt read of fewer rows than the cache has slots evicts its own records first and its read-ahead keeps to the slots the reply's records leave, never under two layers. Waiting for one in-load A/B on the short turns (`origami_tune.qwen_keep_reply_experts`, temporary) |
-| 11 | **Offline: how many reply tokens could be proposed from the prompt** | Writing is 77% of serving time and its exact levers are closed (0.14, 0.18). Drafting (0.145 P4) pays only where proposals are cheap and often right, and agent replies quote their context (336 of 349 carry a tool call) | Decides P4. Splash's drafter yields 2.4–2.8 tokens for a cycle of about two steps | S, no engine change | done offline (`Tools/bench/prompt_lookup.py`, 753 Qwen replies of 2–3 December, 435K tokens): a prompt-lookup drafter yields 1.43 tokens a cycle at its best setting (tool calls 1.76, thinking 1.24) and meets item 19's gate only if an extra row costs 0.48 of a step or less |
-| 12 | **The rest of 0.145:** P2 (skip the 8-row blocks past a tile's live rows) and P3 (the 3.5K and 14K lengths) | Prompt reading is 22% of serving time. 3.3.1 is behind Splash at 3.5K tokens (19.8 against 16.8 s) and at 14K (78.9 against 66.1 s), GPU 4.7 against 4.1 ms a token | P3: up to 13% of prompt reading, about 3% of serving time. P2: under 1 s on prompts under 2K tokens (agent turns of 100–1,000 new tokens are bound by reading about 13 GB, 0.18) | M each | decided from window 1's profiles: neither is built in 3.3.5. P2's upper bound is 0.6–0.7 s on turns of 0.85–2.1K new tokens (6–8% of their first word; 72% of the expert tile's 8-row blocks hold no live row on a 38-token prompt) and an unknown part of it is real. P3 has no single lever: the 4.1K and 14.5K prompts are 89% and 94% GPU work at 4.85 and 5.03 ms a token, the gap to Splash's 4.1 ms spread over all kernels. Next prompt lever, not queued: attention at the 44–74K keys of real agent turns is 25–31% of prompt GPU time |
-| 13 | **A Homebrew tap that builds from source** | Installing is a clone and a build by hand (8 minutes on the M1 Air); a signed binary (P5) waits for an Apple certificate | One command to install and to upgrade, with no certificate | S to M | formula written (`Formula/origami.rb`, builds a release tag from source; `origami update` names the brew commands for such an install); its first real `brew install` is in work. The owner's step afterwards: a `janji/homebrew-origami` repository |
-| 14 | **A synthetic Qwen model, end to end** (S3) | No model-free check covers Qwen's cache size classes together with wiring fallbacks, its GPU bounds or its status JSON; that gap let 3.1.8.2 stop production at its first reply | Such a fault fails a check before a deployment | L | started: the expert cache takes its layer and expert counts from one place, and `qwen_size_classes_wire_fallbacks` covers several slot size classes with macOS refusing to lock slabs (the 3.1.8.2 fault), model-free. Left: the rest of the geometry (about 1,000 places, 77 in SerialExecutor), the generator, four more checks |
-| 15 | **Late experts join when their read lands** (`delayed_experts`, version 2): every late expert but the heaviest, several pending, each added at the first attention boundary after its read lands, from its own input and gate. Nothing is dropped | A Qwen token stalls 32–45 of 97–109 ms on experts not yet in memory. Version 1 (`DelayedExpertContribution`, wired in both engines since 2.x) allows one expert of at most 5% of the weight, and its screens found no repeatable gain | Qwen +30–50% by arithmetic: the stall goes, bounded by 127–188 MB of reads a token. Little on GLM and DeepSeek, which are bound by the bytes a token reads, not by their order | S to try, M to finish | built behind `origami_mode: fast` with `origami_tune.delayed_experts` (`version` 2, `max_experts`, `max_layers_late`, `early_demand`), per request; model-free checks pass and the smoke load answered at every setting. A version 1 fault fixed on the way (a replayed layer added its late contribution twice). Waiting for the bar: the model drive dropped before the levels stage |
-| 16 | **Shortcuts only inside thinking:** a scope for any level; answer text and tool calls stay exact | 51% of the tokens written are thinking; tool calls already decode exact at every level | Half of the level's gain. Offered where the thinking part alone meets the bar and the whole reply does not | S | built as `origami_thinking_only` (all three models); `origami_teacher.differences` lists the positions that differed, so every level's agreement splits by part. Waiting for the levels stage |
-| 17 | **Today's levels on today's builds:** `dynamic`, `fast` and `fastest` on Qwen; `dynamic` and `fast` on GLM and DeepSeek | Their evidence is the 4-bit models read from an external drive, on 14 easy tasks (N4). No Qwen request at a fast level is on record since 26 November; DeepSeek's `dynamic` wrote 4.9 tok/s against exact's 4.1 in the records, not as a pair | Qwen's `fast` perhaps +25–40%; GLM's `fast`, if it holds its 34–42%, is the largest gain GLM has. `QualityDial.offered` follows the bar | no build | waiting for the levels stage (the smoke's 20-token replies say nothing: replayed that short, no expert is missed) |
-| 18 | **Skip thresholds per layer,** in place of 10% of the routed weight everywhere | Layers differ in what a dropped expert costs; `fast` treats them alike | 5–10% over `fast` at the same agreement (a guess) | M | dropped. The gate fails as written (a per-layer table avoids exactly as many misses as one threshold, which already skips the lightest first) and restated for late experts (at most 0.33% more skipped for the same weight, fitted on half of 10 replies and scored on the other): 80–100% of every layer's misses are late, so layers barely differ |
-| 19 | **Several tokens a step, rows not bit-equal** (drafting; 0.145 P4) | The real model still checks every token, so bits change and little else. Splash gets +4–23% from its drafter on this Mac; an extra row cost Origami 0.7 of a step when last measured, and it needs under about 0.45 | 10–20% if the gate passes | L, after the release | closed for 3.3.5. Window 1's pair probe: a second row costs 1.22 plain steps at the median (12 requests, 1.18–1.25), where item 11 allows 0.48 at most. Reopens with a verify path whose own profile shows a second row under 0.45 of a step, misses included |
-| 20 | **Fewer layers on easy tokens** (early exit) | A layer is about 2 ms of a token, and a readout costs about as much | At most 8–15%; high risk without training, and later tokens need the skipped layers' state filled | L, after the release | dropped. The readout after 32, 36 and 40 layers agrees with the final token 0.3%, 0.1% and 5.8% of the time (694 tokens); no margin rule meets the bar (best: +2% for 37 points lost) |
-
-**3.3.5 shipped on 2026-12-10** with what section 0.20 kept. Carried over, not done: the real-model proof of items 1, 5 and 9 (canary at a real stop, a real supervisor resume, the image turn); items 15 and 16 are in the release as per-request experiments that do not meet the bar on Qwen (delete or prove them in the next release, with `origami_tune.family_short_read_ahead`); item 2's six changes give the same tokens as 3.3.4.1 on two replayed turns per model, their speed is measured by one load only (GLM's 12K prompt 224 s against 268 s; DeepSeek within its noise).
-
-**Where 3.3.5 paused (2026-12-09 22:05).** Branch `3.3.5` (`96b24c4`) merged items 1–8, 13, 14 (first slice), 15, 16, and Track G leftovers; items 18, 19 (for 3.3.5) and 20 failed their gates; item 10 (`723679e`) measured no gain on A/B (53% vs 50% kept, 138.5 vs 138.7 first-50 misses) and is reverted on branch `3.5`. Remaining 3.3.5 items (real-model validation of items 2, 9, 15, 16, 17) fold into section 0.20 below.
-
-## 0.20 The decode audit of 2026-12-09 (built on branch `3.5`, shipped in 3.3.5)
-
-Branch `3.5` (branched from `3.3.5` with item 10 reverted). Targets on this Mac (M2 Pro, 32 GB, 200 GB/s unified memory, 3.4 GB/s internal SSD + 3.1 GB/s external NVMe = 6.5 GB/s aggregate):
-- **Qwen3.8-Flash-Next IQ3_XXS:** from **8.9–9.9 tok/s** (100–112 ms/tok exact) toward **≥20 tok/s** (≤50 ms/tok).
-- **DeepSeek-V4.1-Flash IQ2_XXS:** from **4.8–6.0 tok/s** (167–203 ms/tok dynamic) toward **≥10 tok/s** (≤100 ms/tok).
-- **GLM-5.3-Flash UD-IQ3_XXS:** from **1.6–2.4 tok/s** (415–625 ms/tok exact) toward **≥10 tok/s** (≤100 ms/tok).
-
-**Why earlier ceilings were artificial (deep code + production-log audit, 2026-12-09):**
-- **Qwen IQ3_XXS (97 ms/tok = 56 ms GPU + 32 ms SSD stall + 9 ms host):** Touches only ~3.4 GB/tok (~17 ms hardware bandwidth floor, ~25–30 ms realistic). It was running at ~60 GB/s because: (1) `GDNRecurrentStorage` allocates and zero-faults **111 MiB/token** of brand-new `MTLBuffer`s (36 × 3.09 MiB/tok); (2) `RequestGPUKeepAlive` with `registerQSADecode` fires **50K–100K CBs/sec** on a second queue during active decode; (3) `BatchedTopIndices` runs a 46-barrier single-TG bitonic sort 95×/tok (**4,370 barriers/tok** for 98 KB); (4) 47 pre-routing HCs compute and discard `hcd_injection_lookup_v2`, which launches only 4 TGs and reads FP32 only to narrow back to BF16; (5) `ResidentFloatTensorCache` widens BF16 router weights to FP32 (2× DRAM + 126 MB RAM wasted); (6) `GGMLMatrixKernels` compiles with `.safe` math (no FMA), reloads 1.15 KB codebooks into shmem 1,600×/layer, leaves 50–75% SIMD lanes idle on `down` (`width=640`), and runs unfused `widen + gate + up + SwiGLU`; (7) QSA `long_fused_1024` spills 294 MB/tok of BF16 partials at >32K context; (8) `OrigamiPlan` pins Qwen GGUF decode to `packedPreferred`, leaving the 3.1 GB/s external NVMe 99% idle while stalling on the internal SSD; (9) 2.0–2.8 GB of RAM is over-reserved on prefill/unused decode bounds; (10) `ExpertExecution` still runs full GPU compute on skipped/dropped/deferred experts using `leases[0].buffer` as a dummy buffer; (11) `DelayedExpertContribution` v2 disabled pre-encoding, pre-routing, and early demand, and added sync joins + CPU loops (making it slower than exact).
-- **DeepSeek IQ2_XXS (203 ms/tok = 112 ms GPU + 91 ms reads) & GLM UD-IQ3_XXS (415 ms/tok = 115 ms GPU + 300 ms reads):**
-  - DeepSeek touches ~8.45 GB/tok (~49 ms bandwidth floor) and GLM ~10.8 GB/tok (~64 ms floor), running at only ~35% of memory bandwidth because `iq2_xxs`/`iq3_xxs` reload 1–2 KB codebooks per 8 rows (300K–400K TGs/tok), `width=2304` leaves 75% SIMD lanes idle on iteration 3, dense `q8_0`/`q4_K`/`q5_K`/`q6_K` (70–74% of GPU bytes!) run `nr0=1..2` scalar loops, `attend_values_heads8` launches only 16 TGs total, 130–162 CBs + 42 sync joins + 80 no-op `permute3` + 40 `copy_rows` + 39 dup `rms_norm` + 20-iter Sinkhorn run per token.
-  - **Scheduling bug:** `FamilyRunner.runGroupedDecodeExperts` calls `prefetchNext()` ONLY AFTER `experts.fetch()` finishes ALL reads of layer `l`, starving the fast drive and causing `FamilyPrefetchPolicy` to reject guesses on `.deadline`. DeepSeek also blocks pre-layer-0 on 48 synchronous Engram `pread`s (L1 & L14), and `experts.resident(layer:)` acquires `core.lock` 15,360×/token.
-  - **Physics note on GLM exact:** Exact GLM reads 1.05–1.87 GB/tok; at 6.3 GB/s dual-SSD ceiling, exact 1-token-at-a-time floor is ~170–220 ms (~4.5–5.8 tok/s). Reaching ≥10 tok/s on GLM requires combining the exact GPU/prefetch overhaul with opt-in modes (fixed Delayed Experts v2, `fast` late-miss skip, FP16 KV state, and/or multi-token batched verification).
-
-**Measured and decided (2026-12-10; 3.3.5 `96b24c4` against `3.5`, replayed agent turns, kit `~/origami-335-kit/w35.sh` and `waves.sh`, results in `runs/w35/TABLES.md` and `runs/waves/`).** The owner's rule: keep only what showed a gain.
-- First pass, everything built (A/B/A/B loads): Qwen 8.9–9.0 tok/s against 8.5–8.6 once the keep-alive pacing was out, DeepSeek 1.89 against 2.06, GLM 1.21 against 1.22. Wave 2's rewrite of the shared low-bit GGUF kernels changed GLM's exact replies from token 23–54 on (the synthetic checks did not see it: a bit-for-bit check of those kernels against the old ones is missing).
-- Second pass, Qwen step by step, two interleaved rounds (tok/s, round 1 / round 2): 3.3.5 8.01 / 7.90; + wave 1 without pacing 8.29 / 8.08; + wave 2's Qwen kernels 8.39 / 8.17; + O11 8.40 / 8.27; + O12 8.00 / 7.58; + wave 4 and the family changes 7.69 / 8.53. Tokens equal in every load.
-- **Kept:** O1 (without the pacing), O2, O3, and the Qwen kernels of O6–O8 (GPU time a token 110–114 ms against 114–116). The family digest equals 3.3.5's.
-- **Taken out:** O4, O5, O10, O13 and the family half of O14 (no gain on DeepSeek or GLM), O9 (GLM's replies), O11 (+0.1% / +1.2%, and half the memory margin), O12 (−5% / −8%: 40% of reply reads go to the model drive, which is the slower one when it throttles), O14–O16 (late experts v2 loses 5–7 points and is slower than exact; the pair readout is not used with GGUF experts).
-- Levels (measured before the cut): on Qwen nothing passes the bar (dynamic +7%, fast +26%, fastest +31%); on DeepSeek dynamic (+41%) and fast (+69%) pass, on GLM dynamic (+20%) and fast (+43%).
-- The targets (20 / 10 / 10 tok/s) stand unmet: the audit's estimates did not hold on the real models. Open from this run: a teacher-forced exact leg agrees only 97.6% (Qwen) and 99.2% (DeepSeek, GLM) with its own reference (not compared with 3.3.5); no run against 3.3.4.1; 3.3.5's items 2 and 9.
-
-**Active Queue (ordered by wave, exact first, then opt-in):**
-
-| ID | Wave | Engine | Optimization | Exact? | Est. Gain | State |
-|---|---|---|---|---|---|---|
-| O1 | 1 | Qwen | Pool `GDNRecurrentStorage` (kill 111 MiB/tok alloc churn); disable/gate `RequestGPUKeepAlive` storm during decode; remove per-encoder release `Set` allocs; cache hot token embeddings; GPU-resident PLE conv state | Exact | −4 to −6 ms/tok | kept, without the keep-alive pacing |
-| O2 | 1 | Qwen | Fuse final `hyper_connection_mixer` + `lm_head` + GPU argmax/top-prob into Layer 47 CB (pre-allocated buffers; kill 2 sync CBs, 10 allocs, 993 KB copy, CPU softmax) | Exact | −2 to −3 ms/tok | kept |
-| O3 | 1 | Qwen | Fix dummy-expert GPU compute bug (`ExpertExecution.swift:1468` + `pinned_expert_reduce10` skip `w==0`) so skipped/dropped/deferred experts run 0 GPU work | Exact (fixes opt-in) | −5 to −6.5 ms/tok in fast/delayed | kept |
-| O4 | 1 | Family | Fire `prefetchNext()` in `fetch(submitted:)` (not after `fetch` finishes) + protect L+1 guesses in `settle`; async L1/L14 Engram overlap + LRU on DeepSeek; fix `resident()` 15K-lock bug | Exact | −20–30 ms DS, −40–70 ms GLM | taken out (no gain) |
-| O5 | 1 | Family | Skip 80/22 no-op `permute3` (`rows==1`), 40 `copy_rows`, 39/41 dup guess `rms_norm` + 20-iter Sinkhorn, empty `end()` CB; GPU head argmax/top-prob | Exact | −10–15 ms DS/GLM | taken out (no gain) |
-| O6 | 2 | Qwen | Replace 46-barrier bitonic Top-10 sort (×95/tok) with 1-SG register Top-10 + gather + softmax10 (0 barriers) | Exact (bit-equal) | −3.0 ms/tok | kept |
-| O7 | 2 | Qwen | Hyper-Connection overhaul: skip `injection` in 47 pre-routes; store `block_inject_weight` in BF16 and fuse into `hc_grouped_rms_fused_v4`; shrink `dots[8*640]`→`4*640` & fix 80% idle SGs; drop dead `rawUp` write | Exact / FMA opt | −6.0 ms/tok | kept (the kernels built) |
-| O8 | 2 | Qwen | Router GEMV BF16 weights (+126 MB freed RAM), 4–8 rows/SG, `ushort4`/`float4`, no barrier when `groups==1`; QSA `long_fused_1024` direct-IDs (kill 294 MB/tok spill >32K); GDN `rms+gate+narrow` fusion + `float4` state + BF16 `a+b` | Exact / FMA opt | −5.5–7.0 ms/tok | kept (the kernels built) |
-| O9 | 2 | Shared (`GGMLMatrixKernels`) | Overhaul `iq2_xxs`/`iq2_xs`/`iq2_s`/`iq3_xxs`/`iq3_s`/`iq4_nl`/`q2_0` decode: `constant` codebooks (no shmem reload/barrier), bit-XOR signs, `float4` loads, wider `nr0=8` for BOTH `gather_` & `batch_`, fix `width=640`/`2304` idle lanes, fused BF16-in `gate+up+SwiGLU`, `.fast` math on NUMERIC GGUF | Exact to GGUF / NUMERIC | −8–10 ms Qwen, −20–30 ms DS/GLM | taken out (changed GLM's exact replies) |
-| O10 | 2 | Family (`GGMLMatrixKernels`, `FamilyKernels`) | Vectorize dense `q8_0`/`q4_K`/`q5_K`/`q6_K` (`char4`/`float4`, 4–8 rows/TG); batch `shared.gate+up` & GLM KDA `q+k+v`; split-K FlashDecoding for `attend_values_heads8` (fix 16-TG starvation) | Exact to GGUF | −20–35 ms DS/GLM | taken out (no gain) |
-| O11 | 3 | Qwen | Reclaim 2.0–2.8 GB decode RAM (`ReferencePhaseWorkspace` lazy, HTTP buffer sizing, release frontier staging on decode, borrow checkpoint scratch, trim `SequenceState` slack, lazy `ExpertReplicaArena`) + fix cache policy (`reuse.reset()`, prerouting override pollution, cyclic distance penalty, Layer 0 weight) | Exact | +1,100–1,650 slots (−15–25 misses/tok) | taken out (no gain) |
-| O12 | 3 | Qwen | Smart dual-drive GGUF decode (`earliestCompletion` for ≥2-miss bursts, remove 6 `fstat`s/expert in `readGGUFExpert`, seed `DriveSpeed` calibration for `ggufExperts`) | Exact | −10–14 ms stall | taken out (slower) |
-| O13 | 3 | Family | Queued decode (`MTLSharedEvent` + `encodeGathered`/`encodeGatheredPair`) eliminating 150 CB flushes & 40 sync joins; optional FP16/BF16 KV/latent state (+0.7–1.4 GB expert slots) | Exact (queued) / Opt-in (FP16 KV) | −12–20 ms + +80–150 slots | taken out (no gain) |
-| O14 | 4 | All | Fix `DelayedExpertContribution` v2 on Qwen (keep `preencode` + `earlyDemand` + `prerouting`, GPU-encode injection into `lookaheadCommand`, 0 sync joins, 0 CPU loops) and port v2 to Family | Opt-in (0 experts dropped) | −20–28 ms Qwen, −30–120 ms DS/GLM | taken out (fails the bar, slower than exact) |
-| O15 | 4 | All | Fix Family `QualityDial` pre-read skip (honor in-flight prefetches), re-score `dynamic`/`fast`/`fastest` + thinking-only + Delayed v2 against owner's bar and 12 checkable tasks | Opt-in | Qwen 25–35, DS 12–18, GLM 8–12 tok/s | measured; nothing built is kept |
-| O16 | 4 | All | Fast batched multi-token verification (`K=2..4`, shared dense/expert/lm_head weight reads, 2nd-row cost ≤0.35×) + prompt-lookup / MTP drafter | Exact / Opt-in | +1.3–1.8× on agent/code turns | taken out (not used with GGUF experts) |
-| O17 | 5 | All | Full verification (`engine-checks`, `cli-checks`, `error-register-check`, `quality_tasks.py`), real-model A/B/A/B benchmarks on Qwen/DeepSeek/GLM vs 3.3.4.1 via `origami-launcher` test harness, plus remaining 3.3.5 confirmations (items 2, 9) | — | Proven numbers | done against 3.3.5; not against 3.3.4.1 |
-
-**Settings on the development Mac** (the owner's say; no build — production untouched):
-- DeepSeek's `memory_limit` of 25 GB, in its entry and its preset, to automatic: macOS cut it within a minute of every load, 24 of 26 requests ran under a cut, and the kept level (0.18) guards only a limit the user did not set.
-- Hot copies: GLM's is off since 3 December and DeepSeek's is not on the drive. With Qwen's 43 GB there, ~78 GiB free on internal SSD (and 131 GiB after cleaning old runs): a 55–80 GB copy for DeepSeek or GLM unlocks dual-SSD streaming.
-
-## 0.21 3.3.6: no size of the model is fixed in the code; Qwen4-35B-A3B runs (owner, 2026-12-11)
-
-Found while production's model set was changed (Qwen IQ3_XXS, ISTA's Qwen Coder and DeepSeek Coder; GLM dropped). No engine change: `Sources/origami/` and `Models/ModelCompatibility.swift` only, so the arithmetic digest and the saved prompts stay. Causes are read from the code; none is reproduced in a check yet, which is each item's first step.
-
-| # | What goes wrong | Cause (as read) | Fix | Check |
-|---|---|---|---|---|
-| M1 | "Found on this Mac" offers the GGUF a registered Qwen model reads its experts from (the Coder's `…IQ1_M-00001-of-00002.gguf`), as if it were another model to add | `ModelFront.known` holds registered paths and the configured model, not the files a registered folder's `gguf-experts.json` names | add `Storage.expertsElsewhere(folder).files` of every registered Qwen folder to `known` | cli-checks: a stub folder with `gguf-experts.json` beside its GGUF; the search lists neither |
-| M2 | Qwen4-35B-A3B (`qwen4exp`, 40 layers, hidden 2,048, 256 experts, 8 per token) is listed as "Qwen3.8-Flash-Next · converts once"; `model add` would refuse it later ("its geometry differs"), not confirmed by a run | `ModelCompatibility.check` gives `.converts` after `CheckpointConverter.ggufProblem`, which looks at the architecture name, rotations and tensor types, never at the geometry the converter then requires | move the converter's geometry test (layers, hidden size, expert count against `ModelContract.geometry`) into `ggufProblem`, so the search, `/v1/models/check` and `model add` refuse with one sentence | engine-checks: a header with the 35B's dimensions is refused by `check(local:)`; the real sizes still convert |
-| M3 | The storage map calls the hot copy of the model in use "unused" and offers Remove (production's Qwen copy, 43 GB, was removed that way on 2026-12-11 by a clean-up that trusted the flag) | the copy's folder key (`…-30f7d9a99e40`) is not among the fingerprints the map knows for the registered model (its manifest says `b22db66ed634…`), so `gone(model, id)` is true; why the keys differ (standalone folder, an earlier key kept) is to be found | the map takes the key the server itself attaches (`Stores`' store name for the model), and never marks unused a copy a registered model resolves to | engine- or cli-check: a registered Qwen folder with experts elsewhere and a hot copy under the key the server uses; the item is in use and has no Remove |
-| M4 | A split GGUF with a part missing may still be offered (the Coder's table shard was deleted; the list still said "converts once" while a search was running) | not read yet: the list may have been the cached one | look first; if real, the search refuses an incomplete set as `model add` does | with the fix, if any |
-
-**The owner widened it the same evening: "build 3.3.6 and add the machinery to run Qwen4 35B", then "make all hardwired values dynamic", the maximum context and the hot copy's free-space rule included.** So M1–M4 ship in 3.3.6 (M1 and M3 are built, their checks pass), M2 becomes "a shape Origami has no checked kernels for is refused in the search with one sentence", and the Qwen engine takes every dimension from the checkpoint.
-
-**The shape.** `QwenShape` (`Models/QwenShape.swift`) is read from config.json and set with the layout (`ModelLayout.shape`) before anything is sized or compiled. `QwenShape.flash` holds the numbers that were literals; shader text gets them as `#define SHAPE_*`, so for Flash every kernel compiles to the constants it had and the output stays bit for bit (the proof: the bitwise checks, then the same tokens on replayed turns). `ModelContract.layers` (48) and `.experts` (512) stay as the key space (`layer * 512 + expert` in caches, counts, hot copies, packs), so nothing stored for Flash changes; a smaller model uses part of it, as a pruned GGUF already does. A shape runs only when its kernels are checked against the host reference (`QwenShape.verified`: Flash and the 35B); another is refused with the key that differs.
-
-| | Flash | Qwen4-35B-A3B | Where it was fixed |
-|---|---|---|---|
-| layers / hidden | 48 / 2,560 | 40 / 2,048 | loops, every workspace, shader text |
-| experts, per token, width | 512, 10, 640 | 256, 8, 512 | record layout, the top-10 buffers and reduce, tiles |
-| attention heads (per KV head) | 24 (12) | 16 (8) | threadgroup shapes of the prompt-attention kernels |
-| GDN value heads (per key head) | 48 (3) | 32 (2) | `hv / 3`, the 80-group convolution, state layout |
-| hyper-connection low rank | 320 | 256 | the decode up kernel's two-chunk body |
-| n-gram table rows, row bytes | 320,001,536, 100 | 160,003,584, 80 | `ModelContract.pleRows`, stores, packs, the device reader |
-| maximum context | 262,144 | 1,048,576 as declared | `ModelContract.maximumContext` (47 uses) |
-
-Unchanged between the two, so their formats stay: the KV row (2 × 256), the indexer (4 × 128, budget 2,048), the GDN key side (16 × 128), 4 streams, the vocabulary and the tokenizer's tokens and merges.
-
-**Tracks** (side by side in worktrees, after the foundation commit; each keeps Flash bit-identical and adds the host-reference check for the second shape in its files):
-
-| Track | Files | Hard part |
-|---|---|---|
-| L load | `Formats/` (the converter writes config.json from the GGUF's own metadata instead of downloading Flash's; expert shapes; PLE row bytes in stores and packs), `Models/` (`requireTensors`, the search's verdict = M2), `origami/` (record sizes, status) | a 35B GGUF converts and opens |
-| E execution | `Qwen/Execution`, `Qwen/Streaming`, `Conversation/` state layouts, `Memory/`, `Planning/` | literals with two meanings (10,240 = 4 × hidden and the GDN convolution; 640 = expert width and the indexer row; 512 = experts and the KV row; 48 = layers and GDN value heads) |
-| K kernels | `Qwen/Kernels`, `Qwen/Layers` | the low-rank-256 up kernel, the 8-way expert reduce, GDN's value-head ratio |
-| A attention | `Qwen/Attention` | tiles built from 12 heads per KV head and 6 head quads |
-
-**Gates.** Offline: full suite and the arithmetic digest on Flash; a synthetic small-shape check where the kernels allow one. Live, Flash: the same tokens as 3.3.5 on replayed turns. Live, 35B (`~/Models/llm/gguf/qwen4-35b-a3b-unsloth`, internal drive, a test server): it converts, loads and answers; next-token agreement with llama.cpp b12977 on the same file is the quality number, because the conversion re-quantizes its Q5_K–Q8_0 dense weights to 4-bit (D4's known cost) and no claim is made beyond what is measured. Text only: its vision file is separate and the vision encoder's output width is Flash's.
-
-**Also dynamic in 3.3.6.** The maximum context comes from the checkpoint (`max_position_embeddings`), bounded by what the context stores are checked for. The hot copy keeper's reserve (20 GB fixed, `HotCopyKeeper.keepFree`) becomes 5% of the drive, at least 5 GB and at most 20 GB (unchanged on a drive of 400 GB or more), with a setting to state it.
-
-**Result (2026-12-12): built on branch `3.3.6`, every gate passed; deployment and the push wait for the owner.** Five tracks (load, execution, kernels, attention, then the context stores on the owner's "do rebuild the formats"). Full suite on the final build: 862 checks, 0 failed, 4 skipped (reference files not set). Flash and the DeepSeek Coder write the same reasoning and reply as 3.3.5 on every replayed turn (Qwen q00–q03, DeepSeek d00–d01; kit `waves`, stages `a335` and `c336`). The 35B converts in a minute, loads in 6 s and wrote 13–23 tok/s on 14 short prompts (a build was compiling beside it); 8 of 14 greedy replies equal Splash's on the same file, none garbled. The first live run found what the per-kernel checks had not: the template's variable named `call`, and two span guards of the gathered GGUF kernels still counting ten experts. Not run: a real conversation past 262,144 tokens; the paged attention library at 16 heads; GLM (no build on the drive). M4 was a stale list, not a fault. The served context is the checkpoint's up to 1,048,576: past 262,144 a wide build is compiled (four-word softmax mask, 4,096 pages, top-k over 262,144 columns) and the two fused in-memory prompt kernels refuse; up to 262,144 nothing changed.
-
-The owner's word on the 35B (2026-12-12): "mention it as compatible but do not make it an officially supported model": the README and docs/models.md say so, `origami setup` does not offer it, and it is not part of a release's measurements.
-
-Still not in it: `hot_copy_keep` from the dashboard; a word when a request names another model while `list_models` is off.
-
-Release: the full suite once, cli-checks and the dashboard checks, then 3.3.6 by the usual recipe; production's model list is the live test of M1 and M3. Deployment and the push stay the owner's.
-
-## 0.22 3.3.7: what three days of the DeepSeek Coder showed (owner, 2026-12-14)
-
-The owner's order of 2026-12-14, after a review of production: every finding and fix in this file, generalized to all models where it can be, then built; a test window if needed; quick; aim at 10 tok/s for the DeepSeek Coder if possible. Source: production's request records and log of 11–14 December (3.3.5 to 3.3.6.2, the DeepSeek Coder IQ2_XXS as the default, the Pi agent's traffic): 322 requests, 15.0 hours of serving, 150K tokens written (68% of them thinking), no crash.
-
-**What production showed**
-- **Writing is 81% of serving time and follows the experts held in memory.** 15 GB of experts 5.2 tok/s, 11 GB 4.4, 6 GB 3.2, 4.5 GB 2.5. A token is 0.12 s of GPU work (the same at every cache size and context) plus 0.09 s (15 GB) to 0.32 s (4.5 GB) of waiting for reads; the two drives already read at 2.9–4.4 GB/s together, near their rates, so only fewer missed bytes help.
-- **Automatic memory only went down.** Unmeasured, it started at 17.0 GB (14 Dec 00:18 local) and was at 10.4 GB six hours later: 14 cuts ("memory is short": free memory under the 4 GiB floor), not one step back up, because growth waits for about 6 GB free. What Origami gave back the other apps took (42 Claude Code processes hold 8.9 GB; swap 4.4 of 6.1 GB). The hand-set 25 GB of 12–13 December settled at 19.3–20.5 GB three times and wrote 5.0 tok/s. Section 0.20's advice to move this model's limit to automatic counted cuts, not speed, and was wrong for this Mac.
-- **A measured limit did not hold either.** The search (17.1 GB kept, 22.6 GB cut once, about 100 s a limit, nothing tried in between) was followed 6 minutes later by one pressure warning that took the budget from 17.1 to 9.8 GB: the cut is taken from what is held, and the cache was still empty. It was back at 13.5 GB an hour later (the level the history "kept"). The same on 11 December (25.0 to 9.8 GB).
-- **A hand-set 17.0 GB failed a request**: "Insufficient memory for this request" (14 Dec 13:17 local; 51,155 prompt tokens, 3,736 new). With a limit the process runs at its physical ceiling. The conversation state grew, the expert cache was cut to make room, and its released pages (5.9 GB still in the footprint) were recorded as lasting process overhead; the prompt's working buffers (1.56 GB) were then refused with no wait for the reclamation. An hour earlier the same path had emptied the cache from 9.0 to 1.0 GB. The overhead figure also kept the cache 1–3 GB under its target for whole requests.
-- **Whole conversations read again: 13 times, 87 minutes, 10% of serving time.** Twice for one token: Pi's system prompt holds the date at token 2,992 of 7,532, before the tool definitions, and a Pi restart on another day changes it (69,631 tokens, 18 minutes; 37,345 tokens, 6.5 minutes; proven by comparing the saved copies' tokens). Once after the drive left (errno 83, fixed in 3.3.6.2): the retry reused only the system prompt, 101,997 tokens, 25 minutes, with the conversation's saved copy (109,524 tokens) on disk: a family engine's state cannot be cut back, a saved copy serves only a request that continues from its exact end, and the conversation's earlier end had been replaced because every slot was full of conversations that will not come back. Five summary prompts and three new conversations of Pi's compaction (2.3 of the night's 11.9 hours with their replies). Two session starts.
-- **First word on ordinary turns:** 5.9 s at the median under 100 new tokens, 15 s for 100–500, 27 s for 500–2K. A turn of a few hundred new tokens touches nearly all 7,679 experts, so 66 GB pass through memory (137 TB were read in three days). 25 of 93 small turns on 14 December took 10–17 s instead of 5–7: reads from the model's drive ran 5–10 times slower in those.
-- **The dashboard could not say any of it.** "Slowed by" showed one line all along, and it was false: "The hot copy holds 65.5 GB of its 73.0 GB" (the size was set above all the model's experts, 66.1 GB; the copy holds 7,621 of 7,679). The counters behind "the reply waited N s for the drive" are zero in every GLM and DeepSeek record since 3.3.4.1, so memory was never named. After a restart a re-read carries no reason. The search's result ended with "set it with `origami config set memory_limit 17.1GB`" while automatic memory already used it.
-
-**10 tok/s on the DeepSeek Coder.** Exact cannot reach it on this Mac: 0.12 s of GPU work alone is 8.3 tok/s, and every expert in memory would take 66 GB. With 15–19 GB of experts exact writes 5.2–5.5 tok/s. The audit of 0.20 already tried the GPU side (O4, O5, O9, O10, O13: no gain, measured when reads were three quarters of a token; not repeated here). What is left is the levels that change replies: on DeepSeek `dynamic` skips late misses after a confident token and `fast` skips them all (`QualityDial.runs`), so `fast` is the floor of the read wait; both passed the owner's bar on the earlier build (0.20: +41% and +69%). Measured on the Coder in this section's window (table below).
-
-| # | What | Models | Fix | State |
-|---|---|---|---|---|
-| 1 | **A limit no longer refuses a prompt or empties the cache** | all (the ledger); the wait: GLM and DeepSeek | `MemoryLedger`: for 2 s after an owner releases buffers (`reclaimSeconds`) the footprint above the owners is not taken for lasting overhead, at a grant or at a boundary's reconcile. `FamilyRunner.prepareScratch`: working buffers whose charged owners fit wait for the footprint (up to 1 s, reconciling) whether or not this call released the pages | built; `physical_admission_released_pages` |
-| 2 | **A cut that takes nothing is not remembered** | all | `MemoryGovernorPolicy`: a pressure or swap cut whose target is at or above what is reserved (a model just loaded, under the least budget) does not set the held level; `MemoryGovernor.apply` keeps it out of the history, so the kept level and the learned start do not learn from it. The budget returns to the limit once the pressure is over | built; `memory_cut_takes_nothing_and_regain` |
-| 3 | **A hand-set limit climbs back like a measured one** | all | under the user's memory_limit the held level lifts to the level its cuts left (`MemoryHistory.kept`: half way, rising 1 GB an hour) once the squeeze is over, without waiting for 6 GB free; the limit stays the top, so free memory still brings it back at once | built; same check |
-| 4 | **The memory search narrows twice and says what happens next** | all | the gap between the highest limit kept and the lowest one out is halved up to twice (to about 1.5 GB; it stopped after one); its result says "automatic mode uses it" when it does; limits within 0.3 GB are the same limit, as on the page | built; `self_tuning` checks |
-| 5 | **Setup says which figure Automatic uses** | all | "Automatic uses the 17.1 GB Origami measured on 14 Dec. It is the most memory this Mac kept…" | built; dashboard checks |
-| 6 | **The reply's wait on drives is counted** | GLM and DeepSeek (Qwen's was) | `FamilyRunner.forwardPass` opens the drive-activity window for a reply's rows (it did only for a verified block, which serving never sends); "Slowed by" takes the time spent in fetches, not the drives' busy times added up | built; `family_decode_opens_drive_activity`, `slow_reason_family_wait` |
-| 7 | **The hot copy line is true, and a copy can become whole** | all | "Slowed by" compares the copy with all the model's experts when the size is set above them; a top-up under 1 GB that nothing more joins is made after an hour (`HotCopyKeeper.topUpWait`), so the last experts arrive (Qwen with a whole copy serves without the model's drive) | built; fixture case in `slowed-by.json` |
-| 8 | **A conversation keeps its last end before the newest** | GLM and DeepSeek (Qwen restores part of a saved copy already) | `PromptCache.writeState`: with no slot free, a conversation with one earlier end takes the pool's stalest entry instead of replacing its own, when that entry has not been used for an hour and the pool holds more than the default three (a first version without those two conditions cost three alternating chats every save: `family_two_chats_keep_their_saves`); with two earlier ends it replaces the older. A turn that failed or was stopped and comes back changed restarts from the previous end | built; `prompt_cache_conversation_keeps_previous_end` |
-| 9 | **A re-read after a restart says why** | all | `PromptCache.explainRestore` also holds a prompt that will read 1,000 tokens or more again against the saves on disk, and counts past a single changed token that 1,000 equal ones follow, so the record and the page say "the app changed the start of the conversation (after 2,992 tokens…)" | built; `prompt_cache_restore_reasons` |
-
-**Not built, and why**
-- **Unmeasured automatic memory still yields to other apps** (the 4 GiB floor). It is the pre-measurement state; a measured limit runs as a limit (pressure and swap only) and items 2 and 3 fix what broke it. Changing the floor rule needs days of real traffic on more than one Mac (C3, 0.13). *Reopens* if a measured limit still sinks.
-- **The measurement by itself never runs behind a wrapper that unloads an idle model** (llama-swap stops Origami after 5 idle minutes; the search waits for 30). The owner's search of 14 December stands for 90 days.
-- **A limit is judged on 100 s a trial.** Longer trials make the search longer; items 2 and 3 let a limit that proves too high settle instead.
-- **DeepSeek stops when the model's drive leaves:** its Engram file (110.6 GB) is read every token and has no local copy; the internal drive has 65 GiB free.
-- **After a load 42–77 of 1,301 expert slots are warmed.** The warm-up keeps two prompt waves' slots empty in each size class; with several classes that is nearly the whole pool. Not measured as a loss (the search's replies after a load ran at full speed).
-- **A turn of a few hundred new tokens reads all 66 GB** (first word 15–27 s). Exact, and bound by bytes; a prompt level that skips light experts was closed in 0.13 (B4).
-- **Not Origami's:** Pi's date in its system prompt (move it after the tools or out); Pi's compaction (two summaries and a re-read of 33–40K tokens every 110K); 42 idle Claude sessions holding 8.9 GB.
-
-**Result (2026-12-14): built on branch `3.3.7`, then merged, deployed and pushed the same day on the owner's word ("merge, deploy and push").** Full suite on the final build: 868 checks, 0 failed, 7 skipped (the four that need reference files, and three memory-wiring checks that ran and passed in the day's two earlier runs); cli-checks with the dashboard checks pass; the error-register check is clean. The family arithmetic digest changed (`FamilyRunner.swift`), so GLM and DeepSeek read each saved conversation once more after the upgrade. **The real-model window (2026-12-14, 15:07–15:17 local, 9 minutes in two loads, the candidate only, a hand-set 17 GB; kit `~/origami-335-kit/w337s.sh` and `w337v.sh`, runs in `runs/w337s` and `runs/w337v`):**
-- **No request failed.** Two recorded turns as one conversation (10,844 tokens read from nothing, then 4,378 more with the expert memory full, the state growing and 1.5 GB of working buffers admitted: the path of the refusal), and four more requests on the restored prompt. No refusal and no emptied cache in the log.
-- **The overhead figure is gone:** 0.12–0.16 GB against 0.85–3.0 GB on 3.3.6.2 earlier that day, and the expert memory at its target (1,288 of 1,301 slots, 11.1 GB, where production held 1,002–1,177 under the same limit). Not a pair on the same turns.
-- **The wait on drives is counted and said:** 61–73% of a reply's writing time; "Slowed by" names memory with that figure, and the hot copy line is gone.
-- **Not seen live** (fixtures only): items 2, 3, 8 and 9. A swap cut came during the first load (17.0 to 15.9 GB) and was not regained in the three minutes left, with swap still moving.
-
-| Level (same prompt, 200 tokens, 17 GB limit, 11.1 GB of experts) | tok/s | against exact | of the reply's time: reads / GPU |
-|---|---|---|---|
-| exact (first and last) | 3.65, 3.73 | | 35 s / 17 s |
-| dynamic | 4.49 | +22% | 26 s / 17 s |
-| fast | 5.28 | +43% | 19 s / 17 s |
-
-So 10 tok/s is not within reach of the DeepSeek Coder on this Mac. The GPU side is 0.085 s a token (the counters of item 6 measure it; the 0.12 s above came from cumulative figures that include prompt work), so the ceiling with nothing read is about 10.5 tok/s, and that needs all 66 GB of experts in memory. `fast` still reads 0.35 GB a token (the experts it may not skip) against exact's 0.68. More memory moves every row up: exact wrote 5.2 tok/s with 15 GB of experts. Agreement of `dynamic` and `fast` with exact was not measured on the Coder (speed only).
-
-## 0.23 3.3.8: DeepSeek-V4.1-Flash-1214, and images for DeepSeek (owner, 2026-12-15)
-
-The owner's orders of 2026-12-15: Origami must support DeepSeek's release of 2026-12-14 ([news](https://api-docs.deepseek.com/news/news261214/), [weights](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)); then: add the vision tower, implement everything, AtomicChat's build is fine for now, the tower as soon as possible, reusing open code where it helps.
-
-**What the release is** (headers and small files, 2026-12-15)
-- **The same model with new weights.** `config.json`, the tensor list (96,085 names, 510.3 GB), `tokenizer.json` and the reference `inference/model.py`, `engram.py` and `vision.py` are identical to 1017's. Every weight file differs, the Engram tables included.
-- **New in the repository: a chat template.** 1017 shipped none (its GGUF builds carry ports, Unsloth's among them); 1214's GGUF builds carry DeepSeek's own. Its reference encoder also keeps eight pointing markers (`<｜box｜>`, `<｜point｜>`, `<｜polygon｜>`, `<｜ref｜>` and their closes) as control tokens in assistant text.
-- **What it is trained for:** several tool calls in one reply, and computer use, which reads the screen.
-
-**Built (branch `3.3.8`)**
-
-| # | What | How it is checked |
-|---|---|---|
-| 1 | **DeepSeek's own template renders.** 3.3.7 refused it at load of the first request (swift-jinja reads `**` in `dict(a, **{k: v})` as a power, and a literal's bare key as its own name): every request to a 1214 build would have failed, though `origami inspect` said "runs as stored". The call is rewritten when the template loads (`pythonDictCalls`). `max` thinking on a template that names both `xhigh` and `max` stays `max` (it was sent as `xhigh`, which this template reads as `high`) | `deepseek_1214_prompts_match_reference`: three of the reference encoder's five test conversations (tools and a call, plain turns, two images; the other two use DeepSeek's own roles) render to its text |
-| 2 | **An Engram file of another release is passed over.** ISTA-DASLab's layout shares one Engram file named on its own; its header says `DeepSeek-V4.1-Flash-1017 Engram tables`, the model's first part `general.basename`. A four-digit release in the two names that differs keeps the file out of the set (`GGUFSource.completed`) | `model_family_geometry` |
-| 3 | **DeepSeek reads images** with the build's projector (`mmproj-…gguf`, llama.cpp's `deepseek41v`) beside the model. The plan and the tower are ports of the repository's `image_processor.py` and `vision.py` (MIT), with llama.cpp's `deepseek41v` port read beside them; the graph is Qwen's `VisionEncoder` reshaped (RMSNorm, gated SiLU, no position table, a 3 x 3 merge). An image's span gets one token id of its own above the vocabulary, from the image's digest, so the conversation, saved prompts and Engram needed no change. Image rows take the router's image bias and no Engram. INTERNALS, "Images (DeepSeek)" | `deepseek_image_canvas` (11 sizes against the reference's functions and PIL's placement), `deepseek_image_tokens_and_blocks`, `deepseek_vision_tower_matches_cpu` (a small random tower against a plain reading of `vision.py`), `deepseek_image_rows_in_model`, and on the real projector `deepseek_vision_reference`: every row of the reference's own output for a photo at cosine 1.000000 (`scripts/deepseek-vision-reference.py` writes the reference with torch) |
-| 4 | **An image is not refused megabytes short of a hand-set limit**: the experts' memory is asked for 64 MB more than is short (`withImageRoom`; the first live images were refused 9 and 20 MB short) | the window below |
-| 5 | Lists: a DeepSeek model with a projector lists `vision`; the docs name both releases and AtomicChat's build | cli-checks |
-
-**The real-model window (2026-12-15, 10:07–10:27 local; AtomicChat's GSQ-RCO IQ2_XXS with the Q3_K Engram, 222.9 GB, every file's SHA-256 as published; a hand-set 17 GB, no hot copy, exact; kit `~/origami-335-kit/w338.sh`, runs `runs/w338`, `w338b`, `w338q`)**
-- **It loads and answers**: ready in 7 s (5.9 GB always in memory, 1,272 expert slots); 17 x 23 and a timetable sum right, the second with thinking; 3.2–4.0 tok/s on short replies.
-- **Two tool calls in one reply**, asked for the weather of two cities; the turn after both results answers from both.
-- **A recorded Pi turn** (10,844 tokens with 26 tools, read from nothing): first word after 123 s, a tool call after 103 tokens of thinking, 3.0 tok/s.
-- **Images:** a photo named in one word ("Carrot": 444 image tokens, the tower 3.6 s, 26 s in all); a screenshot's order number read ("48213": 642 tokens, 5.4 s, 33 s in all); the follow-up turn restored 666 of 687 tokens with the image and answered from it ("The Submit button is green, and the total is 317.50 EUR."); asked to point at a button it wrote `<｜point｜>[[348,513]]<｜/point｜>`, the button's middle in thousandths of the picture. The tower borrowed 2.1–2.5 GB from the expert slots each time.
-- **B2's 12 tasks at exact: 12 of 12** in 46 minutes (1.7–3.7 tok/s; ISTA-DASLab's 1017 build of the same size class scored 10 of 12 at `dynamic` on 3.1.8.3). The build is in the setup's list with its hashes and recommended beside ISTA-DASLab's 1017 build (the owner, 2026-12-15: "recommend also the fresh build"); the setup marks every recommended build that fits the Mac.
-- **Not measured:** agreement or speed against the 1017 Coder on the same turns; a full-size screenshot (968 tokens, about 8,700 patches: the tower's time and memory there are estimates); several images in one request on the real model; a link instead of a data URL; saved prompts across a restart.
-
-**Gates on the final build (2026-12-15):** the full suite 874 checks, 0 failed, 5 skipped (the ones that need reference files; `deepseek_vision_reference` run on its own with them, passed); cli-checks, the setup-wizard and dashboard control checks pass; the error-register check is clean. All three arithmetic digests changed (`TokenizerStack.swift`, `GGUF.swift` and the engines' files), so every saved prompt is read again once after the upgrade. Merged, deployed and pushed the same day on the owner's word.
-
-**Left**
-- **A build sized for this Mac.** None exists for 1214 yet (no ISTA-DASLab build; Blaze-Workshop's 224-expert Coder held 1 of its 6 parts on 2026-12-15). When one does: header check, download, this window with the speed against the 1017 Coder on the same turns, then the owner's decision on the default. Until then AtomicChat's full build is on the model drive (about 65 GiB left there) and in no model list of production.
-- **A hot copy for the full build.** The internal drive holds the Coder's 65.5 GB copy and has 73 GiB free; the full build's experts are about 130 GB. Not tried.
-- **Token counts of image requests** (`/v1/messages/count_tokens`, as for Qwen) count one token an image.
-- **GLM reads text only**; its builds ship a projector too. Not asked for.
-- **DSpark** (the 8 GB `dflash` drafter files beside every build) stays unread: draft decoding is parked in section 7 (no time gain on 32 GB).
-- **The pointing markers reach the client as text.** DeepSeek's computer-use guide may expect them translated into actions by the agent framework; not read, nothing built.
-
-## 0.24 3.3.9: memory after a measurement (owner, 2026-12-16)
-
-The owner's order of the night of 2026-12-16, with production (3.3.8) serving unsloth's UD-IQ1_M build of DeepSeek 1214 to a Pi session: the dashboard shows 6.9 GB for Origami ("a lot") and two memory warnings; find out, fix what is wrong, a version with better memory handling by morning, faster if possible; the Pi session may be paused for windows.
-
-**What production showed (read from `/v1/status`, the log and `tuning.json`)**
-- **The 6.9 GB is the model, not the program.** It is the GGUF's tensors every token needs, in their stored types and to the byte (6,885,925,888): attention Q6_K 4.15 GB, shared experts Q8_0 and Q5_K 1.33 GB, the output head Q6_K 0.54 GB, the routers F32 0.32 GB, Engram keys 0.26 GB, the rest 0.28 GB. Token embeddings (0.7 GB) and the Engram table (110.6 GB) stay in the file. Origami's own memory beside its buffers is 0.23 GB (`physical_overhead_bytes`). ISTA-DASLab's 1017 Coder keeps 5.6 GB. Nothing exact makes it smaller; the strip called the part "Origami".
-- **Automatic memory had chosen 11.6 GB.** The search of 15 December (16:37–16:54 local, by itself while idle) kept 11.6 GB, saw 22.6 GB cut four times (3.4 tok/s on its repeat all the same, the fastest trial), then ran 17.1 and 14.3 GB while the Mac swapped 50–68 GB in each trial: both started at the least cache (64 slots) and never grew. Another local model was loaded then (the 35B on llama-swap, by the day's notes). Automatic memory served with 4.4 GB of experts from that evening on. The owner's hand-set 25 GB the same night held 23.5 GB (two cuts in an hour) and wrote 5.75 tok/s.
-- **Both warnings were wrong.** "Your memory limit of 25.0 GB is more than this Mac keeps free … Set it to 11.6 GB" came from that measurement alone, with the budget at 23.5 GB; and `memory_full` said "25.0 GB is the most this Mac kept" because its test was "the suggestion is not above the limit".
-- **Where a 51K-token turn went** (the session's first turn on the new model, read from nothing): 708 s for the prompt (72 tok/s), GPU-bound (684 s of GPU work; 330 GB of experts read in passing): attention 424 s, experts 219 s, feed-forward 40 s. Then 3.6–4.3 tok/s: a token is 91 ms of GPU work and 135 ms of waiting for reads (81 of 240 experts a token missed with 15.8 GB of them in memory); during the waits the model's drive is busy 84% of the time and the hot copy's drive 51% (the copy held 46% of the experts).
-
-**Built (branch `3.3.9`)**
-
-| # | What | Models | Fix | Check |
-|---|---|---|---|---|
-| 1 | **A measurement under the automatic ceiling is a start, not the top** | all | `Tuning.memoryStart`: a measured limit 2 GB or more under the automatic ceiling loads the model with that ceiling as its limit; `MemoryGovernor` (`start`) sets the budget to the measurement and the policy holds it there as it holds the level a cut left, so it is passed only after 40 s quiet with free memory at the floor plus 2 GB, half the gap a step, never more than is free. The level a squeeze left (`MemoryHistory.kept`) lifts the budget back there but does not cap it (growth already waits for free memory). `recovery_target_bytes` is the measurement or where the budget has grown to | `memory_measured_start_grows_with_free_memory`, `self_tuning_memory_staleness`, fixture cases in `slowed-by.json` and `memory-states.json` |
-| 2 | **"Slowed by" does not advise a limit under what the Mac holds** | all | `limitNotKept`: a measured suggestion (no `cuts`) 1 GB or more under the budget now is no condition; the page's Memory line the same. `memoryFull`: "the most this Mac kept" only when the suggestion is the limit (within 0.5 GB), and from a measured start "Origami takes more memory by itself while it stays free" | `slowed_by_rules` (two cases), dashboard checks (two states) |
-| 3 | **The strip says what the fixed part is** | all | "Model, always loaded" for "Origami" | dashboard checks |
-
-**The real-model windows (2026-12-16, 02:15–03:12 local, Pi paused; UD-IQ1_M on the kit's test server, automatic memory with production's 11.6 GB measurement, no hot copy, exact, 128-token replies; kit `~/origami-335-kit/w339.sh`, runs `runs/w339`)**
-- **3.3.9 against 3.3.8, the same prompts, one load each:** 3.3.8 stayed at 11.6 GB (4.5 GB of experts) with 11.8 GB of the Mac free and wrote 2.37, 1.86 and 2.73 tok/s; 3.3.9 logged "growing past the measured start: budget 11.6 GB -> 17.8 GB" 45 s after the load, rested there with 5.4 GB free (10.8 GB of experts) and wrote 3.24, 4.34, 3.35 and 4.01 tok/s. One pair, not interleaved, the model's drive reading slowly in both.
-- **A squeeze** (10 GB that macOS cannot compress, held 70 s): eight cuts took the budget from 17.8 GB to the least it runs with, 9.0 GB (1.6 tok/s). With the kept level as a cap, as for a measured limit before (first build of the night), it then stood at 10.0 GB with 15 GB of the Mac free, to rise 1 GB an hour. With the kept level only lifting it: 11.0 GB 2 min 25 s after the squeeze ended (the pace after a reversal, `recoveryBackoff`), 17.5 GB 45 s later.
-- **Qwen** (a made-up 15 GB measurement): started at 15.0 GB, 19.0 GB after 45 s, 13 tok/s; no failure.
-- **Gates:** the full suite on the final build 875 checks, 0 failed, 5 skipped (the ones that need reference files); cli-checks with the dashboard checks pass; the error-register check is clean. The arithmetic digests are unchanged: replies are the same and saved prompts carry over.
-
-**Looked at for speed and not built**
-- **The buffer limit does not collapse during a prompt.** A review of the code suspected that `CommandBudget.fit` shrinks every later buffer after one long buffer of uncounted work. The model-free bench (`--bench-family-prefill deepseek 20000`, 7 layers) refutes it: 47.3 s of GPU work in 7,300 buffers with and without fitting only from buffers near the limit. Reverted.
-- **Prompt attention is the largest exact-bound cost** (60% of a long prompt read). By the code's arithmetic a row costs about 0.2 ms a layer in `attend_scores_heads8` and `attend_values_heads8` (each row gathers its own 640 keys; decode pays the same per row), 0.1 ms in the projections, and the indexer grows with the context (about 40 s of the 424). The kernels are already tuned bit-for-bit (eight heads a thread, staged probabilities). The lever left is attention as a batched matrix product over each row's gathered keys (an estimated 165 s of the 708): it changes the order of sums, so replies change, as Qwen's fused prompt attention did in 3.3.1. *Reopens* on the owner's word; gate: the bench's kernel split first (`fine` fails on this Mac with "Cannot allocate sample buffer" above about 2,500 tokens).
-- **The memory search itself** (no wait for the Mac to settle between trials; any cut puts a limit out, whatever its speed). Item 1 makes its result a start, so a low one heals by itself; a high one is answered by the kept level, as since 3.3.4.
-- **Unmeasured automatic memory** still follows the 4 GiB floor (0.22).
-- **`memory_full` after the first reply of a load** (a cold cache reads as "more than fits").
-
-**Result (2026-12-16): built on branch `3.3.9`; not merged, deployed or pushed** (no such word in the night's order).
-
-**For the owner**
-- **Disk for the hot copy.** The kit's data folder held a clone of the 1017 Coder's hot copy (62 GB, from the 3.3.7 windows). Production has since given that copy's experts to the UD-IQ1_M copy and deleted its own file, so the clone had become 62 GB of its own and the internal drive had 16–20 GB free, which held production's UD copy at 58 GB of 132. During the Qwen window the kit's test server gave 45 GB of the clone away by the same rule; 58 GB are free now and production's copy can grow. The remaining 19 GB (`~/origami-335-kit/data/store/family-d334ff5b7e49360c`) can be deleted.
-- A smaller fixed part needs another build of the model (lower-precision attention), not another engine.
-
-## 1. Phase 0: done
-
-H1 and H2 were done on 2026-11-10, H3 on 2026-11-11. H3's screen on the real GLM and DeepSeek (one cold start per variant, replies identical to control everywhere) found no experiment switch that beats the default by 3%: early prefetch, prefetch into allocated slots, arriving-first, read lanes at any worker count, buffered reads, the protected cache, compact shrink, the admission variants, grouped prefill gate/up, Engram overlap and memo are neutral or worse; adaptive prefetch off, warm-after-restore and one prompt slice hurt. They are deleted (S4). Not screened: Qwen's switches, DeepSeek's restore and startup looks, the draft items (parked), and O18, which refuses exact mode. The screen's own findings were fixed and confirmed on the real models the same day (the hedge rule, the restart reply, the second long conversation); what is left of them is parked in section 7 (drive slowdown, GLM resume points). Baselines on 3.1 (short runs, 8 GB copy): first token on a 2,500-token prompt GLM 80 s, DeepSeek 149 s, Qwen 37 s; 200-token decode 0.72, 1.08 and 6.59 tok/s.
-
-Sections 2 to 6 held the queue until 2026-11-18. They are gone: what they held and 3.1 did not build is parked in section 7.
-
-## 7. Parked (and what reopens them)
-
-Nothing here is queued. Each entry is parked until what its **Reopens when** line (or its *Reopens* clause) names: a second fast drive, another Mac, the owner's account or decision, a healthy model drive, or a measurement that shows the need. Work starts again only when an entry's condition is met; it then moves into a queue of its own. Entries keep their IDs (S, F, N, R, P), which the code and the docs cite.
-
-### 7.1 Foundations
-
-#### S1 · Shared expert-streaming core
-- **Engines:** all · **Size:** L (several days in three stages; mostly validation) · **Expected:** Family gets hedged reads, multi-drive copies, demand-first scheduling and read timeouts for free; every later read-path change is written once.
-- **Why:** The Family engine (GLM, DeepSeek) has a simpler second copy of everything Qwen's engine does for reads: cache, I/O scheduler, fast copy, read-ahead. That duplication is why keeping the engines level is expensive, and it is where the worst 2.x bug lived.
-- **What:** Keep each model's forward pass. Extract one shape-driven core into `Sources/OrigamiEngine/Streaming/`, built on Qwen's design: slot state machine with tickets and pins, verified publication, a scheduler with a demand reserve, priorities, cancellation and hedged reads. Family's per-record-size pools and its prompt-sweep eviction (evict what the current prompt sweep will not reach again) become strategies. Stages: (1) GLM and DeepSeek reads go through Qwen's scheduler, with one drive-split estimator and one fast-copy store: about a day, low risk; (2) one cache core: two to three days, the risky part, because Qwen's cache assumes one record size and a fixed 48×512 table while GLM and DeepSeek need several record sizes, wave-based prompt reading and memory lending to the conversation state, and about 100 Family checks are written against today's internals and must move with it; (3) prefetch and admission policies: a day or two, which also settles prefetch into already-allocated slots under memory warning (audit O38, O37) and the per-model prefetch defaults. The switch deletions (S4) are done or parked (2026-11-18).
-- **Check:** After every stage, identical tokens, logits and state on all three models (the bitwise checks are the referee). Bytes per device and read wait per token no worse than 3.0. Family hedged reads fire when a drive stalls.
-- **Source:** review; audit PAR02, PAR03, PAR04, O13, O51, O12, O37, O38, PFS15, offload-prefetch-byte-credit.
-- **Progress:** stage 1 is done and checked on the real models (2026-11-11: replies and reference logits identical to 3.0.1 on all three; external bytes no worse; GLM's first token 78 s → 63 s on the test prompt): the IO scheduler, the drive-split rule (`earliestSource`) and the hot copy's store and keeper are shared code in `Streaming/`; Qwen's hot copy is built while serving. Stage 2a is done: Qwen's cache runs on the shape-driven slot core (`Streaming/ExpertSlotCore`), with the same decisions as before. Stage 2b is done: GLM's and DeepSeek's pools run on the same core (a size class per pool, `Family/Streaming/FamilyEviction` as policy), with the same decisions as before on a seeded trace of every cache call; a record is found only once its read is verified, and returned slots are pinned. Stage 2c is done: GLM's and DeepSeek's demand reads of copy-held records are hedged by the shared `Streaming/ExpertReadReplica` race (model-free checks `family_hedged_read_*`; not yet measured on a real stall). Stage 2 is complete. Stage 3 is settled by H3's screen: no prefetch or admission variant wins, so the defaults stay and the variants are deleted; there is no policy code left to share. S1 is complete except for confirming the last merges on the real models. Multi-drive copies for GLM and DeepSeek are their own entry (F10).
-- **Left for stage 2:** one real-model round with bytes per device for the several-copy reads (one rule picks among N sources, several hot-copy stores per model, further copies in the hot-copy format; merged 2026-11-16 and in production since build 3, whose round reported replies and speed only). Then F10's serving side.
-- **Reopens when:** a Mac with two fast copy drives for the several-copy round (bytes per device), or the next read-path change, which is then written once in the shared core.
-
-**Parity gaps** (most of them close with S1)
-- Qwen has, Family lacks: multi-drive copies (F10); MTP serving (parked, section 7); BF16 state (parked); async copy-on-write checkpoint saves (F7); fused grouped prefill kernels (F8).
-- Family has, Qwen lacks: protected cache split (deleted); phase timers and prefetch observer (audit O01, O12: S1 gives both engines one set).
-- DeepSeek only, by model design: native drafter (deleted 2026-11-18; drafting is parked); mask-aware indexing (audit O05; GLM's indexer has no candidate mask); Engram memo and overlap (parked, section 7; no other model has Engram); default next-layer prefetch (off on GLM: low hit rate).
-
-#### S2 · Run on other Macs
-- **Engines:** all · **Size:** S · **Expected:** unknown; nothing but an M2 Pro 32 GB has ever run it.
-- **Why:** The goal is wide Apple Silicon support, but memory budgets, kernel choices and drive speeds were all tuned on one machine.
-- **What:** Rent hourly cloud Macs: at least one M1, one base 16–24 GB machine, one 64 GB+ Max and one M5. Run what fits on each (Qwen at minimum) and collect `origami report`.
-- **Check:** Each machine loads, answers checkable tasks with reference-matching tokens, and reports tok/s, memory and drive speed. Every failure becomes an R entry.
-- **Source:** review; audit O09, O39, PAR05.
-- **Reopens when:** the owner rents the cloud Macs (it needs the owner's account); every failure found there becomes an R entry.
-
-#### S3 · Real CI and an automatic parity test
-- **Engines:** all · **Size:** M · **Expected:** regressions caught before they reach a model run.
-- **Why:** CI has never actually run on GitHub, and parity between engines and releases is checked by hand on real models.
-- **What:** Push and get `.github/workflows/ci.yml` green on the macos-26 runner (both jobs are checked locally only: builds, the suite with its skip rule, `--no-gpu`, CLI, dashboard control, fuzzing, Python checks and `Tests/tsan-checks.sh`). On GitHub, find out whether the runner's paravirtual GPU passes `ModelContract.validate(device:)`; if it does not, the Metal checks skip by design, and a check that crashes (instead of failing) on that device cannot be caught by the skip rule. A Qwen synthetic model is still missing (`synthetic_glm_end_to_end` and `synthetic_deepseek_end_to_end` cover the family engine): Qwen's kernels and `ModelContract.validate` fix every dimension at the real model's (48×512 experts, hidden 2,560, a 320M-row PLE table, a 2 GB phase workspace), so it first needs its geometry taken from the config, which is S1-sized work. Capture real-model reference tensors for the vision tower (`vision_encoder_reference` is skipped everywhere). The control endpoints' settings writers (`/v1/config`, `/v1/hot-copy`) live in the `origami` target and are fuzzed only up to the server's type gate.
-- **Check:** CI is green on every push; changing one kernel's arithmetic makes the synthetic test fail; the fuzzers run without findings; no check is skipped for want of an input CI could provide.
-- **Source:** review; audit P01.
-- **First run (2026-11-20, macos-26, private repository):** the runner's paravirtual GPU does not pass `ModelContract.validate(device:)`. Green there: both builds, the error-register check, engine-checks (its GPU checks skipped by rule), fuzzing, the Thread Sanitizer job (63 and 66 minutes; a third run passed its 75-minute limit, now 120) and the scripts that need no GPU. The command-line, dashboard-control, memory-search and ingress scripts start servers and plan a model's memory, which the host check refuses there: `ci.yml` skips them as steps on such a runner (`GPU`). Left: run those four on a self-hosted Apple-silicon runner, or give the model-free scripts a test switch past the host check; the parity test.
-- **Reopens when:** the repository is public (runner minutes are free then).
-
-#### S5 · Finish per-machine calibration
-- **Engines:** all · **Size:** M · **Expected:** unmeasured on other Macs; to be confirmed neutral or better on the development Mac.
-- **Why:** 3.1 measures each drive per Mac (1, 4 and 8 readers, about 3 s a drive, saved by volume; at first start, `origami setup`, `origami tune`, after 4 weeks, or when serving disagrees 3x for 10 minutes) and replaced the development Mac's drive curves with a neutral one. Not yet run on a real model. Other numbers from that Mac remain: reader and lane counts, the GPU work budget's cost figures, spin budgets, memory reserves, the reuse calibration (`layerReadCost`, reuse probabilities), kernel row floors. Only one kernel choice is both proven bit-identical and worth tuning: the grouped MMA floor on M2–M4 (the M5 tensor-ops path is not bit-identical and must not be tuned).
-- **What:** Confirm on the real models that bytes per drive and speed are no worse than with the old curves (Qwen's model drive is measured with single reads while its checkpoint reads are nine spans; a measurement taken in a slow period of the drive stays until the disagreement rule clears it). Tune the grouped MMA floor with an in-engine harness that checks bits during the benchmark. Fold the memory tuner (audit O09) and `origami tune`'s result into one calibration file with one staleness rule. Derive the remaining numbers from measurements where a wrong value costs speed.
-- **Check:** On the S2 machines the calibrated values differ from the defaults and tok/s is equal or better. Bitwise checks pass for every chosen variant.
-- **Source:** review; audit O09; 2026-11-12.
-- **Reopens when:** the S2 machines exist, and a healthy model drive allows the real-model confirmation here.
-
-### 7.2 Faster, output unchanged
-
-Every entry must give identical tokens, logits and state. Family hedged reads, read timeouts and demand-first scheduling come with S1 and are not repeated here.
-
-#### F4 · Qwen: faster lone misses and less host waiting
-- **Engines:** Qwen · **Size:** M · **Expected:** Qwen's own calibration reads 1.57 GB/s at queue depth 1 vs 2.93 GB/s at depth 4; end-to-end gain unmeasured.
-- **Why:** A single missing expert is read as one request; hedged reads only start when something polls; the router wait pins a CPU core.
-- **What:** Split a lone-miss record read at projection boundaries; the down projection is needed last, so it may arrive later (audit DO08). Signal the late expert group from I/O completion instead of a host wake. Start hedges from a timer. Replace the pinned spin with an adaptive one (on Family, turning spin off cut CPU work 75% at about the same speed, audit O20).
-- **Check:** Bitwise; latency per miss; CPU seconds per token; interleaved tok/s.
-- **Source:** review; audit DO08, O20.
-- **Reopens when:** a healthy drive shows lone misses are still a measurable share of Qwen's decode (splitting them was neutral on one fast drive).
-
-#### F6 · Token-keyed read-ahead for the first layers
-- **Engines:** all · **Size:** M · **Expected:** unknown.
-- **Why:** Early layers route mostly on the token itself, yet their reads only start when routing runs. The current next-layer guess is fairly accurate but gives little lead time.
-- **What:** Start the first layers' reads the moment a token is sampled, from a token-to-experts table built from usage counters. Add a same-layer previous-token predictor next to the cross-layer guess. Real routing stays in charge: every miss still loads the real expert.
-- **Check:** First replay saved routing traces: share of early-layer experts predicted and lead time gained. Then bytes arriving before use and interleaved tok/s. Bitwise.
-- **Source:** review; audit DO07, offload-cross-layer-predictor.
-- **Reopens when:** a replay of saved routing traces (no code) shows the first layers' experts can be predicted from the token with lead time to spare.
-
-#### F7 · Cheaper conversation saves
-- **Engines:** all · **Size:** M · **Expected:** up to ~15 GB of writes avoided during one long Qwen prompt; time saved unmeasured.
-- **Why:** Qwen writes conversation frontiers densely (up to ~15 GB during a long prompt), saves more than one image per reply, and the next request waits for saves. Family saves are synchronous (small states take 43–45 ms; long ones are unmeasured).
-- **What:** Write frontiers at turn boundaries and geometric spacing; one saved image per reply; let the next request start while saves finish. Give Qwen idle-time work: mirror rebuild, cache warm (an idle unload is the `idle_unload_minutes` setting). Checkpoint a cancelled long prefill so a retry resumes. Give Family async copy-on-write saves like Qwen's.
-- **Check:** Bitwise restore; bytes written per request; first-token time for the request after a long save; a cancelled prefill resumes where it stopped.
-- **Source:** review; audit O07, PAR06.
-- **Reopens when:** a long Qwen prompt is measured to write several GB of frontiers, or the request after it is seen waiting on saves. Seen 2–3 December: 0.19 item 5 takes that part.
-
-#### F8 · Family: fewer GPU dispatches
-- **Engines:** GLM / DeepSeek · **Size:** L · **Expected:** unmeasured; shows mostly in prompt reading and on big-memory Macs, where reads stop dominating.
-- **Why:** Prompt reading issues 6 GPU dispatches per expert per 2,048-row slice, and the batched kernel covers only up to 8 rows. A DeepSeek token takes ~1,800 dispatches and 130–160 command buffers.
-- **What:** A batched prefill expert kernel for any row count (as Qwen's grouped kernels do), cached encode plans, and fused small attention dispatches, all with the same summation order.
-- **Check:** Bitwise state and logits; dispatches and command buffers per token; prompt-reading time.
-- **Source:** review; audit PFS14, PFS16, O36.
-- **Reopens when:** a big-memory Mac (S2) shows prompt reading bound by dispatches rather than reads.
-
-#### F11 · Hot copies the owner steers: always the most used, visible, on every drive chosen
-- **Engines:** all · **Size:** L · **Expected:** disk reads move to the fastest drives and stay there as usage shifts; the owner sees what a bigger or smaller copy buys.
-- **Why:** owner's order of 2026-11-17. Built (2026-11-17): re-ranking in place, the popularity graph, copy places on every drive chosen (`hot_copy_more`) with a size and graph per drive on the page. Left: the check on the real models.
-- **What:** Measure it on the three models with two copy drives, and compare per-drive bytes after a rebuild with the predicted coverage (from F1, whose sharing between models shipped as `copies-share-drive`).
-- **Check:** Bitwise on all three models. A workload change moves the copy's contents without a rebuild and without a dip in the share of reads from the copy; with two copy drives, bytes per drive follow their speeds; unplugging a copy drive fails no request.
-- **Source:** owner, 2026-11-17.
-- **Split reads across drives: opt-in, no gain yet** (`SplitReads`; `ORIGAMI_SPLIT_READS=1`). Measured 2026-11-24 on the development Mac (Qwen, exact, cold cache, 768 tokens per arm, on/off/on/off, each after a restart): 8.69 and 8.67 tok/s on against 8.88 and 8.89 off, the same replies, a quarter of the bytes back on the model's drive. Next: find where the time goes (a third of the reads were refused as unhealthy, a third as small gain; staging copy and thread hand-off per part), and measure on a Mac with two equally fast copies; the default or deleted by 3.2. What it does: Every Qwen demand read whose caller named no drive is planned (prefill and decode), the families' lone decode misses as before: parts sized by each drive's live rate and backlog, a rate older than 10 s measured again with a guarded part, else the whole read on the drive that would finish it first. Measured before only on one fast drive with lone decode misses (9.72 tok/s on against 9.75 off, 2026-11-17). The off switch is deleted in 3.2 once measured: on the development Mac (Qwen's full hot copy on the internal SSD, the model's drive otherwise idle) and on a Mac with two fast copy drives, interleaved runs with bytes per drive and `lone_demand_wait_seconds`, replies identical.
-- **Reopens when:** the 3.1.8 measurement above; if the gain is not there, the switch's default goes back to off before it is deleted.
-
-#### F10 · Multi-drive copies for GLM and DeepSeek
-- **Engines:** GLM / DeepSeek · **Size:** M · **Expected:** a second fast drive is used as Qwen uses one; no gain on a Mac with one fast drive.
-- **Why:** All three engines build and read a copy on every drive chosen (`hot_copy_more`, `HotCopyPlaces`). Since `copies-dashboard` the copies start at the sum of their places' measured rates and each record goes to the place expected to finish it first (model-free check `copy_places_follow_speeds`). Left: new copies have no `verify --deep` against the checkpoint (R12), and the measurement.
-- **What:** `verify --deep` for every place; measure on the real models with two copy drives.
-- **Check:** Bitwise; with two copy drives, bytes per device follow the drives' speeds; a drive that disappears is skipped.
-- **Source:** S1 stage 2 (2026-11-11).
-- **Reopens when:** a second fast drive is at hand (the same round as F11).
-
-### 7.3 Faster, opt-in (changes output)
-
-Everything here stays off by default and ships only with quality measured on checkable tasks that have enough thinking room. New ideas (N1–N3) are tested offline first with the same output-error measure used in audit O29 and O52.
-
-#### N4 · Harder quality tests for the fast modes
-- **Engines:** all · **Size:** S · **Expected:** confirms or corrects which fast modes each model offers.
-- **Why:** Since 3.0 each model offers only the fast modes that clearly helped it (Qwen: faster, fastest; GLM: faster; DeepSeek: dynamic-fastest), but the evidence is 10–14 easy single-turn tasks per model. DeepSeek's "faster" was only run once (4 tasks, no saving).
-- **What:** Score long-form and coding tasks per model in each offered mode and in the hidden ones worth a second look (DeepSeek faster, GLM dynamic-fastest is known worse). Update the one table in `QualityDial.offered` from the results.
-- **Check:** At least 10 checkable tasks per model including coding and long-form; score and time against exact, interleaved.
-- **Source:** audit PAR08, O16, O54, R43.
-- **Reopens when:** a fast mode is to be offered, withdrawn or made a default: this scoring decides it, and the other entries of 7.3 wait for its tasks. Reopened 2026-12-08 as 0.19 item 17, under the owner's bar.
-
-#### N5 · Resident Q4 dense weights for GLM and DeepSeek
-- **Engines:** GLM / DeepSeek · **Size:** S · **Expected:** +3.4 GB of expert cache, 9–13% less time.
-- **Why:** Smaller resident matrices free memory for experts (183 extra slots on DeepSeek), and hard-task quality held in a first screen.
-- **What:** Finish the existing opt-in (`ORIGAMI_FAMILY_RESIDENT_Q4_PACK`) and offer it as a setting or as part of the presets.
-- **Check:** At least 10 scored tasks per engine at production memory, and fewer slow-drive bytes in interleaved runs. Drop it on any quality loss.
-- **Source:** audit O40, O09.
-- **Reopens when:** N4's tasks exist to score it.
-
-#### N6 · Fewer experts with a thinking budget
-- **Engines:** all · **Size:** S · **Expected:** two experts solved one task in 10.5 s vs 44–71 s with six; quality depends on the budget.
-- **Why:** Fewer experts need more thinking room. With two experts a code-tracing task failed at 64 thinking tokens and passed at 96 (127 s).
-- **What:** Expose expert count and a minimum thinking budget as one setting instead of two independent knobs.
-- **Check:** Scored tasks per engine, including the known code-tracing case (audit R24).
-- **Source:** audit O27, O26, R24.
-- **Reopens when:** N4's tasks exist to score it.
-
-#### N1 · Importance-ordered experts
-- **Engines:** all · **Size:** M · **Expected:** unknown; could halve the bytes read for low-weight experts with no extra disk.
-- **Why:** Today a low-weight missing expert is either dropped (cheap, lossy) or read in full (exact, expensive). There is nothing in between.
-- **What:** An expert's hidden units can be reordered without changing its math: gate/up rows and down columns move together, in blocks of 32 to stay compatible with MXFP4 block scales (or the format's own scale groups). Write the fast copy with the most important blocks first, using activation statistics (the activation observer already exists). Then load low-weight experts as a prefix, for example half. Full records remain numerically equivalent.
-- **Check:** Offline first: error of a half-prefix expert vs dropping it. Then confirm full reordered records give the same tokens; reordering changes the summation order, so if they are not bit-identical the reordered copy itself is opt-in. Then scored tasks and bytes per token.
-- **Source:** review; audit DO16.
-- **Reopens when:** N4's tasks exist, after the offline error measurement.
-
-#### N3 · Quality dial for prompt reading (Family)
-- **Engines:** GLM / DeepSeek · **Size:** M · **Expected:** unmeasured; aimed at the 142 s median first-token wait.
-- **Why:** Prompts always run exact, and a 300-token tool result touches most experts of every layer, which is close to reading the whole model.
-- **What:** Optionally read only the experts that carry most of the routing weight across the new prompt rows, and skip the rest.
-- **Check:** First-token time and bytes read while reading the prompt; scored tasks that include long tool results.
-- **Source:** review.
-- **Reopens when:** N4's tasks include long tool results.
-
-#### N2 · Two-layer storage of the 4-bit codes
-- **Engines:** all · **Size:** L · **Expected:** unknown; gives low-bit copies without audit O29's ~70 GB of extra disk.
-- **Why:** A low-bit copy of rarely used experts is gentler than dropping them (audit O29), but a separate copy costs disk space.
-- **What:** Store each record as a coarse half and a refining half. The coarse half alone is a low-bit version of the same expert; reading the refining half later upgrades it to exact (bitwise once recombined). This allows "run coarse now, refine in the background" for late experts.
-- **Check:** Recombined records are bitwise identical. Coarse-only error measured as in O29, which found 2-bit too lossy for Qwen and a last resort for GLM/DeepSeek, so the coarse half may only suit low-weight experts. Then scored tasks.
-- **Source:** review; audit O29.
-- **Reopens when:** N1's offline measurement shows a coarse half is usable.
-
-#### N7 · JSON mode: show the schema to the model, and the keywords left out
-- **Engines:** all · **Size:** S · **Expected:** better answers under a schema; fewer refused schemas.
-- **Why:** 3.1 guarantees valid JSON when a request asks for it (`json_object` or a JSON Schema subset, on every wire and model, after any thinking, with tool calls still possible). The schema only constrains sampling: the model is not told it, so the answer's content depends on the prompt describing it (DeepSeek's template has a `response_format` slot that is not filled). Refused today: `pattern`, `minLength`, `minimum`/`maximum`, `oneOf`, tuple `items`.
-- **What:** Put the schema into the prompt where the template has a place for it, or as a short system note; add the string and number bounds.
-- **Check:** Scored tasks with a schema, with and without the schema in the prompt; the new keywords in the acceptor table.
-- **Source:** review; 2026-11-12.
-- **Reopens when:** a user reports weak answers under a schema, or a schema Origami refuses.
-
-### 7.4 Reliability and compatibility
-
-Only what 3.0 has not fixed yet. Check each against the 3.0 code before starting.
-
-#### R22 · Tuning that does not fail: the real-model part
-- **Engines:** all · **Size:** M · **Expected:** `origami tune` gives the same choice on a rerun, and the speed it shows is one a real first reply reaches.
-- **Why:** owner's order of 2026-11-16. Shipped in 3.1 (branch `tuning-never-fails`): the time limit is sized from the first measurement (the default grows up to 30 minutes, an owner's `--minutes` is kept with fewer candidates), every finished round is kept in `tuning.json` (`partial@<key>`) and the next run within a day continues it, "the defaults are fastest" is a recorded result, every ending says what was measured, kept and next, and `origami start` retries a failed start. Each ending has a stub-server check (`Tests/tuning-flow-checks.py`). Still open: single runs on a drive that throttles decide the winner, and the measurement is the warm short-prompt speed (seen 2026-11-16 on Qwen: 13 tok/s measured, 9 tok/s on the first real request, a 7,403-token Hermes prompt with nothing restored). `tune --memory` now keeps its finished trials the same way (`memory-partial@<key>`, J54); `--tradeoffs` was not reworked.
-- **Endings (inventory 2026-11-17, production history: `aborted` 4, `too_noisy` 2, `already_fastest` 2, `comparison` 2):**
-
-  | Ending | Before | Now |
-  |---|---|---|
-  | Time limit before any candidate | "needs about N minutes; choose a longer limit", nothing kept | the default grows to fit; an owner's limit measures what fits, keeps it, the next run continues |
-  | Time limit mid-run | "Stopped: Time limit reached", nothing kept | the round in progress finishes, decided from what it has, rounds kept, next run continues |
-  | Time limit between candidates | "No reliable improvement" with "tested 1 of 2" | "Incomplete", the measured candidates kept, next run measures the rest |
-  | App request, restart, counter reset, pressure, changed model or memory | "Stopped: <reason>. Nothing was changed." | the same reason, finished rounds kept, next run continues |
-  | Server gone mid-run | raw URL error, exit 1 | "Stopped: Origami stopped answering …", rounds kept |
-  | Ctrl-C / Cancel | "Stopped. Nothing was changed." | rounds kept (saved as each ends); Cancel says so |
-  | Too noisy | "Inconclusive: <reason>" | the same, with measured / kept / next |
-  | No candidate faster (dashboard) | not recorded; the page offered the same run | recorded; "Tuned: defaults are fastest (date)" |
-  | Faster | "+N%", review or applied | the same, with measured / kept / next |
-- **What:** Decide from interleaved repeats and bytes read per device, not one timing; show a production-like speed (a long prompt, first reply) next to the warm figure, saying which is which.
-- **Check:** On each real model, three runs in a row on a warm and on a throttling drive give the same choice.
-- **Source:** owner, 2026-11-16.
-- **Reopens when:** a healthy model drive: three runs in a row per model on a warm drive, then on a throttling one.
-
-#### R7 · Built-in TLS
-- **Engines:** all · **Size:** M · **Expected:** the key never travels in clear on a LAN without a second program.
-- **Why:** 3.1 made LAN mode safe against slow or stuck clients (header and body deadlines, a minimum upload rate, per-device caps, fair body buffers, a bounded writer that drops a client which stops reading, a wrong-key limit) and documents a TLS proxy in front (Caddy or nginx, with `trusted_proxy loopback`); the recipes have not been run against a real proxy here. Built-in TLS was not done: the front uses raw sockets with blocking reads and writes in every path, so it needs a transport rewrite or an in-process TLS bridge, about 600–900 lines.
-- **What:** Run the two proxy recipes once and fix what they show. Then decide whether built-in TLS is worth its size: certificate and key in settings, a helper that makes a self-signed certificate and prints its fingerprint, plain HTTP refused on that port.
-- **Check:** With TLS on, a request works, plain HTTP is refused, and the key is not accepted in clear.
-- **Source:** review; audit PFS20; 2026-11-12.
-- **Reopens when:** a user needs the LAN mode without a proxy in front, or the owner decides it is worth its size.
-
-#### R8 · Filesystems and macOS versions
-- **Engines:** all · **Size:** M · **Expected:** works beyond APFS and the latest macOS.
-- **Done (2026-11-18):** exFAT and case-sensitive APFS disk images on macOS 26: model moves (exFAT refused the exclusive rename: fixed), stores, and the file features probed. exFAT: no hole punch (the `punchable` probe says so), no clones (saves write whole images), no sparse files (a save or context file takes its full size at once), xattrs as `._` files, F_FULLFSYNC works; a folder Origami makes shows as private (0700, the user's) although the drive ignores ownership (`noowners`, `MNT_IGNORE_OWNERSHIP`): saved prompts are now off there (2026-11-18; no setting turns them on). Case-sensitive APFS: no difference found. Minimum macOS 15 and the macOS 26 SDK are in README's Requirements.
-- **Left (a model, another Mac):** serve a model and save prompts with the model, `context_dir` and the hot copy on exFAT (the engine checks' scratch folder ignores `TMPDIR`, so they ran on the internal drive); HFS+; the oldest supported macOS (S2).
-- **Source:** review.
-- **Reopens when:** another Mac (S2) or an HFS+ drive is at hand; a model served from exFAT needs a test window.
-
-### 7.5 Release
-
-#### P3 · README numbers: what is left
-- **What:** The README and docs carry the 2026-11-15 numbers from the development Mac. Left: numbers from other Macs (S2); INTERNALS.md still holds 2.x measurements; two licences could not be confirmed and the README says so (mlx-community's Qwen 4-bit states none; the ISTA Qwen GSQ-RCO card says the base model's licence in its text and apache-2.0 in its metadata).
-- **Reopens when:** numbers from other Macs exist (S2); the two licences when their publishers state them.
-
-#### P5 · Signed, notarized binary and a Homebrew tap
-- **Engines:** all · **Size:** M · **Expected:** one-command install.
-- **Why:** Users should not need the macOS 26 SDK to try Origami, and unsigned binaries trigger Gatekeeper warnings.
-- **What:** Sign and notarize release builds in CI; publish a Homebrew tap.
-- **Check:** `brew install` on a clean Mac runs `origami report` without warnings.
-- **Source:** review.
-- **From the journey audit:** until then the README needs the real clone URL and a symlink instead of copying the binary and bundle (J45, section 0.7).
-- **Reopens when:** the owner has an Apple developer certificate for signing, and the repository is public (S3).
-
-### 7.6 Smaller items
-
-- **Mixed exact and low-bit experts per token** (0.5 item 11c; branch `mixed-stage-a`, not merged). Quality held (97.6% agreement at the 0.6 line against 91.3% all low-bit), but an expert is needed exact at one token and low-bit at another, so both records compete for the same memory: twice the bytes of exact and about half its speed, also with a 4 GB low-bit cache. *Reopens when* the choice can be made per expert for a whole reply (one record per expert in memory), or on Macs where all exact experts stay in memory.
-- **Draft and speculative decoding** (audit O21, O22, O43, O44, O45, O46, O47, O49, RD03, R40, PAR05). Drafting saved 14–29% of reads but showed no time gain: it mostly saved reads the fast copy had already made cheap (external-drive bytes fell only 2%). MTP on 32 GB costs ~2.5 plain steps per check; Qwen pair verification cost 2.02x a plain step. *Reopens when* the drive is fixed and H3's retest shows a time gain, or on 64 GB+ Macs where experts stay in memory.
-- **CPU expert lane** (O23, offload-cpu-gpu-lane). GPU work was 2.5 s of 43–61 s replies, and a CPU lane reads the same cold bytes. *Reopens when* a machine is compute-bound (all experts resident) and spare CPU is measured.
-- **Lower-precision Family state, BF16 like Qwen** (O24, PAR06). Saves ~419 MB at 128K but changes output. *Reopens for* contexts of 64K+ where memory or save time is measured to matter.
-- **DeepSeek activation fidelity** (RD06). Origami skips some FP4/FP8 activation round trips the original model uses; the effect on quality is unmeasured. *Reopens when* N4's task scoring (7.3) exists; close it if 10+ scored tasks show no difference. GLM's original arithmetic is unchecked.
-- **Index candidate reuse or a smaller retrieval budget** (DO18). Changes output. *Reopens when* long-context index time is measured to matter.
-- **Finer prefill dependency pruning** (PFS12). Upper layers and non-final rows are already skipped. *Reopens when* a simulation on long prompts predicts a real cut.
-- **Wider prefill grouping** (PFS11). Cannot help short suffixes. *Reopens with* a measured suffix above 4,096 rows.
-- **Branch/prefix cache** (PFS08). The one recorded miss was a selection problem (R27). *Reopens when* traces show repeated branch misses.
-- **Non-exact kernel fusion** (PFS16, the parts that change summation order). *Reopens when* compute, not reads, dominates.
-- **Prompt summarizing** (O31). Changes the conversation. *Reopens on* user demand, as an opt-in.
-- **Continuous batching** (O32). Serves throughput, not single-request speed. *Reopens if* several users share one server.
-- **Tool-turn priority aging** (audit S10). User turns deliberately go first. *Reopens if* tool turns time out behind user turns.
-- **Reply-text delta path** (PFS19). *Reopens when* profiling long outputs shows text rebuilding matters.
-- **Waits: what is left after the bounds** (R2, 2026-11-18). With the bounded GPU wait, three buffer-retention checks failed about 1 run in 15 until given the 2 s the engine allows elsewhere for memory to come back; why memory returns later with the watchdog is not understood. Qwen's GPU bounds have no end-to-end check (there is no synthetic Qwen model). *Reopens when* a real-model run shows memory coming back late, or with a synthetic Qwen model.
-- **Experiment switches waiting for a measurement** (S4, 2026-11-18). Three stay opt-in, each to become the default or be deleted by 3.2 (with `ORIGAMI_SPLIT_READS`, above): `ORIGAMI_FAMILY_SAME_DRIVE_HOT_COPY` (the single-read records below), `ORIGAMI_FAMILY_LAZY_STARTUP_WORKSPACE` (let DeepSeek start at 11 GB with 8K context; what it costs the first prompt step is unmeasured) and `ORIGAMI_FAMILY_REFRESH_IDLE_OVERHEAD` (O42: 490 MB of overhead allowance kept after prompt reading against 115 MB in a fresh process; what refitting between requests does to speed is unmeasured). *Reopens with* a Mac with two fast copy drives, an interleaved real-model run, and a 16–24 GB Mac (S2) respectively.
-- **GLM resume points inside a multi-slice call** (R21, decided 2026-11-18). A prompt call reads its slices layer-major, so no slice has every layer before the call's last layer, and a cancel goes back to the call's start (40% into a 7,300-token turn re-read the whole turn). A point inside the call means keeping the call's four hidden streams at the layer reached until the resend: 16 × hidden bytes per row, about a third of a slice's working memory (4 (11h + e + 24) bytes per row), so up to ~0.13 GB per 2,048-token slice on GLM's 32 GB plan (~0.5 GB for that turn), taken from the expert pool until the next request, plus a mid-call resume path in the forward pass. Shorter calls instead read every expert once more per extra call. Hedged reads cannot cover the model drive's slow periods (a record outside the copy has no second source; only a larger copy or a refresh helps). *Reopens if* the log shows cancels inside long prompts are common in real use.
-- **Drive slowdown: the rest** (R15). The tally per drive, the warn-ahead line and the healthy-rate floor shipped. Left: the 0.2 `slow_reads` threshold has not been compared with the read test on a slowed drive; a low-bit variant's experts file is counted with its model's folder; the tally is keyed by folder path (a moved model starts a new count; the relink, R25, owns re-keying). Bytes at server start and the keeper's reads while a copy grows are not measured. *Reopens with* the drive's next slow period: run the read test beside a server's tally and compare.
-- **Qwen: the per-tile attention command** (R17). The expert layer command was cut into buffers of about 17 ms; the per-tile command (attention, router and shared expert of one 256-row tile) is still one buffer, estimated at 9 ms on a linear-attention layer and possibly over the 25 ms budget on a sparse-attention layer at 8K keys. *Reopens with* a Metal System Trace of the real model: if a tile's buffer nears 25 ms, split it after attention (`afterAttention`) with a submit that does not wait; bitwise on the real model.
-- **Qwen's exact fusions and bookkeeping** (F9). Gate and up fused in the expert kernel; the readout in the last layer's command with GPU argmax at temperature 0; layer-invariant victim minima (48x less scanning); a small LRU for embedding and PLE rows; an online reuse-probability table; a 16 KiB slot stride. Each claims a small per-token saving; none is measured, and Qwen's prompt and decode are GPU-bound. *Reopens with* a per-token CPU and GPU profile of the real model that shows one of them above 1% of a token; each then needs a bitwise check.
-- **Family: single-read records and Engram overlap** (F3; audit O14, O25). The contiguous same-drive copy (`ORIGAMI_FAMILY_SAME_DRIVE_HOT_COPY=1`) cut task time 5–22% in one test, before the drive was fixed and the internal hot copy existed; DeepSeek's Engram reads still wait instead of overlapping GPU work (unbuilt). *Reopens with* an interleaved run on the real GLM and DeepSeek (A, B, A, B) with read calls per token, CPU time per miss and bytes per device.
-- **GPU keep-alive on GLM and DeepSeek: the rest** (F5, 2026-11-16). On by default (`gpu_keepalive` auto): GPU time per 200 tokens 37.7 → 25.9 s on GLM and 37.8 → 23.2 s on DeepSeek, replies identical. Unmeasured: power; the GLM low-bit variant; skipping it when every expert is resident (it costs GLM 1–2 ms of wall time per token there). *Reopens with* a power meter, a low-bit GLM run, or a Mac where every expert stays in memory.
-- **Release references from the models' own files** (P2, 2026-11-12). The stored GLM and DeepSeek references come from other model files, and the thresholds (0.99; 0.999 decode against prompt) are tighter than llama.cpp agrees with itself (cosine 0.984 on a 316-token prompt; 0.92–0.97 between a position read as prompt and decoded, on GLM's shaky positions; Origami matches llama.cpp's tokens). New references need llama.cpp run on the real files (top-k logits kept); the half-precision prompt question needs scored tasks (section 4). *Reopens before* the next release check: store them, set each threshold from llama.cpp's own prompt-against-decode gap, and confirm a one-bit kernel change fails.
-- **Small-memory Macs on real hardware** (R6). The plan is checked on simulated 8, 16 and 24 GB Macs (`plan_mac_sizes`, `plan_small_macs`): Qwen starts at 8K from 16 GB and refuses at 8 GB and at 32K on 16 GB with the line that names what would fit; GLM and DeepSeek refuse with "does not fit this Mac at this context" and a smaller context or a model that needs less memory. Unknown: whether macOS swaps or kills the process at the floor under real background load; pacing cache recovery by read cost (O04) waits for that. *Reopens with* a 16–24 GB Mac (S2): start, then a long reply under background load without swap growth or being killed.
-- **Qwen decode against build 6: about 1% slower, inside the noise** (2026-11-18). Replies identical; prompts the same speed; decode 2–3% slower before the layer-0 pin was removed and split reads made opt-in, about 1% after, on a drive that was throttling in every round. Suspect: the cache sized at prompt time (commit 558c6a8). *Reopens when* a healthy drive allows four interleaved pairs, with and without that sizing.
-- **Long sessions: replaying the empty-reply session** (audit J62). The two paths that gave empty content now answer with the reasoning and say so (`completion_tokens_details.empty_answer`); the last request of the recorded 33-request session was not replayed on the real model. *Reopens when* a session ends in an empty reply again, or with the next real-model test window.
-- **The `tool_choice` instruction sits in the last user message** (structured review, 2026-11-18). It stays put through a tool loop, so a loop reuses its saved prompt; a client that sends `required` or a named tool on every request reads the previous turn's tool results again at each new user turn. The system-prompt placement had the opposite cost (a full re-read when the choice changes). *Reopens when* a client that always sends it is in real use.
-- **GLM and DeepSeek: a session that moves on to a prompt whose save already exists may not save the conversation again** (noted by the sessions work of 2026-11-18; not reproduced). *Reopens when* a long session shows a prompt read again that the "why was this slow" line puts down to "it had not been saved".
-- **Small gaps left by the structured review's fixes** (2026-11-18). A save's give-back can lose the hot copy's writer lock to a keeper swapping record after record and gives up after 2 s (the save then asks the next copy); a memory search from the terminal killed without its closing restore (`kill -9`) leaves the next terminal search refused until the server restarts; an in-place change is skipped while any other copy object of the folder is open in the same server (a status read), and the state then says "another process". *Reopens when* any of them is seen in use.
-- **Qwen's guarded first split range runs inline before the hedge timer** (outside review; `SplitReads.swift`). From 3.1.8 the first part is always a source whose rate is fresh (or every source is stale), and a stale source is staged and guarded. *Reopens with* the 3.1.8 split-read measurement (above).
-- **Family read overlap: the counters before any change** (study of 2026-11-17). The study's first fix shipped (read-ahead survives memory pressure); its other ideas need per-layer counters first (busy time per drive by what the serving thread waits on, demand misses per drive and layer step, the split planner's state). *Reopens when* a real-model round on a healthy drive is planned for GLM or DeepSeek decode.
-
-## 8. Closed — do not repeat
-
-- **Saved prompts on a drive mounted with ownership ignored** (owner, 2026-11-18): off on exFAT and FAT, which have no file ownership; on an external APFS or Mac OS Extended drive (macOS mounts those with ownership ignored by default) they stay on, with one line at the start saying every user of the Mac can read them.
-- **Locate re-binding copies to a checkpoint with identical config, index and shard sizes** (outside review; owner, 2026-11-18): accepted as it is; the safe fix would rebuild the copy on every relocate.
-- **Cache eviction/admission tuning** (O17, offload-protected-lrfu): a perfect cache would cut only 10–17% of decode time; frequency and protected split saved 12–14% of reads with no clear time gain. Only H3's single retest of O17 margin variants remains.
-- **Megakernels**: the GPU is a small share of time; they do not touch the expert-read wait.
-- **Expert substitution** (O52): on all three models every substitute caused more output error than dropping the expert.
-- **Fewer experts per token as a speed level** (the 2.x screen behind `QualityDial.levels`): the misses-only tail skip beat it, and substitution, on speed and agreement at once. The knob `experts_per_token` stays.
-- **A quality dial for prompt reading** (B4, 0.13; N3): routing weight is flat (90% of a prompt row's weight needs 88% of its 10 experts on Qwen, 96% of 6 on DeepSeek; GLM was not traced), and the routed experts are about a quarter of Qwen's prompt GPU time (1.5–1.7 of about 6 ms a token, measured before 3.3.1's kernels).
-- **A lower-bit Qwen build than IQ3_XXS as the fast option** (2026-12-08): ISTA's Q2_0 records are 1.38 MB against IQ3_XXS's 1.75 MB on average, 21% fewer bytes, for about 3 points more lost on its publisher's benchmarks.
-- **Delta loading between experts** (O53): experts in a layer are unrelated, so differences are as large as the experts.
-- **Parallel chunked record reads, contiguous record layout for decode** (2026-11-12, burst replay on the real drives): 0.90–1.04x of whole reads; a decode burst already runs both drives at their ceilings.
-- **Decode read coalescing** (offload-coalesced-read-planning): 1.5% fewer read calls, same bytes. Contiguous records (parked, section 7) cover the rest.
-- **Lossless compression of expert bytes** (O30): saves 1–10% of bytes (O30's scale trick 4.4%), under 1% of request time. The unbuilt branch was not carried into 3.0.
-- **Reusing an expert's output from the previous token** (O28): none of 4,920 adjacent comparisons reached 0.9 similarity.
-- **Separate prefetch byte budget** (offload-prefetch-byte-credit): speculative reads were 0.43% of decode reads and wasted 0.08%; S1's demand reserve handles interference.
-- **DeepSeek prefetch on or off at its memory limit** (2026-11-11): A/B/A/B on the real model, 84.3 / 85.2 / 87.6 / 83.8 s and the same bytes: no difference, the default stays.
-- **Coalescing usage-count writes** (O08): 17–19 ms per request.
-- **First-touch page preparation** (O19): 0.16–0.24 s in 180–464 s runs.
-- **More prompt-encoding caches** (PFS06): the whole phase is 0.0063% of service time.
-- **Reordering prompts to get cache hits** (PFS07): it changes token IDs; fix the client that sends unstable prompts instead.
-- **Treating DeepSeek "fastest" thinking-marker leaks as a parser bug** (R43): the model does it in that mode; count it against the mode (N4).
-- **Family early guesses and the curve-based copy/model split** (2026-11-17, GLM, 24 GB copy, healthy drive, 200 decode tokens, replies identical): default 204.1 s (1.04 tok/s); guesses issued at the router result and yielding to demand 219.9 s (0.96 tok/s, 8% slower); the split by measured drive curves 202.5 s (no change). Both switches deleted; the decode overlap counters stay.
-- **Keeping layer 0's 200 most-used Qwen experts resident across prompts** (2026-11-17, Qwen, 18 GB hot copy, 200 decode tokens, interleaved, replies identical): 9.75 tok/s with it, 9.81 without: no gain and about 0.6% slower decode, because the 0.55 GB pinned comes out of the cache every other layer shares. Reverted; `cache_layer0_misses` stays as the measurement that would reopen it.
-- **Bounding model shutdown's read joins** (R2, 2026-11-18): not on a request's path; the process is ending.
-- **The eviction cost of a rejected hot-copy record and a cancellable restore** (R21): both shipped before 2026-11-18 (a rejected record costs a model-drive read until repaired, `family_hot_copy_repair`; a cancel during a restore lets it finish, `synthetic_restore_cancel_keeps`).
-- **Shrinking optional caches when a denied expert slab stays denied** (R5, 2026-11-18): the optional caches (tool anchor, observation and trace reserves) already come off the pool's target before any slab is sized (`poolTarget`), so a slab still denied after its wait is denied for fixed owners or a lowered budget, which no cache shrink lifts; no such failure has been seen since the wait-and-retry shipped.
-- **Splitting the last long functions** (S6, 2026-11-18): `FamilyBackend.attemptBody`, `ServingProtocol.parse`, `RuntimeConfiguration.load` and Qwen's decode steps; a refactor with no user effect, done when someone changes them for a reason. The DeepSeek native drafter (about 600 lines with its checks) was deleted instead of given a seam; Qwen's verifier cost probe stays as drafting's measurement, and the two fault-injection self-checks stay beside the private file descriptors they need.
-- **Adopting the fast copies 2.x made** (R12, 2026-11-18): 3.1 builds a hot copy while serving, about a minute per 40 GB, and the 2.x upgrade notes already tell users to delete the old copies in the Models view; adoption needed a full re-read of every record against two formats, more code and risk than one rebuild costs. No 2.x copies are left on the development Mac.
+| The k+v pair through the existing two-matrix kernel | always | 0.5 h | −0.22 ms |
+| The a+b pair, with the MoE injection after the signal | W9's injection line | 2–3 h | −0.4 to −1.0 ms |
+| A pre-routing skip: a global skip rule in `stagePrerouting`, plus a skipped-batches counter | W9's pre-routing line | 2 h | −3 ms or more |
+| A one-dispatch top-512 select that reproduces `top_indices_reference`'s order bit for bit | W9's select line | 5–7 h | −0.5 to −1.5 ms at 30–110K; more on a longer path |
+| A fix to the router hand-off | W9's router line, then a model-free latency probe (2–3 h) showing 75 µs or more recoverable | 3–5 h | up to 1.3–2.7 ms, late layers only |
+| Concurrent dispatch of the small kernels | W9's concurrency line, then a Metal probe (1–3 h) projecting 3 ms a token or more beyond the pairs (rule 6) | 6–8 h | 0–1.3 ms expected; bound ~4 ms |
+
+- **Confirm** (W21): each part shows in kernel ms (GPU − stall; router wait for the hand-off) as W9 predicted, at the
+  live ratio, with tokens equal.
+- **Expected:** the critic puts the whole menu at −0.3 to −3 ms live, central −1.2, with BF16 included. At rule 6's
+  lines this plan expects the low end: the k+v pair and perhaps one more part.
+- **State:** k+v pair built (0beb721, bit for bit). Pre-routing skip built (65226b6): pre-routing pauses while the last 8 tokens averaged at most 12 demand reads, and resumes inside the first token above it; exact by construction; counter `prerouting_skipped`. The other parts are closed by W9.
+
+**W11 · The DeepSeek drop leg** (not exact; window 1, first after the refresh; W8's branch, 25 GB, the copy from W1b;
+~1.1–1.4 h)
+
+- **The leg,** under rule 2:
+  - at least 2,900 positions over turns d00–d06;
+  - an exact/drop/exact/drop own-reply speed pair;
+  - `dynamic` and `fast` ride along by name. They sit at the bar, and stay undecided at this sample.
+- **Pass:**
+  - loss plus the 95% half-width (block-16 bootstrap) is at most (exact ms ÷ drop ms − 1) × 12.5 points;
+  - the token takes at most 120 ms;
+  - at most 1% of the positions flip where exact was at least 0.9 sure.
+
+  Then B2 runs on the same branch at the drop level, in window 1 (~46 min). W12 and W13's build start only after B2
+  passes.
+- **Kill** above 1.2× the allowance. That closes the drop level, W13's build and DeepSeek 10 tok/s. In between, the
+  owner decides.
+- **Expected:** 8.1–15.7 points lost, against an allowance of 14.4–17.9. That gives a 5–30% chance of passing the bar
+  and B2.
+- **State:** failed 2026-12-18 (stopped after d00–d01 of the agreement legs, references for all 7 turns done): drop lost 22% of exact's next tokens on d00 at +69% speed (allowance ~8.6 points) and 6% on d01 at +25% (~3.1); dynamic lost 3.1 at +16% (2.0), fast 7.2 at +36% (4.5). Closes the drop level, W12, W13's build and DeepSeek 10 tok/s; W14's mass-skip leg is not selected (fast misses by more than 2 points).
+
+**W12 · A DeepSeek level that reads nothing** (not exact; Phase C, 3–6 h; only after W11 and its B2 pass)
+
+- **Build:**
+  - the drop knob becomes a named level;
+  - the guess's router and mixes are removed at the level (−2.6 to −4.6 ms; W3's `noguess` run prices it);
+  - `QualityDial.swift` changes every engine's digest.
+- **Confirm** (W21): its agreement leg in final form, against the bar. The level's tokens do not depend on the guess, so
+  W11's B2 result stands.
+- **Expected:** 9.4–9.9 tok/s (93–118 ms a token).
+- **State:** closed by W11.
+
+**W13 · Q4 dense weights for DeepSeek** (not exact; a 0.5 h bench in the quiet runs, then ~5 h of build after W12)
+
+- **Gate:** on W3's clone, with the 203 Q6_K tensors as Q4_K.
+  - **Pass:** at least 10 ms a token saved, against today's Q6_K kernel and against W4's best bit-equal twin.
+  - **Kill:** under 8 ms.
+- **Build:** a load setting, added after W7 merges.
+- **Confirm** (W21):
+  - reload with the pack, then about 9 min to read d00 again (saved prompts are not shared);
+  - run the level with Q4 against the level alone. Keep Q4 only if its extra loss is at most its extra speed (in % of
+    exact) ÷ 8;
+  - then B2 again, since tokens change.
+- **Expected:** the level goes from 9.4–9.9 to 10.5–11.2 tok/s. On its own, Q4 sits at the bar's floor (+5.4% to
+  +13.7%).
+- **State:** failed 2026-12-18: Q4_K dense saves 7.35 ms at 1K and 6.85 at 32K, under the 8 ms kill line (`q_b` gains least: 107 against 154 GB/s).
+
+**W14 · Copy overlap and the heaviest experts** (window 1: one untimed diagnostic load, ~45 min; then 3–4.5 h offline)
+
+- **The load,** with `origami_mode` exact on every request:
+  - one live conversation of 3–4 turns, with the model's own replies fed back as history (W2's loop);
+  - `ORIGAMI_FAMILY_ROUTE_TRACE=1` and W8's GPU profile on;
+  - `/v1/status` saved after every request;
+  - replies capped near 400 tokens, because the trace keeps 16,384 rows a request (about 409 decode tokens of the
+    1214);
+  - a request counts only when the trace's dropped count is 0.
+- **The GPU profile** gives GPU ms per kernel class, and with it:
+  - the live Q6_K rate;
+  - the GPU per expert use (0.12–0.27 ms by today's guesses);
+  - the guess's GPU time;
+  - the Family's live-to-bench ratio.
+
+  That table decides W4's and W13's GPU parts.
+- **Copy overlap** (a 2–3 h script):
+  - The script joins the traces by absolute position. It scores sources in earlier replies apart from sources in the
+    same reply, since 63–81% of the value sits in earlier turns.
+  - **Pass:** for matches of 8 tokens or more, the source names at least 0.7 of the copy's non-resident experts, with
+    at most 0.43 wrong reads per right one.
+  - A pass hands copy-aware read-ahead (~19 h) to the next plan, which builds it only if rule 6 holds at the measured
+    share. The 1214 gains 0–11 ms at a share of 0.7, and 6.8–14.2 ms at 0.8.
+  - Qwen's +3–4% needs Qwen's own overlap to pass the same line, and that needs the route dump ported first.
+  - Below a share of 0.5 the item closes, and token-keyed read-ahead (F6) with it.
+- **The heaviest experts** (offline, ~1–1.5 h). A mass line m in {0.55, 0.65, 0.75} passes if it skips at least 8
+  missing heaviest experts a token, while dropping at most 60% of the mass the drop level drops.
+  - A follow-up leg in window 2 runs only if three things hold: this count passes, W11 failed, and `fast` came within
+    about 2 points of passing. It uses W8's m knob (~12 min, at least 2,000 positions over 7 turns).
+  - That leg passes at 10% or more over exact with a loss of at most gain% ÷ 8, and then needs B2.
+- **State:** load run 2026-12-18 (`runs/w34-window1/4-w14-loop`, route trace and GPU profile); the overlap script and the GPU table are not written yet.
+
+**W15 · The 1017 Coder's tasks** (window 1, ~1 h; only on W1e's word)
+
+- **Run:** w338.sh's B2 stage with the Coder's GGUF: `hot_copy` off, `memory_limit` 17GB, and the 1214's recipe (exact,
+  medium effort).
+- **Pass:** at least 11/12, with `agent_ci` and the four code tasks. At 10/12 the owner decides; at 9 or fewer the item
+  is killed.
+- **Speed:** no leg needed. Production already bounds it, with the copy condition in W1e.
+- **State:** skipped: the 1214 stays (W1e).
+
+**W16 · First word** (exact; ranked after every writing-speed item, under rule 6)
+
+- **(a) The exact-timeline memo** (Qwen).
+  - **Gate** (quiet runs, 0.5 h): a model-free timing of `FastLateMissSkip.isExactTimeline` over 20,000 decode
+    segments.
+    - Pass at 0.3 s or more. The fit predicts 0.48 s (`state_prepare` = 0.073 s + 24.2 µs per decode row).
+    - Under 0.1 s, the cause is elsewhere: stop.
+  - **Build** (1 h): the memo. Afterwards, a second call with 100 new rows takes at most 5 ms.
+  - **Expected:** −0.55 s a turn at 70K or more cached tokens.
+- **(b) D1** (DeepSeek, on W8's branch).
+  - **Gate** (window 1, ~30–45 min, at the end of the DeepSeek legs): W2's 4–6 turns in one load, with A =
+    `origami_tune.family_short_read_ahead: false` and B = true.
+  - **Pass,** on the turns of 439–1,000 rows:
+    - `prefill_expert_read_bytes` down by at least 10 GB a turn;
+    - read-ahead used at 0.80 or more;
+    - no more prompt demand records.
+
+    Then first word, A/B/A/B on fast turns (model-drive prompt span under 0.16 s per GB), must come at least 1 s
+    sooner.
+  - **Build** (1–2 h, Phase C): D1 becomes the default, and the key is deleted (rule 8).
+  - **Expected:** −1.7 to −2.4 s on turns of 439–1,000 rows.
+- **(c) DeepSeek prompt attention** (from Antigravity's review).
+  - **Gate** (2.5 h): `--bench-family-prefill deepseek`, profiling one late ~2,000-row call at positions 2K, 20K and
+    50K.
+    - It needs bench code, because `fine` fails above ~2,500 tokens.
+    - Pass: `attend_scores_heads8` and `attend_values_heads8` together take at least 2 ms a row over all layers at
+      50K.
+    - Kill under 1 ms.
+  - **Then the z-innermost reorder** on the same bench (~1 h): keep it at 1.3× or more on the pair, with equal digests.
+  - **Full staging** of all 64 heads in one threadgroup, in the same order (3–7 h, Phase C). Build it only if both hold:
+    - the pair still takes at least 1.5 ms a row after the reorder;
+    - a prototype reaches 1.5× bit for bit.
+  - **Confirm** (W21, ~30 min): one identical prompt of 20K tokens or more, read from nothing, A/B/A/B. It passes at
+    10% less GPU or more in the attention label, with an identical digest.
+  - **Expected:** about −30 s on a 51K-token prompt (708 s today) at 1.3×, and −80 to −100 s only at 2.5×. 10–30 s
+    if the picks stay in cache.
+- **State:** (a) built (a8d4ec7): 20,000 rows take 0.634–0.640 s; a second call with 100 new rows 3.9–4.0 ms. (b) undecided: the runner read the full prompt in every arm (see W2); rerun after the fix. (c) gate passed (the pair costs 3.5–3.85 ms a row at 2K–50K), but the z-innermost reorder gave 1.02×: reverted; full staging still meets its first condition, not built.
+
+**W17 · Sums in a new order, priced** (2 h; Phase A, model-free; for W1f)
+
+- **Prototype:** a tree-ordered hyper-connection up/down kernel on the model-free bench. It passes at 1.5×
+  standalone.
+- **The price** goes to the owner with W1f:
+  - the HC rows take 10.5 ms of a Qwen token, ~4.8 ms of it paid 1:1;
+  - the expert kernels take ~14 ms. A new order saves 2.7 ms on agent turns, and 5.9 ms with everything in memory.
+- Reordered sums are the only lever that could bring Qwen's no-read floor (63.3–63.7 ms) toward 50 ms.
+- A yes adds a build to the Qwen track, judged as the owner rules.
+- **State:** failed 2026-12-18 (c99a141): down + up 1.15× and 1.01× against 1.5×. Price for W1f: at most 0.1–0.9 ms of the 6.8 ms; not worth taking up.
+
+**W18 · Cut memory really leaves, and dead slabs return to the cache** (exact; a 2–3 h model-free gate in Phase A,
+then a 2–4 h build)
+
+- **What production shows** (the 1214, 16–17 Dec, 3.3.9):
+  - 68 of 70 governor cuts retired 0.0 GB of cache at once. Of the 71.2 GB of budget they took, 1.4 GB left at the
+    cut.
+  - After the cuts of 17 Dec 11:15 (25.0 → 22.0 GB), owned slabs stayed at 16.7–16.8 GB for 25 minutes. The room at
+    22.0 GB is 15.0 GB.
+  - At reply ends, 1.47 GB of slabs (time-weighted) were unwired but still allocated. They hold their ledger
+    reservations, so the cache cannot regrow into them.
+  - Dense weights plus owned slabs exceeded the budget by more than 0.25 GB in 60% of writing time.
+  - The dead share grows with the reply: a median of 0.67 GB under a minute, 2.34 GB past 30 minutes.
+  - Speed falls with it: −0.125 tok/s per GB of dead slabs, against +0.054 per GB in use.
+  - Squeezes cluster at the start of writing: 16% of them begin in its first 5 s, which is 1.1% of loaded time. The
+    pool's reshuffle there is the suspect, since it may grow new slabs before the retired ones are gone.
+  - The Coder showed 0.66 GB of dead slabs on 11–14 Dec.
+- **What the code says:** a retired slab is unwired when its storage dies (`FamilySlabStorage.deinit`). Its bytes and
+  its reservation go only when the Metal buffer dies (`FamilySlabOwner.deinit`). Something keeps those buffers alive
+  for minutes; what does is not known.
+- **Gate** (model-free, on the synthetic Family model):
+  - A check shrinks the pool's limit in the middle of a decode. It asserts that `ownedBytes` falls to the new limit
+    within one token, and that the peak of owned bytes across a reshuffle stays under the limit.
+  - **Pass:** the check fails on 3.3.9 and names the holder. Suspects are an autorelease pool on the decode thread,
+    retained command buffers, and `applyLimits` returning early while a guess is in flight.
+  - If the check passes on 3.3.9, the cause is only on real models: read it from a live load in window 1 instead.
+  - Run the same check on Qwen's cache (`ExpertCache`, `ExpertSlotCore.retireSlabsLocked`). Qwen has no production
+    records with these counters since 3.3.9.
+  - A half-hour look at what the front process holds in its 1.35 GB. Fix it only if the fix is a few lines.
+- **Build** (2–4 h, in Phase A): the retired buffers are released at once, and the pool retires before it grows. The
+  check becomes permanent. The Family's digest changes.
+- **Confirm,** from production's own counters after deployment (a quiet window has no cuts to show):
+  - `expert_cache_owned_bytes − expert_cache_user_wired_bytes` at most 0.25 GB at reply ends;
+  - dense plus owned slabs above the budget in under 5% of writing time (60% today);
+  - a cut line reports most of its budget as retired within seconds;
+  - fewer squeezes in the first 5 s of writing.
+- **Expected:**
+  - the 1214: 1.0–1.5 GB more cache in use at the same budget, +0.04 to +0.15 tok/s (1–4%);
+  - the Coder: 0.66 GB, about +0.17 tok/s (4–5%);
+  - shorter squeezes, because a cut then relieves the Mac at once. Chains of four cuts inside one reply
+    (20.3 → 16.1 GB on 16 Dec) should end sooner. This part is not priced.
+- **State:** built 2026-12-18 (ab36387, 4d8270d): the gate failed on 3.3.9 in three places (1.3–1.7 MB of retired Family slabs still owned after a reshuffle; 4 of 8 retired Qwen slabs charged; a cut during a hung guess never applied: 5.9 MB held against 3.1). Holder: `contents()` autoreleases the slab buffer into the calling thread's pool. Fix: a small pool around each such call, the deferred cut applied after the read returns, and the front's endless threads drain their pools (the front grew to 2.0 GB). Confirm from production's counters after deployment.
+
+**W19 · Automatic mode's floor, measured** (measurement only; 1 h to write; it runs beside production for 2–4 days;
+needs W1i)
+
+- **Why:** automatic mode is what every other Mac runs. It stops growing at the floor plus 1 GB free: 5.3 GB on a
+  32 GB Mac, 4.2 GB on a 16 GB one.
+  - On 16–17 Dec the explicit 25 GB limit held 21.35 GB where automatic would have held 18.8 GB.
+  - Speed rose with the budget's excess over the measured room: −5 to −7 ms a token per GB.
+  - The least available memory had a median of 3.15 GB, which is 1.1 GB under the floor. There were 12 swap cuts in
+    36 hours, and none in the 7-minute sample.
+- **Run:**
+  - a read-only poll every 1–2 s beside production: available memory, the pressure level, swapouts, the compressor's
+    rate, and the largest owners;
+  - two days in automatic mode (W1i), against the two days of explicit 25 GB already recorded.
+- **Read:** the time-weighted budget, cuts an hour, GB swapped out, the compressor's rate, and tok/s by the fits.
+- **Pass:** explicit held at least 1.5 GB more than automatic, with no more than twice the GB swapped out and tok/s
+  not worse at equal context. A pass puts a floor lowered by 1 GB into the next plan: a constant in
+  `OrigamiPlan.swift`, then the same two-day comparison.
+- **Expected,** for automatic users at +1 GB: Qwen 2–4%, the Coder about 7%, the 1214 1–2.5%. Nothing for this Mac
+  while its limit is hand-set.
+- **State:** running from 2026-12-18 08:12: production (3.4.0) serves the 1214 in automatic mode (the owner allowed it for less than two days); the poll is `~/origami-335-kit/tools/memory_poll.py`, writing to `~/origami-335-kit/w19/`. Compare against the explicit 25 GB days once there is enough traffic.
+
+**W20 · The release steps** (~1 h after the last build)
+
+1. `python3 -B scripts/arithmetic-digest.py`.
+2. One release build.
+3. `Tests/cli-checks.sh .build/release/origami`.
+4. `python3 -B Tests/error-register-check.py .build/release/origami`.
+5. If the tracks left 2–3 h, delete the overdue switches (rule 8).
+
+The full suite runs at the start of window 2, because its kept-level check fails on a squeezed Mac.
+
+- **State:** done 2026-12-18 on branch `3.4`: digest (all three change: saved prompts are read again once), release build without warnings, cli-checks and the error-register check pass, full suite 882 / 0 failed / 5 skipped. The overdue switches are not deleted yet.
+**W21 · Window 2: confirm** (2.5–4 h; the release candidate against 3.3.9)
+
+1. The full suite.
+2. `origami refresh --model <the 1214's name>`.
+3. **DeepSeek,** with the copy at its W1b size, on rule 3's counters, and tokens equal at exact:
+   - A/B/A/B for W7 (at least 8 ms a token less, in both pairs), W4 (at least 3 ms less GPU wait) and W5 (at most
+     0.5 ms);
+   - a level built in W12: its agreement leg in final form (rule 2), then W13's marginal leg and its B2;
+   - W14's mass-skip leg, if it was selected;
+   - W16c's prompt (at least 10% less attention GPU).
+4. **Qwen,** with `hot_copy` off: A/B/A/B for W10's parts (kernel ms, host, misses), and one sampled leg for W5 (at most
+   0.65 ms).
+
+Results go into this file and the changelog. Merge, deployment and the push wait for the owner.
+
+- **State:** partly run 2026-12-18 07:30 (Qwen only, the candidate against window 1's 3.3.9 numbers, `runs/w34-confirm`): warm smoke turn 52.3–52.7 ms a token against 55.9–56.3 (kernel 45.5–45.7 against 49.3–49.5), so the floor now passes W9's 55.3 ms line; cold turn 117–121 ms against 118–123, no loss; 60/200 reply 92.1 against 93.8 ms. Not yet confirmed: W5 on sampled replies, the k+v pair alone, and token equality from the records; W6 and W18 from production's counters after deployment. No DeepSeek leg: nothing built for it changes its speed except W18.
