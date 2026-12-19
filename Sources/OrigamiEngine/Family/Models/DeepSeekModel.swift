@@ -598,6 +598,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         // A token above the vocabulary is a position of an image's span (`DeepSeekImage.token`): its row is the vision
         // tower's, Engram adds nothing to it, and its experts are picked with the router's image bias.
         let imageRows = tokens.contains { $0 >= embed.outputs } ? tokens.map { $0 >= embed.outputs } : nil
+        var wanted: [(row: Int, out: UnsafeMutablePointer<Float>)] = []
         for (i, token) in tokens.enumerated() {
             let row = embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h
             if token >= embed.outputs {
@@ -608,8 +609,9 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
                 continue
             }
             guard token >= 0 else { throw EngineError("Token \(token) is outside the vocabulary") }
-            try weights.row(embed, token, into: row)
+            wanted.append((token, row))
         }
+        try weights.rows(embed, wanted)
         let cols = (ngram - 1) * engramHeads
         var engramBuffers: [Int: MTLBuffer] = [:]
         for (e, l) in engramLayers.enumerated() where l <= through {
@@ -648,6 +650,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
             let ffnLo = l >= lastSource ? fed : 0
             // A one-row decode step (a couple of seconds at most) finishes: cancelling it would throw the conversation away;
             // the request honours cancellation between tokens. A prompt's rows stop between layers.
+            if n > 1 { layerProgress?(Double(l) / Double(layers.count)) }
             guard n == 1 || shouldContinue() else {
                 try flush(wait: true)
                 throw EngineError("Cancelled", code: "cancelled")

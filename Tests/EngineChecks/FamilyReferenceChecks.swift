@@ -53,7 +53,15 @@ func familyReferenceLogits() throws {
         let expected = (reference["logits"] as? [Any])?.map { ($0 as? NSNumber)?.floatValue ?? -.infinity } ?? []
         try model.reset()
         var started = Date()
+        // A prompt call reports each layer as it begins, in order (the dashboard's progress inside a long call).
+        var shares: [Double] = []
+        (model as! FamilyRunner).layerProgress = { shares.append($0) }
         let logits = try model.forward(tokens)
+        (model as! FamilyRunner).layerProgress = nil
+        let layerCount = weights.geometry.layers
+        if tokens.count > 1, shares != (0..<layerCount).map({ Double($0) / Double(layerCount) }) {
+            failures.append("\(name): layer progress \(shares)")
+        }
         let prefillSeconds = Date().timeIntervalSince(started)
         try model.reset()
         _ = try model.forward(Array(tokens.dropLast()))

@@ -18,7 +18,7 @@ public struct ArithmeticDigest: Sendable, Equatable {
         name: "qwen_gguf", value: "199f3877ceabcfa462367dd6881fbf678ba16a5d06831408acd96fcb6641261f",
         before: nil)
     public static let family = ArithmeticDigest(
-        name: "family", value: "8f13185a158f995167375708a5371f94abc8e862916bd2d44a5424f71e029d1f",
+        name: "family", value: "c1f8a73bde090e5249a61e95390acf22322cf9ce2677483a771b1296730c44de",
         before: nil)
     /// The engine that runs a model: Qwen's two by where its experts are read from, or GLM's and DeepSeek's.
     public static func forQwen(ggufExperts: Bool) -> ArithmeticDigest { ggufExperts ? qwenGGUF : qwen }

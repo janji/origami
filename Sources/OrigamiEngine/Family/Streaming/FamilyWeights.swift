@@ -243,8 +243,6 @@ package final class FamilyWeights: @unchecked Sendable {
         return Rows(tensor: tensor, width: width, outputs: tensor.shape.dropLast().reduce(1, *), rowBytes: width / block * bytes)
     }
     /// Row `row` of `rows` as `width` floats: the same bytes dequantized as from a resident matrix.
-    /// shortcut: one small read per token on the calling thread (a 20K-token prompt: 20K reads); batch them if a
-    /// prompt's embedding time shows.
     package func row(_ rows: Rows, _ row: Int, into out: UnsafeMutablePointer<Float>) throws {
         let start = ProcessInfo.processInfo.systemUptime
         let raw = try file(rows.tensor.file).read(offset: rows.tensor.offset + Int64(row * rows.rowBytes), length: rows.rowBytes)
@@ -252,7 +250,37 @@ package final class FamilyWeights: @unchecked Sendable {
         rowReads += 1
         rowReadSeconds += ProcessInfo.processInfo.systemUptime - start
     }
-    /// Rows `row` read from the file and their seconds since load (the request's thread only; request records take deltas).
+    /// Each `wanted` row of `rows` into its `out`, as `row` gives it: each distinct row read once, rows less than 64 KiB
+    /// apart in one read of up to 4 MiB (a 148K-token prompt took 16 s one row at a time).
+    package func rows(_ rows: Rows, _ wanted: [(row: Int, out: UnsafeMutablePointer<Float>)]) throws {
+        let start = ProcessInfo.processInfo.systemUptime
+        defer { rowReadSeconds += ProcessInfo.processInfo.systemUptime - start }
+        let order = wanted.indices.sorted { wanted[$0].row < wanted[$1].row }
+        let file = try file(rows.tensor.file)
+        var i = 0
+        while i < order.count {
+            let first = wanted[order[i]].row
+            var j = i + 1
+            while j < order.count, (wanted[order[j]].row - wanted[order[j - 1]].row - 1) * rows.rowBytes < 64 << 10,
+                (wanted[order[j]].row - first + 1) * rows.rowBytes <= 4 << 20
+            {
+                j += 1
+            }
+            let last = wanted[order[j - 1]].row
+            let raw = try file.read(offset: rows.tensor.offset + Int64(first * rows.rowBytes), length: (last - first + 1) * rows.rowBytes)
+            raw.withUnsafeBytes { bytes in
+                for k in i..<j {
+                    let (row, out) = wanted[order[k]]
+                    GGUFQuant.dequantize(
+                        bytes.baseAddress! + (row - first) * rows.rowBytes, type: rows.tensor.type, count: rows.width, into: out)
+                }
+            }
+            rowReads += 1
+            i = j
+        }
+    }
+    /// Reads of embedding rows from the file and their seconds since load (the request's thread only; request records
+    /// take deltas).
     package private(set) var rowReads = 0, rowReadSeconds = 0.0
 
     /// Dequantizes one row of a loaded matrix on the CPU: row `row` of `width` values (the reference the file's rows are

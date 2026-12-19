@@ -279,6 +279,7 @@ package final class NemoChonkModel: FamilyRunner, @unchecked Sendable {
         let h = hidden
         let x = try work("streams", n * Self.streams * h)
         let embedded = try work("embedded", n * h)
+        var wanted: [(row: Int, out: UnsafeMutablePointer<Float>)] = []
         for (i, token) in tokens.enumerated() {
             let row = embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h
             // A token above the vocabulary is a position of an image's span (`NemoChonkImage`): its row is the tower's.
@@ -290,13 +291,15 @@ package final class NemoChonkModel: FamilyRunner, @unchecked Sendable {
                 continue
             }
             guard token >= 0 else { throw EngineError("Token \(token) is outside the vocabulary") }
-            try weights.row(embed, token, into: row)
+            wanted.append((token, row))
         }
+        try weights.rows(embed, wanted)
         try streamsKernel("nc_hc_init", Ref(embedded), Ref(x), rows: n)
         let cur = try work("mix-in", n * h)
         let routed = try work("moe-in", n * h)
         let mixed = try work("mix-out", n * h)
         for (l, layer) in layers.enumerated() {
+            if n > 1 { layerProgress?(Double(l) / Double(layers.count)) }
             guard n == 1 || shouldContinue() else {
                 try flush(wait: true)
                 throw EngineError("Cancelled", code: "cancelled")
@@ -479,14 +482,29 @@ package final class NemoChonkModel: FamilyRunner, @unchecked Sendable {
                 grid: MTLSize(width: (rows * indexHeads + 255) / 256, height: 1, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
             let entries = start + rows
             let scores = try work("idx-scores", rows * entries)
-            try sliced(rows, perRow: Self.indexWork(entries: entries, heads: indexHeads, dim: indexDim)) { done, m in
+            // The tiled kernel gives index_scores' bits, each key read once for 16 rows; it ran about 9x faster at 100K
+            // entries on an M2 Pro (about 2 `mm` multiply-adds of time per indexer multiply-add, counted as 4).
+            let tiled = indexHeads == 4 && indexDim % 32 == 0
+            let perRow =
+                tiled
+                ? 4 * Double(entries * indexHeads * indexDim) + 2560 * Double(entries)
+                : Self.indexWork(entries: entries, heads: indexHeads, dim: indexDim)
+            try sliced(rows, perRow: perRow) { done, m in
                 let at = start + done
                 let s = Ref(scores, done * entries * 4)
-                try kernels.dispatch(
-                    encoder, "index_scores",
-                    [Ref(iq, done * indexHeads * indexDim * 4), Ref(indexCache), Ref(w, done * indexHeads * 4), s],
-                    ints: [Int32(indexHeads), Int32(indexDim), Int32(entries), 1, Int32(at)],
-                    grid: MTLSize(width: (entries + 63) / 64, height: m, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+                let scoreRefs = [Ref(iq, done * indexHeads * indexDim * 4), Ref(indexCache), Ref(w, done * indexHeads * 4), s]
+                if tiled {
+                    try kernels.dispatch(
+                        encoder, "index_scores_tiled4", scoreRefs,
+                        ints: [Int32(indexHeads), Int32(indexDim), Int32(entries), 1, Int32(at), Int32(m)],
+                        grid: MTLSize(width: (m + 15) / 16, height: (entries + 31) / 32, depth: 1),
+                        group: MTLSize(width: 256, height: 1, depth: 1))
+                } else {
+                    try kernels.dispatch(
+                        encoder, "index_scores", scoreRefs,
+                        ints: [Int32(indexHeads), Int32(indexDim), Int32(entries), 1, Int32(at)],
+                        grid: MTLSize(width: (entries + 63) / 64, height: m, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+                }
                 try kernels.dispatch(
                     encoder, "index_select", [s, Ref(sel, done * indexTop * 4)],
                     ints: [Int32(entries), 1, Int32(indexTop), Int32(indexTop), Int32(at), 0, 1, 0, Int32(indexTop)],

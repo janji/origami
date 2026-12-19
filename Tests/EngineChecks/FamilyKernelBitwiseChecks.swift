@@ -148,6 +148,36 @@ func familyIndexScoresMatchesPrevious() throws {
     }
 }
 
+/// index_scores_tiled4 (16 rows x 32 entries a threadgroup, through threadgroup memory) against index_scores on
+/// NemoChonk's indexer (4 heads of 128, pool 1): long prompts (to 150K entries) with 1, 7 and 256 rows, entries not
+/// multiples of the tiles, the rows' own positions the last visible (later ones -inf), whole tiles not yet visible, and
+/// pool 2.
+func familyIndexScoresTiledMatchesIndexScores() throws {
+    let k = try Previous()
+    var random = Random(state: 0xA076_1D64_78BD_642F)
+    // (entries, pool, first position, rows)
+    let cases: [(Int, Int, Int, Int)] = [
+        (150_001, 1, 150_000, 1), (150_001, 1, 149_994, 7), (100_003, 1, 99_747, 256), (20_011, 1, 19_755, 256),
+        (37_000, 1, 30_000, 256), (65, 1, 0, 7), (20_000, 2, 39_990, 7),
+    ]
+    for (entries, pool, first, rows) in cases {
+        let q = k.buffer((0..<rows * 4 * 128).map { _ in random.float() })
+        let keys = k.buffer((0..<entries * 128).map { _ in random.float() })
+        let w = k.buffer((0..<rows * 4).map { _ in random.float() })
+        let expected = k.filled(rows * entries)
+        let got = k.filled(rows * entries)
+        try k.current(
+            "index_scores", [q, keys, w, expected], ints: [4, 128, Int32(entries), Int32(pool), Int32(first)],
+            grid: MTLSize(width: (entries + 63) / 64, height: rows, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+        try k.current(
+            "index_scores_tiled4", [q, keys, w, got], ints: [4, 128, Int32(entries), Int32(pool), Int32(first), Int32(rows)],
+            grid: MTLSize(width: (rows + 15) / 16, height: (entries + 31) / 32, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
+        guard k.bits(got, rows * entries) == k.bits(expected, rows * entries) else {
+            throw EngineError("index_scores_tiled4 differs from index_scores: \(entries) entries of pool \(pool), \(rows) rows at \(first)")
+        }
+    }
+}
+
 /// The eight-heads-a-thread decode attention against the one-head kernels it replaces where heads divide by 8:
 /// DeepSeek's (64 heads of 512 over the 128-row window ring and 512 compressed rows, two buffers) and GLM's (64 heads,
 /// 2,051 selected rows of one cache, heads apart by rows) layouts, unselected (-1) slots included, one and several rows.

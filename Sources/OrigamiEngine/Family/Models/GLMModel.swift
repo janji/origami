@@ -327,10 +327,9 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
         var x = try work("streams-a", n * 4 * h)
         var y = try work("streams-b", n * 4 * h)
         let embedded = try work("embedded", n * h)
-        for (i, token) in tokens.enumerated() {
-            guard (0..<embed.outputs).contains(token) else { throw EngineError("Token \(token) is outside the vocabulary") }
-            try weights.row(embed, token, into: embedded.contents().bindMemory(to: Float.self, capacity: n * h) + i * h)
-        }
+        let embeddedRows = embedded.contents().bindMemory(to: Float.self, capacity: n * h)
+        for token in tokens where !(0..<embed.outputs).contains(token) { throw EngineError("Token \(token) is outside the vocabulary") }
+        try weights.rows(embed, tokens.enumerated().map { ($1, embeddedRows + $0 * h) })
         do {
             let (grid, group) = grid2(h, n)
             try kernels.dispatch(encoder, "hc_broadcast", [Ref(embedded), Ref(x)], ints: [Int32(h), Int32(n)], grid: grid, group: group)
@@ -338,6 +337,7 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
         for (l, layer) in layers.enumerated() {
             // A one-row decode step (a couple of seconds at most) finishes: cancelling it would throw the conversation away;
             // the request honours cancellation between tokens. A prompt's rows stop between layers.
+            if n > 1 { layerProgress?(Double(l) / Double(layers.count)) }
             guard n == 1 || shouldContinue() else {
                 try flush(wait: true)
                 throw EngineError("Cancelled", code: "cancelled")

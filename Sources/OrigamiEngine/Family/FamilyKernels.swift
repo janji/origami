@@ -593,6 +593,59 @@ package final class FamilyKernels {
             scores[t * a.pools + p.x] = s;
         }
 
+        // index_scores for four heads, tiled (NemoChonk's indexer at long prompts): a threadgroup of 256 threads scores 16
+        // rows x 32 entries, two a thread; each query row and key is read from device memory once a tile, 32 dims at a time,
+        // through threadgroup memory. Each score is the arithmetic index_scores does (per head a float4 sum over i in order,
+        // then x + y + z + w, max 0, times w, heads added in order), so the bits are the same. Threadgroups are laid out
+        // rows first, so the row tiles sharing a key tile run together and read it from the cache. Four entries a thread
+        // (more registers) ran 5x slower on an M2 Pro.
+        struct IndexTileArgs { int heads; int dim; int pools; int pool; int firstPosition; int rows; };
+        kernel void index_scores_tiled4(device const float *q [[buffer(0)]], device const float *pooled [[buffer(1)]], device const float *w [[buffer(2)]],
+                                        device float *scores [[buffer(3)]], constant IndexTileArgs &a [[buffer(4)]],
+                                        uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float4 qs[16][4][8];
+            threadgroup float4 ks[32][9];  // one float4 of padding a key spreads the column reads over the banks
+            int t0 = (int)tile.x * 16, p0 = (int)tile.y * 32, r = (int)tid / 16, c = (int)tid % 16, n4 = a.dim / 4;
+            int lastPos = a.firstPosition + min(t0 + 16, a.rows) - 1;
+            bool any = (p0 + 1) * a.pool - 1 <= lastPos;  // the same for the whole threadgroup
+            float4 acc[2][4];
+            for (int j = 0; j < 2; ++j) for (int h = 0; h < 4; ++h) acc[j][h] = 0.0f;
+            if (any) {
+                device const float4 *q4 = (device const float4 *)q, *k4 = (device const float4 *)pooled;
+                int kp = (int)tid / 8, ki = (int)tid % 8, p = p0 + kp;
+                for (int d = 0; d < n4; d += 8) {
+                    for (int x = (int)tid; x < 512; x += 256) {
+                        int qr = x / 32, qh = x / 8 % 4, qi = x % 8, t = t0 + qr;
+                        qs[qr][qh][qi] = t < a.rows ? q4[(ulong)(t * 4 + qh) * n4 + d + qi] : 0.0f;
+                    }
+                    ks[kp][ki] = p < a.pools ? k4[(ulong)p * n4 + d + ki] : 0.0f;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int i = 0; i < 8; ++i) {
+                        float4 qv[4];
+                        for (int h = 0; h < 4; ++h) qv[h] = qs[r][h][i];
+                        for (int j = 0; j < 2; ++j) {
+                            float4 kv = ks[c + 16 * j][i];
+                            for (int h = 0; h < 4; ++h) acc[j][h] += qv[h] * kv;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            int t = t0 + r;
+            if (t >= a.rows) return;
+            int pos = a.firstPosition + t;
+            for (int j = 0; j < 2; ++j) {
+                int p = p0 + c + 16 * j;
+                if (p >= a.pools) break;
+                float s = -INFINITY;
+                if ((p + 1) * a.pool - 1 <= pos) {
+                    s = 0.0f;
+                    for (int h = 0; h < 4; ++h) s += w[t * 4 + h] * max(acc[j][h].x + acc[j][h].y + acc[j][h].z + acc[j][h].w, 0.0f);
+                }
+                scores[(ulong)t * a.pools + p] = s;
+            }
+        }
+
         // The same ordered dot products as index_scores for surviving candidates. Keep the score layout and
         // index_select unchanged so causal visibility, tie ordering and selected IDs retain their baseline bits.
         struct MaskedIndexArgs { int heads; int dim; int pools; int pool; int firstPosition; int blockSize; int keepStride; };

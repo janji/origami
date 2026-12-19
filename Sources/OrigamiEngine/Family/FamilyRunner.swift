@@ -80,6 +80,9 @@ package class FamilyRunner: @unchecked Sendable {
     package var routeTrace: FamilyRouteTrace?
     package let wantsRouteTrace = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_ROUTE_TRACE"] == "1"
     package var shouldContinue: () -> Bool = { true }
+    /// A prompt call's share of its layers begun (0 ..< 1), at each layer: one call reads every row through a layer
+    /// before the next, so its rows are all done only at the end (`FamilyServingBackend` turns this into tokens read).
+    package var layerProgress: ((Double) -> Void)?
     package private(set) var delayedExpertCounters = DelayedExpertCounters()
     private var delayedStorage: DelayedExpertStorage?
     private final class DelayedRead: @unchecked Sendable {

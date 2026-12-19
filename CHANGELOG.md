@@ -4,6 +4,22 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.5.1.1 (2026-12-19)
+
+Replies at temperature 0 are unchanged (every change gives the same bits), but the family engines' arithmetic digest
+changed: GLM's, DeepSeek's and NemoChonk's saved prompts are read again once. From an analysis of NemoChonk's first
+production hours.
+
+- Faster: **NemoChonk reads long prompts much faster.** Its indexer scored each new row against every earlier
+  position one score a thread; scores are now computed in tiles of 16 rows × 32 positions with each key read once per
+  tile, the same operations in the same order (`index_scores_tiled4`, `family_index_scores_tiled_matches`). One
+  256-row chunk at 100K positions: 220 → 26.5 ms. A 142K-token prompt took 32 minutes, most of it this scoring.
+- Faster: a prompt's embedding rows are read from the model file in few large reads, each distinct row once (a 148K
+  prompt spent 16 s reading them one at a time), on GLM, DeepSeek and NemoChonk.
+- Fixed: the dashboard showed 0% for the whole of a long prompt on GLM, DeepSeek and NemoChonk (a 26K-token NemoChonk
+  prompt read for 143 s at 0%): a prompt call reads all its rows layer by layer, and its progress moved only at the
+  end. It now moves as each layer begins.
+
 ## 3.5.0 (2026-12-19)
 
 - New: **NemoChonk** (Mistral 5 Nano 95B and Flash 422B, GGUF `nemochonk`) runs on the family engine: three residual

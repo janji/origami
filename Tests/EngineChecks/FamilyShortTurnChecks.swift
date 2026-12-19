@@ -68,3 +68,45 @@ func familyShortTurnReadAhead(_ family: ModelFamily) throws {
         try require(fromFile.map(\.bitPattern) == resident.map(\.bitPattern), "token \(token)'s embedding row differs")
     }
 }
+
+/// Batched embedding rows (`FamilyWeights.rows(_:_:)`): token lists with repeats, adjacent and far-apart ids give
+/// every row the bits `row` gives one at a time, with one read per cluster of nearby rows.
+func familyEmbeddingRowsBatched() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-embedding-rows-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let weights = try FamilyWeights(gguf: GGUFSource(try syntheticFamilyGGUF(.glm, in: folder)), device: device)
+    let rows = try weights.rows("token_embd.weight")
+    let w = rows.width
+    // 272-byte rows: ids under 241 apart share a read, so these three clusters take three reads.
+    let clustered = [5, 6, 7, 5, 1_000, 999, 1_200, 6, 2_047, 2_000, 1_000]
+    var seed: UInt64 = 0x5EED_0E3B
+    func next(_ bound: Int) -> Int {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Int(seed >> 33) % bound
+    }
+    var lists = [clustered]
+    for count in [1, 2, 37, 300] {
+        lists.append((0..<count).map { _ in next(rows.outputs) })
+        lists.append((0..<count).map { _ in 700 + next(9) })  // adjacent ids, many repeats
+    }
+    for tokens in lists {
+        var batched = [Float](repeating: .nan, count: tokens.count * w)
+        var single = [Float](repeating: .nan, count: tokens.count * w)
+        let reads = weights.rowReads
+        try batched.withUnsafeMutableBufferPointer { out in
+            try weights.rows(rows, tokens.enumerated().map { ($1, out.baseAddress! + $0 * w) })
+        }
+        let batchedReads = weights.rowReads - reads
+        for (i, token) in tokens.enumerated() {
+            try single.withUnsafeMutableBufferPointer { try weights.row(rows, token, into: $0.baseAddress! + i * w) }
+        }
+        guard batched.map(\.bitPattern) == single.map(\.bitPattern) else {
+            throw EngineError("batched embedding rows differ from single rows for \(tokens.count) tokens")
+        }
+        guard batchedReads <= Set(tokens).count, tokens != clustered || batchedReads == 3 else {
+            throw EngineError("\(tokens.count) tokens (\(Set(tokens).count) distinct) took \(batchedReads) reads")
+        }
+    }
+}

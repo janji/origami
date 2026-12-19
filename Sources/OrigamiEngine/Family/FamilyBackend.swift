@@ -1136,6 +1136,12 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                         last = min(end, last + slice)
                         if fed(last) { fedEnd = last }
                     }
+                    // The dashboard's progress moves layer by layer inside a long call, not only at its end.
+                    let (callFirst, callLast) = (first, last)
+                    (model as? FamilyRunner)?.layerProgress = { [cancellation] share in
+                        cancellation.report { $0.completedPromptTokens = callFirst + Int(Double(callLast - callFirst) * share) }
+                    }
+                    defer { (model as? FamilyRunner)?.layerProgress = nil }
                     if fedEnd == last {
                         try hostTiming.measure(.prefillFeed) { try model.feed(Array(prompt[first..<last])) }
                     } else {
