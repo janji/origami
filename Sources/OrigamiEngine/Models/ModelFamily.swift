@@ -9,12 +9,14 @@ public enum ModelFamily: String, Codable, Sendable, CaseIterable {
     case qwen = "qwen3.8-flash-next"
     case glm = "glm-5.3-flash"
     case deepseek = "deepseek-v4.1-flash"
+    case nemochonk = "nemochonk"
 
     public var displayName: String {
         switch self {
         case .qwen: return "Qwen3.8-Flash-Next"
         case .glm: return "GLM-5.3-Flash"
         case .deepseek: return "DeepSeek-V4.1-Flash"
+        case .nemochonk: return "NemoChonk"
         }
     }
 
@@ -31,7 +33,7 @@ public enum ModelFamily: String, Codable, Sendable, CaseIterable {
     /// llama.cpp (`glm5next`) and others (`glm5_next`).
     static let ggufArchitectures: [String: ModelFamily] = [
         "qwen4exp": .qwen, "glm5-next": .glm, "glm5next": .glm, "glm5_next": .glm,
-        "deepseek41": .deepseek,
+        "deepseek41": .deepseek, "nemochonk": .nemochonk,
     ]
 
     /// The family a config.json describes (`model_type` at the top or in `text_config`, else `architectures`).
@@ -87,8 +89,14 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
     public let lists: [String: [Int]]
 
     public var moeLayers: [Int] { moe.indices.filter { moe[$0] } }
-    /// Weights in one routed expert (gate, up and down).
-    public var expertParameters: Int { 3 * hidden * expertWidth }
+    /// The width a routed expert reads and writes: the hidden size, or NemoChonk's latent width.
+    public var expertInput: Int { family == .nemochonk ? Int(values["moe_latent_size"] ?? 0) : hidden }
+    /// Whether a routed expert has a gate (gate, up and down; NemoChonk's are up and down only).
+    public var expertGated: Bool { family != .nemochonk }
+    /// A routed expert's matrices in record order (`blk.L.ffn_<part>_exps.weight`).
+    public var expertParts: [String] { expertGated ? ["gate", "up", "down"] : ["up", "down"] }
+    /// Weights in one routed expert.
+    public var expertParameters: Int { (expertGated ? 3 : 2) * expertInput * expertWidth }
     public func int(_ key: String) -> Int? { values[key].map { Int($0) } }
 
     /// A missing or out-of-range value in a checkpoint of a known family: it cannot be planned or run.
@@ -219,6 +227,10 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
         if values[expertsKey] == nil { values[expertsKey] = shapes["experts"] }
         for (key, names) in Self.ggufLists[family]! { lists[key] = list(names + [key]) }
         for key in Self.configLists[family]! where lists[key] == nil { lists[key] = list([key]) ?? tensorLists[key] }
+        // NemoChonk's expert width is a per-block list (0 where a block has no experts).
+        if family == .nemochonk, let widths = lists["expert_feed_forward_length"] {
+            values["moe_intermediate_size"] = Double(widths.max() ?? 0)
+        }
         if let blocks = number(["block_count"]) {
             // llama.cpp's block_count counts the multi-token-prediction blocks after the trunk; DwarfStar adds trunk_block_count.
             values["num_hidden_layers"] = number(["trunk_block_count"]) ?? blocks - (values["num_nextn_predict_layers"] ?? 0)
@@ -236,6 +248,9 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
         }
         var moe: [Bool]?
         if let dense = values["first_k_dense_replace"] { moe = (0..<layers).map { $0 >= Int(dense) } }
+        if family == .nemochonk, let widths = lists["expert_feed_forward_length"], widths.count >= layers {
+            moe = widths.prefix(layers).map { $0 > 0 }
+        }
         try self.init(family: family, values: values, lists: lists, mixers: mixers, moe: moe)
     }
 
@@ -281,6 +296,10 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
         case .deepseek:
             self.mixers = Array(repeating: .attention, count: layers)
             self.moe = moe ?? Array(repeating: true, count: layers)
+        case .nemochonk:
+            guard let mixers, let moe else { throw Self.incompatible(family, "its layer types are missing") }
+            self.mixers = mixers
+            self.moe = moe
         }
         guard self.mixers.count == layers, self.moe.count == layers else {
             throw Self.incompatible(family, "it lists \(self.mixers.count) layer types for \(layers) layers")
@@ -317,10 +336,12 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
             "engram_head_dim", "engram_pad_token_id", "routed_scaling_factor", "swiglu_limit", "rms_norm_eps",
             "num_nextn_predict_layers", "max_position_embeddings", "norm_topk_prob",
         ],
+        .nemochonk: [],
     ]
     static let configLists: [ModelFamily: [String]] = [
         .qwen: ["ple_layer_ids"], .glm: [],
         .deepseek: ["compress_ratios", "kv_source_layer_ids", "index_source_layer_ids", "engram_layer_ids"],
+        .nemochonk: [],
     ]
     /// GGUF keys (after `<architecture>.`) for each config.json key; the first present wins.
     static let ggufNumbers: [ModelFamily: [String: [String]]] = [
@@ -382,9 +403,25 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
             "rms_norm_eps": ["attention.layer_norm_rms_epsilon"], "num_nextn_predict_layers": ["nextn_predict_layers"],
             "max_position_embeddings": ["context_length"], "norm_topk_prob": ["expert_weights_norm"],
         ],
+        .nemochonk: [
+            "hidden_size": ["embedding_length"], "vocab_size": ["vocab_size"], "n_routed_experts": ["expert_count"],
+            "num_experts_per_tok": ["expert_used_count"], "n_shared_experts": ["expert_shared_count"],
+            "num_attention_heads": ["attention.head_count"], "head_dim": ["attention.key_length"],
+            "v_head_dim": ["attention.value_length"], "moe_latent_size": ["moe_latent_size"],
+            "index_n_heads": ["attention.indexer.head_count"], "index_head_dim": ["attention.indexer.key_length"],
+            "index_topk": ["attention.indexer.top_k"], "ssm_conv_kernel": ["ssm.conv_kernel"], "ssm_inner_size": ["ssm.inner_size"],
+            "ssm_state_size": ["ssm.state_size"], "ssm_group_count": ["ssm.group_count"], "ssm_time_step_rank": ["ssm.time_step_rank"],
+            "ssm_decay_min": ["ssm.decay_min"], "hc_mult": ["hyper_connection.count"], "routed_scaling_factor": ["expert_weights_scale"],
+            "rms_norm_eps": ["attention.layer_norm_rms_epsilon"], "layer_norm_eps": ["attention.layer_norm_epsilon"],
+            "num_nextn_predict_layers": ["nextn_predict_layers"], "max_position_embeddings": ["context_length"],
+            "norm_topk_prob": ["expert_weights_norm"], "expert_gating_func": ["expert_gating_func"],
+        ],
     ]
     static let ggufLists: [ModelFamily: [String: [String]]] = [
         .qwen: ["ple_layer_ids": ["ple.layers"]], .glm: [:],
+        .nemochonk: [
+            "expert_feed_forward_length": ["expert_feed_forward_length"], "feed_forward_length": ["feed_forward_length"],
+        ],
         .deepseek: [
             "compress_ratios": ["attention.compress_ratios"], "kv_source_layer_ids": ["attention.kv_source_layers"],
             "index_source_layer_ids": ["attention.indexer.source_layers"], "engram_layer_ids": ["ple.layers", "engram.layer_ids"],
@@ -424,7 +461,11 @@ public enum TensorRole: String, Codable, Sendable, CaseIterable {
         if has("ffn_gate_inp", "exp_probs_b", "mlp.gate.", "e_score_correction", ".router") { return .router }
         if has("per_layer_token_embd", "engram", ".ple.", "ngram_embedding") { return .table }
         if has("hc_", "hyper_connection") { return .hyperConnections }
-        if has("kda_", "ssm_", "linear_attn", "a_log", "dt_bias", "conv1d", "f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj", ".b_proj") {
+        if has("ffn_latent_down", "ffn_latent_up") { return .denseFFN }
+        if has(
+            "kda_", "ssm_", "attn_gate", "linear_attn", "a_log", "dt_bias", "conv1d", "f_a_proj", "f_b_proj", "g_a_proj", "g_b_proj",
+            ".b_proj")
+        {
             return .recurrent
         }
         if has("attn_q", "attn_k", "attn_v", "attn_o", "attn_kv", "attn_sinks", "attn_compressor", "self_attn", "indexer", ".attn.") {

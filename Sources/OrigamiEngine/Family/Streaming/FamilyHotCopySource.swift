@@ -11,8 +11,8 @@ extension FamilyExperts: HotCopySource {
     package static func recordBytes(_ gguf: GGUFSource, geometry: ModelGeometry) -> [Int: Int] {
         var out: [Int: Int] = [:]
         for layer in geometry.moeLayers {
-            let tensors = ["gate", "up", "down"].compactMap { gguf.tensors["blk.\(layer).ffn_\($0)_exps.weight"] }
-            if tensors.count == 3 { out[layer] = tensors.reduce(0) { $0 + Int($1.length) / geometry.experts } }
+            let tensors = geometry.expertParts.compactMap { gguf.tensors["blk.\(layer).ffn_\($0)_exps.weight"] }
+            if tensors.count == geometry.expertParts.count { out[layer] = tensors.reduce(0) { $0 + Int($1.length) / geometry.experts } }
         }
         return out
     }

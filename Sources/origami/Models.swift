@@ -590,11 +590,11 @@ enum ModelRegistry {
             return result
         }
     }
-    /// The family names a request may use instead of a model's own (`qwen`, `glm`, `deepseek`), each to the registered
+    /// The family names a request may use instead of a model's own (`qwen`, `glm`, `deepseek`, `nemochonk`), each to the registered
     /// model of that family it means now: the default model (`default`) if it is one, else the most recently added. A model
     /// registered under the alias's own name keeps it, so an exact name always wins.
     static func aliases(_ entries: [[String: Any]], default: String?) -> [String: String] {
-        let families: [String: ModelFamily] = ["qwen": .qwen, "glm": .glm, "deepseek": .deepseek]
+        let families: [String: ModelFamily] = ["qwen": .qwen, "glm": .glm, "deepseek": .deepseek, "nemochonk": .nemochonk]
         let names = entries.compactMap { $0["name"] as? String }
         var aliases: [String: String] = [:]
         for (alias, family) in families where !names.contains(alias) {

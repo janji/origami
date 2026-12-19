@@ -165,6 +165,7 @@ extension FamilyRunner {
 }
 extension GLMModel: FamilyModel {}
 extension DeepSeekModel: FamilyModel {}
+extension NemoChonkModel: FamilyModel {}
 
 /// The family engine for a GGUF of a served family; `ledger` (the memory governor's) holds the expert slots to its budget.
 package func makeFamilyModel(
@@ -178,6 +179,10 @@ package func makeFamilyModel(
             ledger: ledger, log: log)
     case .deepseek:
         return try DeepSeekModel(
+            weights: weights, expertBudget: expertBudget, memoryLimit: memoryLimit, context: context, contextFile: contextFile,
+            ledger: ledger, log: log)
+    case .nemochonk:
+        return try NemoChonkModel(
             weights: weights, expertBudget: expertBudget, memoryLimit: memoryLimit, context: context, contextFile: contextFile,
             ledger: ledger, log: log)
     case .qwen: throw EngineError("Qwen3.8-Flash-Next runs on Origami's own engine, not a family engine")
@@ -295,9 +300,11 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     private var held: Bool { tuning || ProcessInfo.processInfo.systemUptime < heldUntil }
     /// Builds and grows the hot copy while serving; told the counts after each reply.
     package var keeper: HotCopyPlaces?
-    /// DeepSeek's vision projector (`DeepSeekVisionEncoder.find`); nil: the model reads text only.
+    /// DeepSeek's or NemoChonk's vision projector (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`); nil: the
+    /// model reads text only.
     package var vision: GGUFSource?
-    /// One image of a prompt: where its span of tokens starts, how many, the picture and its canvas (`DeepSeekImage`).
+    /// One image of a prompt: where its span of tokens starts, how many, the picture and its canvas (`DeepSeekImage`,
+    /// `NemoChonkImage`).
     fileprivate struct ImageSpan {
         let start, count: Int
         let image: PromptImage
@@ -344,7 +351,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     public func status() -> ServingStatus {
         var status = ServingStatus(version: version, contextTier: model.contextLimit, ready: true)
         status.fastOptIn = fastAllowed
-        status.vision = vision != nil && tokenizer.imageToken != nil && model is DeepSeekModel
+        status.vision = vision != nil && tokenizer.imageToken != nil && (model is DeepSeekModel || model is NemoChonkModel)
         return status
     }
 
@@ -391,13 +398,17 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     }
 
     /// Each image token of `prompt` becomes its image's span: as many tokens as the model reads for it, all the
-    /// image's own id (`DeepSeekImage.token`). The pictures are fetched and their headers read; the pixels wait for
-    /// `encodeImages`.
+    /// image's own id (`DeepSeekImage.token`), and NemoChonk's then [IMG_END]. The pictures are fetched and their headers
+    /// read; the pixels wait for `encodeImages`.
     private func expandImages(_ prompt: [Int], urls: [String], cancellation: GenerationControl) throws -> ([Int], [ImageSpan]) {
         guard status().vision, let vision, let marker = tokenizer.imageToken else {
             throw ServingFailure("This model reads text only; the request holds images", code: "images_unsupported")
         }
-        let shape = try DeepSeekVisionEncoder.shape(of: vision)
+        let nemoChonk = model is NemoChonkModel
+        let shape = nemoChonk ? nil : try DeepSeekVisionEncoder.shape(of: vision)
+        let nemoShape = nemoChonk ? try NemoChonkVisionEncoder.shape(of: vision) : nil
+        let end = tokenizer.encode(NemoChonkImage.end)
+        guard !nemoChonk || end.count == 1 else { throw EngineError("The vocabulary has no \(NemoChonkImage.end) token") }
         // As Qwen's admission: a link may take a minute, and the files wait in memory, bounded like 32 of the largest.
         var bytes = 0
         let pictures = try urls.map { url -> PromptImage in
@@ -420,11 +431,17 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             }
             guard spans.count < pictures.count else { throw EngineError("The prompt has more image markers than images") }
             let image = pictures[spans.count]
-            let canvas = try DeepSeekImage.canvas(
-                height: image.height, width: image.width, maximumTokens: shape.maximumTokens, minimumPixels: shape.minimumPixels)
-            let count = DeepSeekImage.tokens(height: canvas.height, width: canvas.width)
+            let canvas =
+                try nemoShape.map { try NemoChonkImage.size(height: image.height, width: image.width, shape: $0) }
+                ?? DeepSeekImage.canvas(
+                    height: image.height, width: image.width, maximumTokens: shape!.maximumTokens, minimumPixels: shape!.minimumPixels)
+            let count =
+                nemoChonk
+                ? NemoChonkImage.tokens(height: canvas.height, width: canvas.width)
+                : DeepSeekImage.tokens(height: canvas.height, width: canvas.width)
             spans.append(ImageSpan(start: expanded.count, count: count, image: image, canvas: canvas))
             expanded += repeatElement(DeepSeekImage.token(vocabulary: model.vocabulary, digest: image.digest), count: count)
+            if nemoChonk { expanded += end }
         }
         guard spans.count == pictures.count else { throw EngineError("The prompt has fewer image markers than images") }
         return (expanded, spans)
@@ -449,12 +466,31 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             let reservation = try ledger?.reserve(bytes: working, category: "vision-working")
             defer { if let reservation { try? ledger?.release(reservation) } }
             let started = Date()
-            let encoder = try DeepSeekVisionEncoder(source: vision, ledger: ledger)
+            let tower: (ImageSpan) throws -> [Float]
+            let width: Int
+            if model is NemoChonkModel {
+                let encoder = try NemoChonkVisionEncoder(source: vision, ledger: ledger)
+                (tower, width) = (
+                    {
+                        try encoder.encode(
+                            patches: NemoChonkImage.patches($0.image, size: $0.canvas, shape: encoder.shape),
+                            rows: $0.canvas.height / patch,
+                            columns: $0.canvas.width / patch)
+                    }, encoder.shape.output
+                )
+            } else {
+                let encoder = try DeepSeekVisionEncoder(source: vision, ledger: ledger)
+                (tower, width) = (
+                    {
+                        try encoder.encode(
+                            patches: DeepSeekImage.patches($0.image, canvas: $0.canvas), rows: $0.canvas.height / patch,
+                            columns: $0.canvas.width / patch)
+                    }, encoder.shape.output
+                )
+            }
             for span in spans {
-                let rows = try encoder.encode(
-                    patches: DeepSeekImage.patches(span.image, canvas: span.canvas), rows: span.canvas.height / patch,
-                    columns: span.canvas.width / patch)
-                guard rows.count == span.count * encoder.shape.output else { throw EngineError("Image rows do not match the image tokens") }
+                let rows = try tower(span)
+                guard rows.count == span.count * width else { throw EngineError("Image rows do not match the image tokens") }
                 encoded.append((span.start, rows))
             }
             log?(
@@ -1018,10 +1054,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             // Rows the conversation continued from were only fed below this (a cancelled read kept at a fed point).
             let fedBefore = owner.historyFed
             retry.note(from: reused)
-            if let deepseek = model as? DeepSeekModel, !spans.isEmpty {
-                deepseek.imageSpans = try owner.encodeImages(spans.filter { $0.start + $0.count > reused }, of: spans.count)
+            if !spans.isEmpty {
+                let rows = try owner.encodeImages(spans.filter { $0.start + $0.count > reused }, of: spans.count)
+                (model as? DeepSeekModel)?.imageSpans = rows
+                (model as? NemoChonkModel)?.imageSpans = rows
             }
-            defer { (model as? DeepSeekModel)?.imageSpans = [] }
+            defer {
+                (model as? DeepSeekModel)?.imageSpans = []
+                (model as? NemoChonkModel)?.imageSpans = []
+            }
             let setupEnded = ProcessInfo.processInfo.systemUptime
             let beforePrefillIO = (model as? FamilyRunner)?.experts.counters
             let beforeRows = (model as? FamilyRunner).map { ($0.weights.rowReads, $0.weights.rowReadSeconds) }
@@ -1183,8 +1224,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             if owner.hostPhaseTiming {
                 owner.log?("digests at \(model.position): logits \(FamilyServingBackend.digest(logits)) state \(owner.stateDigests())")
             }
+            // NemoChonk (Mistral's template) opens its own think block, `[THINK]`, at any effort, or answers at once.
+            let opensOwnBlock = tokenizer.mistralControls
             let stops = try StopSequenceFilter(
-                stops: request.stopSequences, reasoningOpen: !["none", "minimal"].contains(request.reasoningEffort))
+                stops: request.stopSequences, reasoningOpen: !opensOwnBlock && !["none", "minimal"].contains(request.reasoningEffort))
             var sampler = ReferenceSampler(seed: seed)
             var output: [Int] = []
             var visible = ""
@@ -1195,15 +1238,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             // Times each token was emitted, for the presence and frequency penalties. Keep the exact emitted (possibly
             // forced/replayed) counts rather than rebuilding them from the whole reply at every sample.
             var generated: [Int: Int] = [:]
-            let thinking = !["none", "minimal"].contains(request.reasoningEffort)
+            let thinking = !opensOwnBlock && !["none", "minimal"].contains(request.reasoningEffort)
             // As Qwen's: the think block closes at the budget, or where only the answer room is left, so a reply that
             // runs out of tokens while thinking still answers. This family's own control token closes it.
             let closer =
-                thinking && request.teacherTokens == nil
+                (thinking || opensOwnBlock) && request.teacherTokens == nil
                 ? tokenizer.thinkEnd.map {
                     ThinkCloser(
-                        open: true, maximumTokens: request.maximumTokens, budget: request.thinkingBudget,
-                        end: $0, closing: [$0] + tokenizer.encode("\n\n"))
+                        open: !opensOwnBlock, maximumTokens: request.maximumTokens, budget: request.thinkingBudget,
+                        end: $0, closing: [$0] + tokenizer.encode("\n\n"), opener: opensOwnBlock ? tokenizer.thinkStart : nil)
                 } : nil
             let constraint = request.decodeGrammar.map {
                 JSONConstraint(

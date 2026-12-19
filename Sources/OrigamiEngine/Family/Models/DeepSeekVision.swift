@@ -87,8 +87,18 @@ package enum DeepSeekImage {
     /// (channel, row, column) in [-1, 1] rounded to bf16 as the reference feeds them. Core Graphics scales the picture
     /// (the reference uses PIL's bicubic), so the values are close to the reference's, not its bits.
     package static func patches(_ image: PromptImage, canvas: (height: Int, width: Int)) throws -> [Float] {
+        try pixels(image, canvas: canvas, place: placement(height: image.height, width: image.width, canvas: canvas), patch: patch) {
+            value, _ in BF16.decode(BF16.encode((value - 0.5) / 0.5))
+        }
+    }
+
+    /// The picture drawn at `place` on a grey canvas, cut into `patch`-pixel patches in reading order, each 3 x patch x
+    /// patch values (channel, row, column): `value` of each pixel's channel in [0, 1] and the channel's index.
+    package static func pixels(
+        _ image: PromptImage, canvas: (height: Int, width: Int), place: (x: Int, y: Int, width: Int, height: Int), patch: Int,
+        value: (Float, Int) -> Float
+    ) throws -> [Float] {
         let (source, _, _) = try PromptImage.source(image.data)
-        let place = placement(height: image.height, width: image.width, canvas: canvas)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: max(place.width, place.height),
@@ -116,8 +126,8 @@ package enum DeepSeekImage {
                 for channel in 0..<3 {
                     for y in 0..<patch {
                         for x in 0..<patch {
-                            let value = (Float(pixels[(row * patch + y) * stride + (column * patch + x) * 4 + channel]) / 255 - 0.5) / 0.5
-                            values[index] = BF16.decode(BF16.encode(value))
+                            values[index] = value(
+                                Float(pixels[(row * patch + y) * stride + (column * patch + x) * 4 + channel]) / 255, channel)
                             index += 1
                         }
                     }
@@ -153,12 +163,16 @@ package final class DeepSeekVisionEncoder {
     /// The projector for a model of width `hidden` whose files are in `folder`: a `mmproj*.gguf` there or one folder
     /// up (builds keep one projector beside their quantization folders) that is this tower; nil when there is none.
     /// `hidden` nil: of any width (a listing, which does not open the model).
-    package static func find(beside folder: URL, hidden: Int?) -> GGUFSource? {
+    /// `output`: the width a projector of another tower writes (NemoChonk's: `NemoChonkVisionEncoder.shape`); throws for
+    /// a projector that is not that tower.
+    package static func find(
+        beside folder: URL, hidden: Int?, output: (GGUFSource) throws -> Int = { try shape(of: $0).output }
+    ) -> GGUFSource? {
         for place in [folder, folder.deletingLastPathComponent()] {
             let names = ((try? FileManager.default.contentsOfDirectory(atPath: place.path)) ?? []).sorted()
             for name in names where name.lowercased().hasPrefix("mmproj") && name.hasSuffix(".gguf") {
-                if let source = try? open(place.appendingPathComponent(name)), let shape = try? shape(of: source),
-                    hidden == nil || shape.output == hidden
+                if let source = try? open(place.appendingPathComponent(name)), let width = try? output(source),
+                    hidden == nil || width == hidden
                 {
                     return source
                 }

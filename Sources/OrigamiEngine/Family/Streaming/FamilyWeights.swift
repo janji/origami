@@ -284,7 +284,7 @@ package final class FamilyWeights: @unchecked Sendable {
 package final class FamilyExperts: @unchecked Sendable {
     /// Where one expert's three matrices are in the file.
     struct Bank {
-        let tensors: [GGUFSource.Tensor]  // gate, up, down
+        let tensors: [GGUFSource.Tensor]  // `ModelGeometry.expertParts`: gate, up, down (up, down without a gate)
         let types: [Int]  // per projection
         let bytes: [Int]  // per expert, per projection
         var record: Int { bytes.reduce(0, +) }
@@ -779,9 +779,11 @@ package final class FamilyExperts: @unchecked Sendable {
         let g = weights.geometry
         var banks: [Int: Bank] = [:]
         for layer in g.moeLayers {
-            let tensors = try ["gate", "up", "down"].map { try weights.require(["blk.{L}.ffn_\($0)_exps.weight"], layer: layer) }
-            // The kernels read each expert as gate/up (expertWidth × hidden) and down (hidden × expertWidth).
-            let shapes = [[g.expertWidth, g.hidden], [g.expertWidth, g.hidden], [g.hidden, g.expertWidth]].map { [g.experts] + $0 }
+            let tensors = try g.expertParts.map { try weights.require(["blk.{L}.ffn_\($0)_exps.weight"], layer: layer) }
+            // The kernels read each expert as gate/up (expertWidth × expertInput) and down (expertInput × expertWidth).
+            let shapes =
+                ((g.expertGated ? [[g.expertWidth, g.expertInput]] : [])
+                + [[g.expertWidth, g.expertInput], [g.expertInput, g.expertWidth]]).map { [g.experts] + $0 }
             let bytes = try zip(tensors, shapes).map { tensor, shape -> Int in
                 guard tensor.shape == shape else {
                     throw EngineError(
@@ -1079,7 +1081,7 @@ package final class FamilyExperts: @unchecked Sendable {
     private func describe(_ storage: ExpertSlabStorage, _ base: Int, layer: Int) -> Slot {
         let bank = banks[layer]!
         return Slot(
-            buffer: storage.buffer, offsets: [base, base + bank.bytes[0], base + bank.bytes[0] + bank.bytes[1]], types: bank.types)
+            buffer: storage.buffer, offsets: bank.bytes.indices.map { base + bank.bytes.prefix($0).reduce(0, +) }, types: bank.types)
     }
     /// The ticket of `key`'s record, if the lookup has it.
     private func ticket(_ key: Int) -> ExpertSlotTicket? {
@@ -1207,7 +1209,7 @@ package final class FamilyExperts: @unchecked Sendable {
             throw EngineError("No routed expert \(expert) in layer \(layer)")
         }
         var at = 0
-        for part in 0..<3 {
+        for part in bank.tensors.indices {
             try weights.file(bank.tensors[part].file).read(
                 offset: bank.tensors[part].offset + Int64(expert * bank.bytes[part]),
                 into: UnsafeMutableRawBufferPointer(start: into + at, count: bank.bytes[part]))
@@ -1560,7 +1562,7 @@ package final class FamilyExperts: @unchecked Sendable {
                     share -= 1
                 } else {
                     if hot?.holds(layer * e + m.expert) == true { heldMain.append(i) }
-                    jobs += (0..<3).map { (i, $0) }
+                    jobs += bank.tensors.indices.map { (i, $0) }
                 }
             }
             let misses = missing
@@ -2099,7 +2101,7 @@ package final class FamilyExperts: @unchecked Sendable {
                     jobs.append((i, -1))
                     share -= 1
                 } else {
-                    jobs += (0..<3).map { (i, $0) }
+                    jobs += banks[r.key / e]!.tensors.indices.map { (i, $0) }
                 }
             }
             let banks = self.banks
@@ -2173,7 +2175,7 @@ package final class FamilyExperts: @unchecked Sendable {
         }
         // A hot copy that cannot be read (its drive gone, or a record failing its checksum) gives way to the same bytes
         // from the GGUF.
-        for p in part >= 0 ? [part] : [0, 1, 2] {
+        for p in part >= 0 ? [part] : Array(bank.tensors.indices) {
             try files[p].read(
                 offset: bank.tensors[p].offset + Int64(expert * bank.bytes[p]),
                 into: UnsafeMutableRawBufferPointer(start: record + bank.bytes.prefix(p).reduce(0, +), count: bank.bytes[p]))
@@ -2422,7 +2424,7 @@ package final class FamilyExperts: @unchecked Sendable {
                 policy.placed(key, at: victim)
             }
             if fromHot { share -= 1 }
-            let parts = fromHot ? [-1] : [0, 1, 2]
+            let parts = fromHot ? [-1] : Array(bank.tensors.indices)
             let guess = Guess(ticket: ticket, ahead: ahead, parts: parts.count)
             if !ahead {
                 guess.observation = prefetchObservations?.issued(

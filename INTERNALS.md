@@ -855,7 +855,7 @@ system-prompt cache).
 a NaN keeps its sign and top payload and is made quiet. Every CPU bf16 writer uses it. GPU kernels reproduce the same
 rounding with integer bit operations, so the Metal math mode cannot change it.
 
-### Family engines (GLM-5.3-Flash, DeepSeek-V4.1-Flash)
+### Family engines (GLM-5.3-Flash, DeepSeek-V4.1-Flash, NemoChonk)
 
 #### Overview and files
 
@@ -865,7 +865,18 @@ the file. The parts (folders in section 2: `Family`, `Family/Models`, `Family/St
 - `FamilyRunner` (shared base) holds the resident wired weights (`FamilyWeights`), the routed-expert slots
   (`FamilyExperts`, below), the Metal kernels (`FamilyKernels`, plus ggml-metal's matrix kernels in
   `GGMLMatrixKernels`) and the command-buffer and MoE helpers.
-- `GLMModel` and `DeepSeekModel` are the forward passes.
+- `GLMModel`, `DeepSeekModel` and `NemoChonkModel` are the forward passes.
+- **NemoChonk** (`NemoChonkModel`, after llama.cpp's `nemochonk` graph): three residual streams read, mixed and written
+  with fixed weights (`nc_hc_*`); recurrent layers whose gated delta rule makes three updates a token on a 64 × 128
+  state per head (`nc_gdp_scan`: the decay on the first, the query read on the last); attention layers with one
+  key/value head and no rotary positions, each row attending to all its positions up to `index_topk`, else to the
+  indexer's top `index_topk` (`index_scores`/`index_select` with a pool of one; ties go to the lowest position, where
+  llama.cpp's unstable sort may pick another). Experts are two matrices (up, down) at a latent width
+  (`ModelGeometry.expertParts`, `expertInput`): the router reads the block's own read of its input streams, the routed
+  experts run on its latent projection and add into latent rows, which are normed and projected back beside the shared
+  expert (`moe`'s `sharedInput` and `experts:`). Squared ReLU after a tanh clamp at 16 everywhere. Flash adds its
+  selection bias to the router's logits (`routerBiasOnLogits`), Nano to its probabilities. Checked against llama.cpp on
+  tiny random models (`family_reference_logits`) and on the real Nano (ROADMAP NC3).
 - `FamilyServingBackend` serves either through the same server: one conversation state that continues when a prompt
   extends it (recurrent layers cannot rewind), the tokenizer and template written from the GGUF by `FamilySupport`.
 - **Images (DeepSeek).** With the build's vision projector beside the model (`DeepSeekVisionEncoder.find`: a

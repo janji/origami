@@ -103,7 +103,7 @@ func familyExpertVariantPairing() throws {
         ))
     cases.append(
         (
-            "layer 5 has blk.5.ffn_gate_exps.weight, blk.5.ffn_down_exps.weight but not all three", metadata,
+            "layer 5 has blk.5.ffn_gate_exps.weight, blk.5.ffn_down_exps.weight but not all its expert banks", metadata,
             { $0 != "blk.5.ffn_up_exps.weight" }, { _, _, _ in }
         ))
     for (i, (reason, metadata, keep, edit)) in cases.enumerated() {

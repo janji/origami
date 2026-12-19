@@ -69,10 +69,14 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_DEEPSEEK_MMPROJ` | DeepSeek's vision projector (`mmproj-…gguf`), for the check of its vision tower against the reference. |
 | `ORIGAMI_DEEPSEEK_VISION_REFERENCE` | With `ORIGAMI_DEEPSEEK_MMPROJ`: a folder written by `scripts/deepseek-vision-reference.py` (the reference's patches and output for one image). |
 | `ORIGAMI_IMAGE_LINK` | An image URL, to check fetching a real image link. |
-| `ORIGAMI_FAMILY_GGUF` | A GLM or DeepSeek GGUF for `family_reference_logits`. |
+| `ORIGAMI_FAMILY_GGUF` | A family GGUF (GLM, DeepSeek or NemoChonk) for `family_reference_logits`. |
+| `ORIGAMI_BENCH_GGUF` | The real-width NemoChonk GGUF `--bench-family-prefill nemochonk` reads. |
 | `ORIGAMI_FAMILY_REFERENCE` | A folder of `<name>.tokens.json` and `<name>.logits.json` reference logits for `family_reference_logits`. |
 | `ORIGAMI_FAMILY_PROMPTS` | Comma-separated prompt names to limit `family_reference_logits` to. |
 | `ORIGAMI_FAMILY_EXPERT_GB` | Expert memory in GB for `family_reference_logits` (default: what is free). |
+| `ORIGAMI_NEMOCHONK_FIXTURES` | A folder of llama.cpp's NemoChonk tokenizations (`nemochonk-vocab.gguf`, `tok-*.json`, `chat-*.json`) for `nemochonk_tokenizer_matches_llama_cpp`. |
+| `ORIGAMI_NEMOCHONK_MMPROJ` | NemoChonk's vision projector (`mmproj-…gguf`), for `nemochonk_vision_matches_llama_cpp`. |
+| `ORIGAMI_NEMOCHONK_VISION_REFERENCE` | With `ORIGAMI_NEMOCHONK_MMPROJ`: a folder of llama.cpp's image tokens and embeddings for one picture (`image.png`, `nemochonk-vocab.gguf`, `layout.json`, `embeddings.f32`). |
 | `ORIGAMI_FAMILY_DECODE` | Tokens to decode after the first prompt in `family_reference_logits` (default 16). |
 | `ORIGAMI_CONVERT_GLM` | A GLM-5.3-Flash safetensors folder, to check converting a few layers. |
 | `ORIGAMI_CONVERT_LAYERS` | Which layers that check converts (default `0,3`). |

@@ -2,9 +2,9 @@
 
 ## Goal
 
-Origami aims to be the best SSD-streaming inference engine for Qwen3.8-Flash-Next, GLM-5.3-Flash and
-DeepSeek-V4.1-Flash on Apple Silicon. It should work well on every Apple Silicon Mac, not just the development one,
-and it is a public GitHub project.
+Origami aims to be the best SSD-streaming inference engine for Qwen3.8-Flash-Next, GLM-5.3-Flash,
+DeepSeek-V4.1-Flash and NemoChonk (Mistral 5 Nano and Flash) on Apple Silicon. It should work well on every Apple
+Silicon Mac, not just the development one, and it is a public GitHub project.
 
 ## Layout
 
@@ -16,7 +16,7 @@ Sources/OrigamiEngine/Formats/   MLX, safetensors and GGUF reading, conversion, 
 Sources/OrigamiEngine/Memory/    the memory ledger, budget and governor
 Sources/OrigamiEngine/Streaming/ expert read and cache code shared by all models, the quality dial
 Sources/OrigamiEngine/Qwen/      the Qwen3.8-Flash-Next engine
-Sources/OrigamiEngine/Family/    the GLM-5.3-Flash and DeepSeek-V4.1-Flash engine
+Sources/OrigamiEngine/Family/    the GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk engine
 Sources/OrigamiEngine/{Conversation,Serving,Planning}/   saved prompts; HTTP, APIs, dashboard; the memory plan
 Sources/OrigamiEngineChecks/     checks that need engine internals; only engine-checks links them
 Sources/CExactIO/                C helpers for uncached file reads
@@ -48,7 +48,7 @@ The checks are a plain executable printing JSON (no XCTest), so they build with 
   queues, status files or evidence folders in the repository.
 - **Exact by default.** Anything that changes output is opt-in, and needs its quality measured on checkable tasks
   (answers that can be scored right or wrong), not only its speed.
-- **All three models advance together.** Shared read and cache code belongs in `Sources/OrigamiEngine/Streaming/`,
+- **All four models advance together.** Shared read and cache code belongs in `Sources/OrigamiEngine/Streaming/`,
   not copied into `Qwen/` or `Family/`.
 - **Smallest complete change.** Match the surrounding code. Add one focused check per non-trivial change. Run the
   relevant checks with `--only`, and the full suite once before a release build.

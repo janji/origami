@@ -220,7 +220,7 @@ private func httpServe(_ request: BoundedHTTPRequest) throws {
     _ = try? parsed.outputBudget(promptTokens: Int(fuzzHash(request.body) % 9000))
     let text = replyText(parsed)
     if let grammar = parsed.responseFormat { try jsonModeFuzz(grammar, text: Array(text.utf8), body: request.body) }
-    for family in [ModelFamily.qwen, .glm, .deepseek] {
+    for family in ModelFamily.allCases {
         let stream = ServingStream(request: parsed, family: family, maximumBytes: 1 << 20)
         let writer = WireWriter(
             format: format, id: "fuzz", created: 0, model: parsed.model, includeUsage: parsed.includeUsage, generate: generate,

@@ -45,11 +45,11 @@ package enum FamilyExpertVariant {
         }
         var layers: [Int] = []
         for layer in geometry.moeLayers {
-            let names = ["gate", "up", "down"].map { "blk.\(layer).ffn_\($0)_exps.weight" }
+            let names = geometry.expertParts.map { "blk.\(layer).ffn_\($0)_exps.weight" }
             let present = names.filter { experts.tensors[$0] != nil }
             if present.isEmpty { continue }
-            guard present.count == 3 else {
-                throw refuse("layer \(layer) has \(present.joined(separator: ", ")) but not all three expert banks in the parts given")
+            guard present.count == names.count else {
+                throw refuse("layer \(layer) has \(present.joined(separator: ", ")) but not all its expert banks in the parts given")
             }
             for name in names {
                 let t = experts.tensors[name]!

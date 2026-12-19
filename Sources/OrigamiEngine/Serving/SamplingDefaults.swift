@@ -13,7 +13,7 @@ public struct SamplingDefaults: Sendable, Equatable {
         switch key {
         case "temperature": return (0...100).contains(value)
         case "top_p": return value > 0 && value <= 1
-        case "top_k": return value >= 0 && value <= 248_320 && value == value.rounded()
+        case "top_k": return value >= 0 && value <= Double(TokenizerStack.vocabularyLimit) && value == value.rounded()
         case "min_p": return (0...1).contains(value)
         default: return (-2...2).contains(value)
         }

@@ -9,9 +9,11 @@ import Synchronization
 /// buffers, ggml matrices, and the routed-expert step (top-k on the host, records read into the slot pool, each used
 /// expert run over its rows). Decode is one row, a prompt many; the code is the same.
 package class FamilyRunner: @unchecked Sendable {
+    /// A feed-forward block: SwiGLU with a gate, squared ReLU without one (NemoChonk).
     package struct FFN {
-        let gate, up, down: FamilyWeights.Matrix
-        package init(gate: FamilyWeights.Matrix, up: FamilyWeights.Matrix, down: FamilyWeights.Matrix) {
+        let gate: FamilyWeights.Matrix?
+        let up, down: FamilyWeights.Matrix
+        package init(gate: FamilyWeights.Matrix?, up: FamilyWeights.Matrix, down: FamilyWeights.Matrix) {
             self.gate = gate
             self.up = up
             self.down = down
@@ -67,6 +69,8 @@ package class FamilyRunner: @unchecked Sendable {
     package private(set) var position = 0
     /// The quality dial every MoE layer routes with; the serving backend sets it to exact for prompts.
     package var routing = QualityDial.exact
+    /// The router's selection bias is added to its logits, not its probabilities (NemoChonk Flash).
+    var routerBiasOnLogits = false
     /// Opt-in scheduling of an already selected delayed contribution. The policy remains approximate;
     /// its original input, gate and fixed next-attention injection boundary stay unchanged.
     package var earlyDelayedReads = false
@@ -942,9 +946,9 @@ package class FamilyRunner: @unchecked Sendable {
         var plan = [
             "router": rows * g.experts, "ffn-gate": c * sharedWidth, "ffn-up": c * sharedWidth,
             "exp-ids": rows * k, "exp-ws": rows * k, "exp-add": 3 * rows * k + 4 * g.experts * (rows + slice - 1) / slice,
-            "exp-x": r * hidden,
+            "exp-x": r * g.expertInput,
             "exp-gate": r * g.expertWidth, "exp-up": r * g.expertWidth,
-            "exp-out": max(r, rows == 1 ? k : 0) * hidden,
+            "exp-out": max(r, rows == 1 ? k : 0) * g.expertInput,
         ]
         if rows == 1 { plan["exp-gu"] = 2 * k * g.expertWidth }
         if guessRows(rows) > 0 { plan["router-next"] = guessRows(rows) * g.experts }
@@ -1229,11 +1233,19 @@ package class FamilyRunner: @unchecked Sendable {
             grid: MTLSize(width: (n + 63) / 64, height: b, depth: a), group: MTLSize(width: 64, height: 1, depth: 1))
     }
     /// On `encoder`, committed between its matrices when long (a chunk of a wide dense FFN is more than a buffer should hold).
+    /// Without a gate: squared ReLU of up, after a tanh clamp at `limit` when it is positive (llama.cpp's relu_clamp).
     func swigluFFN(_ f: FFN, _ input: Ref, _ out: Ref, rows: Int, limit: Float) throws {
-        let width = f.gate.outputs
-        let gate = try work("ffn-gate", rows * width)
+        let width = f.up.outputs
         let up = try work("ffn-up", rows * width)
-        try mm(encoder, f.gate, input, Ref(gate), rows: rows)
+        guard let gateMatrix = f.gate else {
+            try mm(encoder, f.up, input, Ref(up), rows: rows)
+            try reluSquared(encoder, Ref(up), count: rows * width, limit: limit)
+            try commitIfLong()
+            try mm(encoder, f.down, Ref(up), out, rows: rows)
+            return
+        }
+        let gate = try work("ffn-gate", rows * width)
+        try mm(encoder, gateMatrix, input, Ref(gate), rows: rows)
         try commitIfLong()
         try mm(encoder, f.up, input, Ref(up), rows: rows)
         let (grid, group) = grid2(width, rows)
@@ -1242,6 +1254,11 @@ package class FamilyRunner: @unchecked Sendable {
             ints: [Int32(width), Int32(rows), Int32(width), Int32(width), Int32(width)], floats: [limit], grid: grid, group: group)
         try commitIfLong()
         try mm(encoder, f.down, Ref(gate), out, rows: rows)
+    }
+    func reluSquared(_ e: MTLComputeCommandEncoder, _ x: Ref, count: Int, limit: Float) throws {
+        try kernels.dispatch(
+            e, "relu_sqr", [x], ints: [Int32(count)], floats: [limit],
+            grid: MTLSize(width: (count + 255) / 256, height: 1, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
     }
     /// `body` over `n` rows in chunks of `chunk`; a chunk's closure reads `encoder` afresh, so a long buffer is
     /// committed between chunks.
@@ -1273,11 +1290,15 @@ package class FamilyRunner: @unchecked Sendable {
         probability: @escaping @Sendable (Float) -> Float, normalize: Bool, scale: Float, sum: @Sendable (Float) -> Float, limit: Float,
         next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)? = nil, slice: Int = FamilyRunner.promptSlice,
         keepRows: Range<Int>? = nil, imageRows: (bias: [Float], rows: [Bool])? = nil, delayedPost: MTLBuffer? = nil,
-        mayDefer: Bool = false
+        mayDefer: Bool = false, sharedInput: MTLBuffer? = nil, experts expertIO: (input: MTLBuffer, output: MTLBuffer)? = nil
     ) throws {
+        // NemoChonk: the router reads `input`, the shared expert `sharedInput`, and the routed experts add into their
+        // own latent rows (`expertIO`); the others read `input` and add into `output` throughout.
         let e = g.experts
         let (logits, guess) = try routeAndShared(
-            router: router, shared: shared, input: input, output: output, rows: n, limit: limit, next: next)
+            router: router, shared: shared, input: input, sharedInput: sharedInput ?? input, output: output, rows: n, limit: limit,
+            next: next)
+        let (input, output) = expertIO ?? (input, output)
         if n == 1 { experts.routerResultKnown() }
         let p = logits.contents().bindMemory(to: Float.self, capacity: n * e)
         var rowsOf = [[Int32]](repeating: [], count: e)
@@ -1312,7 +1333,7 @@ package class FamilyRunner: @unchecked Sendable {
                 for i in 0..<e { probs[i] = probability(q[r * e + i]) }
                 let picked = FamilyRouting.select(
                     probs: probs, bias: next.bias, k: g.expertsPerToken, dial: dial, resident: nil, normalize: false, scale: 1,
-                    sum: { $0 })
+                    sum: { $0 }, logits: routerBiasOnLogits ? Array(UnsafeBufferPointer(start: q + r * e, count: e)) : nil)
                 for pick in picked { rowsPicking[pick.expert] += 1 }
             }
             guessedAhead = (0..<e).filter { rowsPicking[$0] > 0 }.sorted {
@@ -1329,7 +1350,8 @@ package class FamilyRunner: @unchecked Sendable {
                 layer: next.layer,
                 experts: FamilyRouting.select(
                     probs: probs, bias: next.bias, k: g.expertsPerToken, dial: dial, resident: nil,
-                    normalize: false, scale: 1, sum: { $0 }
+                    normalize: false, scale: 1, sum: { $0 },
+                    logits: routerBiasOnLogits ? Array(UnsafeBufferPointer(start: q, count: e)) : nil
                 ).map(\.expert))
         }
         guard !used.isEmpty else { return }
@@ -1369,7 +1391,7 @@ package class FamilyRunner: @unchecked Sendable {
 
     /// `moe`'s router (and the next layer's guess) and its shared expert, committed in the order `moe` describes.
     private func routeAndShared(
-        router: FamilyWeights.Matrix, shared: FFN, input: MTLBuffer, output: MTLBuffer, rows n: Int, limit: Float,
+        router: FamilyWeights.Matrix, shared: FFN, input: MTLBuffer, sharedInput: MTLBuffer, output: MTLBuffer, rows n: Int, limit: Float,
         next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)?
     ) throws -> (logits: MTLBuffer, guess: MTLBuffer?) {
         let h = hidden
@@ -1392,7 +1414,7 @@ package class FamilyRunner: @unchecked Sendable {
             // picks the routed experts and reads the missing ones. The same commands in the same order.
             let routed = try flush(wait: false)
             try chunked(n) { first, rows in
-                try swigluFFN(shared, Ref(input, first * h * 4), Ref(output, first * h * 4), rows: rows, limit: limit)
+                try swigluFFN(shared, Ref(sharedInput, first * h * 4), Ref(output, first * h * 4), rows: rows, limit: limit)
             }
             try flush(wait: false)
             try finish(routed)
@@ -1403,7 +1425,7 @@ package class FamilyRunner: @unchecked Sendable {
             try flush(wait: true)
             fitIfTrimmed()
             try chunked(n) { first, rows in
-                try swigluFFN(shared, Ref(input, first * h * 4), Ref(output, first * h * 4), rows: rows, limit: limit)
+                try swigluFFN(shared, Ref(sharedInput, first * h * 4), Ref(output, first * h * 4), rows: rows, limit: limit)
             }
             try flush(wait: false)
         }
@@ -1422,6 +1444,7 @@ package class FamilyRunner: @unchecked Sendable {
         let lanes = max(1, min(Self.performanceCores, n / 64))
         let k = g.expertsPerToken
         nonisolated(unsafe) let logit = p
+        let onLogits = routerBiasOnLogits
         picks.withUnsafeMutableBufferPointer { buffer in
             nonisolated(unsafe) let rows = buffer  // each lane writes only its own rows
             DispatchQueue.concurrentPerform(iterations: lanes) { lane in
@@ -1431,7 +1454,8 @@ package class FamilyRunner: @unchecked Sendable {
                     // An image's rows are picked with the router's image bias (DeepSeek's `bias_vl`).
                     rows[r] = FamilyRouting.select(
                         probs: probs, bias: imageRows?.rows[r] == true ? imageRows!.bias : bias, k: k, dial: dial, resident: resident,
-                        normalize: normalize, scale: scale, sum: sum)
+                        normalize: normalize, scale: scale, sum: sum,
+                        logits: onLogits ? Array(UnsafeBufferPointer(start: logit + r * e, count: e)) : nil)
                 }
             }
         }
@@ -1554,10 +1578,11 @@ package class FamilyRunner: @unchecked Sendable {
             }
             var row = [Int32](repeating: 0, count: 64)
             for (r, z) in order.enumerated() { row[z] = Int32(r) }
-            let (grid, group) = grid2(hidden, 1)
+            let width = g.expertInput
+            let (grid, group) = grid2(width, 1)
             try kernels.dispatch(
-                encoder, "add_weighted_rows_at", [Ref(try work("exp-out", used.count * hidden)), Ref(output)],
-                ints: [Int32(hidden), Int32(used.count)] + row, floats: w + Array(repeating: 0, count: 64 - used.count), grid: grid,
+                encoder, "add_weighted_rows_at", [Ref(try work("exp-out", used.count * width)), Ref(output)],
+                ints: [Int32(width), Int32(used.count)] + row, floats: w + Array(repeating: 0, count: 64 - used.count), grid: grid,
                 group: group)
         }
         // Committed at once: the GPU runs the experts while the host encodes the next layer's attention and router.
@@ -1673,10 +1698,10 @@ package class FamilyRunner: @unchecked Sendable {
         _ e: MTLComputeCommandEncoder, slots: [FamilyExperts.Slot], input: MTLBuffer, output: MTLBuffer, weights w: [Float], limit: Float
     ) throws {
         let k = slots.count
-        let (grid, group) = grid2(hidden, 1)
+        let (grid, group) = grid2(g.expertInput, 1)
         try expertOutputs(e, slots: slots, input: input, first: 0, of: k, limit: limit)
         try kernels.dispatch(
-            e, "add_weighted_rows", [Ref(try work("exp-out", k * hidden)), Ref(output)], ints: [Int32(hidden), Int32(k)],
+            e, "add_weighted_rows", [Ref(try work("exp-out", k * g.expertInput)), Ref(output)], ints: [Int32(g.expertInput), Int32(k)],
             floats: w + Array(repeating: 0, count: 64 - k), grid: grid, group: group)
     }
     /// `runExperts`'s experts before the weighted add, `slots` into rows `first ..< first + slots.count` of the `total`
@@ -1685,7 +1710,7 @@ package class FamilyRunner: @unchecked Sendable {
     func expertOutputs(
         _ e: MTLComputeCommandEncoder, slots: [FamilyExperts.Slot], input: MTLBuffer, first: Int, of total: Int, limit: Float
     ) throws {
-        let h = hidden
+        let h = g.expertInput
         let width = g.expertWidth
         let k = slots.count
         let gu = Ref(try work("exp-gu", 2 * total * width), 2 * first * width * 4)
@@ -1695,6 +1720,13 @@ package class FamilyRunner: @unchecked Sendable {
                 FamilyWeights.Matrix(
                     buffer: $0.buffer, offset: $0.offsets[part], type: $0.types[part], width: width, outputs: outputs, name: "expert")
             }
+        }
+        guard g.expertGated else {
+            // Up, squared ReLU, down.
+            try mmBatch(e, matrices(0, width: h, outputs: width), Ref(input), inputStride: 0, gu, outputStride: width * 4, rows: 1)
+            try reluSquared(e, gu, count: k * width, limit: limit)
+            try mmBatch(e, matrices(1, width: width, outputs: h), gu, inputStride: width * 4, out, outputStride: h * 4, rows: 1)
+            return
         }
         let gates = matrices(0, width: h, outputs: width)
         let ups = matrices(1, width: h, outputs: width)
@@ -1759,7 +1791,7 @@ package class FamilyRunner: @unchecked Sendable {
         // Every group's row order and starts, at their own offsets: the GPU reads them after the whole wave is written.
         let order = try work("exp-add", 3 * total + 4 * runs.count)
         var orderAt = 0
-        let perRow = 3 * Double(hidden) * Double(g.expertWidth)
+        let perRow = Double(g.expertParts.count * g.expertInput) * Double(g.expertWidth)
         var first = 0
         while first < runs.count {
             let types = runs[first].slot.types
@@ -1786,7 +1818,7 @@ package class FamilyRunner: @unchecked Sendable {
         _ group: ArraySlice<(slot: FamilyExperts.Slot, at: Int, count: Int)>, rows total: Int, ids: MTLBuffer, ws: MTLBuffer,
         order: MTLBuffer, orderAt: Int, input: MTLBuffer, output: MTLBuffer, limit: Float
     ) throws -> Int {
-        let h = hidden
+        let h = g.expertInput
         let width = g.expertWidth
         let first = group.first!.at
         let x = try work("exp-x", total * h)
@@ -1806,7 +1838,7 @@ package class FamilyRunner: @unchecked Sendable {
                     encoder,
                     FamilyWeights.Matrix(
                         buffer: run.slot.buffer, offset: run.slot.offsets[p], type: run.slot.types[p], width: width, outputs: outputs,
-                        name: ["gate", "up", "down"][p]),
+                        name: g.expertParts[p]),
                     Ref(source, (run.at - first) * width * 4), Ref(target, (run.at - first) * outputs * 4), rows: run.count)
             }
             for run in group {
@@ -1821,7 +1853,7 @@ package class FamilyRunner: @unchecked Sendable {
                 encoded(Double(runs.count * rows) * Double(width) * Double(outputs))
                 if profile != nil {
                     let (block, bytes) = GGUFQuant.sizes[type]!
-                    profiledMatrix = (["gate", "up", "down"][p], rows, runs.count * outputs * width / block * bytes)
+                    profiledMatrix = (g.expertParts[p], rows, runs.count * outputs * width / block * bytes)
                 }
                 try matrices.encodeFewRowsBatch(
                     encoder, type: type, matrices: runs.map { ($0.slot.buffer, $0.slot.offsets[p]) }, width: width, outputs: outputs,
@@ -1833,7 +1865,7 @@ package class FamilyRunner: @unchecked Sendable {
             encoded(Double(rows) * Double(width) * Double(outputs))
             if profile != nil {
                 let (block, bytes) = GGUFQuant.sizes[type]!
-                profiledMatrix = (["gate", "up", "down"][p], rows, batch.count * outputs * width / block * bytes)
+                profiledMatrix = (g.expertParts[p], rows, batch.count * outputs * width / block * bytes)
             }
             try matrices.encodeRowsBatch(
                 encoder, type: type, matrices: batch.map { ($0.slot.buffer, $0.slot.offsets[p]) }, width: width, outputs: outputs,
@@ -1845,14 +1877,20 @@ package class FamilyRunner: @unchecked Sendable {
                 rows: run.count,
                 eligible: run.count <= 8 && run.slot.types[0] == run.slot.types[1] && matrices.batches(type: run.slot.types[0]))
         }
-        try part(0, width: h, outputs: width, from: x, into: gate)
-        try part(1, width: h, outputs: width, from: x, into: up)
-        (grid, group2) = grid2(width, total)
-        try kernels.dispatch(
-            encoder, "swiglu", [Ref(gate), Ref(up), Ref(gate)],
-            ints: [Int32(width), Int32(total), Int32(width), Int32(width), Int32(width)],
-            floats: [limit], grid: grid, group: group2)
-        try part(2, width: width, outputs: h, from: gate, into: out)
+        if !g.expertGated {
+            try part(0, width: h, outputs: width, from: x, into: up)
+            try reluSquared(encoder, Ref(up), count: total * width, limit: limit)
+            try part(1, width: width, outputs: h, from: up, into: out)
+        } else {
+            try part(0, width: h, outputs: width, from: x, into: gate)
+            try part(1, width: h, outputs: width, from: x, into: up)
+            (grid, group2) = grid2(width, total)
+            try kernels.dispatch(
+                encoder, "swiglu", [Ref(gate), Ref(up), Ref(gate)],
+                ints: [Int32(width), Int32(total), Int32(width), Int32(width), Int32(width)],
+                floats: [limit], grid: grid, group: group2)
+            try part(2, width: width, outputs: h, from: gate, into: out)
+        }
         // Each output row's runs in run order: the group's rows sorted by output row, then by place.
         let rowIds = ids.contents().bindMemory(to: Int32.self, capacity: first + total) + first
         let sorted = (0..<total).sorted { (rowIds[$0], $0) < (rowIds[$1], $1) }

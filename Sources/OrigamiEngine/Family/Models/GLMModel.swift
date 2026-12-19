@@ -55,7 +55,7 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
     override package func scratchPlan(rows n: Int) -> [String: Int] {
         let c = min(n, chunk)
         let h = hidden
-        let width = layers.flatMap { [$0.dense?.gate.outputs, $0.shared?.gate.outputs].compactMap { $0 } }.max() ?? 0
+        let width = layers.flatMap { [$0.dense?.up.outputs, $0.shared?.up.outputs].compactMap { $0 } }.max() ?? 0
         var plan =
             layers.contains { $0.router != nil }
             ? moeScratchPlan(rows: n, sharedWidth: width)

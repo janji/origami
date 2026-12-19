@@ -94,6 +94,31 @@ func familyReferenceLogits() throws {
                 ).utf8))
         if t1 != r1 || c < 0.99 { failures.append("\(name): top-1 \(t1) vs \(r1), cosine \(c)") }
         if d < 0.999 { failures.append("\(name): decode step differs from prefill (cosine \(d))") }
+        // Every position, decoded one token at a time, against `<name>.all-logits.f32` ([position][vocab] f32) when present.
+        if let all = try? Data(contentsOf: URL(fileURLWithPath: folder + "/\(name).all-logits.f32")) {
+            let v = logits.count
+            let rows = all.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            guard rows.count == tokens.count * v else {
+                throw EngineError("\(name).all-logits.f32 does not hold \(tokens.count) rows of \(v)")
+            }
+            try model.reset()
+            var lowest = 1.0
+            var flips = 0
+            for (i, token) in tokens.enumerated() {
+                let ours = try model.forward([token])
+                let theirs = Array(rows[i * v..<(i + 1) * v])
+                lowest = min(lowest, cosine(ours, theirs))
+                if best(ours, 1) != best(theirs, 1) { flips += 1 }
+            }
+            FileHandle.standardError.write(
+                Data("family \(name): every position, lowest cosine \(lowest), top-1 differs at \(flips)\n".utf8))
+            // An indexer's top-k can tie (NemoChonk's scores are sums of ReLUs, often exactly 0): llama.cpp breaks ties with an
+            // unstable partial_sort, Origami lowest position first, and a recurrent state carries the difference on. So a
+            // stray position may differ; a wrong kernel moves most of them.
+            if flips * 20 > tokens.count || lowest < 0.95 {
+                failures.append("\(name): top-1 differs at \(flips) of \(tokens.count) positions, lowest cosine \(lowest)")
+            }
+        }
     }
     // Greedy decode after the first prompt (ORIGAMI_FAMILY_DECODE tokens, default 16): speed and where the time goes.
     let decode = Int(environment["ORIGAMI_FAMILY_DECODE"] ?? "16") ?? 16

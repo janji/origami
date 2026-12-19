@@ -96,6 +96,8 @@ public struct QualityDial: Codable, Sendable, Equatable {
         case .qwen: ["exact", "dynamic", "fast", "fastest"]
         // GLM: fast saved 34–42% with every task right; fastest rambled and wrote reasoning after </think>.
         case .glm, .deepseek: ["exact", "dynamic", "fast"]
+        // NemoChonk: no level has been measured (ROADMAP NC4 keeps them closed).
+        case .nemochonk: ["exact"]
         }
     }
     /// The knob set `family` runs for a named level, where it is not the level's own. DeepSeek's levels use stronger
@@ -107,11 +109,14 @@ public struct QualityDial: Codable, Sendable, Equatable {
         case .qwen: ["dynamic-fastest": "dynamic"]
         case .glm: ["fastest": "fast", "dynamic-fastest": "dynamic"]
         case .deepseek: ["dynamic": "dynamic-fastest", "fast": "fastest"]
+        case .nemochonk: [:]
         }
     }
     /// Each model's levels besides exact, for help and messages that cannot name the served one.
     public static var offeredByModel: String {
-        let models = ModelFamily.allCases.map { "\($0.displayName): " + offered($0).dropFirst().joined(separator: ", ") }
+        let models = ModelFamily.allCases.filter { offered($0).count > 1 }.map {
+            "\($0.displayName): " + offered($0).dropFirst().joined(separator: ", ")
+        }
         return "exact or a quicker level the model offers (" + models.joined(separator: "; ") + ")"
     }
     /// Names accepted for a level besides its own (`origami_mode`, the `-<name>` model ids, settings and chat commands):

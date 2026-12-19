@@ -16,7 +16,7 @@ public struct GeneratedTokenSequence: Sendable {
     }
 
     @discardableResult public mutating func recordSample(_ token: Int) throws -> Bool {
-        guard terminationTokenID == nil, ids.count < maximumOutput, (0..<248_320).contains(token) else {
+        guard terminationTokenID == nil, ids.count < maximumOutput, (0..<TokenizerStack.vocabularyLimit).contains(token) else {
             throw EngineError("Sample follows completed output or has invalid vocabulary ID")
         }
         if TokenizerStack.eos.contains(token) {

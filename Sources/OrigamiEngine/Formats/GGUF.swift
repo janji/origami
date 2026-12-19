@@ -268,7 +268,11 @@ package struct GGUFSource: Sendable {
             guard offset % alignment == 0 else {
                 throw EngineError("\(file): \(name) starts at \(offset), not a multiple of \(alignment)", code: "model_incompatible")
             }
-            tensors[name] = Tensor(name: name, shape: shape, type: type, file: file, offset: Int64(start + offset), length: length)
+            // A file that writes every tensor with ggml's four dimensions (LM Studio's NemoChonk) pads with size-1 ones after
+            // the last real one; they are not part of the shape (ggml_n_dims). Fewer dimensions are kept as written.
+            let real = shape.count == 4 ? Array(shape.drop { $0 == 1 }) : shape
+            tensors[name] = Tensor(
+                name: name, shape: real.isEmpty ? [1] : real, type: type, file: file, offset: Int64(start + offset), length: length)
             if length > 0 { spans.append((offset, offset + UInt64(length), name)) }
         }
         spans.sort { $0.start < $1.start }

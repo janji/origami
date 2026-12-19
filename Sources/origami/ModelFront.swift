@@ -2132,15 +2132,17 @@ final class ModelFront: @unchecked Sendable {
     /// Whether every model is listed and chosen by name (`list_models`), or only `origami`.
     private var listsAll: Bool { settings.listModels }
 
-    /// Whether a listed model reads images, without opening it: a DeepSeek GGUF with its vision projector beside it
-    /// (`DeepSeekVisionEncoder.find`, the projector's header only).
+    /// Whether a listed model reads images, without opening it: a DeepSeek or NemoChonk GGUF with its vision projector
+    /// beside it (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`, the projector's header only).
     /// shortcut: Qwen by family (its checkpoints keep their vision tower); read the checkpoint's tensor names if a text-only
     /// Qwen checkpoint is ever listed. The running model's own server answers from its checkpoint.
     private static func vision(_ row: Row) -> Bool {
-        guard row.family == .deepseek else { return row.family == .qwen }
+        guard row.family == .deepseek || row.family == .nemochonk else { return row.family == .qwen }
         let target = URL(fileURLWithPath: row.target)
-        return DeepSeekVisionEncoder.find(beside: target.pathExtension == "gguf" ? target.deletingLastPathComponent() : target, hidden: nil)
-            != nil
+        let folder = target.pathExtension == "gguf" ? target.deletingLastPathComponent() : target
+        return row.family == .deepseek
+            ? DeepSeekVisionEncoder.find(beside: folder, hidden: nil) != nil
+            : NemoChonkVisionEncoder.find(beside: folder, hidden: nil) != nil
     }
 
     /// `/v1/models`, `/api/tags` or `/api/version`: with `all`, every model and, where non-exact levels are allowed, one

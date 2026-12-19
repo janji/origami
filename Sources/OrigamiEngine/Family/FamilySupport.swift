@@ -45,13 +45,27 @@ package enum FamilySupport {
                     byteLevel,
                 ],
             ]
+        case "tekken-num3":
+            // Mistral's tekken with numbers in right-aligned groups of three, as llama.cpp writes it: a letter's case is
+            // ASCII's (any other letter counts as both cases), where Mistral's own regex reads Unicode's.
+            return [
+                "type": "Sequence",
+                "pretokenizers": [
+                    split(
+                        "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+"
+                            + "|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*"
+                            + "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+                    ),
+                    byteLevel,
+                ],
+            ]
         default: return nil
         }
     }
 
-    /// Whether a word found whole in the vocabulary skips the merges: GLM's and Llama 3's tokenizers do (their
+    /// Whether a word found whole in the vocabulary skips the merges: GLM's, Llama 3's and tekken's tokenizers do (their
     /// tokenizer.json sets it, as llama.cpp does for them); DeepSeek's and o200k's do not.
-    static func ignoreMerges(_ name: String) -> Bool { ["glm4", "llama-bpe", "llama3"].contains(name) }
+    static func ignoreMerges(_ name: String) -> Bool { ["glm4", "llama-bpe", "llama3", "tekken-num3"].contains(name) }
 
     /// End-of-turn tokens: the GGUF's eos, eot and eom ids.
     package static func stopTokens(_ gguf: GGUFSource) -> Set<Int> {

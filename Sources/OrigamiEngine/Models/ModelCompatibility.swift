@@ -172,8 +172,8 @@ public struct CompatibilityReport: Codable, Sendable {
 public enum ModelCompatibility {
     /// ggml types the family engines read for matrices (dense and experts) on the GPU.
     package static let matrixTypes = GGMLMatrixKernels.types
-    /// Families with a serving engine in this build (GLM and DeepSeek through the family engines, from GGUF files).
-    package static let servedFamilies: Set<ModelFamily> = [.qwen, .glm, .deepseek]
+    /// Families with a serving engine in this build (GLM, DeepSeek and NemoChonk through the family engines, from GGUF files).
+    package static let servedFamilies: Set<ModelFamily> = [.qwen, .glm, .deepseek, .nemochonk]
 
     /// A GGUF model (all its parts), local or remote.
     package static func check(gguf: GGUFSource, source: String) -> CompatibilityReport {
@@ -224,7 +224,7 @@ public enum ModelCompatibility {
         return report(geometry.family, geometry, .runs, "runs as stored")
     }
 
-    /// What stops a GLM or DeepSeek GGUF: a missing part of the model, or a matrix type no kernel reads.
+    /// What stops a GLM, DeepSeek or NemoChonk GGUF: a missing part of the model, or a matrix type no kernel reads.
     package static func familyProblem(_ gguf: GGUFSource, _ geometry: ModelGeometry) -> String? {
         let names = Set(gguf.tensors.keys)
         // Types first: a file in a format no kernel reads is refused for that, not for a tensor its format names otherwise.
@@ -258,7 +258,7 @@ public enum ModelCompatibility {
                 + "part of a model split by layer, or an incomplete file"
         }
         for layer in geometry.moeLayers {
-            for part in ["gate", "up", "down"] where !names.contains("blk.\(layer).ffn_\(part)_exps.weight") {
+            for part in geometry.expertParts where !names.contains("blk.\(layer).ffn_\(part)_exps.weight") {
                 return "layer \(layer) has no routed experts (blk.\(layer).ffn_\(part)_exps.weight)"
             }
         }

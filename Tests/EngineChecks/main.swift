@@ -1012,6 +1012,8 @@ let tests: [(String, () throws -> Void)] =
         ("converter_sources_and_destination", converterSourcesAndDestination),
         ("tokenizer_template_fallback", tokenizerTemplateFallback),
         ("tokenizer_template_call_as_name", tokenizerTemplateCallAsName),
+        ("nemochonk_tokenizer_matches_llama_cpp", nemoChonkTokenizerMatchesLlamaCpp),
+        ("nemochonk_vision_matches_llama_cpp", nemoChonkVisionMatchesLlamaCpp),
         ("group32_decode_projection_tile8_actual_encoder", { try withGroup32(DecodeProjectionSelfChecks.actualEncoderParity) }),
         ("group32_two_row_projection_matches_one_row", { try withGroup32(twoRowProjectionMatchesOneRow) }),
         ("group32_resident_guards_accept_checkpoint_shapes", group32ResidentGuardsAcceptCheckpointShapes),

@@ -806,5 +806,126 @@ package final class FamilyKernels {
             if ((int)p.x >= a.entries) return;
             if (keep[(ulong)p.y * a.keepStride + p.x / a.blockSize] == 0.0f) scores[(ulong)p.y * a.entries + p.x] = -INFINITY;
         }
+
+        // NemoChonk (llama.cpp's nemochonk graph). Its residual is `streams` rows of n ([row][stream][n]) mixed by fixed weights.
+        struct ReluSqrArgs { int n; float limit; };
+        // Squared ReLU in place, after limit * tanh(x / limit) when limit > 0 (llama.cpp's relu_clamp).
+        kernel void relu_sqr(device float *x [[buffer(0)]], constant ReluSqrArgs &a [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+            if ((int)i >= a.n) return;
+            float v = x[i];
+            if (a.limit > 0.0f) v = a.limit * tanh(v / a.limit);
+            v = max(v, 0.0f);
+            x[i] = v * v;
+        }
+        struct StreamArgs { int n; int rows; int streams; float w[16]; float u[4]; };
+        // out[t] = sum_s w[s] x[t][s] (a block's read of the streams).
+        kernel void nc_hc_read(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant StreamArgs &a [[buffer(2)]],
+                               uint2 p [[thread_position_in_grid]]) {
+            if ((int)p.x >= a.n || (int)p.y >= a.rows) return;
+            device const float *xr = x + (ulong)p.y * a.streams * a.n + p.x;
+            float acc = 0.0f;
+            for (int s = 0; s < a.streams; ++s) acc += a.w[s] * xr[(ulong)s * a.n];
+            out[(ulong)p.y * a.n + p.x] = acc;
+        }
+        // x[t][o] = sum_s w[o * streams + s] x[t][s] + u[o] y[t] in place (a block's write: the mix, then its output).
+        kernel void nc_hc_write(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant StreamArgs &a [[buffer(2)]],
+                                uint2 p [[thread_position_in_grid]]) {
+            if ((int)p.x >= a.n || (int)p.y >= a.rows) return;
+            device float *xr = x + (ulong)p.y * a.streams * a.n + p.x;
+            float old[4];
+            for (int s = 0; s < a.streams; ++s) old[s] = xr[(ulong)s * a.n];
+            float v = y[(ulong)p.y * a.n + p.x];
+            for (int o = 0; o < a.streams; ++o) {
+                float acc = 0.0f;
+                for (int s = 0; s < a.streams; ++s) acc += a.w[o * a.streams + s] * old[s];
+                xr[(ulong)o * a.n] = acc + a.u[o] * v;
+            }
+        }
+        // x[t][s] = e[t] for every stream (the embedding starts each one).
+        kernel void nc_hc_init(device const float *e [[buffer(0)]], device float *x [[buffer(1)]], constant StreamArgs &a [[buffer(2)]],
+                               uint2 p [[thread_position_in_grid]]) {
+            if ((int)p.x >= a.n || (int)p.y >= a.rows) return;
+            float v = e[(ulong)p.y * a.n + p.x];
+            for (int s = 0; s < a.streams; ++s) x[((ulong)p.y * a.streams + s) * a.n + p.x] = v;
+        }
+        struct AddArgs { int n; };
+        // y[i] += x[i].
+        kernel void nc_add(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], constant AddArgs &a [[buffer(2)]],
+                           uint i [[thread_position_in_grid]]) {
+            if ((int)i < a.n) y[i] += x[i];
+        }
+        struct DecayArgs { int heads; int count; float decayMin; };
+        // The recurrent layer's decay g = softplus(alpha + dt_bias) * a (a = ssm_a, negative), clamped to [decayMin, 0] when
+        // decayMin < 0; written over alpha ([row][head]).
+        kernel void nc_gdp_decay(device float *g [[buffer(0)]], device const float *dt [[buffer(1)]], device const float *A [[buffer(2)]],
+                                 constant DecayArgs &a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+            if ((int)i >= a.count) return;
+            int h = (int)i % a.heads;
+            float v = g[i] + dt[h];
+            float r = (v > 20.0f ? v : log(1.0f + exp(v))) * A[h];
+            if (a.decayMin < 0.0f) r = clamp(r, a.decayMin, 0.0f);
+            g[i] = r;
+        }
+        struct GDPArgs { int heads; int tokens; int steps; int vdim; float scale; };
+        // NemoChonk's gated delta rule: `steps` updates a token (keys and values [row][step][head][dim], beta
+        // [row][step][head]), the decay exp(g) on the first and the query read on the last (o = scale S q). The state is
+        // [head][value j][key i] (dim 128 keys); one threadgroup of 256 threads per (head, 32 value rows), thread
+        // (j, part) holding S[j][16 part ..< 16 part + 16], as kda_scan.
+        kernel void nc_gdp_scan(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+                                device const float *g [[buffer(3)]], device const float *beta [[buffer(4)]], device float *state [[buffer(5)]],
+                                device float *out [[buffer(6)]], constant GDPArgs &a [[buffer(7)]],
+                                uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+            const int D = 128;
+            threadgroup float kq[2 * D];
+            int blocks = a.vdim / 32;
+            uint head = group / blocks, j = (group % blocks) * 32 + tid / 8, part = tid % 8;
+            device float *S = state + (ulong)head * a.vdim * D;
+            float s[16];
+            for (int r = 0; r < 16; ++r) s[r] = S[j * D + part * 16 + r];
+            for (int t = 0; t < a.tokens; ++t) {
+                float decay = exp(g[(ulong)t * a.heads + head]);
+                for (int st = 0; st < a.steps; ++st) {
+                    ulong row = (ulong)t * a.steps + st;
+                    bool last = st == a.steps - 1;
+                    if (tid < D) {
+                        kq[tid] = k[(row * a.heads + head) * D + tid];
+                        if (last) kq[D + tid] = q[((ulong)t * a.heads + head) * D + tid];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float b = beta[row * a.heads + head];
+                    float f = st == 0 ? decay : 1.0f;
+                    float mem = 0.0f;
+                    for (int r = 0; r < 16; ++r) { int i = part * 16 + r; s[r] *= f; mem += s[r] * kq[i]; }
+                    mem += simd_shuffle_xor(mem, 1); mem += simd_shuffle_xor(mem, 2); mem += simd_shuffle_xor(mem, 4);
+                    float delta = (v[(row * a.heads + head) * a.vdim + j] - mem) * b;
+                    float o = 0.0f;
+                    for (int r = 0; r < 16; ++r) { int i = part * 16 + r; s[r] += kq[i] * delta; o += s[r] * kq[D + i]; }
+                    if (last) {
+                        o += simd_shuffle_xor(o, 1); o += simd_shuffle_xor(o, 2); o += simd_shuffle_xor(o, 4);
+                        if (part == 0) out[((ulong)t * a.heads + head) * a.vdim + j] = o * a.scale;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            for (int r = 0; r < 16; ++r) S[j * D + part * 16 + r] = s[r];
+        }
+        struct GDPOutArgs { int dim; int heads; float eps; };
+        // The recurrent layer's output: o * silu(gate), RMSNorm over each head's `dim` values, times the per-channel weight
+        // (one threadgroup per (row, head)); written over o.
+        kernel void nc_gdp_out(device float *o [[buffer(0)]], device const float *gate [[buffer(1)]], device const float *w [[buffer(2)]],
+                               constant GDPOutArgs &a [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+                               uint tid [[thread_position_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+            threadgroup float scratch[32];
+            ulong base = (ulong)row * a.dim;
+            int head = (int)row % a.heads;
+            float s = 0.0f;
+            for (int i = tid; i < a.dim; i += threads) {
+                float gv = gate[base + i], v = o[base + i] * gv / (1.0f + exp(-gv));
+                o[base + i] = v;
+                s += v * v;
+            }
+            float scale = rsqrt(group_sum(s, scratch, tid, threads) / float(a.dim) + a.eps);
+            for (int i = tid; i < a.dim; i += threads) o[base + i] *= scale * w[head * a.dim + i];
+        }
         """#
 }

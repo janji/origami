@@ -14,9 +14,10 @@ import OrigamiEngine
 /// with `profile` ("fine", "layer" for a class per layer and step, or "late": fine for the prompt's last call only) one more run with `FamilyGPUProfile`: GPU seconds,
 /// dispatches, host encode seconds, weight bytes and rows per dispatch by kernel class. With `decode` (or `decode-layer`)
 /// instead, decode tokens after the prompt (`familyDecodeBench`). `pairs` (GLM, default 1): KDA and DSA MoE layer pairs
-/// (more layers outgrow the pool, so decode then reads). The model is deleted at the end.
+/// (more layers outgrow the pool, so decode then reads). The model is deleted at the end. `nemochonk` reads the GGUF that
+/// ORIGAMI_BENCH_GGUF names instead (a real-width model made outside, kept).
 func familyPrefillBench(_ arguments: [String]) throws {
-    guard let name = arguments.first, ["glm", "deepseek"].contains(name) else {
+    guard let name = arguments.first, ["glm", "deepseek", "nemochonk"].contains(name) else {
         throw EngineError(
             "Usage: engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer|late|decode|decode-layer][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
         )
@@ -29,7 +30,10 @@ func familyPrefillBench(_ arguments: [String]) throws {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
     let family: ModelFamily = name == "glm" ? .glm : .deepseek
-    let path = try realWidthFamilyGGUF(family, in: folder, pairs: arguments.count > 4 ? max(1, Int(arguments[4]) ?? 1) : 1)
+    let path =
+        name == "nemochonk"
+        ? URL(fileURLWithPath: ProcessInfo.processInfo.environment["ORIGAMI_BENCH_GGUF"] ?? "")
+        : try realWidthFamilyGGUF(family, in: folder, pairs: arguments.count > 4 ? max(1, Int(arguments[4]) ?? 1) : 1)
     try autoreleasepool {
         let weights = try FamilyWeights(gguf: GGUFSource(path), device: device)
         let routed = weights.gguf.tensors.values.filter { $0.name.contains("_exps.") }.reduce(0) { $0 + Int($1.length) }

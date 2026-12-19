@@ -9,7 +9,8 @@ public enum ServingPrompt {
     }
     /// The prompt holds one image token per image (`<|image_pad|>`, or DeepSeek's); `images` receives their URLs in the same order.
     public static func encode(_ request: ServingRequest, tokenizer: TokenizerStack, images: inout [String]) throws -> [Int] {
-        var messages = try TokenizerStack.normalizeMessages(request.messages, images: &images, imageBlocks: tokenizer.imageToken != nil)
+        var messages = try TokenizerStack.normalizeMessages(
+            request.messages, images: &images, imageBlocks: tokenizer.imageToken != nil, mistral: tokenizer.mistralControls)
         let instruction: String?
         switch request.toolChoice {
         case .required: instruction = "You must call one of the provided tools."

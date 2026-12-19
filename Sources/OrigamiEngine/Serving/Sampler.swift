@@ -62,7 +62,7 @@ public struct ReferenceSampler: Codable, Sendable {
 
     /// The logits after the penalties, checked.
     private static func penalized(_ logits: [Float], _ p: SamplingParameters, _ generated: [Int: Int]) throws -> [Float] {
-        guard !logits.isEmpty, logits.count <= 248_320,
+        guard !logits.isEmpty, logits.count <= TokenizerStack.vocabularyLimit,
             generated.allSatisfy({ logits.indices.contains($0.key) && $0.value > 0 })
         else { throw EngineError("Invalid sampler vocabulary/history") }
         // A NaN logit is an engine fault; it would also break the orderings below.
@@ -248,7 +248,7 @@ public struct ReferenceSampler: Codable, Sendable {
     }
 
     package static func syntheticLogits(vocabulary: Int, seed: UInt64) throws -> [Float] {
-        guard (1...248_320).contains(vocabulary) else { throw EngineError("Invalid synthetic vocabulary") }
+        guard (1...TokenizerStack.vocabularyLimit).contains(vocabulary) else { throw EngineError("Invalid synthetic vocabulary") }
         var state = seed
         return (0..<vocabulary).map { _ in
             state = SplitMixStream.mix(state)

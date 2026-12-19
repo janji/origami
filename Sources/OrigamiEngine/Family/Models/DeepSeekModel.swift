@@ -90,7 +90,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         let c = min(n, chunk)
         let h = hidden
         let selected = window + (layers.contains { $0.ratio > 0 } ? indexTop : 0)
-        var plan = moeScratchPlan(rows: n, sharedWidth: layers.map { $0.shared.gate.outputs }.max() ?? 0)
+        var plan = moeScratchPlan(rows: n, sharedWidth: layers.map { $0.shared.up.outputs }.max() ?? 0)
         let counts = [
             "streams-a": n * 4 * h, "streams-b": n * 4 * h, "embedded": n * h,
             "ffn-in": n * h, "ffn-out": n * h, "pre-ffn": n * 4, "pre-attn": n * 4,

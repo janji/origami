@@ -4,6 +4,17 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.5.0 (2026-12-19)
+
+- New: **NemoChonk** (Mistral 5 Nano 95B and Flash 422B, GGUF `nemochonk`) runs on the family engine: three residual
+  streams, recurrent and indexed-attention layers, squared-ReLU latent experts read on demand, Mistral's template with
+  `[THINK]` and `[TOOL_CALLS]`, efforts low, high and max. Exact only. Nano MXFP4_MOE writes about 13 tok/s on an M2 Pro
+  with 32 GB; B2 12 of 12.
+- Fixed: a GGUF whose tensors carry trailing size-1 dimensions (LM Studio's) is read as ggml reads it.
+- New: NemoChonk reads images through its vision projector (`mmproj`, llama.cpp's `pixtral`).
+- GLM's and DeepSeek's replies are unchanged (the DeepSeek 1214's tokens equal 3.4.0's on a replayed turn), but the
+  arithmetic digests changed: saved prompts are read again once.
+
 ## 3.4.0 (2026-12-18)
 
 Replies at temperature 0 are unchanged (every change is exact), but all three arithmetic digests changed, so saved

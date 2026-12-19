@@ -68,6 +68,7 @@ server's status as recorded on 2 December 2026. More pictures
 | **Qwen3.8-Flash-Next** | MLX 4-bit builds; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion; published low-bit expert files (GGUF) on the 4-bit model, as they are | Mature: the main, most-tested path. Text and images. |
 | **GLM-5.3-Flash** | GGUF files; FP8 or BF16 safetensors after a one-time conversion | Newer. Text only. Slow on 32 GB. |
 | **DeepSeek-V4.1-Flash** (1017 and 1214) | GGUF files | Newer. Text, and images with the build's vision projector beside it. Slow on 32 GB. |
+| **NemoChonk** (Mistral 5 Nano 95B and Flash 422B) | GGUF files (`nemochonk`) | Newest. Text. Nano writes about 13 tok/s on 32 GB (LM Studio's MXFP4_MOE); Flash runs, slowly. |
 
 Details, conversions and what each format gives you: [docs/models.md](docs/models.md). Each model has its own
 license ([below](#model-licenses)).
@@ -478,6 +479,8 @@ publisher's license: read it before you use the model or share it or its output.
 | [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash), [-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) and [-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | DeepSeek | MIT (Copyright (c) 2023 DeepSeek) |
 | [AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) (a whole model and its vision projector) | AtomicChat | MIT |
 | [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) | Unsloth | MIT |
+| [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and [-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | Mistral AI | Mistral 5 Ecosystem Open Weight License |
+| [lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF), [ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF](https://huggingface.co/ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF) | LM Studio, ggml-org | the base model's |
 | [ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF) (a whole model, or low-bit experts) | ISTA DASLab | MIT, the base model's |
 
 Origami makes files from the weights as it runs: converted models (`origami model add`), the hot copy

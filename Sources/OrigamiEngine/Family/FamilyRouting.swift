@@ -10,18 +10,22 @@ package enum FamilyRouting {
     package static func needsResidency(_ dial: QualityDial) -> Bool { dial.tailSkipMissesOnly || dial.lateMiss != .wait }
     /// `probs` weigh, `probs + bias` select; `k` is the trained count. `resident` is the layer's experts in memory
     /// (needed by the miss knobs, `needsResidency`). `sum` turns the chosen probabilities' sum into the normaliser (GLM clamps it,
-    /// DeepSeek adds 1e-20). Returns (expert, weight) in selection order.
+    /// DeepSeek adds 1e-20). With `logits`, `logits + bias` select instead (NemoChonk's `router_bias_space` logit).
+    /// Returns (expert, weight) in selection order.
     package static func select(
         probs: [Float], bias: [Float], k: Int, dial: QualityDial, resident: Set<Int>?, normalize: Bool, scale: Float,
-        sum normaliser: (Float) -> Float
+        sum normaliser: (Float) -> Float, logits: [Float]? = nil
     ) -> [(expert: Int, weight: Float)] {
         // Deferral replaces skipping; retain the trained original gates for both immediate and delayed work.
         if dial.delayedExperts != nil {
-            return select(probs: probs, bias: bias, k: k, dial: .exact, resident: nil, normalize: normalize, scale: scale, sum: normaliser)
+            return select(
+                probs: probs, bias: bias, k: k, dial: .exact, resident: nil, normalize: normalize, scale: scale, sum: normaliser,
+                logits: logits)
         }
         let n = probs.count
         let count = max(1, min(k, dial.expertsPerToken ?? k))
-        let scores = bias.isEmpty ? probs : (0..<n).map { probs[$0] + bias[$0] }
+        let base = logits ?? probs
+        let scores = bias.isEmpty ? probs : (0..<n).map { base[$0] + bias[$0] }
         // Score descending, the lower index first on ties: the normaliser sums the chosen in this order.
         func before(_ a: Int, _ b: Int) -> Bool { scores[a] != scores[b] ? scores[a] > scores[b] : a < b }
         // Substitution needs the whole order; otherwise the first `count` of it, kept sorted as each index arrives.

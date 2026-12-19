@@ -6,6 +6,10 @@ failed gate closes its item in one line. With agents in parallel the plan takes 
 gates fall as the audit expects, and up to about 31 if every gate passes. The owner allows more than 24 hours when it
 pays (2026-12-16).
 
+**First in the queue since 2026-12-18, on the owner's order: NemoChonk** (Mistral 5 Nano and Flash), the section
+after the rules. What is still open in sections 2 and 3 waits behind it: W14's scripts, W16b's rerun, W21's rest and
+the overdue switches. W19's poll keeps running beside production.
+
 The earlier queue and its records are the 3.3.9 roadmap: `git show e91e1ae:ROADMAP.md` (tag `v3.3.9`). The IDs that
 code, docs and the changelog cite are found there: S1, R2, C5, D4, N7, O1–O17, and sections 0.5–0.24, 7 and 8. Older
 IDs (R14, R19) are in earlier history: `git log -S'R14' -- ROADMAP.md`.
@@ -166,6 +170,244 @@ Every number below comes from there.
      - the hot copy's ranking, which already puts the most-missed experts first;
      - new counters (*contested*): the records already give what the gates read;
      - a harder task set than B2 (*contested*). It reopens only if the owner names a margin (W1g).
+
+## First in the queue: NemoChonk (Mistral 5 Nano and Flash)
+
+Ordered by the owner on 2026-12-18: highest priority, the shortest plan that works, as few windows as possible.
+
+**The models** (shapes read from the repositories on 2026-12-18). llama.cpp runs both (`general.architecture`
+`nemochonk`), so there are GGUF files and a reference that runs on this Mac.
+
+| | Nano 95B (6.7B active) | Flash 422B (24.1B active) |
+|---|---|---|
+| Blocks | 40: 32 recurrent and 8 sparse attention; 28 with experts and 4 dense | 52: 40 and 12; 36 and 4 |
+| Experts | 512 a layer, 10 a token, one shared; two matrices each, at a latent width of 768 | the same, at 1,536 |
+| LM Studio's MXFP4_MOE file (the published expert weights, Q8_0 elsewhere) | 55.2 GB; a record 3.34 MB, 936 MB a token; about 4.6 GB always loaded | 240 GB; a record 11.7 MB, 4.2 GB a token; 15.7 GB always loaded |
+| ggml-org's IQ2_M file (IQ2_S and IQ3_S experts, Q8_0 elsewhere) | 37 GB; a record about 2 MB, 280 a token; 4.5 GB always loaded | 158 GB; a record about 7 MB, 360 a token; 15.7 GB always loaded |
+| ggml-org's MXFP4 file (the published expert weights, BF16 elsewhere) | 59.9 GB; a record 3.3 MB; 8.4 GB always loaded | 255 GB; 30 GB always loaded, so it cannot load on 32 GB |
+
+**The route.** A third forward pass on the family engine, beside `GLMModel` and `DeepSeekModel`, with every size read
+from the GGUF. One build then serves both models. All the work is done on Nano's MXFP4_MOE file (the owner's choice,
+NC0b), and Flash gets one smoke run. `GGMLMatrixKernels` already runs every type these files use (IQ2_S, IQ3_S,
+Q8_0, MXFP4, BF16).
+
+**What this plan leaves out, to stay short**
+
+- No audit, no skeptics and no per-item gate for the bring-up: its gate is the fixture (NC1). Rule 6 applies again
+  only to the tuning (NC4).
+- No test of anything the other models already settled. Proven work is switched on from the start, and closed work
+  stays closed (the two tables under NC4).
+- No quality level, no MTP speculation, no experiment switch, and no new kit beyond one script.
+- B2 once. Rules 1, 3, 4, 5 and 7 apply as written.
+
+| Step | Wall clock | What | Production |
+|---|---|---|---|
+| NC0 | minutes | The owner's word | serving |
+| NC1, NC2 | 10–16 h, four agents side by side | The fixture, then the build. All of it is model-free | serving; compiles allowed |
+| Window 1 | ~1.5 h | NC3: proof on the real file, B2, the record that ranks the tuning | stopped |
+| NC4, NC5 | 1–2 days | Only the tuning that window 1's record selects; images | serving |
+| Window 2 | 1.5–2 h | NC6: confirm, the IQ2_M build, one image, Flash's smoke run | stopped |
+
+**Expected, not goals** (scaled from Qwen's token: the same 512 experts, 10 a token, and on the MXFP4_MOE file the
+same bytes read a token as Qwen IQ3_XXS, which writes 9–10 tok/s): Nano 5–8 tok/s at window 1 and 8–10 after tuning;
+the IQ2_M build reads 40% fewer bytes a token; Flash 1–2 tok/s.
+
+**NC0 · The owner's word** (minutes)
+
+- **(a) A fourth model.** AGENTS.md names three. A yes makes NemoChonk the fourth, and the docs follow at the release.
+- **(b) The file.** LM Studio's MXFP4_MOE for Nano. The published expert weights are already 4-bit (MXFP4), so this
+  build loses nothing on them, and the rest is Q8_0. ggml-org's IQ2_M is the second build: it requantizes a 4-bit
+  source and has no quality measurement, so B2 judges it in window 2 (rule 2) and the owner chooses. Builds whose
+  `general.architecture` is `mistral5` (antirez, danil-van) are another converter's layout and do not load.
+- **(c) The model drive.** The DeepSeek 1017 Coder is deleted, so 273 GiB are free: both Nano files with the image
+  file (96 GB) and Flash's IQ2_M (158 GB) fit.
+- **(d) The internal SSD** had 13 GiB free. Nano's whole expert set is 48 GB on the MXFP4_MOE file (30 GB on the
+  IQ2_M one). With a hot copy the windows run with it; without one they run with `hot_copy` off, and the copy is
+  confirmed from production's counters after deployment, as W6 is.
+- **(e) Window 1:** production stopped for about 1.5 h, Pi paused, the 35B unloaded. It interrupts W19's days in
+  automatic mode.
+- **State:** answered 2026-12-18.
+  - (a) Yes.
+  - (b) LM Studio's MXFP4_MOE.
+  - (c) The Coder was deleted the same day through production's own storage job, and the rest of its folder by hand;
+    production kept serving the 1214. W15 and the Coder's rows in section 1 are history.
+  - (d) The room on the internal SSD is being handled in another session.
+  - (e) Yes.
+
+**NC1 · The fixture** (3–4 h; model-free; first, because everything else is checked against it)
+
+- llama.cpp at a commit that runs `nemochonk`, built in a scratch folder, CPU only. It never opens the model drive.
+- A tiny `nemochonk` GGUF with random weights: the real head sizes, one block of each kind, 16 experts, and a top-k
+  small enough that a short prompt passes it.
+- From llama.cpp on it: each block's output and the logits for three token sequences. One is longer than the top-k.
+- A vocabulary-only GGUF from the real file's header (a 42 MB range request). From it, the token ids of fixed
+  conversations rendered by llama.cpp: plain, system, tools, a tool result, each reasoning effort, an image.
+- **State:** done 2026-12-19, in `~/nemochonk-work/` (README in `fixture/`; llama.cpp a4e65a8). Three tiny models with the
+  same random weights: quantized like the real file, all F32, and with Flash's settings (`router_bias_space` logit,
+  `ssm.decay_min` −20); the vocabulary GGUF and 12 rendered-conversation fixtures. No image fixture (NC5).
+
+**NC2 · The build** (8–12 h; four tracks whose files do not overlap)
+
+- **(a) Family plumbing.**
+  - `ModelFamily.nemochonk`, and `ModelGeometry` from the GGUF with its per-block lists.
+  - The 46 places that branch on the family, the wizard's vetted builds among them.
+  - An expert record of two matrices at the latent width, where the family assumes three at full width
+    (`FamilyWeights`' banks, `expertParameters`, the plan's sizes).
+  - GLM's and DeepSeek's fixtures stay bit for bit.
+- **(b) The forward pass,** `Family/Models/NemoChonkModel.swift`, with its kernels in `FamilyKernels.swift`:
+  - the three residual streams with fixed read, mix and write weights, and the experts' shortcut read;
+  - the recurrent mixer: three delta steps a token on a 64 × 128 state. Its scan is staged and its buffers pooled
+    from the start, as Qwen's results say;
+  - sparse attention with one key/value head and the per-token indexer, on the existing `index_*` and `attend_*`
+    kernels;
+  - squared-ReLU dense, shared and latent routed experts, and the routing;
+  - written the way the family writes it: a prompt runs layer by layer over all its rows; expert runs are grouped;
+    resident experts run while the others are read; the model's part of the next-layer guess; the three hooks
+    (`stateParts`, `restored`, `memory`).
+- **(c) Tokenizer and wires:** the `tekken-num3` pre-tokenizer (refused today), the GGUF's template, the reasoning
+  effort, and the reasoning and tool-call markers in `ServingProtocol`. An image gets the text-only line until NC5.
+- **(d) The downloads,** in the background from the start, to the model drive: Nano's MXFP4_MOE (two shards) and
+  its `mmproj`, then Nano's IQ2_M, then Flash's IQ2_M.
+- **Pass, which opens window 1:**
+  - every block's output matches the fixture (cosine 0.9999 or more), with the logits' first choice equal at every
+    position;
+  - token ids equal on every fixed conversation;
+  - the full suite, a release build without warnings, cli-checks and the error-register check.
+
+  That binary is the release candidate: nothing is rebuilt after the window.
+- **State:** built 2026-12-19 on branch `nemochonk`.
+  - Against llama.cpp: last-position logits cosine 1.00000 (max |diff| ≤ 0.002) on the F32 and Flash fixtures, top-1
+    equal everywhere; 0.9998–0.9999 on the quantized one, which is llama.cpp's CPU quantizing activations to Q8_0. Every
+    position decoded one at a time matches except where the indexer's top-k ties at exactly 0 (llama.cpp sorts with an
+    unstable `partial_sort`; Origami takes the lowest position): one or two positions of 40, then the recurrent state carries
+    it. `family_reference_logits` now scores every position and allows 1 in 20.
+  - Token ids equal to llama.cpp's on every fixture and on the window's three real prompts
+    (`nemochonk_tokenizer_matches_llama_cpp`). GLM's and DeepSeek's 160 family checks pass.
+  - Release build without warnings, cli-checks, error-register check: pass. Full suite (window 2, d7616f8): 880 of 883;
+    the three failures were the new refusal wording, a one-expert router the GGUF padding rule flattened (now only
+    four-dimension files are unpadded) and the stale Qwen digest (regenerated). All three pass at 752c7ed. Full suite again at dcc0503 (window 6): **884 of 884**; cli-checks and the
+    error-register check pass.
+  - Found on the real files: LM Studio writes every tensor with four dimensions (the GGUF reader now drops trailing
+    size-1 ones, as ggml does); the serving path capped vocabularies at Qwen's 248,320.
+  - The setup wizard has no NemoChonk step and no vetted build: none is scored yet (`serve`/`model add` take the GGUF).
+
+**NC3 · Window 1** (~1.5 h; the guard throughout; every binary as the kit's launchd job, rule 5; one script)
+
+1. llama.cpp on the real file: three prompts (60 tokens; about 2.5K, past the indexer's 2,048 keys; one with tools),
+   64 greedy tokens each with their probabilities.
+2. Origami along llama.cpp's replies, scored as rule 2's agreement leg. **Pass:** the first token is equal on all
+   three, and at most 1% of the positions flip where llama.cpp was at least 0.9 sure. A fail ends the window.
+3. A three-turn conversation with a tool call and a restart in the middle: the saved prompt restores, and reasoning
+   and the tool call parse.
+4. The record that ranks NC4: a 200-token reply after a 60-token prompt, twice; one 8K-token prompt read from nothing.
+5. B2 at exact, at the model's default effort. **Pass:** rule 2's line, 11 of 12.
+6. One replayed turn of the 1214: tokens equal to 3.4.0's, because shared family code changed.
+
+- A pass makes text-only Nano supported. Merge, deployment and the push are the owner's.
+- **State:** done 2026-12-19 01:06–01:36 local (Pi paused, production stopped), binary df98961, records in
+  `~/nemochonk-work/window/run-20261219-0106/`.
+  1. Agreement along llama.cpp's greedy replies (64 tokens on 50, 2,998 and 165-token prompts): 188 of 192, no flip
+     where llama.cpp was 0.9 sure (0 of 107). Prompt lengths equal. **Pass.**
+  2. Tool calls parse (`get_weather` with its JSON), reasoning splits off, the result is used. The restart part was not
+     shown: the conversation was 304 tokens, under the 512 a save needs; restore after a restart was shown on the tiny model.
+  3. The record (no hot copy, 21 GB, 4,820 slots): 200-token reply 12.7 and 13.3 tok/s (12.5–12.9 in the log), first
+     word 2.7–2.9 s; a 9,316-token prompt from nothing: first word 37.1 s, of which GPU about half (layer experts 27.6 s,
+     reads 28 s, overlapping). Writing 3–4× the plan's expectation.
+  4. B2 at exact, effort high: **12 of 12** in 12.3 min, `agent_ci` and the code tasks among them.
+  5. Window 2 (01:43–02:02, `run-20261219-0143`): the 1214's reply to the long prompt is the same 96 tokens on 3.4.0
+     and d7616f8. A restart with a 1,872-token conversation restored 1,914 of turn 3's 1,924 tokens, and the tool call
+     stood.
+  - Flash IQ2_M (NC6 item 4, run early): loads in 16.1 GB resident with 756 slots at 22 GB; its first 16 greedy tokens equal
+    llama.cpp's; 2.2 tok/s.
+
+**NC4 · Tuning, in the order of the results on the other models** (after window 1)
+
+*On from the start.* These are shared code or NC2's shape: nothing to build and nothing to test. Window 1's record
+only shows that each is active.
+
+| | Optimization | Measured on the other models | On NemoChonk |
+|---|---|---|---|
+| 1 | Published low-bit experts, read natively | DeepSeek 5.0 against 1.5 tok/s; GLM 1.73–1.88 against 1.19 | the published experts are 4-bit already and are read as they are; the IQ2_M build is judged in NC6 |
+| 2 | A prompt read layer by layer, with read-ahead | first content at 2.5K tokens: GLM 88.6 → 46.0 s, DeepSeek 126.2 → 70.6 s | NC2b's shape |
+| 3 | The hot copy on the internal SSD | writing +46% GLM, +35% DeepSeek, +15–24% Qwen; prompts 18–21% | shared; on NC0d's word |
+| 4 | Spinning through reads, and the GPU keep-alive | bench: 333–348 → 231–235 ms a token (GLM, DeepSeek) | shared |
+| 5 | Resident experts run while the others are read | bench, one record a layer: 192–211 → 144–145 ms a token | shared helper |
+| 6 | Uncached reads that leave nothing in the file cache | Qwen +14–20% | the family's slots are already aligned |
+| 7 | Grouped expert runs and the attention-value kernel | prompt GPU time −14–19% (GLM, DeepSeek) | shared |
+| 8 | The next-layer guess, with the queue-alone rule and the 0.6 bar | DeepSeek −12% of writing time; GLM about the same | NC2b supplies the model's part |
+| 9 | Memory: a measured limit is a start, the kept level, cut memory leaves, the lazy workspace | the 1214 3.7 against 2.3 tok/s (one pair); +2.3 GB of slots | shared |
+| 10 | The sparse sampler, 25 ms command buffers, saved prompts | a draw 1.86 → 0.35 ms; restores in seconds | shared |
+
+*Built only if window 1's record selects it,* in this order: the gain measured on Qwen, the nearest relative. Each
+one passes rule 6 on a model-free bench of Nano's real shapes (a header-only clone, as W3; under the guard while
+production is idle) and has a bit-for-bit twin check.
+
+| | Optimization | Measured on Qwen | Selected when |
+|---|---|---|---|
+| a | Fused prompt kernels (expert tile, sparse attention, staged scan) and the ragged tail on the device | first word −19 to −46% (15.7 → 8.5 s at 1.1K tokens, 100.1 → 81.7 s at 14K) | the GPU takes half or more of the 8K prompt read. Row 7 already gave the family 14–19%, so expect the low end |
+| b | Prompt experts read as each tile routes, on both drives | first word −8 to −23% | the prompt's read wait is 1 s a turn or more, with the copy in place |
+| c | The guess pauses while nothing is read | a warm turn 56 → 52.5 ms a token; DeepSeek's guess costs 3.1–3.4 ms | the warm reply has 12 demand reads a token or fewer. It goes into `FamilyPrefetchPolicy`, so GLM and DeepSeek get it too |
+| d | Wider decode dispatches | kernels 57.2 → 53.9 ms a token | the bench shows 3 ms a token or more |
+
+*Closed for NemoChonk by the other models' results.* Rule 9 holds: none of these is built or tested.
+
+- **Quality levels.** None passed on Qwen, where reads are a third of the token, or on the 1214. They passed only
+  where reads dominate (DeepSeek IQ2_XXS +41% and +69%, GLM +20% and +43%). They reopen only if window 1 shows the
+  read wait above half of Nano's token, and then as their own item, with rule 2's bar and its own window.
+- **MTP speculation and drafting,** although both models ship a 3-token head: a checking step costs about 2.5 plain
+  steps on 32 GB.
+- **On the family engine:**
+  - demand-first and early guesses (DeepSeek 3.89 and 4.22 → 3.94 and 4.16 tok/s, first word 4–8% later);
+  - queued decode, earlier prefetch, vectorized dense rows, and a batched q+k+v for the recurrent layer (DeepSeek
+    1.89 against 2.06 tok/s);
+  - split, two-drive or aligned-superset record reads (7.1% against a line of 12%);
+  - row tiles and tree-ordered sums.
+- **Q4 dense weights made by Origami** (DeepSeek 6.85–7.35 ms, under the line). A published build with smaller dense
+  weights is a build choice under rule 2, after this plan.
+- **Mixed exact and low-bit experts, early exit, compression, coalesced reads, a copy on a third drive.**
+
+- **State:** window 1's record read against the rules, 2026-12-19.
+  - (a) **Selected:** the 9,316-token prompt kept the GPU busy 38.9 s of its 37.7 s to the first word (layer experts 14.4 s,
+    recurrent layers 10.8 s, attention 6.7 s, dense and shared 6.8 s). Its gate is the model-free bench at Nano's widths
+    (`--bench-family-prefill nemochonk`, `ORIGAMI_BENCH_GGUF`, model in `~/nemochonk-work/bench/`). Qwen's fused kernels
+    are for MLX's affine formats, so this is new MXFP4/Q8_0 tile kernels, not a port.
+  - (b) Not judged: the copy was not in place (NC0d).
+  - (c) Not selected: 23.8 demand reads a token on the warm reply (the rule wants 12 or fewer).
+  - (d) Not selected (decode bench, window 5): 3.5 ms of GPU a token for four layers at Nano's widths, its matrix
+    kernels near the memory's bandwidth (`attn_k`: 30 MB in 0.163 ms), the small kernels 0.3 ms; nothing near 3 ms a token.
+  - (a) **Closed after its gate** (bench, windows 3 and 4, `~/nemochonk-work/window/run-20261219-0218/bench.txt`): at
+    8K tokens ggml-metal's mul_mm (MXFP4 experts, Q8_0 dense: the kernels llama.cpp runs) takes about 70% of the GPU,
+    the recurrent scan 1% a layer, the indexer's scores 9% of an attention layer. Scores reading each key once for four
+    rows (bit-identical) measured 3.04 against 3.04 s A/B/A/B: no gain, removed. A faster MXFP4/Q8_0 tile is its own
+    item, not tuning.
+  - Nothing built, so NC6 item 1 has nothing to compare.
+
+**NC5 · Images** (4–6 h; beside NC4)
+
+- The `mmproj` tower in MPSGraph, as `DeepSeekVision.swift` does it: 30 blocks, 2-D rotary positions, a 2 × 2 merge.
+- One check against llama.cpp's rows for the reference's own patches.
+- **State:** built 2026-12-19 (752c7ed, `NemoChonkVision.swift`). The projector is llama.cpp's `pixtral` (30 blocks of
+  2,048, 2-D rotary, a 2 × 2 merge into 3,072, `[IMG_BREAK]` between rows and `[IMG_END]` after). Its rows match
+  llama.cpp's on CPU (`nemochonk_vision_matches_llama_cpp`: cosine 0.999566 or more a row) and the token layout and
+  counts equal mtmd's for 15 sizes. Scaling uses Core Graphics, not OpenCV's bicubic: a scaled picture is close, not equal.
+
+**NC6 · Window 2** (1.5–2 h)
+
+1. NC4's items A/B/A/B on rule 3's counters, with tokens equal to window 1's replies, so B2 stands.
+2. Nano's IQ2_M build: B2 and NC3's record. The owner chooses which build is served (rule 2).
+3. One image request, against llama.cpp's answer.
+4. Flash's IQ2_M: it loads, writes llama.cpp's first 16 greedy tokens on one prompt, and leaves one
+   record. No tuning on this Mac.
+5. W20's release steps, and the docs: AGENTS.md's goal line, README, INTERNALS, the changelog.
+
+- **State:** 2026-12-19, in windows 2–5 (`~/nemochonk-work/window/run-20261219-0143` … `-0256`):
+  1. Nothing from NC4 was built.
+  2. Closed: ggml-org no longer publishes Nano's IQ2_M (its repository has MXFP4 and Q2_K); the owner chose the MXFP4_MOE.
+  3. One image (140 × 84, no scaling) on Nano: 46 of 48 tokens along llama.cpp's reply, no sure flip. A larger photo
+     was not compared (llama.cpp's projector on the CPU took over 17 minutes).
+  4. Flash IQ2_M: done in window 1 (16 of 16).
+  5. Docs: AGENTS.md's goal, README's models and licenses, INTERNALS' family engine, the changelog. The release steps
+     (W20: version, tag, formula) are the owner's.
 
 ## 1. Where the time goes, and what the goals need
 

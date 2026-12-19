@@ -260,6 +260,7 @@ public enum ToolStreamEvent: Sendable, Equatable {
 ///     GLM-5.3   <tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>
 ///     DeepSeek  <｜DSML｜ calls>\n<｜DSML｜ invoke name="NAME">\n<｜DSML｜ parameter name="K" string="true">V</｜DSML｜ parameter>
 ///               \n</｜DSML｜ invoke>\n…more invokes…\n</｜DSML｜ calls>
+///     NemoChonk [TOOL_CALLS]NAME[ARGS]{"K": V}…more calls…   (no close: the object's end ends the call)
 ///
 /// GLM's template writes a string as is and anything else as JSON, so the
 /// declared type decides, as for Qwen; DeepSeek's says which with `string=`,
@@ -280,6 +281,8 @@ public struct ToolCallGrammar: Sendable, Equatable {
     /// What the template writes between a message's content and its block (DeepSeek's `\n\n`, after content it does not
     /// trim): left out of the content sent to the client, so the next prompt renders it once, as the model wrote it.
     var separator = ""
+    /// The arguments are one JSON object after `callNameEnd`, and the call ends with it (NemoChonk; no parameter tags).
+    var jsonArguments = false
 
     public static let qwen = ToolCallGrammar(
         family: .qwen, open: "<tool_call>", close: "</tool_call>", callOpen: "<function=",
@@ -294,12 +297,16 @@ public struct ToolCallGrammar: Sendable, Equatable {
         callOpen: "<｜DSML｜ invoke name=\"", callNameEnd: "\">", callClose: "</｜DSML｜ invoke>",
         paramOpen: "<｜DSML｜ parameter name=\"", paramNameEnd: "\">", paramClose: "</｜DSML｜ parameter>",
         manyPerBlock: true, framedValues: false, separator: "\n\n")
+    public static let nemochonk = ToolCallGrammar(
+        family: .nemochonk, open: "[TOOL_CALLS]", close: "", callOpen: nil, callNameEnd: "[ARGS]", callClose: nil,
+        paramOpen: "", paramNameEnd: "", paramClose: "", manyPerBlock: false, framedValues: false, jsonArguments: true)
 
     public static func of(_ family: ModelFamily) -> ToolCallGrammar {
         switch family {
         case .qwen: return .qwen
         case .glm: return .glm
         case .deepseek: return .deepseek
+        case .nemochonk: return .nemochonk
         }
     }
 
@@ -319,7 +326,74 @@ public struct ToolCallGrammar: Sendable, Equatable {
             return (
                 String(header[..<quote]), attributes.contains("string=\"true") ? true : attributes.contains("string=\"false") ? false : nil
             )
+        case .nemochonk: return nil  // no parameter tags (`jsonArguments`)
         }
+    }
+}
+
+/// One JSON object read as it streams in, split into its top-level members' key and value texts (NemoChonk's tool
+/// arguments, which no closing tag ends).
+struct JSONObjectScan {
+    /// Each member's key and value text, in order; nil once the text is not an object.
+    private(set) var members: [(key: String, value: String)]? = []
+    private var depth = 0, quoted = false, escaped = false
+    private var key: String?, member = ""
+
+    /// Reads `text` on from where the last call stopped: nil while the object is open, else the text up to its end
+    /// (or up to where it stopped being an object, `members` nil) and the text after it.
+    mutating func feed(_ text: String) -> (consumed: String, rest: String)? {
+        let scalars = text.unicodeScalars
+        var at = scalars.startIndex
+        func split() -> (String, String) {
+            (String(String.UnicodeScalarView(scalars[..<at])), String(String.UnicodeScalarView(scalars[at...])))
+        }
+        while at < scalars.endIndex {
+            let c = scalars[at]
+            at = scalars.index(after: at)
+            if depth == 0 {
+                if [" ", "\t", "\n", "\r"].contains(c) { continue }
+                guard c == "{" else {
+                    members = nil
+                    at = scalars.index(before: at)
+                    return split()
+                }
+                depth = 1
+                continue
+            }
+            if quoted {
+                quoted = escaped || c != "\""
+                escaped = !escaped && c == "\\"
+            } else if c == "\"" {
+                quoted = true
+            } else if c == "{" || c == "[" {
+                depth += 1
+            } else if c == "}" || c == "]" {
+                depth -= 1
+                if depth == 0 {
+                    if let key {
+                        members?.append((key, member))
+                    } else if member.unicodeScalars.contains(where: { !$0.properties.isWhitespace }) {
+                        members = nil
+                    }
+                    return split()
+                }
+            } else if depth == 1, c == ":", key == nil {
+                key = member
+                member = ""
+                continue
+            } else if depth == 1, c == "," {
+                guard let key else {
+                    members = nil
+                    return split()
+                }
+                members?.append((key, member))
+                self.key = nil
+                member = ""
+                continue
+            }
+            member.unicodeScalars.append(c)
+        }
+        return nil
     }
 }
 
@@ -335,6 +409,7 @@ public final class ToolCallSplitter {
         case params  // inside <function=…>, between parameters
         case value(String)  // inside <parameter=NAME>
         case closing  // after </function>, before </tool_call>
+        case json  // NemoChonk: after [ARGS], in the arguments object
     }
 
     private let grammar: ToolCallGrammar
@@ -355,6 +430,7 @@ public final class ToolCallSplitter {
     private var valueAtStart = true
     /// Calls finished inside the open block (DeepSeek's several invokes).
     private var blockCalls = 0
+    private var arguments = JSONObjectScan()
     /// Everything consumed since `<tool_call>`, so a block that never closes
     /// can be returned verbatim rather than vanishing.
     private var rawCall = ""
@@ -411,6 +487,19 @@ public final class ToolCallSplitter {
                 // call when the complete text arrived in one push: `</tool_call>`
                 // was already present, so the empty-call path consumed the
                 // function and its parameters as if nothing had been called.
+                if grammar.jsonArguments {
+                    // NemoChonk: the name runs to [ARGS], and the arguments object follows.
+                    guard let end = buf.range(of: grammar.callNameEnd) else { break loop }
+                    rawCall += String(buf[..<end.upperBound])
+                    let name = String(buf[..<end.lowerBound])
+                    buf = String(buf[end.upperBound...])
+                    startCall(name, into: &out)
+                    if case .params = state {
+                        arguments = JSONObjectScan()
+                        state = .json
+                    }
+                    continue loop
+                }
                 guard let callOpen = grammar.callOpen else {
                     // GLM: the name runs from <tool_call> to the first <arg_key> or </tool_call>, neither consumed here.
                     let pOpen = buf.range(of: grammar.paramOpen)
@@ -549,6 +638,40 @@ public final class ToolCallSplitter {
                 state = .params
                 continue loop
 
+            case .json:
+                // Read once, as it arrives: a long argument is not rescanned on every token.
+                guard let (consumed, rest) = arguments.feed(buf) else {
+                    rawCall += buf
+                    buf = ""
+                    break loop
+                }
+                rawCall += consumed
+                buf = rest
+                var valid = arguments.members != nil
+                for (rawKey, rawValue) in arguments.members ?? [] {
+                    guard case .string(let key)? = JSONValue.parse(rawKey), currentArgs[key] == nil, let value = JSONValue.parse(rawValue)
+                    else {
+                        valid = false
+                        break
+                    }
+                    // The value as the model wrote it, compact, so the call a client sends back renders as generated.
+                    let text = JSONValue.compact(rawValue)
+                    currentArgs[key] = value
+                    currentOrder.append(key)
+                    currentTexts[key] = text
+                    out.append(.toolInputDelta(id: currentID, delta: (emittedAnyArg ? "," : "{") + JSONValue.quote(key) + ":" + text))
+                    emittedAnyArg = true
+                }
+                if valid {
+                    out.append(contentsOf: finishCall())
+                } else {
+                    // Not one JSON object: the model's text, and the rest is read as text again.
+                    out.append(.malformed(rawCall))
+                    resetCall()
+                }
+                state = .text
+                continue loop
+
             case .closing:
                 guard let r = buf.range(of: grammar.close) else { break loop }
                 rawCall += String(buf[..<r.upperBound])
@@ -582,7 +705,7 @@ public final class ToolCallSplitter {
             out.append(.malformed(rawCall + tail))
         case .call where blockCalls > 0 && (rawCall + buf).allSatisfy(\.isWhitespace):
             break  // the reply ended after a whole invoke, before its block's close: the calls stand
-        case .call, .params, .closing:
+        case .call, .params, .closing, .json:
             out.append(.malformed(rawCall + buf))
         }
         buf = ""
@@ -883,13 +1006,24 @@ public struct ToolDefinition: Sendable {
 
 /// Splits a thinking reply at the first `</think>` into reasoning and answer, streamed: until the tag arrives it
 /// withholds the last seven characters so a tag split across deltas never leaks into the reasoning.
+///
+/// NemoChonk's prompt does not open the block: the model writes `[THINK]` first, or answers at once. Its reasoning ends
+/// at `[/THINK]`, or at a `[TOOL_CALLS]` that stays in the answer (as llama.cpp's Ministral parser reads it).
 private final class ServingThinkSplitter {
-    private static let tag = "</think>"
+    private let tag: String
+    /// The tag the model must open its reply with to think (nil: the prompt opened the block).
+    private var opener: String?
+    private let callOpener: String?
     private var buf = ""
     private var closed = false
     private var answered = false
 
-    init() {}
+    init(family: ModelFamily = .qwen) {
+        let mistral = family == .nemochonk
+        tag = mistral ? "[/THINK]" : "</think>"
+        opener = mistral ? "[THINK]" : nil
+        callOpener = mistral ? ToolCallGrammar.nemochonk.open : nil
+    }
 
     /// Splits one delta into (thinking, content). Until the tag arrives the
     /// last few characters are withheld, so a tag straddling two deltas is
@@ -897,14 +1031,29 @@ private final class ServingThinkSplitter {
     func push(_ s: String) -> (String, String) {
         if closed { return ("", answer(s)) }
         buf += s
-        if let r = buf.range(of: Self.tag) {
+        if let open = opener {
+            // Undecided until the reply's first characters are or are not the opening tag.
+            if buf.count < open.count, open.hasPrefix(buf) { return ("", "") }
+            opener = nil
+            if buf.hasPrefix(open) {
+                buf.removeFirst(open.count)
+            } else {
+                closed = true
+                let rest = buf
+                buf = ""
+                return ("", answer(rest))
+            }
+        }
+        let ends = [tag, callOpener].compactMap { $0.flatMap { buf.range(of: $0) } }
+        if let r = ends.min(by: { $0.lowerBound < $1.lowerBound }) {
             let think = String(buf[..<r.lowerBound])
-            let rest = String(buf[r.upperBound...])
+            // A call that ends the reasoning is the answer's.
+            let rest = String(buf[(buf[r] == tag ? r.upperBound : r.lowerBound)...])
             buf = ""
             closed = true
             return (think, answer(rest))
         }
-        let keep = min(buf.count, Self.tag.count - 1)
+        let keep = min(buf.count, max(tag.count, callOpener?.count ?? 0) - 1)
         let emit = String(buf.dropLast(keep))
         buf = String(buf.suffix(keep))
         return (emit, "")
@@ -924,7 +1073,8 @@ private final class ServingThinkSplitter {
     func flush() -> (String, String) {
         let rest = buf
         buf = ""
-        return closed ? ("", answer(rest)) : (rest, "")
+        // A reply shorter than the opening tag never opened it: it is the answer.
+        return closed || opener != nil ? ("", answer(rest)) : (rest, "")
     }
 }
 
@@ -1056,12 +1206,14 @@ public struct ServingDefaults: Sendable {
     /// The levels a family's chat template tells apart, each once: every name in `efforts` is still accepted and
     /// renders as one of these. Qwen: `minimal` is `none`, `high`, `xhigh` and `max` are one (the template's xhigh).
     /// GLM-5.3: `minimal` is `none`, `medium`, `xhigh` and `max` are one (the template's Max). DeepSeek-V4.1:
-    /// `minimal` is `none`, `xhigh` is `max`.
+    /// `minimal` is `none`, `xhigh` is `max`. NemoChonk's template takes only low, high and max and has no off switch:
+    /// `none` and `minimal` are `low`, `medium` is `high`, `xhigh` is `max`.
     public static func efforts(for family: ModelFamily) -> [String] {
         switch family {
         case .qwen: return ["none", "low", "medium", "high"]
         case .glm: return ["none", "low", "high", "max"]
         case .deepseek: return ["none", "low", "medium", "high", "max"]
+        case .nemochonk: return ["low", "high", "max"]
         }
     }
     /// The effort of a request that sends no thinking control: harnesses rarely send one.
@@ -1655,7 +1807,7 @@ public struct ServingRequest: Sendable {
                 sampling.topP = Float(try number("top_p", default: Double(sampling.topP), range: 0...1))
                 // top_p 0 keeps only the most likely token: greedy.
                 if sampling.topP == 0 { (sampling.temperature, sampling.topP) = (0, 1) }
-                sampling.topK = try integer("top_k", default: sampling.topK, range: 0...248_320)
+                sampling.topK = try integer("top_k", default: sampling.topK, range: 0...TokenizerStack.vocabularyLimit)
                 sampling.minP = Float(try number("min_p", default: Double(sampling.minP), range: 0...1))
                 sampling.presencePenalty = Float(try number("presence_penalty", default: Double(sampling.presencePenalty), range: -2...2))
                 sampling.frequencyPenalty = Float(try number("frequency_penalty", default: 0, range: -2...2))
@@ -1995,7 +2147,9 @@ public final class ServingStream: @unchecked Sendable {
         precondition(maximumBytes >= 0)
         self.request = request
         self.maximumBytes = maximumBytes
-        thinker = ["none", "minimal"].contains(request.reasoningEffort) ? nil : ServingThinkSplitter()
+        // NemoChonk has no off switch (every effort renders a level, `TokenizerStack.encodeNormalized`): it may think at any.
+        thinker =
+            ["none", "minimal"].contains(request.reasoningEffort) && family != .nemochonk ? nil : ServingThinkSplitter(family: family)
         tools = request.definitions.isEmpty ? nil : ToolCallSplitter(tools: request.definitions.map(\.schema), grammar: .of(family))
     }
     public func push(_ piece: String) throws -> [[String: Any]] {

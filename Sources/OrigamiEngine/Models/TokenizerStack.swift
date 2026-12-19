@@ -65,24 +65,35 @@ public final class TokenizerStack: Sendable {
     private let template: String
     private let promptEncoding: PromptEncodingCache
     public static let eos: Set<Int> = [248_046, 248_044]
-    /// `</think>` and `<think>`, when the vocabulary has them.
+    /// The largest vocabulary a served model has (NemoChonk's 262,144): token IDs and logits are checked against it.
+    public static let vocabularyLimit = 262_144
+    /// `</think>` and `<think>`, when the vocabulary has them; else Mistral's `[/THINK]` and `[THINK]` (NemoChonk), which the
+    /// model writes itself: its prompt does not open the block.
     public let thinkEnd: Int?, thinkStart: Int?
     /// `<|im_start|>`, `<|im_end|>` and the `system` role, to find where the system block ends.
     private let imStart: Int?, imEnd: Int?, systemRole: [Int]
     /// `<|image_pad|>`: one per image in a rendered prompt, expanded to the image's tokens.
     public let imagePad: Int?
-    /// DeepSeek-V4.1-Flash's image token; its template takes images as content blocks (`normalizeMessages`).
+    /// DeepSeek-V4.1-Flash's image token, or NemoChonk's `[IMG]`; their templates take images as content blocks
+    /// (`normalizeMessages`).
     public let imageToken: Int?
     /// How the served chat formats open a tool call: Qwen's and GLM's `<tool_call>`, DeepSeek-V4.1's `<｜DSML｜ calls>`
     /// (whose marker token comes first: its closing tags follow the opening one) and earlier DeepSeeks'
-    /// `<｜tool▁calls▁begin｜>`. `toolCallOpeners` holds those the vocabulary has as one token (`QualityDial.opensToolCall`).
-    public static let toolCallMarkers = ["<tool_call>", "｜DSML｜", "<｜tool▁calls▁begin｜>"]
+    /// `<｜tool▁calls▁begin｜>`, and NemoChonk's `[TOOL_CALLS]`. `toolCallOpeners` holds those the vocabulary has as one token
+    /// (`QualityDial.opensToolCall`).
+    public static let toolCallMarkers = ["<tool_call>", "｜DSML｜", "<｜tool▁calls▁begin｜>", "[TOOL_CALLS]"]
     /// Single-token control strings of the served formats that typed text must not spell (a zero-width space goes after
     /// the first character): Qwen's and GLM's `<|…|>`, DeepSeek's fullwidth `<｜…｜>` and its DSML marker, the think tags,
     /// the tool-call and tool-result tags a result could close early, GLM's argument tags and its prompt prefix.
     static let typedMarkers = [
         "<|", "<｜", "｜DSML｜", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
         "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>", "[gMASK]", "<sop>",
+    ]
+    /// Mistral's bracketed controls (NemoChonk), broken only for a Mistral template so other families' prompts keep their bits.
+    static let mistralMarkers = [
+        "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+        "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[IMG]",
+        "[IMG_BREAK]", "[IMG_END]",
     ]
     public let toolCallOpeners: Set<Int>
     /// Only markers absent as single vocabulary tokens need incremental text matching.
@@ -153,13 +164,16 @@ public final class TokenizerStack: Sendable {
             template: self.template, configuration: configuration, tokens: addedTokens, sectionSafe: sectionSafe)
         let tokenizer = try await AutoTokenizer.from(modelFolder: modelDirectory)
         self.tokenizer = tokenizer
-        thinkEnd = tokenizer.convertTokenToId("</think>")
-        thinkStart = tokenizer.convertTokenToId("<think>")
+        func token(_ text: String) -> Int? {
+            tokenizer.convertTokenToId(text).flatMap { tokenizer.convertIdToToken($0) == text ? $0 : nil }
+        }
+        thinkEnd = token("</think>") ?? token("[/THINK]")
+        thinkStart = token("<think>") ?? token("[THINK]")
         imStart = tokenizer.convertTokenToId("<|im_start|>")
         imEnd = tokenizer.convertTokenToId("<|im_end|>")
         systemRole = tokenizer.encode(text: "system", addSpecialTokens: false)
         imagePad = tokenizer.convertTokenToId("<|image_pad|>")
-        imageToken = imagePad == nil ? tokenizer.convertTokenToId(DeepSeekImage.marker) : nil
+        imageToken = imagePad == nil ? tokenizer.convertTokenToId(DeepSeekImage.marker) ?? token(NemoChonkImage.marker) : nil
         // Round-tripped, so an unknown-token fallback is never taken for a marker.
         toolCallOpeners = Set(
             Self.toolCallMarkers.compactMap { marker in
@@ -245,7 +259,7 @@ public final class TokenizerStack: Sendable {
         }
     }
     public func decode(_ tokens: [Int]) throws -> String {
-        guard tokens.allSatisfy({ (0..<248_320).contains($0) }) else { throw EngineError("Invalid token ID") }
+        guard tokens.allSatisfy({ (0..<TokenizerStack.vocabularyLimit).contains($0) }) else { throw EngineError("Invalid token ID") }
         return tokenizer.decode(tokens: tokens, skipSpecialTokens: false)
     }
 
@@ -257,7 +271,7 @@ public final class TokenizerStack: Sendable {
     /// (DeepSeek's template, which places the image token itself and refuses it in text): a message with images stays
     /// a list of text and image blocks.
     public static func normalizeMessages(
-        _ messages: [[String: TemplateValue]], images: inout [String], imageBlocks: Bool = false
+        _ messages: [[String: TemplateValue]], images: inout [String], imageBlocks: Bool = false, mistral: Bool = false
     ) throws -> [[String: TemplateValue]] {
         guard !messages.isEmpty else { throw EngineError("Chat requires at least one message") }
         var normalized: [[String: TemplateValue]] = []
@@ -276,7 +290,7 @@ public final class TokenizerStack: Sendable {
             }
             // Chat markers typed into a message are text, not control tokens: `<|im_end|>` in a user message must
             // not end the turn. A zero-width space keeps them from matching; the assistant's own history keeps them.
-            func typed(_ text: String) -> String { role == "assistant" ? text : Self.typedText(text) }
+            func typed(_ text: String) -> String { role == "assistant" ? text : Self.typedText(text, mistral: mistral) }
             switch message["content"] {
             case .string(let text): message["content"] = .string(typed(text))
             case .null, .none:
@@ -382,9 +396,11 @@ public final class TokenizerStack: Sendable {
         return normalized
     }
 
+    /// Whether the chat template is Mistral 5's (NemoChonk): its controls are bracketed and it takes `[MODEL_SETTINGS]`.
+    public var mistralControls: Bool { template.contains("[MODEL_SETTINGS]") }
     /// `text` with every typed marker broken by a zero-width space after its first character.
-    static func typedText(_ text: String) -> String {
-        typedMarkers.reduce(text) { text, marker in
+    static func typedText(_ text: String, mistral: Bool = false) -> String {
+        (typedMarkers + (mistral ? mistralMarkers : [])).reduce(text) { text, marker in
             text.contains(marker)
                 ? text.replacingOccurrences(of: marker, with: String(marker.first!) + "\u{200B}" + marker.dropFirst()) : text
         }
@@ -392,15 +408,15 @@ public final class TokenizerStack: Sendable {
 
     /// A tool declaration as the template shows it: its names, descriptions and schema are the client's text like a system
     /// message's, so markers in them stay text too.
-    package static func typedTool(_ value: Jinja.Value) -> Jinja.Value {
+    package static func typedTool(_ value: Jinja.Value, mistral: Bool = false) -> Jinja.Value {
         switch value {
-        case .string(let text): return .string(typedText(text))
-        case .array(let items): return .array(items.map(typedTool))
+        case .string(let text): return .string(typedText(text, mistral: mistral))
+        case .array(let items): return .array(items.map { typedTool($0, mistral: mistral) })
         case .object(let fields):
             var typed: OrderedDictionary<ObjectKey, Jinja.Value> = [:]
             for (key, field) in fields {
-                let name: ObjectKey = if case .string(let text) = key { .string(typedText(text)) } else { key }
-                if typed[name] == nil { typed[name] = typedTool(field) }
+                let name: ObjectKey = if case .string(let text) = key { .string(typedText(text, mistral: mistral)) } else { key }
+                if typed[name] == nil { typed[name] = typedTool(field, mistral: mistral) }
             }
             return .object(typed)
         default: return value
@@ -417,7 +433,10 @@ public final class TokenizerStack: Sendable {
     public func encodeChat(messages: [[String: TemplateValue]], tools: [[String: TemplateValue]] = [], reasoningEffort: String = "medium")
         throws -> [Int]
     {
-        try encodeNormalized(Self.normalizeMessages(messages), tools: tools.map(Self.templateTool), reasoningEffort: reasoningEffort)
+        var images: [String] = []
+        return try encodeNormalized(
+            Self.normalizeMessages(messages, images: &images, mistral: mistralControls), tools: tools.map(Self.templateTool),
+            reasoningEffort: reasoningEffort)
     }
     /// A tool as a template value, its keys sorted (`ServingRequest` keeps a client's order instead).
     public static func templateTool(_ tool: [String: TemplateValue]) throws -> Jinja.Value {
@@ -448,7 +467,12 @@ public final class TokenizerStack: Sendable {
                 ["high", "max"].contains(reasoningEffort) && xhigh
                 ? "xhigh" : reasoningEffort == "xhigh" && !xhigh ? "max" : reasoningEffort
         }
-        let tools = tools.map(Self.typedTool)
+        // Mistral 5's template (NemoChonk) takes low, high or max, and has no off switch (`ServingDefaults.efforts`).
+        if template.contains("[MODEL_SETTINGS]") {
+            context["reasoning_effort"] =
+                ["none": "low", "minimal": "low", "medium": "high", "xhigh": "max"][reasoningEffort] ?? reasoningEffort
+        }
+        let tools = tools.map { Self.typedTool($0, mistral: mistralControls) }
         var ids: [Int]
         do {
             ids = try promptEncoding.encode(normalized, tools: tools, context: context, tokenizer: tokenizer)

@@ -866,7 +866,10 @@ enum Commands {
         backend.log = log
         backend.event = event
         backend.usesFile = usesFile
-        if geometry.family == .deepseek, let vision = DeepSeekVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden) {
+        if let vision = geometry.family == .deepseek
+            ? DeepSeekVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden)
+            : geometry.family == .nemochonk ? NemoChonkVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden) : nil
+        {
             backend.vision = vision
             log("images: read through \(vision.url(vision.files[0]).path)")
         }
@@ -1600,7 +1603,7 @@ enum Commands {
                 ]
                 : lines + [
                     "", "* the default (`origami model default <name>` changes it)",
-                    "alias: a request may name the family (qwen, glm, deepseek) instead; it means the default model of that family, else the one added last",
+                    "alias: a request may name the family (qwen, glm, deepseek, nemochonk) instead; it means the default model of that family, else the one added last",
                 ]
             emit(lines, ["default": settings.model ?? NSNull(), "models": entries, "aliases": aliases], switches.contains("json"))
         case "add", "replace", "standalone":

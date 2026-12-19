@@ -13,11 +13,14 @@ public final class ThinkCloser {
     }
     private let limit: Int, budget: Int?, end: Int, closing: [Int]
     private var open: Bool
+    /// The token that opens the block when the model writes it first (NemoChonk's `[THINK]`): `open` false until then.
+    private var opener: Int?
     public private(set) var closedBy: String?
     /// `runs[p - 1]`: how many of the latest tokens equal the token `p` before each; `seen`: tokens counted so far.
     private var runs = [Int](repeating: 0, count: longestPeriod), seen = 0, repeating = false
-    public init(open: Bool, maximumTokens: Int, budget: Int?, end: Int, closing: [Int]) {
+    public init(open: Bool, maximumTokens: Int, budget: Int?, end: Int, closing: [Int], opener: Int? = nil) {
         self.open = open
+        self.opener = opener
         self.budget = budget
         self.end = end
         self.closing = closing
@@ -25,6 +28,10 @@ public final class ThinkCloser {
     }
     /// Tokens to write instead of sampling, given the output so far; nil to sample.
     public func next(_ output: [Int]) -> [Int]? {
+        if let first = output.first, let token = opener {
+            opener = nil
+            open = first == token
+        }
         guard open else { return nil }
         if output.last == end {
             open = false
