@@ -18,7 +18,7 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.3.4.1 ([what changed](CHANGELOG.md)).
+The current release is 3.5.2.1 ([what changed](CHANGELOG.md)).
 
 ![The dashboard's Now tab: the paper crane drawn in characters, the model, its writing speed with a bar for each of the last replies, where the last request's time went, where experts were read from, memory, health and the requests](docs/images/dashboard-now.png)
 
@@ -39,15 +39,20 @@ server's status as recorded on 2 December 2026. More pictures
   each model with their size, memory and score, the drives, the hot copy, memory and context, starting at login,
   and a first test request. Return at each step gives a working server.
 - **Exact by default.** At `quality exact` replies are the model's own. Faster levels and low-bit experts are
-  opt-in, measured on checkable tasks, and named in the status, the dashboard and the logs.
+  opt-in, measured on checkable tasks, and named in the status, the dashboard and the logs. Speculative decoding
+  (NemoChonk, DeepSeek, Qwen) is opt-in too, and exact: the same tokens as plain decoding.
 - **A hot copy.** While it serves, Origami copies the experts it misses most to the fastest drive with room and
   keeps that copy following what you use.
 - **Saved prompts.** Follow-ups and repeated prompts reuse the model's saved state, also after a restart, so only
   the first read of a long prompt is slow.
 - **Three APIs, one server.** OpenAI (chat completions and Responses), Anthropic and Ollama, with streaming, tool
-  calls, JSON mode with a schema, images (Qwen, DeepSeek) and thinking controls.
-- **A dashboard in the browser.** Live speed and why a request was slow, memory, drives, models and files, and the
-  settings as dials that show what this Mac's memory makes of each move.
+  calls, JSON mode with a schema, images (Qwen, DeepSeek, NemoChonk) and thinking controls.
+- **Attention reports.** A request with `"origami_attention": true` gets back, in its usage, how much of the model's
+  attention each message of the prompt received, from the model's own attention weights; replies are unchanged
+  ([models.md](docs/models.md#measuring-a-level-yourself)).
+- **A dashboard in the browser.** Live speed and why a request was slow, memory, drives, models and files, the
+  settings as dials that show what this Mac's memory makes of each move, every other setting explained in its
+  Advanced view, and presets to switch between sets of settings.
 - **Memory that fits your Mac.** An automatic limit that gives way when macOS is short of memory and climbs back;
   `origami tune` measures this Mac's fastest limit.
 - **Several models on one port.** Load and switch between them by name; requests wait in a queue.
@@ -68,7 +73,7 @@ server's status as recorded on 2 December 2026. More pictures
 | **Qwen3.8-Flash-Next** | MLX 4-bit builds; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion; published low-bit expert files (GGUF) on the 4-bit model, as they are | Mature: the main, most-tested path. Text and images. |
 | **GLM-5.3-Flash** | GGUF files; FP8 or BF16 safetensors after a one-time conversion | Newer. Text only. Slow on 32 GB. |
 | **DeepSeek-V4.1-Flash** (1017 and 1214) | GGUF files | Newer. Text, and images with the build's vision projector beside it. Slow on 32 GB. |
-| **NemoChonk** (Mistral 5 Nano 95B and Flash 422B) | GGUF files (`nemochonk`) | Newest. Text. Nano writes about 13 tok/s on 32 GB (LM Studio's MXFP4_MOE); Flash runs, slowly. |
+| **NemoChonk** (Mistral 5 Nano 95B and Flash 422B) | GGUF files (`nemochonk`) | Newest. Text, and images with the build's vision projector beside it. Nano writes about 13 tok/s on 32 GB (LM Studio's MXFP4_MOE), and its `fast` level about 44% faster again; Flash runs, slowly. |
 
 Details, conversions and what each format gives you: [docs/models.md](docs/models.md). Each model has its own
 license ([below](#model-licenses)).
@@ -179,7 +184,7 @@ To keep the download on another drive, put the data folder there before the firs
 sold) the model and its hot copy work as on any other; saved prompts stay on the Mac's own drive, because exFAT cannot
 keep them private.
 
-For GLM or DeepSeek, point Origami at the GGUF file (for a split GGUF, any one of its files):
+For GLM, DeepSeek or NemoChonk, point Origami at the GGUF file (for a split GGUF, any one of its files):
 
 ```sh
 origami serve --model /path/to/model.gguf
@@ -215,7 +220,8 @@ reads, and every file Origami keeps:
 
 ![The Models tab: three models, where the experts are read from with each drive's share of the reads, and the drives and files](docs/images/dashboard-models.png)
 
-The fourth tab, **Connect**, has the address and model name an app needs, who can reach Origami, and the log. On a
+The fourth tab, **Connect**, has the address and model name an app needs, who can reach Origami, and the log; the
+fifth, **Advanced**, every other setting, each with what it does, its default and when a change applies. On a
 Mac that is not set up yet the page offers **Set up this Mac…** (the steps of `origami setup`), and it says when a
 newer release is out. The pictures show Origami 3.3.4.1's own page on the development Mac, filled from the server's
 status as recorded during real agent work on 2 December 2026 instead of a live session; that Mac's network name, its
@@ -319,6 +325,11 @@ exact, two runs); the other two are a 4K-token prompt read from nothing and a 10
 On 12 checkable tasks (`Tools/bench/quality_tasks.py`) GLM's build solved 12, DeepSeek's 10 and Qwen's 9; none was
 scored beside its higher-precision build on this Mac. A token of Qwen's reply is about 60% GPU work and 30% waiting
 for experts; GLM's is about 70% waiting for experts, so GLM gains most from memory and a faster drive.
+
+**NemoChonk on 3.5** (19–20 December 2026). The same Mac, the models on an external NVMe drive. Mistral 5 Nano 95B
+(LM Studio's MXFP4_MOE GGUF) at exact wrote 12.7–13.3 tok/s, answered a 9.3K-token prompt from nothing in 37 s and
+solved all 12 checkable tasks; its `fast` and `fastest` levels took about 44% less time a token and solved 11 and 12.
+Mistral 5 Flash 422B (IQ2_M) wrote about 2.2 tok/s with a 22 GB memory limit.
 
 ### On an M4 Max with 128 GB
 
