@@ -184,12 +184,15 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         call('v1/config', {'model': 'first'})
         # Presets: the Setup settings kept under a name, then used, updated, renamed and deleted.
         presets = data / 'presets.json'
+        call('v1/config', {'status_messages': 'true'})
         check(state()['presets'] == [] and call('v1/presets')[1] == {'presets': []}, 'no presets at first')
         code, made = call('v1/presets', {'name': ' Long chats '}, state()['revision'])
         kept = made['presets'][0]['values'] if code == 200 else {}
         check(code == 200 and [p['name'] for p in made['presets']] == ['Long chats'] and kept['model'] == 'first' and kept['context'] == '64k'
               and kept['quality'] == 'exact' and kept['sampling'] == 'recommended' and kept['temperature'] == '' and state()['presets'] == made['presets'],
               'a preset keeps the saved model and Setup settings under its trimmed name')
+        check(kept.get('status_messages') == 'true' and 'port' not in kept and 'api_key' not in kept,
+              "a preset keeps the Advanced view's settings, not the server's")
         code, _ = call('v1/presets', {'name': 'Long chats'}, state()['revision'])
         check(code == 409 and len(state()['presets']) == 1, 'a second preset of the same name is refused')
         call('v1/config', {'context': '16k', 'reasoning_effort': 'high'})

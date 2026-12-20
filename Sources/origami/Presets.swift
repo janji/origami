@@ -2,12 +2,21 @@ import Foundation
 import OrigamiEngine
 
 /// The dashboard's presets: named copies of the Setup tab's saved settings (the model, context, quality, thinking, memory
-/// limit and sampling), kept in `<data_dir>/presets.json` and saved back by `config set`'s rules when one is used, as
-/// Restore last working settings does. Tuning needs no copy: its results are kept per model and context (`Tuning`), so
-/// they come back with them. Hot copy sizes and folders are left out: using a preset never builds or deletes a copy.
+/// limit and sampling) and the Advanced view's (`advanced`), kept in `<data_dir>/presets.json` and saved back by `config
+/// set`'s rules when one is used, as Restore last working settings does. Tuning needs no copy: its results are kept per
+/// model and context (`Tuning`), so they come back with them. Hot copy sizes and folders are left out: using a preset never
+/// builds or deletes a copy. So are the server's own (port, proxy, API key, data folder): a preset never changes who can
+/// reach Origami or where it keeps its files. A preset saved before a key was kept leaves that key as it is.
 enum Presets {
+    /// The Advanced view's settings a preset keeps.
+    static let advanced = [
+        "allow_fast", "commands", "list_models", "max_thinking_tokens", "status_messages", "start_on_request", "idle_unload_minutes",
+        "expert_memory", "gpu_keepalive", "context_on_disk", "state_precision", "hot_copy_free", "speculation", "request_log",
+        "request_texts", "update_check",
+    ]
     static let keys =
         ["model", "context", "quality", "reasoning_effort", "memory_limit", "sampling", "sampling_override"] + SamplingDefaults.keys
+        + advanced
     static func file(_ settings: Settings) -> URL { settings.dataDir.appendingPathComponent("presets.json") }
 
     /// Every preset by name, as `/v1/presets` and the dashboard state list them.
@@ -26,6 +35,8 @@ enum Presets {
         var values = Dictionary(uniqueKeysWithValues: keys.map { ($0, DashboardState.storable($0, settings.display($0))) })
         // The exact bytes, as the page saves them, not the rounded figure shown.
         if let bytes = settings.memoryLimit { values["memory_limit"] = String(format: "%.9fGB", Double(bytes) / 1e9) }
+        if let bytes = settings.expertMemory { values["expert_memory"] = String(format: "%.9fGB", Double(bytes) / 1e9) }
+        if let bytes = settings.hotCopyFree { values["hot_copy_free"] = String(format: "%.9fGB", Double(bytes) / 1e9) }
         return values
     }
 

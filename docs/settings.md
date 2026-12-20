@@ -15,7 +15,7 @@ origami config set context 32k
 origami config unset context          # back to the default
 ```
 
-The dashboard's **Setup** tab changes the same settings, and **Connect** the access ones ([dashboard.md](dashboard.md)).
+The dashboard's **Setup** tab changes the same settings, **Connect** the access ones and **Advanced** the rest ([dashboard.md](dashboard.md)).
 
 `config set` says when a change applies to a running server: at once (`memory_auto_measure`, `lan_key`,
 `models_dirs`, `hot_copy_keep`, `update_check`), when `origami serve` starts again (`port`, `listen`, `data_dir`, `trusted_proxy`), or,

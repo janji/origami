@@ -308,6 +308,9 @@ enum Commands {
 
     // MARK: serve
 
+    /// The server's own settings the Advanced view also sets (never through a preset).
+    static let advancedServer = ["port", "trusted_proxy", "api_key"]
+
     /// The dashboard's Apply (`POST v1/config`): each value checked as `origami config set` checks it, all or nothing,
     /// written to the config file; `POST v1/reload` on the front then restarts the model with it.
     static func configWriter(_ settings: Settings, coordinateWiredMemory: Bool = false)
@@ -320,13 +323,14 @@ enum Commands {
                     "reasoning_effort",
                     "stores", "hot_copy_dir", "models_dirs", "listen", "lan_key", "sampling", "sampling_override",
                     "memory_auto_measure", "prompt_cache_entries",
-                ] + SamplingDefaults.keys
+                ] + SamplingDefaults.keys + Presets.advanced + advancedServer
             var stored: [String: Any?] = [:]
             for (key, text) in values.sorted(by: { $0.key < $1.key }) {
                 guard allowed.contains(key) else { throw ServingFailure("\(key) is not set from the dashboard") }
                 // An empty model is the automatic choice, an empty sampling value the model's own: the setting is removed. A
                 // retired `expert_bits` is only ever removed (the Clear of a setting the model does not use).
-                if (["model", "expert_bits"] + SamplingDefaults.keys).contains(key) && text.isEmpty {
+                // The Advanced view's empty field puts the default back.
+                if (["model", "expert_bits"] + SamplingDefaults.keys + Presets.advanced + advancedServer).contains(key) && text.isEmpty {
                     stored.updateValue(nil, forKey: key)
                     continue
                 }
@@ -335,7 +339,7 @@ enum Commands {
                     ["stores", "models_dirs"].contains(key)
                     ? ((try? JSONDecoder().decode([String].self, from: Data(text.utf8)))
                         ?? text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-                    : ["context_dir", "hot_copy_dir"].contains(key) && !["auto", "off"].contains(text) ? [text] : []
+                    : ["context_dir", "hot_copy_dir", "request_log", "speculation"].contains(key) && !["auto", "off"].contains(text) ? [text] : []
                 if let relative = folders.first(where: { !$0.hasPrefix("/") && !$0.hasPrefix("~") }) {
                     throw ServingFailure("\(key) needs full paths, such as /Volumes/Fast/origami (not \(relative))")
                 }

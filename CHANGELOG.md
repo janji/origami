@@ -4,6 +4,16 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.5.2.1 (2026-12-20)
+
+Replies are unchanged; no digest changed.
+
+- New: the dashboard's **Advanced** view: every setting the other views did not show (chat commands, listing every
+  model, the thinking cap, idle unload, start on a request, expert memory, GPU keep-awake, GLM/DeepSeek context on disk,
+  NemoChonk's half-precision context, hot copy free space, Qwen's MTP head, request records, update checks, the port, a
+  trusted proxy, the API key), each explained with its default and when a change applies. Presets keep them too, except
+  the server's (port, proxy, API key, data folder).
+
 ## 3.5.2 (2026-12-20)
 
 Replies at temperature 0 are unchanged at `exact` (every new kernel gives the same bits as the one it replaces, and

@@ -89,7 +89,8 @@ the dashboard's server already runs.
   quality (only the levels this model offers), thinking and memory limit, each a dial in its own tile whose **?** opens
   what it means; a dial set to something that changes replies has an amber frame.
   **Tune for this Mac** (below), sampling, **Presets** and **Restore last working settings**. **Presets** keep the
-  saved model, context, quality, thinking, memory limit and sampling under a name: **Save as preset**, then on each
+  saved model, context, quality, thinking, memory limit, sampling and the Advanced view's settings (not the server's)
+  under a name: **Save as preset**, then on each
   **Use** (saves its values, for the next reload), **Update** (keeps the settings saved now), **Rename…** and
   **Delete…**. Tuning results come back with a preset's model and context; hot copy sizes stay as they are. The bar at the bottom appears only
   when there is something to save: **Save** keeps a draft (the bar then offers **Reload** alone), **Save & reload**
@@ -102,6 +103,11 @@ the dashboard's server already runs.
   copy's drive and size are changed here), and the drives and files, one folded group per model.
 - **Connect.** The address (the network one once Origami listens on the network) and model an app needs, who can reach Origami (this Mac, or this network with a key and a
   QR code), and the log.
+- **Advanced.** Every setting the other views do not show, in four groups (requests and replies, memory and speed,
+  records and updates, the server), each with what it does, its default, whether it is set, and when a change applies
+  (now, when the model next loads, or when Origami restarts, with a **Restart Origami now** button). An empty field
+  puts the default back. The API key is never shown: typing one replaces it, **Remove the key** clears it. The data
+  folder is shown only; `origami config set data_dir` changes it. Presets keep these settings too, except the server's.
 
 Memory sizes on the page are the same decimal GB that `memory_limit` takes and `origami status` prints:
 `memory_limit 22.5GB` shows as 22.5 GB. Only this Mac's own size is named as macOS names it (32 GB).

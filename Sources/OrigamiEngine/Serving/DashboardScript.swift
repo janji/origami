@@ -2925,7 +2925,7 @@ enum DashboardScript {
             $("experts").hidden = true; setSpeed("—");
           }
           if (revised || restarted) { syncedRevision = null; auxAt = storageAt = 0; }
-          dashboard = next; revision = next.revision; generation = next.generation;
+          dashboard = next; revision = next.revision; generation = next.generation; if (workspace === "advanced") advShow(false);
           showWiredMemory();
           $("restore").hidden = !next.can_restore;
           showPresets();
@@ -3095,11 +3095,12 @@ enum DashboardScript {
         }
         function chooseWorkspace(view) {
           workspace = view; $("page").dataset.view = view;
-          ["run", "setup", "library", "settings"].forEach(v => $("view-" + v).hidden = v !== view);
+          ["run", "setup", "library", "settings", "advanced"].forEach(v => $("view-" + v).hidden = v !== view);
           if (view === "run") redraw();
           document.querySelectorAll("button[data-view]").forEach(b => { if (b.dataset.view === view) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
           if (view === "library") loadStorage();
           if (view === "settings") { loadAccess(); loadConnect(); }
+          if (view === "advanced") advShow(true);
           requestAnimationFrame(drawStrip);
         }
         $("x-chip").addEventListener("click", event => { event.preventDefault(); chooseWorkspace("library"); $("experts").scrollIntoView({ block: "start" }); });
@@ -3126,6 +3127,154 @@ enum DashboardScript {
             $("restore-note").textContent = "Restored · reload to use these settings"; syncedRevision = null; await refresh();
           } catch (error) { $("restore-note").textContent = error.message; }
           finally { applying = null; gate(); }
+        });
+        // Advanced: every setting no other view shows, each explained, saved through `v1/config` (`config set`'s rules; an
+        // empty field unsets the key, so its default applies). When a change takes effect mirrors `Settings.appliesNow` and
+        // `Settings.appliesAtRestart`; every other key applies when the model next loads.
+        const ADV_NOW = ["start_on_request", "idle_unload_minutes", "update_check"], ADV_RESTART = ["port", "trusted_proxy", "data_dir"];
+        const ON_OFF = [["true", "On"], ["false", "Off"]];
+        const ADV = [
+          ["Requests and replies", [
+            { key: "allow_fast", label: "Allow faster quality levels", kind: "choice", options: ON_OFF, def: "On",
+              help: "Off: every request runs at exact, whatever it or Setup asks; the quality menu is locked." },
+            { key: "commands", label: "Chat commands", kind: "choice", options: ON_OFF, def: "On",
+              help: "A message such as “origami status” or “origami fast on” is answered by Origami instead of the model." },
+            { key: "list_models", label: "List every model", kind: "choice", options: ON_OFF, def: "Off",
+              help: "On: apps see each added model by name and switch between them by asking for it. Off: one model, called origami." },
+            { key: "max_thinking_tokens", label: "Most thinking tokens", kind: "number", min: 1, def: "no limit",
+              help: "Closes the think block after this many tokens when a request sets no budget of its own, so the answer still comes." },
+            { key: "status_messages", label: "Progress while reading a prompt", kind: "choice", options: ON_OFF, def: "Off",
+              help: "On: streamed replies show the progress of a long prompt as thinking lines before the answer." },
+            { key: "start_on_request", label: "Start on a request", kind: "choice", options: ON_OFF, def: "Off",
+              help: "On: after a stop or an idle unload, the next request starts the model instead of being refused." },
+            { key: "idle_unload_minutes", label: "Unload when idle (minutes)", kind: "number", min: 1, def: "never",
+              help: "Unloads the model after this many minutes without a request, freeing its memory, as Stop does." },
+          ]],
+          ["Memory and speed", [
+            { key: "expert_memory", label: "Memory for cached experts", kind: "size", def: "what the memory limit leaves",
+              help: "Caps the memory kept for experts. Less leaves more to other apps and makes replies slower." },
+            { key: "gpu_keepalive", label: "Keep the GPU awake", kind: "choice", options: [["auto", "Automatic (on)"], ["true", "On"], ["false", "Off"]], def: "Automatic",
+              help: "A tiny GPU task keeps the GPU clocked up while a reply is made, also while experts are read. Off saves a little power." },
+            { key: "context_on_disk", label: "Context on disk (GLM, DeepSeek)", kind: "choice", options: [["auto", "Automatic"], ["true", "On disk"], ["false", "In memory"]], def: "Automatic",
+              help: "Where GLM and DeepSeek keep a conversation's context: files on the context drive, or memory. Automatic uses disk when memory would not hold it." },
+            { key: "state_precision", label: "Context precision (NemoChonk)", kind: "choice", options: [["f32", "Full (f32)"], ["f16", "Half (f16)"]], def: "Full",
+              help: "Half keeps Mistral 5 Nano and Flash's attention keys and values in half precision: half the memory a token of context, so more experts stay cached on long chats. Replies differ slightly." },
+            { key: "hot_copy_free", label: "Space a hot copy leaves free", kind: "size", def: "5% of the drive, 5 to 20 GB",
+              help: "How much free space each hot copy leaves on its drive." },
+            { key: "speculation", label: "MTP speculation (Qwen)", kind: "path", def: "off",
+              help: "Qwen only: a safetensors file with the model's MTP head turns on speculative decoding. Empty: off." },
+          ]],
+          ["Records and updates", [
+            { key: "request_log", label: "Request records folder", kind: "path", def: "off",
+              help: "A folder for one line per request: timings, tokens and what slowed it. Empty: no records." },
+            { key: "request_texts", label: "Keep request texts", kind: "choice", options: ON_OFF, def: "Off",
+              help: "With request records: also keep each request's whole body, system prompt and tools (once each), so a reply can be replayed." },
+            { key: "update_check", label: "Check for updates", kind: "choice", options: ON_OFF, def: "On",
+              help: "Looks on GitHub for a newer release when Origami starts and at most once a day after, and says so here." },
+          ]],
+          ["Server (not in presets)", [
+            { key: "port", label: "Port", kind: "number", min: 1, max: 65535, def: "11439",
+              help: "The port apps and this page use. After a restart, open this page at the new port." },
+            { key: "trusted_proxy", label: "Trusted proxy", kind: "choice", options: [["off", "Off"], ["loopback", "A proxy on this Mac"]], def: "Off",
+              help: "A TLS proxy on this Mac forwards other devices' requests: their addresses are then read from X-Forwarded-For." },
+            { key: "api_key", label: "API key", kind: "secret", def: "none",
+              help: "A key every app must send. Typed here, it replaces the saved one; it is never shown." },
+            { key: "data_dir", label: "Data folder", kind: "readonly",
+              help: "Where Origami keeps its settings, copies and records. Changing it moves nothing: use origami config set data_dir, then move the files." },
+          ]],
+        ];
+        const advFields = ADV.flatMap(([, fields]) => fields);
+        let advInitial = {}, advRevision = null;
+        // The saved value as a field's text: "" where the default applies.
+        function advText(f, value) {
+          const v = value == null ? "" : String(value);
+          if (v.startsWith("(") || (f.kind === "path" || f.key === "idle_unload_minutes") && v === "off") return "";
+          if (f.kind === "size") { const n = parseFloat(v); return isFinite(n) ? String(n) : ""; }
+          return v;
+        }
+        function advWhen(key) { return ADV_NOW.includes(key) ? "A change applies now." : ADV_RESTART.includes(key) ? "A change applies when Origami restarts." : "A change applies when the model next loads."; }
+        function advField(f, saved) {
+          const id = "adv-" + f.key, s = saved[f.key] || {}, text = advText(f, s.value), from = s.source && s.source !== "default" ? "set" : "default";
+          // A flag or environment variable that started Origami wins: its control stays locked.
+          const locked = ["flag", "env"].includes(s.source);
+          let control;
+          if (f.kind === "choice") {
+            const value = text || (f.options.find(([, label]) => label.startsWith(f.def)) || f.options[0])[0];
+            control = '<select id="' + id + '" data-adv="' + f.key + '">' + f.options.map(([v, label]) => '<option value="' + esc(v) + '"' + (v === value ? " selected" : "") + ">" + esc(label) + "</option>").join("") + "</select>";
+          } else if (f.kind === "secret") {
+            control = '<input type="password" id="' + id + '" data-adv="' + f.key + '" autocomplete="new-password" placeholder="' + (s.value === "(set)" ? "set: type to replace" : "none") + '">'
+              + (s.value === "(set)" ? '<label class="acc-check"><input type="checkbox" id="adv-api-clear"><span>Remove the key</span></label>' : "");
+          } else if (f.kind === "readonly") {
+            control = '<code id="' + id + '">' + esc(s.value || "") + "</code>";
+          } else {
+            const type = f.kind === "path" ? "text" : "number";
+            control = '<input type="' + type + '" id="' + id + '" data-adv="' + f.key + '" value="' + esc(text) + '" placeholder="' + esc(f.kind === "size" ? "automatic" : f.def) + '"'
+              + (type === "number" ? ' min="' + (f.min || 0) + '"' + (f.max ? ' max="' + f.max + '"' : "") + (f.kind === "size" ? ' step="0.5"' : "") : ' spellcheck="false" autocomplete="off"') + ">" + (f.kind === "size" ? "<span>GB</span>" : "");
+          }
+          if (locked) control = control.replace(/<(select|input)/g, "<$1 disabled");
+          return '<div class="adv-row"><label for="' + id + '"><strong>' + esc(f.label) + '</strong> <code>' + esc(f.key) + '</code></label><div class="adv-control">' + control + "</div>"
+            + '<p class="fhint" id="' + id + '-help">' + esc(f.help) + (f.def ? " Default: " + esc(f.def) + "." : "") + " <span class=\"adv-when\">"
+            + (locked ? "Set by the command that started Origami. " : from === "set" ? "Changed from the default. " : "") + advWhen(f.key) + "</span></p></div>";
+        }
+        function advCurrent(f) {
+          const el = $("adv-" + f.key);
+          if (!el || f.kind === "readonly" || el.disabled) return null;
+          if (f.kind === "secret") return $("adv-api-clear") && $("adv-api-clear").checked ? "" : el.value ? el.value : null;
+          const v = String(el.value).trim();
+          return f.kind === "size" && v ? v + "GB" : v;
+        }
+        function advChanges() {
+          const out = {};
+          for (const f of advFields) {
+            const v = advCurrent(f);
+            if (v == null) continue;
+            if (f.kind === "secret" || v !== advInitial[f.key]) out[f.key] = v;
+          }
+          return out;
+        }
+        function advShow(force) {
+          if (!dashboard || !dashboard.saved_settings) return;
+          if (!force && (advRevision === revision || Object.keys(advChanges()).length)) return;
+          const saved = dashboard.saved_settings;
+          $("adv-groups").innerHTML = ADV.map(([title, fields]) => '<fieldset class="adv-group"><legend>' + esc(title) + "</legend>" + fields.map((f) => advField(f, saved)).join("") + "</fieldset>").join("");
+          advInitial = {};
+          for (const f of advFields) { const v = advCurrent(f); if (v != null) advInitial[f.key] = f.kind === "secret" ? "" : v; }
+          advRevision = revision; advGate();
+        }
+        function advGate() {
+          const n = Object.keys(advChanges()).length;
+          hold($("adv-save"), !n || !!applying, applying === "adv-save", !n ? "Nothing changed" : "");
+          hold($("adv-discard"), !n || !!applying);
+          $("adv-why").textContent = n ? n + (n === 1 ? " change" : " changes") + " not saved." : "";
+        }
+        $("adv-groups").addEventListener("input", advGate);
+        $("adv-groups").addEventListener("change", advGate);
+        $("adv-discard").addEventListener("click", () => { $("adv-note").textContent = ""; advShow(true); });
+        $("adv-save").addEventListener("click", async () => {
+          const body = advChanges(), keys = Object.keys(body);
+          if (!keys.length) return;
+          applying = "adv-save"; advGate();
+          let ok = false;
+          try {
+            const response = await post("v1/config", body), result = await response.json();
+            if (!response.ok) throw Error(response.status === 409 ? "Settings changed elsewhere: Discard to see them, then save again" : (result.error && result.error.message) || "Not saved");
+            ok = true;
+            const restart = keys.some((k) => ADV_RESTART.includes(k)), reload = keys.some((k) => !ADV_NOW.includes(k) && !ADV_RESTART.includes(k));
+            $("adv-restart").hidden = !restart;
+            $("adv-note").textContent = "Saved" + (restart ? " · restart Origami to apply " + keys.filter((k) => ADV_RESTART.includes(k)).join(", ") : "")
+              + (reload ? " · " + (liveState === "stopped" ? "the model uses it when it starts" : "reload the model to apply") : "") + ".";
+            syncedRevision = null; await refresh();
+          } catch (error) { $("adv-note").textContent = error.message; }
+          finally { applying = null; failed($("adv-save"), !ok); if (ok) advShow(true); else advGate(); }
+        });
+        $("adv-restart").addEventListener("click", async () => {
+          applying = "adv-restart"; advGate();
+          try {
+            const response = await post("v1/restart", {});
+            if (!response.ok) { const result = await response.json(); throw Error((result.error && result.error.message) || "Origami did not restart"); }
+            restarting = true; restartSince = Date.now(); $("adv-restart").hidden = true; $("adv-note").textContent = "Restarting; this page reconnects in a moment.";
+          } catch (error) { $("adv-note").textContent = error.message; }
+          finally { applying = null; advGate(); }
         });
         // Presets: the saved Setup settings under a name (`v1/presets`). Use saves a preset's values, as Restore does; the
         // bar's Reload then runs them.

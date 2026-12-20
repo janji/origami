@@ -1,11 +1,12 @@
 import CryptoKit
 import Foundation
 
-/// The dashboard served at `/` (for browsers) and `/dashboard`, in four views: Now (the state and the one next action, the
+/// The dashboard served at `/` (for browsers) and `/dashboard`, in five views: Now (the state and the one next action, the
 /// speed, where the last request's time, the expert reads and the memory went, a health line per thing that can need you,
 /// the requests and the saved prompts), Setup (model, context, quality, thinking, memory and expert width as dials, with this
 /// Mac's memory answering each move; tuning; sampling), Models (the models and their low-bit variants, where experts are read
-/// from, the drives and files) and Connect (an app's settings, who can reach Origami, the log). One self-contained file, no
+/// from, the drives and files), Connect (an app's settings, who can reach Origami, the log) and Advanced (every other setting,
+/// explained, with when a change applies). One self-contained file, no
 /// external requests, relative URLs so it also works behind a proxy path. It reads `v1/status`, `v1/plan`, `v1/models?all`
 /// (and `v1/models` for Connect an app), `v1/models/found`, `v1/models/check`, `v1/fs` (its one folder browser), `v1/storage`
 /// (where Origami's files are), `v1/prompts/<id>` (a saved prompt's text), `v1/lan` (who can reach it) and `v1/jobs`, and writes
@@ -78,6 +79,7 @@ public enum DashboardPage {
               <button type="button" data-view="setup"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/><path d="M5 2.5v3M11 6.5v3M7 10.5v3"/></svg>Setup<i id="setup-dot" aria-hidden="true"></i></button>
               <button type="button" data-view="library"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v3h-11zM2.5 9.5h11v3h-11z"/><path d="M5 5h1M5 11h1"/></svg>Models</button>
               <button type="button" data-view="settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5 9.5 6.5"/><path d="M7.5 4.5 9 3a2.8 2.8 0 0 1 4 4l-1.5 1.5M8.5 11.5 7 13a2.8 2.8 0 0 1-4-4l1.5-1.5"/></svg>Connect</button>
+              <button type="button" data-view="advanced"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.5"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></svg>Advanced</button>
             </nav>
             <footer class="rail-foot" id="footer"></footer>
           </aside>
@@ -281,6 +283,13 @@ public enum DashboardPage {
           </div></section>
           </div>
           <details class="block hud running-only"><summary><h2>Log</h2></summary><div id="events"></div></details>
+        </div>
+        <div id="view-advanced" hidden>
+          <section class="block hud" id="advanced" aria-labelledby="adv-title"><h2 id="adv-title">Advanced settings</h2>
+            <p class="fhint">Settings the other views do not show. Each says what it does, its default, and when a change takes effect. Leave a field empty for the default. Presets keep these too, except the server group.</p>
+            <div id="adv-groups"></div>
+            <div class="actions"><button type="button" class="primary" id="adv-save">Save</button><button type="button" id="adv-discard">Discard</button><button type="button" id="adv-restart" hidden>Restart Origami now</button></div>
+            <p class="note" id="adv-why" role="status"></p><p class="note said" id="adv-note" role="status"></p></section>
         </div>
         <div class="savebar" id="savebar" hidden><div class="save-row"><div><span id="save-state" role="status">Connecting…</span><p class="note" id="apply-note" role="status"></p><p class="note" id="save-why" role="status"></p>
          <div id="review" hidden><p class="note" id="review-text" role="status"></p><div class="actions"><button type="button" class="primary" id="review-keep">Keep mine</button><button type="button" id="review-take">Take theirs</button></div></div></div>

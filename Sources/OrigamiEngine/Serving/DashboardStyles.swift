@@ -190,10 +190,10 @@ enum DashboardStyles {
         .select svg { position: absolute; right: 12px; top: 50%; width: 12px; height: 12px; margin-top: -6px; pointer-events: none; stroke: var(--sig); fill: none; stroke-width: 1.5; }
         select:disabled { cursor: not-allowed; color: var(--ink-2); border-style: dashed; }
         .select:has(select:disabled) svg { stroke: var(--dim); }
-        input[type="text"], input[type="search"], textarea { font: 14px var(--mono); color: var(--ink); background: var(--panel); border: 1px solid var(--line-2); border-radius: 0; padding: 9px 12px;
+        input[type="text"], input[type="search"], input[type="number"], input[type="password"], textarea { font: 14px var(--mono); color: var(--ink); background: var(--panel); border: 1px solid var(--line-2); border-radius: 0; padding: 9px 12px;
           min-width: 0; flex: 1; transition: border-color .15s ease-out, box-shadow .15s ease-out; }
         @media (hover: hover) { input[type="text"]:hover, input[type="search"]:hover { border-color: var(--ink-2); } }
-        input[type="text"]:focus-visible, input[type="search"]:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; border-color: var(--sig); box-shadow: 0 0 0 1px var(--sig), 0 0 16px -4px rgba(var(--sig-rgb), .6); }
+        input[type="text"]:focus-visible, input[type="search"]:focus-visible, input[type="number"]:focus-visible, input[type="password"]:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; border-color: var(--sig); box-shadow: 0 0 0 1px var(--sig), 0 0 16px -4px rgba(var(--sig-rgb), .6); }
         input::placeholder { color: var(--dim); }
         input[type="radio"], input[type="checkbox"] { appearance: none; -webkit-appearance: none; flex: none; width: 14px; height: 14px; border: 1px solid var(--ink-2); background: var(--panel); vertical-align: -2px; cursor: pointer; margin: 0; }
         input[type="radio"] { border-radius: 50%; }
@@ -848,6 +848,16 @@ enum DashboardStyles {
         @media (max-width: 760px) {
           #health { grid-template-columns: minmax(0, 1fr); }
         }
+        /* Advanced: one row a setting, its control beside its name, what it does below. */
+        .adv-group { border: 0; padding: 0; margin: 0 0 22px; min-width: 0; }
+        .adv-group legend { font: 600 12px var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-2); padding: 0 0 8px; }
+        .adv-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 18rem); gap: 4px 16px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line-2); }
+        .adv-row > label code, .adv-control code { font-size: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
+        .adv-control { display: flex; gap: 8px; align-items: center; justify-content: flex-end; flex-wrap: wrap; min-width: 0; }
+        .adv-control input[type="text"], .adv-control input[type="number"], .adv-control input[type="password"], .adv-control select { width: 100%; min-width: 0; }
+        .adv-row .fhint { grid-column: 1 / -1; margin: 0; }
+        .adv-when { color: var(--ink-2); }
+        @media (max-width: 640px) { .adv-row { grid-template-columns: 1fr; } .adv-control { justify-content: flex-start; } }
         /* A finger gets a taller target than a pointer needs. */
         @media (pointer: coarse) { button.small, .measure, .auto, .sact button { min-height: 36px; } .q, .hmore > summary { width: 32px; height: 32px; } }
         @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

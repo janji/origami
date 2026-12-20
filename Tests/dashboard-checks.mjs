@@ -936,7 +936,7 @@ check(element("chip-text").textContent === "Ready" && run("liveState") === "read
 const pageIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
 const missingIds = [...new Set([...script.matchAll(/\$\("([a-z0-9_-]+)"\)/g)].map((m) => m[1]))].filter((id) => !pageIds.has(id));
 check(missingIds.length === 0, "every element the script names exists in the page" + (missingIds.length ? ": missing " + missingIds.join(", ") : ""));
-check(["run", "setup", "library", "settings"].every((v) => new RegExp('data-view="' + v + '"').test(html) && new RegExp('<div id="view-' + v + '"').test(html)), "Now, Setup, Models and Connect each have a tab and a view");
+check(["run", "setup", "library", "settings", "advanced"].every((v) => new RegExp('data-view="' + v + '"').test(html) && new RegExp('<div id="view-' + v + '"').test(html)), "Now, Setup, Models, Connect and Advanced each have a tab and a view");
 
 // Now: where a request's time went, the health lines and what they offer.
 run('reloading = false; applying = null; conflict = false; job = null; offline = false');
