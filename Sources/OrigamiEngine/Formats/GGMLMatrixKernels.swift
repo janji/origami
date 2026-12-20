@@ -81,6 +81,23 @@ package final class GGMLMatrixKernels {
             (pipeline, args, memory, groups, simdgroups) = try mulMV(
                 shape, type: type, width: width, outputs: outputs, rows: rows, variant: "")
         }
+        if !mm, (2...8).contains(rows), Self.multiRows, let name = multiName(type: type, width: width) {
+            // The same constants and threadgroups as mul_mv above, all rows in one threadgroup row.
+            let sg = simdgroups
+            let state = try self.pipeline(
+                "kernel_mul_mv_multi\(rows)_\(name)_f32", [(600, sg), (605, 0)], shorts: [602, 603, 604], simdgroups: sg)
+            let encoder = try willDispatch?(encoder, "mvmulti_\(type)") ?? encoder
+            KernelProfile.note(encoder, bytes: shape.weightBytes + shape.inputBytes + shape.outputBytes, detail: "\(width)x\(outputs)")
+            encoder.setComputePipelineState(state)
+            args.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+            encoder.setBuffer(weights, offset: weightOffset, index: 1)
+            encoder.setBuffer(input, offset: inputOffset, index: 2)
+            encoder.setBuffer(output, offset: outputOffset, index: 3)
+            encoder.setThreadgroupMemoryLength(rows * memory, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: groups.width, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: sg, depth: 1))
+            return
+        }
         let encoder = try willDispatch?(encoder, "\(mm ? "mm" : "mv")_\(type)") ?? encoder
         KernelProfile.note(encoder, bytes: shape.weightBytes + shape.inputBytes + shape.outputBytes, detail: "\(width)x\(outputs)")
         encoder.setComputePipelineState(pipeline)
@@ -91,6 +108,13 @@ package final class GGMLMatrixKernels {
         // Always set: the length is encoder state, and a kernel that uses none would inherit the previous dispatch's.
         encoder.setThreadgroupMemoryLength(max(memory, 16), index: 0)
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 32, height: simdgroups, depth: 1))
+    }
+
+    /// Whether `encode` runs 2 to 8 rows of Q8_0 or F32 (width a multiple of 4, at least 32) with each weight read once
+    /// for all rows (`kernel_mul_mv_multi*`, each row mul_mv's bits); off only to compare with mul_mv in benchmarks.
+    nonisolated(unsafe) package static var multiRows = true
+    private func multiName(type: Int, width: Int) -> String? {
+        type == 8 ? "q8_0" : type == 0 && width >= 32 && width % 4 == 0 ? "f32_4" : nil
     }
 
     /// Most matrices one `encodeBatch` dispatch takes (`ORIGAMI_MV_TABLE`).
@@ -308,6 +332,10 @@ package final class GGMLMatrixKernels {
     /// record's 640-wide down was 640 and 160 threadgroups of a few blocks each (`--bench-gather-tiles`: IQ4_NL about
     /// half the time, Q2_0 a tenth less); the IQ2/IQ3 types measured no faster in other tiles.
     nonisolated(unsafe) package static var gatherTiles: [Int: (simdgroups: Int, rows: Int)] = [20: (4, 8), 42: (4, 8)]
+    /// One row's mul_mv of a matrix of at least `wideOutputs` outputs (a vocabulary head) by ggml type: rows a threadgroup
+    /// (the `_r<rows>` kernels; simdgroups as ggml's). A row computes the same bits in any tile.
+    nonisolated(unsafe) package static var wideRows: [Int: Int] = [8: 8]
+    package static let wideOutputs = 65_536
 
     /// The threadgroups `encodeGathered` steps over for one matrix of `type` (ggml's mul_mv grid width for one row).
     package func gatherGroups(type: Int, width: Int, outputs: Int) throws -> Int {
@@ -420,6 +448,11 @@ package final class GGMLMatrixKernels {
         } else if Self.splits.contains(type), width / 32 < 32, 32 % (width / 32) == 0 {
             nr0 = 8
             split = true
+        }
+        if variant.isEmpty, rows == 1, outputs >= Self.wideOutputs, let wide = Self.wideRows[type], wide > 0, wide != nr0 {
+            name = "kernel_mul_mv_\(shape.kernel.name)_r\(wide)_f32"
+            smem = smem / nr0 * wide
+            nr0 = wide
         }
         if variant.hasPrefix("gather"), !split, let tile = Self.gatherTiles[type], tile.rows != nr0 || tile.simdgroups != sg {
             if tile.rows != nr0 { name = "kernel_mul_mv_\(variant)\(shape.kernel.name)_r\(tile.rows)_f32" }
@@ -1629,6 +1662,32 @@ package final class GGMLMatrixKernels {
                 ushort tiisg[[thread_index_in_simdgroup]],
                 ushort sgitg[[simdgroup_index_in_threadgroup]]) {
             kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+        }
+
+        // Origami: a wide matrix's tile (`wideRows`): more rows a threadgroup, each row's arithmetic unchanged, so its bits too.
+        [[host_name("kernel_mul_mv_q8_0_r8_f32")]]
+        kernel void kernel_mul_mv_q8_0_r8_f32(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem [[threadgroup(0)]],
+                uint3  tgpig[[threadgroup_position_in_grid]],
+                ushort tiisg[[thread_index_in_simdgroup]],
+                ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+            kernel_mul_mv_q8_0_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+        }
+        [[host_name("kernel_mul_mv_q8_0_r4_f32")]]
+        kernel void kernel_mul_mv_q8_0_r4_f32(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem [[threadgroup(0)]],
+                uint3  tgpig[[threadgroup_position_in_grid]],
+                ushort tiisg[[thread_index_in_simdgroup]],
+                ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+            kernel_mul_mv_q8_0_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
         }
 
         template<typename T0, typename T1, short NR0, typename args_t>
@@ -4288,5 +4347,188 @@ package final class GGMLMatrixKernels {
         ORIGAMI_MV_GATHER(iq3_s_r16, kernel_mul_mv_iq3_s_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         ORIGAMI_MV_GATHER(iq2_s_r8, kernel_mul_mv_iq2_s_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         ORIGAMI_MV_GATHER(iq2_s_r16, kernel_mul_mv_iq2_s_f32_impl<16, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        // Origami: R input rows (2 to 8, `args.nb11` bytes apart) of one matrix in one threadgroup row, a speculative
+        // verify step's: each weight block is read once for all R rows, and each row's partial sums, simd sums and
+        // threadgroup sum are made in kernel_mul_mv_<type>_f32's order (that kernel per row, the same expressions), so a
+        // row's bits are what that kernel gives it alone. Each row reduces through its own threadgroup memory.
+        template<short NR0, short R>
+        void kernel_mul_mv_multi_q8_0_f32_impl(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem,
+                uint3  tgpig,
+                ushort tiisg,
+                ushort sgitg) {
+            const short NSG = FC_mul_mv_nsg;
+
+            constexpr short NW = N_SIMDWIDTH;
+            constexpr short NQ = 8;
+
+            const int nb = args.ne00/QK8_0;
+            const int r0 = tgpig.x*NR0;
+
+            device const block_q8_0 * ax[NR0];
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                ax[row] = (device const block_q8_0 *) (src0 + MIN(r0 + row, args.ne01 - 1)*args.nb01);
+            }
+
+            float sumf[R][NR0];
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    sumf[r][row] = 0.f;
+                }
+            }
+
+            const short ix = tiisg/(NW/NQ);
+            const short il = tiisg%(NW/NQ);
+
+            const int ib0 = sgitg*NQ + ix;
+
+            device const float * yb = (device const float *) src1 + ib0*QK8_0 + il*NQ;
+
+            for (int ib = ib0; ib < nb; ib += NSG*NQ) {
+                int8_t q[NR0][NQ];
+                half d[NR0];
+                FOR_UNROLL (short row = 0; row < NR0; row++) {
+                    device const int8_t * qs = ax[row][ib].qs + il*NQ;
+                    FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                        q[row][i] = qs[i];
+                    }
+                    d[row] = ax[row][ib].d;
+                }
+
+                FOR_UNROLL (short r = 0; r < R; ++r) {
+                    device const float * yr = (device const float *) ((device const char *) yb + r*args.nb11);
+                    float yl[NQ];
+                    for (short i = 0; i < NQ; ++i) {
+                        yl[i] = yr[i];
+                    }
+
+                    for (short row = 0; row < NR0; row++) {
+                        float sumq = 0.f;
+                        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                            sumq += q[row][i] * yl[i];
+                        }
+
+                        sumf[r][row] += sumq*d[row];
+                    }
+                }
+
+                yb += NSG*NQ*QK8_0;
+            }
+
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                helper_mv_reduce_and_write<NR0>(
+                    (device float *) dst + (uint64_t)r*args.ne0, sumf[r], r0, args.ne01, tiisg, sgitg, shmem + r*NR0*NW*4);
+            }
+        }
+
+        template<short NR0, short R>
+        void kernel_mul_mv_multi_f32_f32_4_impl(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem,
+                uint3  tgpig,
+                ushort tiisg,
+                ushort sgitg) {
+            const short NSG = FC_mul_mv_nsg;
+
+            constexpr short NW = N_SIMDWIDTH;
+            constexpr short NB  = 32;
+            constexpr short NF  = 16;
+            constexpr short NF4 = NF/4;
+
+            const int nb = args.ne00/NB;
+            const int r0 = tgpig.x*NR0;
+
+            device const float  * ax [NR0];
+            device const float4 * ax4[NR0];
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                const uint64_t offset0 = MIN(r0 + row, args.ne01 - 1)*args.nb01;
+                ax [row] = (device const float  *) (src0 + offset0);
+                ax4[row] = (device const float4 *) (src0 + offset0);
+            }
+
+            float sumf[R][NR0];
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    sumf[r][row] = 0.f;
+                }
+            }
+
+            const short ix = tiisg/(NW/NF);
+            const short il = tiisg%(NW/NF);
+
+            const int ib0 = sgitg*NF + ix;
+
+            device const float4 * yb4 = (device const float4 *) src1 + (ib0*NB + il*NF)/4;
+
+            for (int ib = ib0; ib < nb; ib += NSG*NF) {
+                float4 x[NR0][NF4];
+                FOR_UNROLL (short row = 0; row < NR0; row++) {
+                    device const float4 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+                    FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                        x[row][i] = xb4[i];
+                    }
+                }
+
+                FOR_UNROLL (short r = 0; r < R; ++r) {
+                    device const float4 * yr4 = (device const float4 *) ((device const char *) yb4 + r*args.nb11);
+                    float4 yl4[NF4];
+                    for (short i = 0; i < NF4; ++i) {
+                        yl4[i] = yr4[i];
+                    }
+
+                    for (short row = 0; row < NR0; row++) {
+                        float sumq = 0.f;
+                        FOR_UNROLL (short i = 0; i < NF4; ++i) {
+                            sumq += dot(x[row][i], yl4[i]);
+                        }
+
+                        sumf[r][row] += sumq;
+                    }
+                }
+
+                yb4 += NSG*NF*NW/4;
+            }
+
+            for (int i = nb*NB + sgitg*NW + tiisg; i < args.ne00; i += NW*NSG) {
+                for (short row = 0; row < NR0; row++) {
+                    FOR_UNROLL (short r = 0; r < R; ++r) {
+                        device const float * y = (device const float *) (src1 + r*args.nb11);
+                        sumf[r][row] += ax[row][i] * y[i];
+                    }
+                }
+            }
+
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                helper_mv_reduce_and_write<NR0>(
+                    (device float *) dst + (uint64_t)r*args.ne0, sumf[r], r0, args.ne01, tiisg, sgitg, shmem + r*NR0*NW*4);
+            }
+        }
+
+        #define ORIGAMI_MV_MULTI(NAME, IMPL, NR0, R) \
+        [[host_name("kernel_mul_mv_multi" #R "_" #NAME "_f32")]] \
+        kernel void kernel_mul_mv_multi##R##_##NAME##_f32( \
+                constant ggml_metal_kargs_mul_mv & args [[buffer(0)]], \
+                device const char * src0 [[buffer(1)]], \
+                device const char * src1 [[buffer(2)]], \
+                device       char * dst [[buffer(3)]], \
+                threadgroup  char * shmem [[threadgroup(0)]], \
+                uint3  tgpig[[threadgroup_position_in_grid]], \
+                ushort tiisg[[thread_index_in_simdgroup]], \
+                ushort sgitg[[simdgroup_index_in_threadgroup]]) { \
+            IMPL<NR0, R>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
+        }
+        #define ORIGAMI_MV_MULTI_ALL(NAME, IMPL, NR0) \
+        ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 2) ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 3) ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 4) \
+        ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 5) ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 6) ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 7) \
+        ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 8)
+        ORIGAMI_MV_MULTI_ALL(q8_0, kernel_mul_mv_multi_q8_0_f32_impl, N_R0_Q8_0)
+        ORIGAMI_MV_MULTI_ALL(f32_4, kernel_mul_mv_multi_f32_f32_4_impl, 2)
         """#
 }

@@ -107,6 +107,14 @@ public final class GenerationDriver {
     }
     /// Requests that speculated, and their attempts / accepted drafts (status and diagnostics).
     package private(set) var speculationCounts = (requests: 0, attempts: 0, accepted: 0, fallbacks: 0)
+    /// Exact drafting (`ORIGAMI_QWEN_DRAFTER`: `mtp` with a loaded `speculation` head, or `lookup`): each drafted token is
+    /// read with the token before it in one verify step whose rows have plain decode's bits, and kept only when the
+    /// sampler, drawing as plain decode does, picks it; so replies are plain decode's, greedy or sampled.
+    package var exactDrafter: String? = ProcessInfo.processInfo.environment["ORIGAMI_QWEN_DRAFTER"].flatMap {
+        ["mtp", "lookup"].contains($0) ? $0 : nil
+    }
+    package private(set) var exactDraftingCounts = (rounds: 0, accepted: 0, paused: 0, fallbacks: 0)
+    let lookupDrafts = FamilyLookupDrafts()
     public init(
         executor: SerialExecutor, tokenizer: TokenizerStack, prefixReuse: PrefixReuseController? = nil,
         keepAlive: RequestGPUKeepAlive? = nil
@@ -327,8 +335,32 @@ public final class GenerationDriver {
             // a rejected draft; the controller compares measured costs (seconds) and acceptance.
             // A retry replaying reply tokens decodes them plainly.
             // JSON mode samples plainly: a draft's check would need the mask of the step after it.
-            let head =
-                quality.isExact && teacherTokens == nil && retry?.replay.isEmpty != false && constraint == nil ? speculation : nil
+            let speculates = quality.isExact && teacherTokens == nil && retry?.replay.isEmpty != false && constraint == nil
+            // Exact drafting (`ORIGAMI_QWEN_DRAFTER`) replaces the numeric pair step; `mtp` drafts with the loaded head.
+            // Not with `origami_attention` (its sums count accepted tokens only): the same tokens, a token at a time.
+            // shortcut: a non-exact level's pair step still runs and counts both rows; skip it too if those levels need it.
+            let drafter =
+                speculates && PinnedAttention.telemetry == nil
+                    && (exactDrafter == "lookup" || (exactDrafter == "mtp" && speculation != nil)) ? exactDrafter : nil
+            let head = speculates && drafter == nil ? speculation : nil
+            let draftHead = drafter == "mtp" ? speculation : nil
+            // A verify step waiting for the next sampled token: kept whole if it is the draft, else back to its first row.
+            var verifying: (token: Int, draft: Int, offset: Int, logits: [[Float]], hidden: [[Float]], first: SerialExecutor.PairSnapshot)?
+            var drafting = (plain: 0.0, round: 0.0, accepted: 1.0, rounds: 0, pausedUntil: 2, backoff: 32, off: false)
+            let draftingBefore = exactDraftingCounts
+            // Pay or stop: after four rounds, drafting pauses (backing off) while (1 + accepted drafts) plain steps do not
+            // take longer than a round.
+            func settleRound(kept: Int) {
+                drafting.accepted = 0.8 * drafting.accepted + 0.2 * Double(kept)
+                guard drafting.rounds >= 4, drafting.plain > 0 else { return }
+                if (1 + drafting.accepted) * drafting.plain > drafting.round {
+                    drafting.backoff = 32
+                } else {
+                    drafting.pausedUntil = output.ids.count + drafting.backoff
+                    drafting.backoff = min(512, 2 * drafting.backoff)
+                    exactDraftingCounts.paused += 1
+                }
+            }
             var teacher = teacherTokens.map { _ in TeacherAgreement() }
             var hidden = executor.lastHidden.last
             var chosen: Int?
@@ -340,7 +372,7 @@ public final class GenerationDriver {
             var attempts = 0
             var pausedUntil = 3
             var backoff = 32
-            if let head {
+            if let head = head ?? draftHead {
                 head.reset()
                 speculationCounts.requests += 1
                 let rows = executor.lastHidden
@@ -376,6 +408,44 @@ public final class GenerationDriver {
                     chosen = nil
                 }  // a forced token replaces a decided one too
                 if let retry { token = retry.token(output.ids.count, picked: token) }
+                if let v = verifying {
+                    verifying = nil
+                    let epoch = conversation.map { FastLateMissSkip.timelineEpoch($0.identity.arithmeticEpoch, quality: quality) }
+                    if token == v.draft {
+                        // The draft was read with the token before it: its row's logits are the next step's.
+                        exactDraftingCounts.accepted += 1
+                        decodeForwardScopes += 2
+                        if let conversation, let epoch {
+                            try conversation.committed(
+                                [v.token, v.draft],
+                                producing: [
+                                    try PrefillReadSchedule.decodeSegment(start: v.offset, arithmeticEpoch: epoch),
+                                    try PrefillReadSchedule.decodeSegment(start: v.offset + 1, arithmeticEpoch: epoch),
+                                ], state: state, logits: v.logits[1], replay: false)
+                        }
+                        if let draftHead {
+                            _ = try draftHead.step(
+                                embedding: executor.embeddingRow(v.draft), hidden: v.hidden[0], position: v.offset, cacheOnly: true
+                            ) { _, _, _ in [] }
+                        }
+                        logits = v.logits[1]
+                        hidden = v.hidden[1]
+                        settleRound(kept: 1)
+                        guard try emitSample(token) else { break }
+                        state.emittedButUnconsumed = nil
+                        if timeLimit.map({ Date() >= $0 }) == true { break }
+                        continue
+                    }
+                    // Any other token: keep the first row only, as if plain decode had read the token alone.
+                    try executor.restore(v.first, into: state)
+                    decodeForwardScopes += 1
+                    if let conversation, let epoch {
+                        try conversation.committed(
+                            [v.token], producing: [try PrefillReadSchedule.decodeSegment(start: v.offset, arithmeticEpoch: epoch)],
+                            state: state, logits: v.logits[0], replay: false)
+                    }
+                    settleRound(kept: 0)
+                }
                 guard try emitSample(token) else { break }
                 // Speculate when the controller expects it to pay (always for the first attempts, then by measurement,
                 // probing again after `backoff` tokens).
@@ -459,6 +529,41 @@ public final class GenerationDriver {
                 if timeLimit.map({ Date() >= $0 }) == true { break }
                 if output.ids.count < maximumOutput {
                     let offset = state.tokenCount
+                    // Exact drafting: read the token with a draft in one verify step; the commit waits for the next token.
+                    if let drafter, !drafting.off, forced.isEmpty, output.ids.count >= drafting.pausedUntil,
+                        output.ids.count + 1 < maximumOutput
+                    {
+                        let started = DispatchTime.now().uptimeNanoseconds
+                        var draft: Int?
+                        if drafter == "lookup" {
+                            draft = try lookupDrafts.draft(
+                                anchor: token, position: offset, history: prompt + output.ids.dropLast(), count: 1
+                            ).first
+                        } else if let draftHead, let last = hidden {
+                            let draftHidden = try draftHead.step(
+                                embedding: executor.embeddingRow(token), hidden: last, position: offset - 1, cacheOnly: false
+                            ) { try executor.mtpExperts($0, head: draftHead, ids: $1, weights: $2) }!
+                            let draftLogits = try executor.lmHead(draftHidden)
+                            draft = draftLogits.indices.max { draftLogits[$0] < draftLogits[$1] }
+                        }
+                        if let d = draft, !TokenizerStack.eos.contains(d) {
+                            do {
+                                try conversation?.admitGrowth(tokens: 2)
+                                let v = try executor.forwardDecodeVerify([token, d], state: state)
+                                verifying = (token, d, offset, v.logits, v.hidden, v.first)
+                                logits = v.logits[0]
+                                hidden = v.hidden[0]
+                                drafting.round = drafting.rounds == 0 ? elapsed(started) : 0.8 * drafting.round + 0.2 * elapsed(started)
+                                drafting.rounds += 1
+                                exactDraftingCounts.rounds += 1
+                                continue
+                            } catch let error as EngineError where error.code == "verify_unsupported" {
+                                exactDraftingCounts.fallbacks += 1
+                                drafting.off = true
+                                FileHandle.standardError.write(Data("origami: drafting off for this reply: \(error)\n".utf8))
+                            }
+                        }
+                    }
                     let plainStart = DispatchTime.now().uptimeNanoseconds
                     try conversation?.admitGrowth(tokens: 1)
                     // Dynamic dial: this step's knobs follow the model's confidence in the token it just produced
@@ -470,6 +575,10 @@ public final class GenerationDriver {
                         if output.ids.count > 1 {
                             plainSeconds = plainSeconds == 0 ? elapsed(plainStart) : 0.8 * plainSeconds + 0.2 * elapsed(plainStart)
                         }
+                    }
+                    if draftHead != nil { hidden = executor.lastHidden.last }
+                    if drafter != nil, output.ids.count > 1 {
+                        drafting.plain = drafting.plain == 0 ? elapsed(plainStart) : 0.8 * drafting.plain + 0.2 * elapsed(plainStart)
                     }
                     decodeForwardScopes += 1
                     if let conversation {
@@ -484,6 +593,8 @@ public final class GenerationDriver {
                         outputTokens: emittedTokens, decodeForwardScopes: decodeForwardScopes, scopeStart: offset, scopeTokens: 1)
                 }
             }
+            // Every loop exit decides a waiting verify step first (the next token is always sampled after one).
+            guard verifying == nil else { throw EngineError("A verify step was left undecided") }
             if head != nil {
                 logSpeculation(
                     hidden: hidden, attempts: attempts, acceptance: acceptance, pairSeconds: pairSeconds,
@@ -539,6 +650,14 @@ public final class GenerationDriver {
             countersPrefilled.logProfile(from: countersStarted, phase: "prompt", tokens: prompt.count, unit: "prompt token")
             countersGenerated.logProfile(from: countersPrefilled, phase: "reply", tokens: output.ids.count, unit: "token")
             for (key, value) in verifierProbe { result.phaseCounters["verifier_probe." + key] = value }
+            if drafter != nil {
+                let now = exactDraftingCounts
+                result.phaseCounters["decode.speculation_rounds"] = Double(now.rounds - draftingBefore.rounds)
+                result.phaseCounters["decode.speculation_drafted"] = Double(now.rounds - draftingBefore.rounds)
+                result.phaseCounters["decode.speculation_accepted"] = Double(now.accepted - draftingBefore.accepted)
+                result.phaseCounters["decode.speculation_paused"] = Double(now.paused - draftingBefore.paused)
+                result.phaseCounters["decode.speculation_fallbacks"] = Double(now.fallbacks - draftingBefore.fallbacks)
+            }
             if quality.delayedExperts != nil {
                 result.phaseCounters["request.delayed_capacity_refusals"] = Double(executor.delayedExpertCounters.capacityRefusals)
             }

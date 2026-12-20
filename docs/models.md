@@ -423,20 +423,21 @@ Every model offers the same ladder, from the model's own replies to the most sho
 | `exact` (default) | the model's own replies; the slowest |
 | `dynamic` | takes shortcuts only where the model is sure of the next word; between exact and fast |
 | `fast` | takes the shortcut everywhere; replies differ slightly |
-| `fastest` | the most shortcuts; replies differ most. Only where it stayed usable: Qwen |
+| `fastest` | the most shortcuts; replies differ most. Only where it stayed usable: Qwen and NemoChonk |
 
 | Model | Levels offered | Measured effect |
 |---|---|---|
 | Qwen3.8-Flash-Next | `exact`, `dynamic`, `fast`, `fastest` | `fast` and `fastest` took 62–71% less time than exact; on the most recent 14-task check exact solved 12, `fast` 10 and `fastest` 9 |
 | GLM-5.3-Flash | `exact`, `dynamic`, `fast` | `fast` took 34–42% less time, every task right (`fastest` rambled and wrote reasoning after `</think>`, so GLM does not offer it) |
 | DeepSeek-V4.1-Flash | `exact`, `dynamic`, `fast` | `dynamic` took about 30% less time, every task right, one reply of 14 with reasoning after `</think>`; `fast` is faster still, but got one task of 14 wrong and wrote reasoning after `</think>` twice |
+| NemoChonk (Mistral 5 Nano and Flash) | `exact`, `dynamic`, `fast`, `fastest` | on Nano, `fast` and `fastest` took about 44% less time a token than exact (103 and 102 ms against 183), with no flipped word where exact was sure; of the 12-task check exact solved 12, `fast` 11 and `fastest` 12. Flash not yet measured |
 
 On Qwen and GLM, `dynamic` stayed right on every task and was slower than `fast`; its speed against exact is not yet
 published here. The evidence is short checkable tasks (answers scored right or wrong: ten short tasks and four coding
 and long-form ones per model) on one Mac, an M2 Pro with 32 GB reading the models from an external SSD. Treat it as a
 guide, not a guarantee.
 
-What the shortcuts are, on Qwen and GLM:
+What the shortcuts are, on Qwen, GLM and NemoChonk:
 
 - `fast`: an expert under 10% of the routing weight is left out when it is not in memory;
 - `fastest`: the `fast` skip, and an expert still being read is left out;
@@ -491,6 +492,11 @@ Each knob is also a setting of its own, applied on top of the level:
 Two request fields compare a level with exact:
 
 - `"origami_return_tokens": true` puts the reply's token IDs in `usage.origami_tokens`.
+- `"origami_attention": true` puts in `usage.origami_attention` how much attention the reply (`gen_mass`, `gen_peak`,
+  `gen_selected`) and the prompt tokens read for it (`pre_mass`, `pre_selected`) gave each message of the prompt, the
+  tool declarations and the reply itself, from the model's own softmax weights over the positions its attention
+  layers selected (`by_source`: per indexer layer). Positions every query attends anyway (a fixed window, rows that
+  still select everything) are not counted. Replies are unchanged; the field costs a little time only when set.
 - `"origami_teacher_tokens": [ids…]` forces the reply along those tokens (for example exact's reply). At each
   position the decode scores its own greedy pick against the given token, then continues from the given one.
   `usage.origami_teacher` reports `positions`, `agreed` and `first_difference`; top-1 agreement is

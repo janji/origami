@@ -8,9 +8,9 @@ import Metal
 /// Output: ids [rows][2051] uint32 (unused tail 0xffffffff), counts [rows], one exception flag.
 /// Counts are bounded by construction even on a malformed sort result; the
 /// transaction must inspect exceptions before publishing dependent state.
-final class QSADeviceSelection {
+package final class QSADeviceSelection {
     /// A selection encoded into `command`; its buffers stay caller-owned until the command joins.
-    struct Encoded {
+    package struct Encoded {
         let command: MTLCommandBuffer
         let ids, counts, exceptions: MTLBuffer
         let rows, keys: Int
@@ -28,8 +28,11 @@ final class QSADeviceSelection {
     }
     private let device: MTLDevice, selector: BatchedTopIndices
     private let mask, expand, dense: MTLComputePipelineState
+    /// On the radix path the selection reads the scores through the causal mask (`encodeTopIndices`'s `positions`)
+    /// instead of a masked copy first: the same pairs. The twin check turns it off.
+    package var fusesMask = true
 
-    init(device: MTLDevice, selector: BatchedTopIndices) throws {
+    package init(device: MTLDevice, selector: BatchedTopIndices) throws {
         self.device = device
         self.selector = selector
         let options = MTLCompileOptions()
@@ -47,7 +50,7 @@ final class QSADeviceSelection {
         guard expand.maxTotalThreadsPerThreadgroup >= 256 else { throw EngineError("QSA position sort requires256threads") }
     }
 
-    func encode(
+    package func encode(
         _ command: MTLCommandBuffer, positions: [Int], keys: Int, positionsBuffer: MTLBuffer,
         scores: MTLBuffer?, masked: MTLBuffer?, first: MTLBuffer?, second: MTLBuffer?,
         ids: MTLBuffer, counts: MTLBuffer, exceptions: MTLBuffer
@@ -91,14 +94,17 @@ final class QSADeviceSelection {
                 MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             e.endEncoding()
         } else {
-            let e = try encoder(mask, [scores!, positionsBuffer, masked!])
-            e.dispatchThreads(
-                MTLSize(width: rows * (keys / 4), height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: min(256, mask.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-            e.endEncoding()
+            let fused = fusesMask && keys / 4 >= selector.radixMinimumColumns
+            if !fused {
+                let e = try encoder(mask, [scores!, positionsBuffer, masked!])
+                e.dispatchThreads(
+                    MTLSize(width: rows * (keys / 4), height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: min(256, mask.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+                e.endEncoding()
+            }
             let pairs = try selector.encodeTopIndices(
-                command, scores: masked!, first: first!, second: second,
-                rows: rows, columns: keys / 4, count: 512)
+                command, scores: fused ? scores! : masked!, first: first!, second: second,
+                rows: rows, columns: keys / 4, count: 512, positions: fused ? positionsBuffer : nil)
             let finish = try encoder(expand, [pairs, positionsBuffer, ids, counts, exceptions])
             finish.dispatchThreadgroups(
                 MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))

@@ -592,18 +592,24 @@ func familyExpertSlabWaitsForReclaim() throws {
         "the denial counted released pages as overhead: \(ledger.physicalOverheadBytes) of \(ledger.ceiling)")
 }
 
-func poolModelFixture(_ family: ModelFamily, in folder: URL, experts: Int = 2) throws -> URL {
+func poolModelFixture(_ family: ModelFamily, in folder: URL, experts: Int = 2, perToken: Int = 1, expertType: Int = 0) throws -> URL {
     let architecture = family == .deepseek ? "deepseek41" : "glm5-next"
     var config: [String: Any] = [
         "model_type": family == .deepseek ? "deepseek_v41" : "glm5_next", "num_hidden_layers": 1,
-        "hidden_size": 32, "vocab_size": 32, "n_routed_experts": experts, "num_experts_per_tok": 1, "moe_intermediate_size": 32,
+        "hidden_size": 32, "vocab_size": 32, "n_routed_experts": experts, "num_experts_per_tok": perToken, "moe_intermediate_size": 32,
         "hc_mult": 4, "hc_sinkhorn_iters": 3, "num_attention_heads": 1, "q_lora_rank": 8, "index_n_heads": 1,
         "index_head_dim": 8, "index_topk": 8, "max_position_embeddings": 8192,
     ]
     var tensors: [(String, [Int], Int)] = []
     var data: [String: Data] = [:]
-    func add(_ name: String, _ shape: [Int], ones: Bool = false) {
-        tensors.append((name, shape, 0))
+    var random = MatrixRandom(state: 0x900D_0001)
+    func add(_ name: String, _ shape: [Int], ones: Bool = false, type: Int = 0) {
+        tensors.append((name, shape, type))
+        // Quantized experts (decode groups them, as the real builds' do): random blocks.
+        guard type == 0 else {
+            data[name] = Data(randomGGMLBlocks(type, values: shape.reduce(1, *), &random))
+            return
+        }
         let values = (0..<shape.reduce(1, *)).map { ones ? Float(1) : Float(($0 * 13 + name.utf8.count) % 23 - 11) / 128 }
         data[name] = values.withUnsafeBytes { Data($0) }
     }
@@ -624,7 +630,7 @@ func poolModelFixture(_ family: ModelFamily, in folder: URL, experts: Int = 2) t
     add("blk.0.indexer.proj.weight", [1, 32])
     add("blk.0.ffn_gate_inp.weight", [experts, 32])
     for part in ["gate", "up", "down"] {
-        add("blk.0.ffn_\(part)_exps.weight", [experts, 32, 32])
+        add("blk.0.ffn_\(part)_exps.weight", [experts, 32, 32], type: expertType)
         add("blk.0.ffn_\(part)_shexp.weight", [32, 32])
     }
     if family == .deepseek {

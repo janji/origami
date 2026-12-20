@@ -1563,6 +1563,152 @@ extension SerialExecutor {
         return (logits, hidden)
     }
 
+    /// Exact drafting's verify step (`ORIGAMI_QWEN_DRAFTER`): the pending token and one draft, each row through the
+    /// one-row decode kernels on its own decode workspace (so each row has plain decode's bits), layer by layer: row 0's
+    /// attention, router and shared expert, published, then row 1's on top of it, then both rows' experts from one window
+    /// over their union and both mixes in one command. Returns both rows' logits and final residuals and `first`, the
+    /// state after row 0 alone (`restore` it to keep only the first row). Throws `verify_unsupported` (state restored)
+    /// where plain decode would take another path (a flagged layer, a file-backed context, a non-exact level).
+    package func forwardDecodeVerify(_ ids: [Int], state: SequenceState) throws -> (
+        logits: [[Float]], hidden: [[Float]], first: PairSnapshot
+    ) {
+        guard ids.count == 2, let schedule = wholeSchedule, let execution = expertExecution, execution.isDecodePhase,
+            active == state.id, !executingScope, requestDial.isExact, fastLateMissSkipTau == nil,
+            state.pageArena?.fileStore == nil, state.tokenCount + 2 <= state.capacity
+        else {
+            throw EngineError("Verify step unavailable here", code: "verify_unsupported")
+        }
+        do {
+            try QwenPairSchedule.requireUnionCapacity(execution.configuration, earlyDemand: schedule.earlyDemand != nil)
+        } catch {
+            throw EngineError("Verify step: \(error)", code: "verify_unsupported")
+        }
+        if let pending = state.emittedButUnconsumed {
+            guard pending == ids[0] else { throw EngineError("The pending generated token must be consumed exactly once") }
+        }
+        try state.validate()
+        let before = pairSnapshot(state)
+        attachGrowth()
+        executingScope = true
+        defer { executingScope = false }
+        do {
+            return try autoreleasepool { try verifyRows(ids, state: state, before: before, schedule: schedule, execution: execution) }
+        } catch {
+            try? schedule.joinAll()
+            try restore(before, into: state)
+            if error is IOOperationCancelled { throw error }
+            throw EngineError("Verify step fell back: \(error)", code: "verify_unsupported")
+        }
+    }
+
+    private func verifyRows(
+        _ ids: [Int], state: SequenceState, before: PairSnapshot, schedule: WholeExecutionSchedule, execution: ExpertExecution
+    ) throws -> (logits: [[Float]], hidden: [[Float]], first: PairSnapshot) {
+        func unsupported(_ why: String) -> EngineError { EngineError("Verify step: \(why)", code: "verify_unsupported") }
+        try schedule.beginScope(decode: true)
+        defer {
+            try? schedule.joinAll()
+            schedule.endScope()
+        }
+        try boundary()
+        let tiles = [try schedule.decodeTile(0), try schedule.decodeTile(1)]
+        let s = ModelLayout.shape
+        try weights.enterLayer(nil)
+        for row in 0..<2 {
+            let embedding = try weights.embedding([ids[row]])
+            for branch in 0..<s.streams { try schedule.copy(embedding, to: tiles[row][.residual], offset: branch * s.hidden * 4) }
+        }
+        // Each row's PLE history is the one plain decode gives it: the state's last two tokens, then the row's own.
+        let histories = [before.history + [Int64(ids[0])], Array((before.history + [Int64(ids[0])]).suffix(2)) + [Int64(ids[1])]]
+        var first = (gdn: state.gdn, qsa: state.qsa, ple: state.ple)
+        for layer in 0..<s.layers {
+            try boundary()
+            try autoreleasepool {
+                try weights.enterLayer(layer)
+                guard let owner = try weights.acquireWholeLayerWeights(layer: layer) else {
+                    throw unsupported("layer \(layer) has no whole owner")
+                }
+                var routings: [[Int]] = []
+                for (row, t) in tiles.enumerated() {
+                    if layer == 1 {
+                        let old = try schedule.read(t[.result], count: s.wide)
+                        let extra = try ple.call(old, history: histories[row], newCount: 1, state: &state.ple)
+                        try schedule.copy(zip(old, extra).map { LayerArithmetic.round($0 + $1) }, to: t[.residual])
+                        if row == 0 { first.ple = state.ple }
+                    }
+                    t.clearFlags()
+                    var command = try schedule.command("verify-attention-router")
+                    let mirror =
+                        layer % 4 == 3 && state.pageArena == nil ? try math.wholeDecodeMirror(layer: layer, requestID: state.id) : nil
+                    let paged =
+                        layer % 4 == 3 && state.pageArena != nil ? try math.wholePagedStorage(layer: layer, requestID: state.id) : nil
+                    let pending = try schedule.layer.encodeAttentionRouter(
+                        &command, residual: layer <= 1 ? t[.residual] : t[.result], weights: owner,
+                        state: state, mirror: mirror, paged: paged, workspace: t)
+                    var published = false
+                    defer { if !published { try? pending.discard() } }
+                    try schedule.layer.encodeShared(command, weights: owner, workspace: t)
+                    try schedule.joined(command, shouldContinue: shouldContinue)
+                    guard try !pending.requiresReplay() else { throw unsupported("layer \(layer) needs the original path") }
+                    routings.append(try pending.routing().ids[0])
+                    // Row 1's attention reads row 0's published state, as the next plain step would.
+                    try pending.publish(state: state)
+                    published = true
+                    if row == 0 {
+                        first.gdn[layer] = state.gdn[layer]
+                        first.qsa[layer] = state.qsa[layer]
+                    }
+                }
+                let union = Array(Set(routings[0] + routings[1])).sorted()
+                let window = try execution.makeWindow(
+                    layer: layer, experts: union, historyRow: routings[0], shouldContinue: shouldContinue)
+                defer { window.close() }
+                try window.consumeUnion { buffers in
+                    let record = Dictionary(
+                        uniqueKeysWithValues: zip(union, buffers.map { GatheredExpertDecode.Record(buffer: $0.buffer, offset: $0.offset) }))
+                    let command = try schedule.command("verify-experts")
+                    for (row, t) in tiles.enumerated() {
+                        let sorted = routings[row].sorted()
+                        try schedule.gathered.encodeRegion(
+                            command, inputBF16: t[.mixedMoEBF16], weights: t[.routerWeights],
+                            records: sorted.map { record[$0]! }, canonicalRanks: sorted.map { routings[row].firstIndex(of: $0)! },
+                            output: t[.routed], buffers: t.experts)
+                        try schedule.layer.encodeMix(command, workspace: t)
+                    }
+                    try schedule.joined(command, shouldContinue: shouldContinue)
+                }
+                for t in tiles where schedule.flagged(t, [.sharedFlags, .combinationFlags, .finalInjectionFlags]) {
+                    throw unsupported("layer \(layer) flagged a replay")
+                }
+            }
+        }
+        // The readout plain decode's last step runs, row by row.
+        try weights.enterLayer(nil)
+        var logits: [[Float]] = []
+        var hidden: [[Float]] = []
+        for t in tiles {
+            let residual = try schedule.read(t[.result], count: s.wide)
+            if let readoutWeights = try weights.acquireDecodeReadoutWeights(),
+                let fast = try schedule.runDecodeReadout(from: t, weights: readoutWeights, shouldContinue: shouldContinue)
+            {
+                logits.append(fast)
+            } else {
+                let mixed = try math.hyperConnection(residual: residual, base: "model.hyper_connection_mixer", useCombine: false).mixed
+                logits.append(try weights.linear(mixed, name: "lm_head"))
+            }
+            hidden.append(residual)
+        }
+        if captureHiddenRows > 0 { lastHidden = [hidden[1]] }
+        state.history = Array((before.history + ids.map(Int64.init)).suffix(2))
+        state.tokenCount += 2
+        state.emittedButUnconsumed = nil
+        try state.validate()
+        try boundary()
+        let kept = PairSnapshot(
+            tokenCount: before.tokenCount + 1, history: Array(histories[0].suffix(2)), gdn: first.gdn, qsa: first.qsa, ple: first.ple)
+        return (logits, hidden, kept)
+    }
+
     private func forwardWholeDecode(
         _ id: Int, state: SequenceState, maximumLayers: Int, returnLogits: Bool,
         schedule: WholeExecutionSchedule, execution: ExpertExecution

@@ -65,10 +65,11 @@ private struct Random {
     mutating func float() -> Float { Float(next() >> 40) / Float(1 << 23) - 1 }
 }
 
-/// index_select (radix select, runs written by every thread) against the previous bisection with one writing thread:
-/// DeepSeek's compressed rows (20,480 and 10,240 entries, top 512, offset by the ring) and GLM's pools (width 4 with
-/// the tail), with fewer, as many and more entries visible than the top, several rows a dispatch, scores with many
-/// ties, -inf runs (masked candidate blocks), all -inf, all equal, and NaNs; 1,024, 256 and 32 threads a row.
+/// index_select (radix select, segments written by every simdgroup) against the previous bisection with one writing
+/// thread: DeepSeek's compressed rows (20,480 and 10,240 entries, top 512, offset by the ring), NemoChonk's (100,003
+/// entries, top 2,048) and GLM's pools (width 4 with the tail), with fewer, as many and more entries visible than the
+/// top, several rows a dispatch, scores with many ties, -inf runs (masked candidate blocks), all -inf, all equal, and
+/// NaNs; 1,024, 1,000 (a partial simdgroup), 256 and 32 threads a row.
 func familyIndexSelectMatchesPrevious() throws {
     let k = try Previous()
     var random = Random(state: 0x2545_F491_4F6C_DD1D)
@@ -89,6 +90,7 @@ func familyIndexSelectMatchesPrevious() throws {
         (20480, 1, 512, 512, 20479, 0, 1, 384, 1), (10240, 2, 512, 512, 20479, 0, 1, 384, 1), (20480, 1, 512, 512, 19000, 0, 1, 384, 3),
         (700, 1, 512, 512, 300, 0, 1, 384, 2), (512, 1, 512, 512, 511, 0, 1, 384, 1), (513, 1, 512, 512, 512, 0, 1, 384, 1),
         (5000, 4, 128, 515, 19999, 1, 4, 0, 1), (5000, 4, 128, 515, 19990, 1, 4, 0, 4), (40, 4, 128, 515, 150, 1, 4, 0, 3),
+        (100_003, 1, 2048, 2048, 99_990, 0, 1, 0, 3),
     ]
     var checked = 0
     for (entries, pool, top, selected, first, tail, width, offset, rows) in cases {
@@ -102,7 +104,7 @@ func familyIndexSelectMatchesPrevious() throws {
             try k.previous(
                 "previous_index_select", [input, expected], ints: ints, grid: MTLSize(width: rows, height: 1, depth: 1),
                 group: MTLSize(width: 256, height: 1, depth: 1))
-            for threads in [1024, 256, 32] {
+            for threads in [1024, 1000, 256, 32] {
                 let got = k.filled(rows * selected)
                 try k.current(
                     "index_select", [input, got], ints: ints, grid: MTLSize(width: rows, height: 1, depth: 1),
@@ -116,7 +118,7 @@ func familyIndexSelectMatchesPrevious() throws {
             }
         }
     }
-    guard checked == cases.count * 6 * 3 else { throw EngineError("index_select: \(checked) cases run") }
+    guard checked == cases.count * 6 * 4 else { throw EngineError("index_select: \(checked) cases run") }
 }
 
 /// index_scores (eight heads as independent sums) against the previous one sum a head: DeepSeek's indexer (32 heads of
@@ -174,6 +176,68 @@ func familyIndexScoresTiledMatchesIndexScores() throws {
             grid: MTLSize(width: (rows + 15) / 16, height: (entries + 31) / 32, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
         guard k.bits(got, rows * entries) == k.bits(expected, rows * entries) else {
             throw EngineError("index_scores_tiled4 differs from index_scores: \(entries) entries of pool \(pool), \(rows) rows at \(first)")
+        }
+    }
+}
+
+/// index_scores_tiled8 and index_scores_tiled8_masked (4 rows x 32 entries a threadgroup, keys through threadgroup
+/// memory) against index_scores and index_scores_masked on DeepSeek's and GLM's indexers (32 heads of 128) and 8 and 16
+/// heads: pools 1, 2 and 4, 1, 7 and 256 rows, entries not multiples of the tile, rows whose later entries are not yet
+/// visible and whole tiles no row sees; masked with every block kept, none, some (rows with none among them) and one in
+/// eight, and index_scores_masked_packed against index_scores_masked the same way with blocks of 8, 4 and 32.
+func familyIndexScoresTiled8MatchesIndexScores() throws {
+    let k = try Previous()
+    var random = Random(state: 0x2545_F491_4F6C_DD1D)
+    // (heads, entries, pool, first position, rows)
+    let cases: [(Int, Int, Int, Int, Int)] = [
+        (32, 16_389, 1, 16_133, 256), (32, 8_197, 2, 16_390, 7), (32, 8_195, 4, 32_779, 256), (32, 2_000, 1, 1_999, 1),
+        (32, 5_003, 4, 3_000, 256), (32, 31, 1, 0, 7), (16, 1_001, 2, 1_900, 7), (8, 777, 1, 700, 256),
+    ]
+    for (heads, entries, pool, first, rows) in cases {
+        let q = k.buffer((0..<rows * heads * 128).map { _ in random.float() })
+        let keys = k.buffer((0..<entries * 128).map { _ in random.float() })
+        let w = k.buffer((0..<rows * heads).map { _ in random.float() })
+        let plain = [Int32(heads), 128, Int32(entries), Int32(pool), Int32(first)]
+        let oldGrid = MTLSize(width: (entries + 63) / 64, height: rows, depth: 1)
+        let oldGroup = MTLSize(width: 64, height: 1, depth: 1)
+        let grid = MTLSize(width: (rows + 3) / 4, height: (entries + 31) / 32, depth: 1)
+        let group = MTLSize(width: 128, height: 1, depth: 1)
+        let expected = k.filled(rows * entries)
+        let got = k.filled(rows * entries)
+        try k.current("index_scores", [q, keys, w, expected], ints: plain, grid: oldGrid, group: oldGroup)
+        try k.current("index_scores_tiled8", [q, keys, w, got], ints: plain + [Int32(rows)], grid: grid, group: group)
+        guard k.bits(got, rows * entries) == k.bits(expected, rows * entries) else {
+            throw EngineError(
+                "index_scores_tiled8 differs from index_scores: \(heads) heads, \(entries) entries of pool \(pool), \(rows) rows at \(first)"
+            )
+        }
+        for (size, pattern) in [(8, "all"), (8, "none"), (8, "some"), (8, "sparse"), (4, "some"), (32, "sparse")] {
+            let blocks = (entries + size - 1) / size
+            let stride = blocks + 3
+            let keep = k.buffer(
+                (0..<rows * stride).map { i in
+                    switch pattern {
+                    case "all": return 1
+                    case "none": return 0
+                    case "sparse": return random.next() % 8 == 0 ? 1 : 0
+                    default: return i / stride % 3 == 1 || random.next() % 4 != 0 ? 0 : 1
+                    }
+                })
+            let masked = plain + [Int32(size), Int32(stride)]
+            let expected = k.filled(rows * entries)
+            try k.current("index_scores_masked", [q, keys, w, expected, keep], ints: masked, grid: oldGrid, group: oldGroup)
+            let packedGrid = MTLSize(width: (blocks + 127) / 128, height: rows, depth: 1)
+            for (name, kernelGrid) in [("index_scores_tiled8_masked", grid), ("index_scores_masked_packed", packedGrid)] {
+                if name == "index_scores_tiled8_masked" && size != 8 { continue }
+                let got = k.filled(rows * entries)
+                try k.current(
+                    name, [q, keys, w, got, keep], ints: plain + [Int32(rows), Int32(size), Int32(stride)], grid: kernelGrid, group: group)
+                guard k.bits(got, rows * entries) == k.bits(expected, rows * entries) else {
+                    throw EngineError(
+                        "\(name) differs from index_scores_masked: \(heads) heads, \(entries) entries of pool \(pool), \(rows) rows at \(first), blocks of \(size), \(pattern) kept"
+                    )
+                }
+            }
         }
     }
 }

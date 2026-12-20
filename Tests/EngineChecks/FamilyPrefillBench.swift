@@ -19,12 +19,22 @@ import OrigamiEngine
 func familyPrefillBench(_ arguments: [String]) throws {
     guard let name = arguments.first, ["glm", "deepseek", "nemochonk"].contains(name) else {
         throw EngineError(
-            "Usage: engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer|late|decode|decode-layer][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
+            "Usage: engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer|late|decode|decode-layer][,verify][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
         )
     }
     let tokens = arguments.count > 1 ? Int(arguments[1]) ?? 2_500 : 2_500
     let runs = arguments.count > 2 ? Int(arguments[2]) ?? 3 : 3
-    let profiling = arguments.count > 3 ? arguments[3] : nil
+    // `ab` (alternate runs without and with `readsAcrossLayers`, A B A B), `noacross` (every run without it), `pool=MB`
+    // (the expert pool), `cold` (the pool emptied before each run, so its experts are read) and `rate=GB/s` (reads paced
+    // as from a drive of that speed, `FamilyExperts.benchDriveRates`) may come in place of a profile.
+    let options = arguments.count > 3 ? arguments[3].split(separator: ",").map(String.init) : []
+    let profiling =
+        options.first.map { ["fine", "layer", "late"].contains($0) || $0.hasPrefix("decode") } == true ? arguments[3] : nil
+    let alternates = options.contains("ab")
+    let pool = options.first { $0.hasPrefix("pool=") }.flatMap { UInt64($0.dropFirst(5)) }.map { $0 << 20 }
+    let rate = options.first { $0.hasPrefix("rate=") }.flatMap { Double($0.dropFirst(5)) }.map { $0 * 1e9 }
+    FamilyExperts.benchDriveRates = rate.map { ($0, $0) }
+    defer { FamilyExperts.benchDriveRates = nil }
     guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("No Metal device") }
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-prefill-bench-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -37,14 +47,20 @@ func familyPrefillBench(_ arguments: [String]) throws {
     try autoreleasepool {
         let weights = try FamilyWeights(gguf: GGUFSource(path), device: device)
         let routed = weights.gguf.tensors.values.filter { $0.name.contains("_exps.") }.reduce(0) { $0 + Int($1.length) }
-        let budget = min(UInt64(routed), ProcessInfo.processInfo.physicalMemory * 35 / 100)
+        let budget = pool ?? min(UInt64(routed), ProcessInfo.processInfo.physicalMemory * 35 / 100)
         let model = try makeFamilyModel(weights, expertBudget: budget, context: (tokens + 2_047) / 2_048 * 2_048 + 2_048) { _ in }
         let runner = model as! FamilyRunner
+        runner.readsAcrossLayers = !options.contains("noacross")
         var rng = SyntheticBenchRNG(state: 0xBE7C_0001)
         let prompt = (0..<tokens).map { _ in Int(rng.next() % UInt64(weights.geometry.vocab)) }
         // `late` profiles only the prompt's last call, of 2,048 rows (`fine` keeps every call's samples and fails above
         // ~2,500 tokens), and prints a digest of its logits.
         func read(lastCall: FamilyGPUProfile? = nil) throws -> (wall: Double, timing: FamilyRunner.Timing) {
+            if options.contains("cold") {
+                let full = runner.experts.budget
+                runner.experts.setLimit(bytes: 0)
+                runner.experts.setLimit(bytes: full)
+            }
             try model.reset()
             try runner.beginPrefill()
             let before = runner.timing
@@ -81,20 +97,26 @@ func familyPrefillBench(_ arguments: [String]) throws {
         if runs > 0 || profiling != "late" { _ = try read() }
         for run in 0..<runs {
             runner.resetLongestBuffer()
+            if alternates { runner.readsAcrossLayers = run % 2 == 1 }
+            let before = runner.experts.counters
             let (wall, t) = try read()
+            let after = runner.experts.counters
             print(
                 String(
-                    format: "run %d: wall %.3f s, gpu busy %.3f s, gpu wait %.3f s, read wait %.3f s, buffers %d, longest %.1f ms",
-                    run, wall, t.gpu, t.gpuWait, t.reads, t.commits, t.longest * 1000)
+                    format: "run %d%@: wall %.3f s, gpu busy %.3f s, gpu wait %.3f s, read wait %.3f s, buffers %d, longest %.1f ms",
+                    run, alternates ? (runner.readsAcrossLayers ? " B" : " A") : "", wall, t.gpu, t.gpuWait, t.reads, t.commits,
+                    t.longest * 1000)
+                    + ", misses \(after.misses - before.misses), read ahead \(after.readAheads - before.readAheads)"
                     + " (\(t.longestStep)), \(t.overBound) over \(Int(CommandBudget.seconds * 1000)) ms")
         }
         guard let profiling else { return }
         if profiling.hasPrefix("decode") {
             // `decode,gap=17,keepalive`: a 17 ms pause before each layer's experts (as a read leaves; `spin`: spun through), under
-            // the request keep-alive (`keepalive-short` its short poll).
+            // the request keep-alive (`keepalive-short` its short poll); counted from NemoChonk's early demand (`late`: off).
             let options = profiling.split(separator: ",").map(String.init)
             runner.benchReadGap = (options.first { $0.hasPrefix("gap=") }.flatMap { Double($0.dropFirst(4)) } ?? 0) / 1000
             runner.benchGapSpins = options.contains("spin")
+            if options.contains("late") { FamilyRunner.demandsEarly = false }
             let policy = options.compactMap {
                 ["keepalive": RequestGPUKeepAlive.Policy.original, "keepalive-short": .shortRegisterAttention][$0]
             }.first
@@ -111,7 +133,9 @@ func familyPrefillBench(_ arguments: [String]) throws {
             print(
                 "decode: gap \(runner.benchReadGap * 1000) ms a layer\(runner.benchGapSpins ? " (spun)" : ""), keep-alive \(policy.map(\.rawValue) ?? "off")"
             )
-            try familyDecodeBench(model: model, runner: runner, device: device, tokens: 32, byLayer: options[0] == "decode-layer")
+            try familyDecodeBench(
+                model: model, runner: runner, device: device, tokens: 32, byLayer: options[0] == "decode-layer",
+                verify: options.contains("verify"))
             return
         }
         let profile = try FamilyGPUProfile(device: device) { step, kernel, matrix in
@@ -156,8 +180,13 @@ func familyPrefillBench(_ arguments: [String]) throws {
 
 /// `decode` / `decode-layer` in place of a profile: after the prompt, `tokens` decode tokens (one row each, every
 /// expert resident in the bench's pool) with the engine's counters per token, then one profiled pass by class (by layer
-/// with `decode-layer`). Wall less GPU busy is the GPU's idle time a token.
-private func familyDecodeBench(model: FamilyModel, runner: FamilyRunner, device: MTLDevice, tokens: Int, byLayer: Bool) throws {
+/// with `decode-layer`). Wall less GPU busy is the GPU's idle time a token. With `verify` (NemoChonk) instead of that
+/// pass: a speculative verify step of k rows (k = 2, 3, 4, 8) against k one-row steps, interleaved five times (medians),
+/// with the multi-row kernels, with mul_mv a row (`GGMLMatrixKernels.multiRows` off) and through the prompt path
+/// (`forward` of k rows), then one profiled verify step of 4 rows by class.
+private func familyDecodeBench(
+    model: FamilyModel, runner: FamilyRunner, device: MTLDevice, tokens: Int, byLayer: Bool, verify: Bool = false
+) throws {
     var rng = SyntheticBenchRNG(state: 0xBE7C_0003)
     // A few tokens only, so their experts stay resident after the warm-up (a fully resident decode).
     func token() -> Int { Int(rng.next() % 3) }
@@ -185,6 +214,73 @@ private func familyDecodeBench(model: FamilyModel, runner: FamilyRunner, device:
             format:
                 "decode (median of %d tokens): wall %.2f ms, gpu busy %.2f ms, idle %.2f ms, gpu wait %.2f ms, read wait %.2f ms, buffers %d",
             tokens, med(walls), med(gpu), med(zip(walls, gpu).map { $0 - $1 }), med(wait), med(reads), commits.sorted()[tokens / 2]))
+    var profiledLabel = "decode"
+    var profiledRows = 1
+    var profiledStep = { _ = try model.forward([token()]) }
+    if verify, let nemo = model as? FamilyVerifying {
+        func measure(_ body: () throws -> Void) throws -> (wall: Double, gpu: Double) {
+            let before = runner.timing.gpu
+            let started = Date()
+            try body()
+            return (Date().timeIntervalSince(started), runner.timing.gpu - before)
+        }
+        func block(_ k: Int) throws {
+            _ = try nemo.verify((0..<k).map { _ in token() })
+            try nemo.keepVerified(k)
+        }
+        print(
+            "verify\tk\tplain ms/token (wall, gpu)\tverify ms (wall, gpu)\tverify / one step (wall, gpu)\tmul_mv a row / one step\tprompt path / one step"
+        )
+        for k in [2, 3, 4, 8] {
+            var plain: [(wall: Double, gpu: Double)] = []
+            var multi: [(wall: Double, gpu: Double)] = []
+            var single: [(wall: Double, gpu: Double)] = []
+            var prompt: [(wall: Double, gpu: Double)] = []
+            for _ in 0..<5 {
+                plain.append(try measure { for _ in 0..<k { _ = try model.forward([token()]) } })
+                multi.append(try measure { try block(k) })
+                GGMLMatrixKernels.multiRows = false
+                defer { GGMLMatrixKernels.multiRows = true }
+                single.append(try measure { try block(k) })
+                prompt.append(try measure { _ = try model.forward((0..<k).map { _ in token() }) })
+                runner.beginDecode()
+            }
+            let step = (med(plain.map(\.wall)) / Double(k), med(plain.map(\.gpu)) / Double(k))
+            func ratio(_ x: [(wall: Double, gpu: Double)]) -> String {
+                String(format: "%.2fx, %.2fx", med(x.map(\.wall)) / step.0, med(x.map(\.gpu)) / step.1)
+            }
+            print(
+                String(format: "verify\t%d\t%.2f, %.2f\t%.2f, %.2f\t", k, step.0, step.1, med(multi.map(\.wall)), med(multi.map(\.gpu)))
+                    + "\(ratio(multi))\t\(ratio(single))\t\(ratio(prompt))")
+        }
+        profiledLabel = "verify of 4 rows"
+        profiledRows = 4
+        profiledStep = { try block(4) }
+    } else if verify {
+        // GLM has no verify block: bound one by the k-row prompt path against k one-row steps. Experts are resident, so
+        // this is the GPU and host side only; an exact block would also run each row's experts alone.
+        func measure(_ body: () throws -> Void) throws -> (wall: Double, gpu: Double) {
+            let before = runner.timing.gpu
+            let started = Date()
+            try body()
+            return (Date().timeIntervalSince(started), runner.timing.gpu - before)
+        }
+        print("bound\tk\tplain ms/token (wall, gpu)\tprompt path / one step (wall, gpu)")
+        for k in [2, 3, 4, 8] {
+            var plain: [(wall: Double, gpu: Double)] = []
+            var prompt: [(wall: Double, gpu: Double)] = []
+            for _ in 0..<5 {
+                plain.append(try measure { for _ in 0..<k { _ = try model.forward([token()]) } })
+                prompt.append(try measure { _ = try model.forward((0..<k).map { _ in token() }) })
+                runner.beginDecode()
+            }
+            let step = (med(plain.map(\.wall)) / Double(k), med(plain.map(\.gpu)) / Double(k))
+            print(
+                String(
+                    format: "bound\t%d\t%.2f, %.2f\t%.2fx, %.2fx", k, step.0, step.1, med(prompt.map(\.wall)) / step.0,
+                    med(prompt.map(\.gpu)) / step.1))
+        }
+    }
     let profile = try FamilyGPUProfile(device: device) { step, kernel, matrix in
         let words = step.split(separator: " ")
         let layer = byLayer && words.count > 1 && words[0] == "layer" ? "L\(words[1]) " : ""
@@ -198,7 +294,7 @@ private func familyDecodeBench(model: FamilyModel, runner: FamilyRunner, device:
     runner.profile = profile
     let profiled = 8
     let started = Date()
-    for _ in 0..<profiled { _ = try model.forward([token()]) }
+    for _ in 0..<profiled { try profiledStep() }
     let wall = Date().timeIntervalSince(started)
     runner.profile = nil
     let (cpu1, gpu1) = device.sampleTimestamps()
@@ -207,9 +303,9 @@ private func familyDecodeBench(model: FamilyModel, runner: FamilyRunner, device:
     let per = 1000 / Double(profiled)
     print(
         String(
-            format: "profiled decode: %.2f ms a token wall, %.2f ms in classes, host encode %.2f ms",
-            wall * per, total * per, profile.host.values.reduce(0, +) * per))
-    print("class\tgpu ms/token\tshare\tdispatches/token\thost ms/token")
+            format: "profiled %@ (%d rows a step): %.2f ms a step wall, %.2f ms in classes, host encode %.2f ms", profiledLabel,
+            profiledRows, wall * per, total * per, profile.host.values.reduce(0, +) * per))
+    print("class\tgpu ms/step\tshare\tdispatches/step\thost ms/step")
     for (key, seconds) in profile.gpu.sorted(by: { $0.value > $1.value }).prefix(24) {
         print(
             String(

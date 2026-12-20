@@ -469,10 +469,12 @@ package enum QwenBench {
     }
 
     package static func run(_ arguments: [String]) throws {
-        guard let mode = arguments.first, ["prefill", "decode", "shared-pair", "hc-tree"].contains(mode) else {
-            throw EngineError("Usage: engine-checks --bench-qwen <prefill [tokens] [waves] [MMA floor] [even]|decode|shared-pair|hc-tree>")
+        guard let mode = arguments.first, ["prefill", "decode", "shared-pair", "hc-tree", "verify"].contains(mode) else {
+            throw EngineError(
+                "Usage: engine-checks --bench-qwen <prefill [tokens] [waves] [MMA floor] [even]|decode|shared-pair|hc-tree|verify>")
         }
         if mode == "shared-pair" { return try sharedPairBench() }
+        if mode == "verify" { return try verifyBench(try fixture()) }
         if mode == "hc-tree" { return try hcTreeBench() }
         KernelProfile.startFromEnvironment()  // `ORIGAMI_KERNEL_PROFILE=1`: decode prints the token's kernels
         let f = try fixture(mmaMinRows: arguments.count > 3 ? Int(arguments[3]) ?? 192 : 192)
@@ -718,6 +720,110 @@ package enum QwenBench {
         }
         Swift.print("real model: about 100 ms of GPU per token (73% of 137 ms at 7.3 tok/s)")
         try encoderCost(f)
+    }
+
+    /// `--bench-qwen verify`: what a k-row decode-path verify step (k = 2...4) costs and which of its pieces keep one-row
+    /// decode's bits. Per component, the k-row path the MTP pair step takes today (one dispatch over k rows) is timed
+    /// against k one-row runs in one command (plain decode's bits by construction), and each row of the k-row result is
+    /// compared bit for bit with the one-row run of the same input (GDN: row 0 only; later rows carry the recurrence).
+    /// Experts are k groups of ten records, as the pair step computes them (row by row).
+    static func verifyBench(_ f: Fixture) throws {
+        typealias Part = (
+            name: String, count: Double, encode: (MTLCommandBuffer, Scratch, Int) throws -> Void,
+            outputs: [(String, (Scratch) -> MTLBuffer, Int)]
+        )
+        let sets = try (0..<4).map { try layerWeights(f, seed: UInt64(100 * $0)) }
+        let one = try scratch(f, rows: 1)
+        let records = try records(f.device, count: 40, seed: 31)
+        let gathered = try GatheredExpertDecode(ledger: f.ledger, fused: f.fused, reductions: f.reductions)
+        let region = try GatheredExpertDecode.RegionBuffers(
+            gate: zeroed(f.device, 10 * 640 * 4), up: zeroed(f.device, 10 * 640 * 4), product: zeroed(f.device, 10 * 640 * 2),
+            down: zeroed(f.device, 10 * 2560 * 4), descriptors: zeroed(f.device, gathered.regionArgumentBufferBytes),
+            ranks: zeroed(f.device, 40))
+        let rankWeights = try floats(f.device, count: 10) { _ in 0.1 }
+        let expertOut = try zeroed(f.device, 2560 * 4)
+        let next = try (0..<8).map { _ in try GDNRecurrentStorage(device: f.device, outputCount: 6144, ledger: f.ledger) }
+        func run(_ body: (MTLCommandBuffer) throws -> Void) throws {
+            guard let c = f.queue.makeCommandBuffer() else { throw EngineError("Bench command unavailable") }
+            try body(c)
+            c.commit()
+            c.waitUntilCompleted()
+            guard c.status == .completed else { throw EngineError.gpu("Verify bench command failed", c.error) }
+        }
+        func copyRow(_ from: MTLBuffer, _ to: MTLBuffer, row: Int, bytes: Int) {
+            to.contents().copyMemory(from: from.contents().advanced(by: row * bytes), byteCount: bytes)
+        }
+        let parts: [Part] = [
+            (
+                "hc (2/layer)", 96, { c, x, i in try encodeHC(f, c, sets[i % 4], x) },
+                [("mixed", { $0.hc.mixed }, 2560 * 4), ("gates", { $0.hc.injection }, 16)]
+            ),
+            (
+                "gdn (36 layers)", 36, { c, x, i in try encodeGDN(f, c, sets[i % 4], x, next: next[i % 8]) },
+                [("output", { $0.gdn.output }, 2560 * 4)]
+            ),
+            (
+                "router", 48, { c, x, i in try encodeRouter(f, c, sets[i % 4], x) },
+                [("logits", { $0.logits }, 512 * 4), ("weights", { $0.routerWeights }, 40)]
+            ),
+            ("shared expert", 48, { c, x, i in try encodeShared(f, c, sets[i % 4], x) }, [("output", { $0.sharedOut }, 2560 * 4)]),
+        ]
+        Swift.print("component         k  k-row path ms/token  k x one-row ms/token  k-row bits vs one row")
+        var totals: [(tile: Double, rows: Double)] = []
+        for k in 1...4 {
+            let s = try scratch(f, rows: k)
+            var total = (tile: 0.0, rows: 0.0)
+            for part in parts {
+                let rows = try measure(part.name, perLayer: part.count, queue: f.queue) { c, i in
+                    for _ in 0..<k { try part.encode(c, one, i) }
+                }
+                let tile = k == 1 ? rows : try measure(part.name, perLayer: part.count, queue: f.queue) { c, i in try part.encode(c, s, i) }
+                var verdict = "-"
+                if k > 1 {
+                    try run { try part.encode($0, s, 0) }
+                    var bad: [String] = []
+                    for row in 0..<(part.name.hasPrefix("gdn") ? 1 : k) {
+                        copyRow(s.residual, one.residual, row: row, bytes: 10240 * 4)
+                        copyRow(s.residualBF16, one.residualBF16, row: row, bytes: 10240 * 2)
+                        copyRow(s.input, one.input, row: row, bytes: 2560 * 4)
+                        copyRow(s.inputBF16, one.inputBF16, row: row, bytes: 2560 * 2)
+                        memset(one.recurrence.contents(), 0, one.recurrence.length)
+                        memset(s.initial.contents(), 0, s.initial.length)
+                        try run { try part.encode($0, one, 0) }
+                        for (label, buffer, bytes) in part.outputs
+                        where memcmp(buffer(s).contents().advanced(by: row * bytes), buffer(one).contents(), bytes) != 0 {
+                            bad.append("\(label)@\(row)")
+                        }
+                    }
+                    verdict = bad.isEmpty ? "same" : "DIFFER " + bad.joined(separator: " ")
+                }
+                total.tile += tile.gpu * part.count
+                total.rows += rows.gpu * part.count
+                Swift.print(
+                    String(
+                        format: "%@ %d %20.3f %21.3f  %@", part.name.padding(toLength: 16, withPad: " ", startingAt: 0) as NSString, k,
+                        tile.gpu * part.count * 1e3, rows.gpu * part.count * 1e3, verdict))
+            }
+            let experts = try measure("experts", perLayer: 48, queue: f.queue) { c, i in
+                for row in 0..<k {
+                    let group = (0..<10).map { records[((i + row) % 4) * 10 + $0] }
+                    try gathered.encodeRegion(
+                        c, inputBF16: one.inputBF16, weights: rankWeights,
+                        records: group.map { GatheredExpertDecode.Record(buffer: $0.buffer, offset: $0.offset) },
+                        canonicalRanks: Array(0..<10), output: expertOut, buffers: region)
+                }
+            }
+            total.tile += experts.gpu * 48
+            total.rows += experts.gpu * 48
+            Swift.print(String(format: "experts (k x 10)  %d %20.3f %21.3f", k, experts.gpu * 48e3, experts.gpu * 48e3))
+            totals.append(total)
+        }
+        for (i, t) in totals.enumerated() {
+            Swift.print(
+                String(
+                    format: "k=%d covered GPU per step: k-row path %.2f ms (%.2fx one row), k x one-row %.2f ms (%.2fx)", i + 1,
+                    t.tile * 1e3, t.tile / totals[0].rows, t.rows * 1e3, t.rows / totals[0].rows))
+        }
     }
 
     /// The GPU cost of a compute encoder: 1,000 one-threadgroup dispatches, each in its own encoder or all in one.

@@ -71,6 +71,7 @@ unless `--yes` is given.
 | `idle_unload_minutes` | off | unload the model after this many minutes without a request, as `origami stop` does (saved as stopped) |
 | `expert_memory` | what `memory_limit` leaves | memory for cached experts, such as `12GB`; less leaves more to other apps and makes replies slower |
 | `context_on_disk` | `auto` | GLM and DeepSeek: context in files on the context drive (`true`), in memory (`false`), or on disk when it would take more than a quarter of Origami's memory (`auto`) |
+| `state_precision` | `f32` | Mistral 5 Nano and Flash: `f16` keeps the context's attention keys, values and indexer keys in half (llama.cpp's default cache type): half the memory a token (about 10 KB instead of 20 KB on Nano), so more is left for cached experts at long contexts, saved prompts about half the size, and the attention's key reads halved. Replies differ slightly from `f32`'s (the model's own). Kept per model; saves of the two never mix |
 | `prompt_cache_entries` | 3 | saved prompts and conversations kept on disk above an 8K context, 3 to 8 (8K always keeps 8); the dashboard sets it under Models › Drives and files › Folders Origami uses, applied at the next reload |
 | `gpu_keepalive` | `auto` (on) | A tiny spin command keeps the GPU clocked up while a reply is made, also while GLM and DeepSeek wait for expert reads (auto leaves it off for those two in Low Power Mode). Replies are the same either way; if replies are unusually slow on your Mac, try `false` (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max) |
 
@@ -343,6 +344,7 @@ In exact mode at temperature 0 a reply is deterministic. **BITWISE** means byte-
 | `memory_limit`, `expert_memory`, `hot_copy`, stores and drives, `context_dir`, `port`, `status_messages`, `commands`, `gpu_keepalive`, `allow_fast` | **BITWISE**, as long as the context stays in memory or stays in a file. Above 32K, a memory change that moves the context between the two changes how prompts are read: **NUMERIC** |
 | `context` | **NUMERIC** between tiers (8K, 32K, 64K, 128K, 256K): each tier reads prompts in its own layout |
 | `context_on_disk` | **BITWISE**: the same bytes, kept in files |
+| `state_precision f16` (Mistral 5 Nano and Flash) | **NUMERIC**: attention reads keys and values rounded to half |
 | `quality` other than `exact`, `experts_per_token` below 10, `tail_skip`, `late_miss` `skip` or `substitute`, `confident_above` with other knobs | **NUMERIC**: fewer or different experts per token; with `late_miss`, replies can also differ between runs |
 | `quality exact`, `experts_per_token all`, `tail_skip off`, `late_miss wait`, `confident_above` alone | **BITWISE** |
 | A request's `origami_tune.delayed_experts` (experiment, Qwen, from this Mac; [switches.md](switches.md)) | **NUMERIC**: late experts join a few layers later; replies can also differ between runs. Needs a level other than exact |

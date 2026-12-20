@@ -96,8 +96,9 @@ public struct QualityDial: Codable, Sendable, Equatable {
         case .qwen: ["exact", "dynamic", "fast", "fastest"]
         // GLM: fast saved 34–42% with every task right; fastest rambled and wrote reasoning after </think>.
         case .glm, .deepseek: ["exact", "dynamic", "fast"]
-        // NemoChonk: no level has been measured (ROADMAP NC4 keeps them closed).
-        case .nemochonk: ["exact"]
+        // NemoChonk: Qwen's ladder, opt-in until its window measures it (reads are about 30% of Nano's token, so the
+        // window decides which levels stay; the delayed-experts knob is refused, `FamilyServingBackend.admit`).
+        case .nemochonk: ["exact", "dynamic", "fast", "fastest"]
         }
     }
     /// The knob set `family` runs for a named level, where it is not the level's own. DeepSeek's levels use stronger
@@ -106,10 +107,9 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// target here is its own family's fixed point, so `offered(by:)` is idempotent.
     private static func runs(_ family: ModelFamily) -> [String: String] {
         switch family {
-        case .qwen: ["dynamic-fastest": "dynamic"]
+        case .qwen, .nemochonk: ["dynamic-fastest": "dynamic"]
         case .glm: ["fastest": "fast", "dynamic-fastest": "dynamic"]
         case .deepseek: ["dynamic": "dynamic-fastest", "fast": "fastest"]
-        case .nemochonk: [:]
         }
     }
     /// Each model's levels besides exact, for help and messages that cannot name the served one.

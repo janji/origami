@@ -408,3 +408,69 @@ func gatherTileBench(_ arguments: [String]) throws {
                     Double(480 * bytes) / median(seconds[$0]) / 1e9)
             }.joined())
 }
+
+/// `engine-checks --bench-mv-wide <type> <width> <outputs> <rows,...>`: one input row through one matrix (a vocabulary
+/// head) with plain mul_mv at ggml's tile against `GGMLMatrixKernels.wideRows` tiles of `rows` rows a threadgroup,
+/// alternating encoder by encoder, each timed by counter samples, 20 times; every tile must compute the same bits.
+/// Prints ms a pass and GB/s of weight bytes per tile.
+func mvWideBench(_ arguments: [String]) throws {
+    guard arguments.count >= 4, let type = Int(arguments[0]), let width = Int(arguments[1]), let outputs = Int(arguments[2]),
+        let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+        let counters = device.counterSets?.first(where: { $0.name == MTLCommonCounterSet.timestamp.rawValue })
+    else { throw EngineError("Usage: --bench-mv-wide <type> <width> <outputs> <rows,...>") }
+    let tiles: [Int?] = [nil] + arguments[3].split(separator: ",").map { Int($0) }
+    let matrices = try GGMLMatrixKernels(device: device)
+    var random = MatrixRandom(state: 0x7178)
+    let raw = randomGGMLBlocks(type, values: outputs * width, &random)
+    guard let weights = device.makeBuffer(length: raw.count, options: .storageModeShared),
+        let input = device.makeBuffer(length: width * 4, options: .storageModeShared)
+    else { throw EngineError("No bench buffer") }
+    memcpy(weights.contents(), raw, raw.count)
+    for i in 0..<width { input.contents().assumingMemoryBound(to: Float.self)[i] = Float(i * 103 % 991 - 495) / 4000 }
+    let outs = try tiles.map { _ in
+        guard let b = device.makeBuffer(length: outputs * 4, options: .storageModeShared) else { throw EngineError("No bench buffer") }
+        return b
+    }
+    let saved = GGMLMatrixKernels.wideRows[type]
+    defer { GGMLMatrixKernels.wideRows[type] = saved }
+    let runs = 20
+    var seconds = [[Double]](repeating: [], count: tiles.count)
+    let descriptor = MTLCounterSampleBufferDescriptor()
+    descriptor.counterSet = counters
+    descriptor.storageMode = .shared
+    descriptor.sampleCount = (runs + 1) * tiles.count * 2
+    let samples = try device.makeCounterSampleBuffer(descriptor: descriptor)
+    guard let command = queue.makeCommandBuffer() else { throw EngineError("No bench command") }
+    for run in 0...runs {
+        let order = Array(tiles.indices)
+        for v in run % 2 == 0 ? order : order.reversed() {
+            let pass = MTLComputePassDescriptor()
+            pass.sampleBufferAttachments[0].sampleBuffer = samples
+            pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = (run * tiles.count + v) * 2
+            pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = (run * tiles.count + v) * 2 + 1
+            guard let e = command.makeComputeCommandEncoder(descriptor: pass) else { throw EngineError("No bench encoder") }
+            GGMLMatrixKernels.wideRows[type] = tiles[v] ?? 0
+            try matrices.encode(
+                e, type: type, weights: weights, weightOffset: 0, width: width, outputs: outputs, input: input, inputOffset: 0, rows: 1,
+                output: outs[v], outputOffset: 0)
+            e.endEncoding()
+        }
+    }
+    command.commit()
+    command.waitUntilCompleted()
+    guard command.status == .completed else { throw EngineError.gpu("Bench command failed", command.error) }
+    guard let data = try samples.resolveCounterRange(0..<descriptor.sampleCount) else { throw EngineError("No samples") }
+    let t = data.withUnsafeBytes { Array($0.bindMemory(to: UInt64.self)) }
+    for run in 1...runs {
+        for v in tiles.indices { seconds[v].append(Double(t[(run * tiles.count + v) * 2 + 1] - t[(run * tiles.count + v) * 2]) / 1e9) }
+    }
+    for v in tiles.indices.dropFirst() where memcmp(outs[0].contents(), outs[v].contents(), outputs * 4) != 0 {
+        throw EngineError("\(tiles[v]!) rows compute other bits")
+    }
+    print(
+        "\(GGUFQuant.name(type)) \(outputs)x\(width) (\(raw.count) bytes):"
+            + tiles.indices.map {
+                let s = seconds[$0].sorted()[runs / 2]
+                return String(format: "  %@ %.3f ms %.0f GB/s", tiles[$0].map { "r\($0)" } ?? "ggml", s * 1e3, Double(raw.count) / s / 1e9)
+            }.joined())
+}

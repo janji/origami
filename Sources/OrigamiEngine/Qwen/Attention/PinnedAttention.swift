@@ -567,6 +567,9 @@ public final class PinnedAttention {
                 throw EngineError("Pinned attention command allocation failed", code: "insufficient_memory")
             }
             command.label = "pinned-attention"
+            if Self.telemetry != nil {
+                try encodeTelemetry(command, query: query, key: key, ids: ids, counts: counts, rows: rows, stride: stride)
+            }
             if rows <= 2 {
                 let partitions = try Self.vectorPartitions(keys: keys, queries: rows, architecture: architecture)
                 let shape = [UInt32(rows), UInt32(keys), UInt32(stride), UInt32(partitions)]
@@ -793,6 +796,37 @@ public final class PinnedAttention {
             owner: self, command: command, ids: ids, counts: counts, rows: rows, keys: keys, stride: stride, hostPrepared: true)
     }
 
+    /// `origami_attention`'s sums while a request that asked runs; `call` names the QSA layer and first row position
+    /// the next attention encodes. shortcut: one model and one request at a time per process, as the server runs
+    /// Qwen; a per-executor handle if that changes.
+    nonisolated(unsafe) package static var telemetry: FamilyAttentionSums?
+    private var telemetryPipeline: MTLComputePipelineState?
+    /// Rows reaching every key: a row sees all of them until its whole blocks outnumber the indexer's 512.
+    package static let telemetryMinimumPosition = (512 + 1) * 4 - 1
+
+    /// Adds this attention's weights over each row's selection to `telemetry` (`origami_attention_telemetry`).
+    package func encodeTelemetry(
+        _ command: MTLCommandBuffer, query: MTLBuffer, key: MTLBuffer, ids: MTLBuffer, counts: MTLBuffer, rows: Int, stride: Int
+    ) throws {
+        guard let sums = Self.telemetry else { return }
+        if telemetryPipeline == nil {
+            telemetryPipeline = try Self.makePipeline(
+                library, device, "origami_attention_telemetry", pagedKV: pagedKV, shape: modelShape, threads: 1024)
+        }
+        let first = sums.call.first
+        sums.layers.insert(sums.call.layer)
+        let generated = max(0, min(rows, first + rows - sums.promptCount))
+        sums.pairs.gen += generated
+        sums.pairs.pre += rows - generated
+        let args = [
+            stride, first, sums.promptCount, sums.capacity, sums.groupLayers.firstIndex(of: sums.call.layer) ?? -1,
+            sums.groupLayers.count, sums.width, sums.tokens, Self.telemetryMinimumPosition,
+        ].map { Int32($0) }
+        try encode(
+            command, telemetryPipeline!, [query, key, ids, counts, sums.buffer, sums.map], args.map { UInt32(bitPattern: $0) },
+            grid: MTLSize(width: rows, height: modelShape.kvHeads, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
+    }
+
     /// Buffer-only entry. Two-pass vector attention visits stable selected-key
     /// buckets; its original per-partition arithmetic and final pass are intact.
     /// Query and K/V storage is BF16. Provisional selections and all scratch
@@ -834,6 +868,9 @@ public final class PinnedAttention {
         guard spans.allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(spans.map { ObjectIdentifier($0.0) }).count == spans.count
         else { throw EngineError("Encoded attention spans overlap or exceed buffers") }
+        if Self.telemetry != nil {
+            try encodeTelemetry(command, query: query, key: key, ids: ids, counts: counts, rows: rows, stride: stride)
+        }
         if registerDecode && architecture == .medium && rows == 1 && (1025...32768).contains(keys) {
             let partitions = try Self.vectorPartitions(keys: keys, queries: rows, architecture: architecture)
             try encode(
@@ -1188,6 +1225,70 @@ public final class PinnedAttention {
             uint lo = 0, hi = count;
             while (lo < hi) { uint middle = (lo + hi) / 2; if (ids[middle] < key) lo = middle + 1; else hi = middle; }
             return lo < count && ids[lo] == key;
+        }
+
+        // `origami_attention` (encoded only when a request asks; it reads, never writes, the attention's inputs): one
+        // threadgroup per (row, KV head) recomputes each of its heads' scores over the row's selection as
+        // origami_sdpa_vector does (FP32 from BF16, scale on the query), softmax with the max and sum, and adds the
+        // weight / heads to the position's sums (`FamilyAttentionSums`' layout: prompt or generated mass and picks,
+        // per QSA layer, per generated row and message). Rows before `minPosition` select every key; tokens past the
+        // last whole block of 4 are attended by construction: neither is counted. Picks: a block's first token.
+        kernel void origami_attention_telemetry(device const ushort *queries [[buffer(0)]], ORIGAMI_KV_ARGS keys [[buffer(1)]],
+            device const uint *ids [[buffer(2)]], device const uint *counts [[buffer(3)]], device atomic_float *acc [[buffer(4)]],
+            device const int *map [[buffer(5)]], constant int *a [[buffer(6)]],
+            uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+            // a: stride, firstPosition, promptCount, capacity, group (or -1), groups, width, tokens, minPosition
+            threadgroup float scores[2052], weights[2052], scratch[32];
+            uint row = group.x, kv = group.y;
+            int pos = a[1] + (int)row;
+            if (pos < a[8]) return;
+            uint n = min(counts[row], 2052u);
+            device const uint *sel = ids + row * (uint)a[0];
+            for (uint i = tid; i < n; i += 1024) weights[i] = 0;
+            for (uint h = kv * SHAPE_HEADS_PER_KV; h < (kv + 1) * SHAPE_HEADS_PER_KV; ++h) {
+                float q[8];
+                for (uint j = 0; j < 8; ++j) q[j] = 0.0625f * load_bf16(queries[(row * SHAPE_HEADS + h) * 256 + lane * 8 + j]);
+                for (uint i = sg; i < n; i += 32) {
+                    float s = 0;
+                    for (uint j = 0; j < 8; ++j) s += q[j] * load_bf16(origami_key_bits(keys, sel[i] * 512 + kv * 256 + lane * 8 + j));
+                    s = simd_sum(s);
+                    if (lane == 0) scores[i] = s;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float m = -FLT_MAX;
+                for (uint i = tid; i < n; i += 1024) m = max(m, scores[i]);
+                m = simd_max(m);
+                if (lane == 0) scratch[sg] = m;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                m = simd_max(scratch[lane]);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float s = 0;
+                for (uint i = tid; i < n; i += 1024) s += fast::exp(scores[i] - m);
+                s = simd_sum(s);
+                if (lane == 0) scratch[sg] = s;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                s = simd_sum(scratch[lane]);
+                float inv = s > 0 ? 1.0f / (s * float(SHAPE_HEADS)) : 0.0f;
+                for (uint i = tid; i < n; i += 1024) weights[i] += fast::exp(scores[i] - m) * inv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            int c = a[3], whole = ((pos + 1) / 4) * 4;
+            bool gen = pos >= a[2];
+            int tokenRow = pos - a[2];
+            // Each row's keys in a rotated order: rows select mostly the same sorted keys, and concurrent rows adding to one
+            // address at once serialize.
+            for (uint k = tid; k < n; k += 1024) {
+                uint i = (k + row * 1031) % n;
+                int v = (int)sel[i];
+                if (v >= whole || v >= c) continue;
+                float w = weights[i];
+                atomic_fetch_add_explicit(&acc[(gen ? 1 : 0) * c + v], w, memory_order_relaxed);
+                if (gen && a[4] >= 0) atomic_fetch_add_explicit(&acc[(4 + a[4]) * c + v], w, memory_order_relaxed);
+                if (gen && tokenRow < a[7] && map[v] >= 0)
+                    atomic_fetch_add_explicit(&acc[(4 + a[5]) * c + tokenRow * a[6] + map[v]], w, memory_order_relaxed);
+                if (kv == 0 && v % 4 == 0) atomic_fetch_add_explicit(&acc[(gen ? 3 : 2) * c + v], 1.0f, memory_order_relaxed);
+            }
         }
 
         // Adapted from pinned MLX sdpa_vector.h. Lane assignment, online updates,

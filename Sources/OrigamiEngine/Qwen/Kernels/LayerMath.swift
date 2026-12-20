@@ -477,6 +477,7 @@ public final class LayerMath {
             var attended: [Float] = []
             if let pinnedAttention {
                 let positions = try (0..<tokens).map { try selectedPositions(for: $0) }
+                PinnedAttention.telemetry?.call = (layer, offset)
                 if state.pages != nil {
                     let storage: QSAPagedAttentionStorage?
                     if let decodeRequestID {

@@ -45,6 +45,23 @@ package class FamilyRunner: @unchecked Sendable {
     func guessesAhead(_ rows: Int) -> Bool { readsShortPromptsAhead && rows > 1 && rows < readAheadRows && !generationBlock }
     /// Off: short prompt calls read nothing ahead, as before 3.3.5 (checks and `origami_tune`'s `family_short_read_ahead`).
     package var readsShortPromptsAhead = true
+    /// A long prompt call also reads ahead the first wave of a MoE layer no MoE layer comes right before: the call's first
+    /// (from the call's start) and, in NemoChonk, each after layers without experts (from the MoE layer before them), so
+    /// the drives work through the layers between instead of the GPU waiting on a whole layer's reads. Reads only. Off:
+    /// as before 3.5.1.2 (the prefill bench's `noacross`).
+    package var readsAcrossLayers = true
+    /// `layer`'s first wave (experts 0 ..< half its slots; a long call uses nearly all), read on another thread.
+    func readFirstWaveAhead(_ layer: Int) {
+        experts.readAhead(layer: layer, experts: Array(0..<min(g.experts, max(1, experts.slots(layer: layer) / 2))))
+    }
+    /// A prompt call of `rows` (`forwardPass`): its first MoE layer is read beside the layers before it and its own
+    /// attention (not the last layer: a prompt runs only its last row's experts there).
+    package func readFirstMoELayerAhead(rows: Int) {
+        guard readsAcrossLayers, rows >= readAheadRows, experts != nil,
+            let first = (0..<g.layers - 1).first(where: { experts.slots(layer: $0) > 0 })
+        else { return }
+        readFirstWaveAhead(first)
+    }
     /// Performance cores (`hw.perflevel0`; all cores where it is missing): a prompt's top-k is split over them, as an
     /// efficiency core's share would finish last.
     static let performanceCores: Int = {
@@ -83,6 +100,10 @@ package class FamilyRunner: @unchecked Sendable {
     /// A prompt call's share of its layers begun (0 ..< 1), at each layer: one call reads every row through a layer
     /// before the next, so its rows are all done only at the end (`FamilyServingBackend` turns this into tokens read).
     package var layerProgress: ((Double) -> Void)?
+    /// `origami_attention`'s sums while a request that asked runs (`addAttention`); nil otherwise.
+    package var attentionSums: FamilyAttentionSums?
+    /// `origami_attention`'s `by_source` groups: each one's source layer (the model's indexer layers).
+    package var attentionGroupLayers: [Int] { [] }
     package private(set) var delayedExpertCounters = DelayedExpertCounters()
     private var delayedStorage: DelayedExpertStorage?
     private final class DelayedRead: @unchecked Sendable {
@@ -341,6 +362,9 @@ package class FamilyRunner: @unchecked Sendable {
     package var poolMaximum: UInt64 = 0
     /// Optional tool-boundary state, charged against the expert pool while it is retained.
     package var toolAnchorBytes: UInt64 = 0
+    /// A speculative drafter's weights and buffers (`NemoChonkDrafter.bytes`), charged against the expert pool so the
+    /// pool is planned smaller instead of macOS asking for the memory back.
+    package var drafterBytes: UInt64 = 0
     /// Optional per-model CPU caches remain charged when sizing expert capacity. Subclasses own and retire them.
     package var optionalModelCacheBytes: UInt64 {
         (experts?.observationReservedBytes ?? 0) + (routeTrace == nil ? 0 : FamilyRouteTrace.reservedBytes)
@@ -352,7 +376,7 @@ package class FamilyRunner: @unchecked Sendable {
     /// working buffers and `state` are counted.
     package func poolTarget(maximum: UInt64? = nil, state: UInt64? = nil, working: UInt64? = nil) -> UInt64 {
         let maximum = maximum ?? poolMaximum
-        let optional = toolAnchorBytes + optionalModelCacheBytes
+        let optional = toolAnchorBytes + optionalModelCacheBytes + drafterBytes
         let limit = maximum > optional ? maximum - optional : 0
         guard let ledger else { return limit }
         let others = UInt64(weights.residentBytes) + max(working ?? workingBytes, workingRetainedBytes) + (state ?? heldState) + optional
@@ -397,6 +421,12 @@ package class FamilyRunner: @unchecked Sendable {
     /// same bits (each expert's output its own row; `add_weighted_rows_at` adds as `add_weighted_rows` does). Off: all
     /// once read.
     nonisolated(unsafe) package static var runsResidentFirst = true
+    /// NemoChonk decode routes each MoE block from its input before the mixer runs and starts reading the missing
+    /// experts then (`demandEarly`), so the drive works while the GPU runs the mixer. Reads only: the same bits.
+    /// `ORIGAMI_NEMOCHONK_EARLY_READS=0`: off, for the real-model window's old arm (temporary, docs/switches.md).
+    nonisolated(unsafe) package static var demandsEarly = ProcessInfo.processInfo.environment["ORIGAMI_NEMOCHONK_EARLY_READS"] != "0"
+    /// Benches only: when `demandEarly` began the layer's reads (`benchReadGap` then counts from there).
+    private var benchReadsBegan: DispatchTime?
     /// Qualification switches retain the existing independent projection/expert path as an exact reference.
     nonisolated(unsafe) package static var groupsDecodeExperts = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_GROUPED_DECODE"] != "0"
     nonisolated(unsafe) package static var groupsGateUp = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_GROUPED_GATE_UP"] != "0"
@@ -453,6 +483,10 @@ package class FamilyRunner: @unchecked Sendable {
     private var decodeWorkingSet = false
     /// Scoped to an explicitly requested generation block, never inferred from its row count.
     private var generationBlock = false
+    /// A speculative verify block (`FamilyVerifying.verify`): each row's routed experts run as one-row decode runs them.
+    var verifiesRows = false
+    /// Speculative decode since start (`FamilySpeculation`): verify rounds, drafted and accepted tokens, pauses.
+    package var speculationCounts = (rounds: 0, drafted: 0, accepted: 0, paused: 0, draftSeconds: 0.0, roundSeconds: 0.0)
     /// Whether prompt-only workspace has been released for generation (one row or an explicit small block).
     package var isDecodePhase: Bool { decodeWorkingSet }
     /// Checks only: the reserve `slicePrompts` fits slices in, in place of this Mac's.
@@ -707,9 +741,10 @@ package class FamilyRunner: @unchecked Sendable {
     /// multiply-adds by time: index_scores runs about 30x slower per multiply-add than `mm`; index_select and
     /// candidate_blocks cost per entry and per block (measured on an M2 Pro: 0.54 s, 11 ms and 2.5 ms for 256 rows at
     /// 21K entries of 32 heads x 128, where 3e10 `mm` multiply-adds take 25 ms). index_scores has since run about 6x faster
-    /// (eight heads at a time), so slices are shorter than they need be.
-    package static func indexWork(entries: Int, heads: Int, dim: Int, blocks: Int = 0) -> Double {
-        32 * Double(entries) * Double(heads * dim) + 2560 * Double(entries) + 4608 * Double(blocks)
+    /// (eight heads at a time), so slices are shorter than they need be. `tiled` (index_scores_tiled8, about 1.5x faster
+    /// again from 4 rows a dispatch) counts 8, still about twice the time, so its slices hold enough rows to tile.
+    package static func indexWork(entries: Int, heads: Int, dim: Int, blocks: Int = 0, tiled: Bool = false) -> Double {
+        (tiled ? 8 : 32) * Double(entries) * Double(heads * dim) + 2560 * Double(entries) + 4608 * Double(blocks)
     }
     /// One token row's latent attention (`attend_scores`, `softmax_rows`, `attend_values` over `selected` rows of `dim`
     /// for `heads` heads) in `mm` multiply-adds by time: its 2 x heads x selected x dim multiply-adds take about 6x an
@@ -893,6 +928,7 @@ package class FamilyRunner: @unchecked Sendable {
             defer { if decode { experts?.driveActivity.window(false) } }
             try prepareScratch(scratchPlan(rows: rows))
             begin()
+            if !generation { readFirstMoELayerAhead(rows: rows) }
             defer {
                 if let read = delayedRead {
                     read.done.wait()
@@ -907,6 +943,7 @@ package class FamilyRunner: @unchecked Sendable {
             let result = try body()
             guard delayedRead == nil else { throw EngineError("Delayed family contribution escaped its token", code: "delayed_deadline") }
             position += rows
+            if let sums = attentionSums, sums.generating { sums.row += 1 }
             return result
         }
     }
@@ -951,9 +988,9 @@ package class FamilyRunner: @unchecked Sendable {
             "exp-ids": rows * k, "exp-ws": rows * k, "exp-add": 3 * rows * k + 4 * g.experts * (rows + slice - 1) / slice,
             "exp-x": r * g.expertInput,
             "exp-gate": r * g.expertWidth, "exp-up": r * g.expertWidth,
-            "exp-out": max(r, rows == 1 ? k : 0) * g.expertInput,
+            "exp-out": max(r, rows == 1 || verifiesRows ? k : 0) * g.expertInput,
         ]
-        if rows == 1 { plan["exp-gu"] = 2 * k * g.expertWidth }
+        if rows == 1 || verifiesRows { plan["exp-gu"] = 2 * k * g.expertWidth }
         if guessRows(rows) > 0 { plan["router-next"] = guessRows(rows) * g.experts }
         return plan
     }
@@ -1361,7 +1398,8 @@ package class FamilyRunner: @unchecked Sendable {
         if n == 1, benchReadGap > 0 {
             // Woken by another thread as a read's completion is (a timed sleep can overshoot many times over here), or
             // with `benchGapSpins` spun through as `FamilyExperts.spins` spins for an awaited read.
-            let until = DispatchTime.now() + benchReadGap
+            let until = (benchReadsBegan ?? .now()) + benchReadGap
+            benchReadsBegan = nil
             if benchGapSpins {
                 while DispatchTime.now() < until {}
             } else {
@@ -1377,6 +1415,11 @@ package class FamilyRunner: @unchecked Sendable {
         // Admit both overlapping waves before any slot consumer starts; a later pressure signal
         // cannot invalidate already-owned capacity, and a joined trim replans below.
         let wave = try experts.prepareWave(layer: l, maximumExperts: used.count)
+        if verifiesRows, n > 1 {
+            try runVerifyExperts(
+                layer: l, used: used, wave: wave, rowsOf: rowsOf, weightsOf: weightsOf, rows: n, input: input, output: output, limit: limit)
+            return
+        }
         // Decode: every used expert in one wave, then four dispatches for all of them (seven when the resident ones run first).
         if Self.groupsDecodeExperts, n == 1, used.count <= wave, 2 * used.count <= GGMLMatrixKernels.batchCapacity,
             let types = experts.bank(l)?.types,
@@ -1390,6 +1433,19 @@ package class FamilyRunner: @unchecked Sendable {
         try runExpertWaves(
             layer: l, used: used, wave: wave, rowsOf: rowsOf, weightsOf: weightsOf, rows: n, input: input, output: output,
             limit: limit, next: next, slice: slice, decodeAccess: decodeAccess, guessedAhead: guessedAhead, prefetchNext: prefetchNext)
+    }
+
+    /// Decode: the experts of MoE layer `l` that the router's `logits` (already on the host) pick, read from now on
+    /// (`FamilyExperts.demand`). Exact routing only; the picks are `moe`'s own.
+    func demandEarly(layer l: Int, logits: MTLBuffer, bias: [Float], probability: (Float) -> Float) {
+        guard routing.isExact else { return }
+        let e = g.experts
+        let q = logits.contents().bindMemory(to: Float.self, capacity: e)
+        let picked = FamilyRouting.select(
+            probs: (0..<e).map { probability(q[$0]) }, bias: bias, k: g.expertsPerToken, dial: routing, resident: nil,
+            normalize: false, scale: 1, sum: { $0 }, logits: routerBiasOnLogits ? Array(UnsafeBufferPointer(start: q, count: e)) : nil)
+        if benchReadGap > 0 { benchReadsBegan = .now() }
+        experts.demand(layer: l, experts: picked.map(\.expert))
     }
 
     /// `moe`'s router (and the next layer's guess) and its shared expert, committed in the order `moe` describes.
@@ -1593,13 +1649,41 @@ package class FamilyRunner: @unchecked Sendable {
         return
     }
 
+    /// A verify block's routed experts (`verifiesRows`): every row's experts read in one fetch, then each row's run as
+    /// decode's grouped path runs them for that row alone (`runExperts` over its experts in expert order, its input and
+    /// output row), so each row gets one-row decode's bits. Throws `verify_unsupported` where decode would not group.
+    private func runVerifyExperts(
+        layer l: Int, used: [Int], wave: Int, rowsOf: [[Int32]], weightsOf: [[Float]], rows n: Int, input: MTLBuffer,
+        output: MTLBuffer, limit: Float
+    ) throws {
+        guard Self.groupsDecodeExperts, used.count <= wave, 2 * g.expertsPerToken <= GGMLMatrixKernels.batchCapacity,
+            let types = experts.bank(l)?.types, types.allSatisfy({ matrices.batches(type: $0) })
+        else { throw EngineError("This layer's experts do not run grouped for a verify block", code: "verify_unsupported") }
+        step = "layer \(l) experts"
+        let readStarted = Date()
+        let slots = try onReads { try experts.fetch(layer: l, experts: used, decode: true) }
+        timingLock.lock()
+        timingState.reads += Date().timeIntervalSince(readStarted)
+        timingLock.unlock()
+        for r in 0..<n {
+            var mine: [FamilyExperts.Slot] = []
+            var w: [Float] = []
+            for (z, x) in used.enumerated() {
+                guard let i = rowsOf[x].firstIndex(of: Int32(r)) else { continue }
+                mine.append(slots[z])
+                w.append(weightsOf[x][i])
+            }
+            try runExperts(encoder, slots: mine, input: input, output: output, weights: w, limit: limit, row: r)
+        }
+        if Self.overlapsRouting { try flush(wait: false) } else { try commitIfLong() }
+    }
+
     /// `moe`'s waves: each read on another thread while the one before it runs.
     private func runExpertWaves(
         layer l: Int, used: [Int], wave: Int, rowsOf: [[Int32]], weightsOf: [[Float]], rows n: Int, input: MTLBuffer,
         output: MTLBuffer, limit: Float, next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)?,
         slice: Int, decodeAccess: Bool, guessedAhead: [Int]? = nil, prefetchNext: () -> Void
     ) throws {
-        let e = g.experts
         step = "layer \(l) experts"
         var offset = 0
         var batch = Array(used.prefix(wave))
@@ -1655,7 +1739,7 @@ package class FamilyRunner: @unchecked Sendable {
             let nextBatch = Array(used[after..<min(used.count, after + nextWave)])
             // Every earlier wave has finished and the last is the last fetch's; nothing else uses the pool until the next layer.
             if nextBatch.isEmpty, let ahead {
-                experts.readAhead(layer: ahead, experts: Array(0..<min(e, max(1, experts.slots(layer: ahead) / 2))))
+                readFirstWaveAhead(ahead)
             } else if nextBatch.isEmpty, let layer = next?.layer, let guessedAhead {
                 // A shorter prompt: the same, for the experts the next layer's router picked for these rows.
                 experts.readAhead(layer: layer, experts: Array(guessedAhead.prefix(max(1, experts.slots(layer: layer) / 2))))
@@ -1698,21 +1782,26 @@ package class FamilyRunner: @unchecked Sendable {
     /// SwiGLU over all, down in one, then `output += w_z * out_z` in expert order. The same bits as `runExpert` for
     /// each expert in turn: the same matrix kernels per expert, and the adds in the same order.
     func runExperts(
-        _ e: MTLComputeCommandEncoder, slots: [FamilyExperts.Slot], input: MTLBuffer, output: MTLBuffer, weights w: [Float], limit: Float
+        _ e: MTLComputeCommandEncoder, slots: [FamilyExperts.Slot], input: MTLBuffer, output: MTLBuffer, weights w: [Float], limit: Float,
+        row: Int = 0
     ) throws {
         let k = slots.count
         let (grid, group) = grid2(g.expertInput, 1)
-        try expertOutputs(e, slots: slots, input: input, first: 0, of: k, limit: limit)
+        try expertOutputs(e, slots: slots, input: input, first: 0, of: k, limit: limit, row: row)
         try kernels.dispatch(
-            e, "add_weighted_rows", [Ref(try work("exp-out", k * g.expertInput)), Ref(output)], ints: [Int32(g.expertInput), Int32(k)],
+            e, "add_weighted_rows", [Ref(try work("exp-out", k * g.expertInput)), Ref(output, row * g.expertInput * 4)],
+            ints: [Int32(g.expertInput), Int32(k)],
             floats: w + Array(repeating: 0, count: 64 - k), grid: grid, group: group)
     }
     /// `runExperts`'s experts before the weighted add, `slots` into rows `first ..< first + slots.count` of the `total`
     /// a layer runs (exp-out; gate and up at their own offsets of exp-gu): decode runs its resident experts while the
-    /// others are read, in rows of their own, and each expert's output has the same bits wherever its row is.
+    /// others are read, in rows of their own, and each expert's output has the same bits wherever its row is. `row`: the
+    /// input row (`runExperts`'s output row too) a verify block's row reads.
     func expertOutputs(
-        _ e: MTLComputeCommandEncoder, slots: [FamilyExperts.Slot], input: MTLBuffer, first: Int, of total: Int, limit: Float
+        _ e: MTLComputeCommandEncoder, slots: [FamilyExperts.Slot], input buffer: MTLBuffer, first: Int, of total: Int, limit: Float,
+        row: Int = 0
     ) throws {
+        let input = Ref(buffer, row * g.expertInput * 4)
         let h = g.expertInput
         let width = g.expertWidth
         let k = slots.count
@@ -1726,7 +1815,7 @@ package class FamilyRunner: @unchecked Sendable {
         }
         guard g.expertGated else {
             // Up, squared ReLU, down.
-            try mmBatch(e, matrices(0, width: h, outputs: width), Ref(input), inputStride: 0, gu, outputStride: width * 4, rows: 1)
+            try mmBatch(e, matrices(0, width: h, outputs: width), input, inputStride: 0, gu, outputStride: width * 4, rows: 1)
             try reluSquared(e, gu, count: k * width, limit: limit)
             try mmBatch(e, matrices(1, width: width, outputs: h), gu, inputStride: width * 4, out, outputStride: h * 4, rows: 1)
             return
@@ -1735,10 +1824,10 @@ package class FamilyRunner: @unchecked Sendable {
         let ups = matrices(1, width: h, outputs: width)
         let up = Ref(gu.buffer, gu.offset + k * width * 4)
         if Self.groupsGateUp, gates[0].type == ups[0].type {
-            try mmBatch(e, gates + ups, Ref(input), inputStride: 0, gu, outputStride: width * 4, rows: 1)
+            try mmBatch(e, gates + ups, input, inputStride: 0, gu, outputStride: width * 4, rows: 1)
         } else {
-            try mmBatch(e, gates, Ref(input), inputStride: 0, gu, outputStride: width * 4, rows: 1)
-            try mmBatch(e, ups, Ref(input), inputStride: 0, up, outputStride: width * 4, rows: 1)
+            try mmBatch(e, gates, input, inputStride: 0, gu, outputStride: width * 4, rows: 1)
+            try mmBatch(e, ups, input, inputStride: 0, up, outputStride: width * 4, rows: 1)
         }
         let (grid, group) = grid2(width, k)
         try kernels.dispatch(
@@ -1919,11 +2008,11 @@ package class FamilyRunner: @unchecked Sendable {
     }
 
     /// The head: the logits of the last row of `last` (a hidden row of `hidden` values).
-    func head(_ normed: MTLBuffer, output: FamilyWeights.Matrix) throws -> [Float] {
-        let logits = try work("logits", output.outputs)
-        try mm(encoder, output, Ref(normed), Ref(logits), rows: 1)
+    func head(_ normed: MTLBuffer, output: FamilyWeights.Matrix, rows: Int = 1) throws -> [Float] {
+        let logits = try work("logits", rows * output.outputs)
+        try mm(encoder, output, Ref(normed), Ref(logits), rows: rows)
         try flush(wait: true)
-        let p = logits.contents().bindMemory(to: Float.self, capacity: output.outputs)
-        return Array(UnsafeBufferPointer(start: p, count: output.outputs))
+        let p = logits.contents().bindMemory(to: Float.self, capacity: rows * output.outputs)
+        return Array(UnsafeBufferPointer(start: p, count: rows * output.outputs))
     }
 }

@@ -130,6 +130,10 @@ extension FamilyRunner {
         notes["family_overlap"] = DriveActivity.notes(experts.driveActivity.snapshot).merging(c.overlapTiming) { $1 }
             .merging(experts.splitPlannerNotes) { $1 }.merging(["router_to_demand_max_seconds": c.routerToDemandMaximum]) { $1 }
         if wantsRouteTrace { notes["route_trace"] = routeTrace?.snapshot ?? ["enabled": false, "admission_refused": true] }
+        if speculationCounts.rounds > 0 {
+            let s = speculationCounts
+            notes["speculation"] = ["rounds": s.rounds, "drafted": s.drafted, "accepted": s.accepted, "paused": s.paused]
+        }
         return notes
     }
 }
@@ -168,9 +172,10 @@ extension DeepSeekModel: FamilyModel {}
 extension NemoChonkModel: FamilyModel {}
 
 /// The family engine for a GGUF of a served family; `ledger` (the memory governor's) holds the expert slots to its budget.
+/// `halfState`: NemoChonk's per-position state in half (`state_precision f16`); the other families keep f32.
 package func makeFamilyModel(
     _ weights: FamilyWeights, expertBudget: UInt64?, memoryLimit: UInt64? = nil, context: Int,
-    contextFile: ((UInt64) -> URL?)? = nil, ledger: MemoryLedger? = nil, log: @escaping (String) -> Void
+    contextFile: ((UInt64) -> URL?)? = nil, ledger: MemoryLedger? = nil, halfState: Bool = false, log: @escaping (String) -> Void
 ) throws -> FamilyModel {
     switch weights.geometry.family {
     case .glm:
@@ -184,7 +189,7 @@ package func makeFamilyModel(
     case .nemochonk:
         return try NemoChonkModel(
             weights: weights, expertBudget: expertBudget, memoryLimit: memoryLimit, context: context, contextFile: contextFile,
-            ledger: ledger, log: log)
+            ledger: ledger, halfState: halfState, log: log)
     case .qwen: throw EngineError("Qwen3.8-Flash-Next runs on Origami's own engine, not a family engine")
     }
 }
@@ -300,6 +305,48 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     private var held: Bool { tuning || ProcessInfo.processInfo.systemUptime < heldUntil }
     /// Builds and grows the hot copy while serving; told the counts after each reply.
     package var keeper: HotCopyPlaces?
+    /// The drafts of NemoChonk (`ORIGAMI_NEMOCHONK_DRAFTER`: `lookup`, or a DFlash2 drafter's folder) or DeepSeek
+    /// (`ORIGAMI_DEEPSEEK_DRAFTER`: `lookup`), loaded before the first prompt so it reads that prompt's taps; nil: no
+    /// speculative decode (GLM, unset, or failed to load).
+    private var drafts: FamilyDrafts?
+    private var draftsTried = false
+    fileprivate func loadDrafts() {
+        guard !draftsTried, let model = model as? FamilyVerifying else { return }
+        draftsTried = true
+        let nemo = model as? NemoChonkModel
+        let environment = ProcessInfo.processInfo.environment
+        guard let setting = environment[nemo == nil ? "ORIGAMI_DEEPSEEK_DRAFTER" : "ORIGAMI_NEMOCHONK_DRAFTER"], !setting.isEmpty else {
+            return
+        }
+        do {
+            if setting == "lookup" {
+                drafts = FamilyLookupDrafts()
+            } else {
+                guard let model = nemo else { throw EngineError("DeepSeek drafts by `lookup` only") }
+                let drafter = try NemoChonkDrafter(
+                    folder: URL(fileURLWithPath: setting), device: model.weights.device, matrices: model.matrices)
+                drafter.embed = { [unowned model] in try model.embeddingRows($0) }
+                drafter.head = model.headMatrix
+                drafts = drafter
+                model.drafterBytes = drafter.bytes
+                model.fitExperts()
+            }
+            model.tapLayers = drafts!.tapLayers
+            model.tapRows = drafts!.tapRows
+            log?("speculative decode: drafts from \(setting)")
+        } catch {
+            log?("speculative decode off: the drafter did not load: \(error)")
+        }
+    }
+    /// One exact reply's speculative decode, when drafts are loaded.
+    fileprivate func speculation() -> FamilySpeculation? {
+        guard let drafts, let model = model as? FamilyVerifying else { return nil }
+        let most =
+            model is NemoChonkModel
+            ? ProcessInfo.processInfo.environment["ORIGAMI_NEMOCHONK_DRAFTS"].flatMap { Int($0) } ?? 2
+            : ProcessInfo.processInfo.environment["ORIGAMI_DEEPSEEK_DRAFTS"].flatMap { Int($0) } ?? 1
+        return FamilySpeculation(model: model, drafts: drafts, maximum: most, stops: stops)
+    }
     /// DeepSeek's or NemoChonk's vision projector (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`); nil: the
     /// model reads text only.
     package var vision: GGUFSource?
@@ -366,6 +413,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         }
         do { _ = try request.quality.validated(routedExperts: model.routedExperts) } catch {
             throw ServingFailure(String(describing: error))
+        }
+        // NemoChonk's experts add into latent rows; the delayed contribution is built for hidden-width stream rows.
+        if request.quality.delayedExperts != nil, model is NemoChonkModel {
+            throw ServingFailure("delayed_experts is not supported by NemoChonk")
         }
         if let teacher = request.teacherTokens, teacher.contains(where: { !(0..<model.vocabulary).contains($0) }) {
             throw ServingFailure("origami_teacher_tokens holds an ID outside the vocabulary")
@@ -982,6 +1033,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 }
             }
             model.shouldContinue = { [cancellation] in !cancellation.isCancelled }
+            owner.loadDrafts()
             (model as? FamilyRunner)?.routeTrace?.reset()
             defer { (model as? FamilyRunner)?.routeTrace?.capturesDecode = false }
             // The read counters move in status during the request, split by phase in its phase counters.
@@ -1100,6 +1152,16 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     && !cache.contains(prompt.prefix(offset).map(Int64.init)[...])
                 { marks[offset] = "system" }
             }
+            // `origami_attention`: the sums exist for this request alone.
+            let attentionSpans = request.attention ? AttentionTelemetry.spans(request, tokenizer: tokenizer, prompt: prompt) : nil
+            if let spans = attentionSpans, let runner = model as? FamilyRunner {
+                // shortcut: peaks over the first 16,384 generated tokens only, keep the per-token rows bounded.
+                runner.attentionSums = try FamilyAttentionSums(
+                    device: runner.kernels.device, capacity: prompt.count + request.maximumTokens,
+                    map: AttentionTelemetry.positionMap(messages: spans.messages, tools: spans.tools, positions: prompt.count),
+                    width: spans.messages.count + 1, tokens: min(request.maximumTokens, 16_384), groupLayers: runner.attentionGroupLayers)
+            }
+            defer { (model as? FamilyRunner)?.attentionSums = nil }
             (model as? FamilyRunner)?.planPrompt(rows: prompt.count - reused)
             if prompt.count - reused > 1 { try (model as? FamilyRunner)?.beginPrefill() }
             cache?.noteRead(prompt.count - reused)
@@ -1267,6 +1329,12 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             var toolSamplingFrom: Int?
             let savesToolAnchor = cache != nil && request.quality.isExact
             (model as? FamilyRunner)?.beginDecode()
+            (model as? FamilyRunner)?.attentionSums?.generating = true
+            // Speculative decode (exact replies): the same tokens as plain decode (`FamilySpeculation`). Not with
+            // `origami_attention`: its sums count accepted tokens only, so that reply decodes a token at a time.
+            let speculation = request.quality.isExact && !request.attention ? owner.speculation() : nil
+            let speculatedBefore = (model as? FamilyRunner)?.speculationCounts
+            try speculation?.begin()
             let decodeStart = Date()
             // Closed when the reply ends, is cancelled or fails; every queued spin command is joined first.
             let keepsAlive = request.tune?.gpuKeepAlive ?? owner.keepAliveSetting ?? !owner.lowPowerMode()
@@ -1323,6 +1391,8 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                         toolSamplingFrom = output.count
                     }
                     if !request.quality.isExact, exactFrom == nil { exactFrom = output.count }
+                    // The anchor copies the state: only rows read so far.
+                    try speculation?.settle()
                     if savesToolAnchor { hostTiming.measure(.toolAnchorCopy) { owner.captureToolAnchor() } }
                 }
                 let shown = hostTiming.measure(.stopFilter) { stops.push(delta) }
@@ -1340,7 +1410,13 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 // A dynamic dial picks each step's knobs from the confidence in the token just produced; a tool call
                 // decodes exact from its opener on.
                 model.routing = exactFrom == nil ? request.quality.step(after: logits) : .exact
-                do { logits = try hostTiming.measure(.decodeForward) { try model.forward([token]) } } catch {
+                do {
+                    logits = try hostTiming.measure(.decodeForward) {
+                        try speculation?.read(
+                            token, history: owner.history, produced: output.count, remaining: request.maximumTokens - output.count)
+                            ?? model.forward([token])
+                    }
+                } catch {
                     try? model.reset()
                     owner.history = []
                     throw GPURetry.isInterruption(error) ? error : ServingFailure.from(error)
@@ -1349,6 +1425,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 owner.historyQuality = request.quality
                 if owner.hostPhaseTiming { decodeDigests.append(String(FamilyServingBackend.digest(logits).prefix(8))) }
             }
+            try speculation?.settle()
             if owner.hostPhaseTiming {
                 owner.log?(
                     "digests at \(model.position): decode logits \(decodeDigests.joined(separator: " ")) state \(owner.stateDigests())")
@@ -1387,6 +1464,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 promptTokens: prompt.count, completionTokens: output.count, cachedTokens: reused,
                 finishReason: finish, quality: request.quality)
             if request.returnTokens { statistics.outputTokens = output }
+            if let spans = attentionSpans, let runner = model as? FamilyRunner, let sums = runner.attentionSums {
+                statistics.attention = AttentionTelemetry.reduce(
+                    family: runner.weights.geometry.family.rawValue, layers: sums.layers.count, generated: output.count,
+                    generatedPairs: sums.pairs.gen, generatedRows: sums.row, prefilled: prompt.count - reused,
+                    prefilledPairs: sums.pairs.pre,
+                    promptCount: prompt.count, messages: spans.messages, tools: spans.tools, preMass: sums.section(0),
+                    genMass: sums.section(1), prePicks: sums.section(2), genPicks: sums.section(3), tokenMass: sums.tokenMass,
+                    groups: sums.groupLayers.enumerated().map { ($1, sums.section(4 + $0)) }, exact: true)
+            }
             statistics.teacher = teacher
             statistics.exactFrom = exactFrom
             statistics.toolSamplingFrom = toolSamplingFrom
@@ -1470,6 +1556,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 }
             }
             statistics.phaseCounters.merge(hostTiming.counters) { $1 }
+            if let before = speculatedBefore, let now = (model as? FamilyRunner)?.speculationCounts, speculation != nil {
+                statistics.phaseCounters["decode.speculation_rounds"] = Double(now.rounds - before.rounds)
+                statistics.phaseCounters["decode.speculation_drafted"] = Double(now.drafted - before.drafted)
+                statistics.phaseCounters["decode.speculation_accepted"] = Double(now.accepted - before.accepted)
+                statistics.phaseCounters["decode.speculation_paused"] = Double(now.paused - before.paused)
+                statistics.phaseCounters["decode.speculation_draft_seconds"] = now.draftSeconds - before.draftSeconds
+                statistics.phaseCounters["decode.speculation_round_seconds"] = now.roundSeconds - before.roundSeconds
+            }
             cancellation.report {
                 $0.stageSeconds = statistics.stageSeconds
                 $0.phaseCounters = statistics.phaseCounters

@@ -10,7 +10,7 @@ import Metal
 /// and sqrt-softplus routing over the routed experts plus a shared one. Prompts run layer by layer over all their
 /// tokens; decode is the same code with one row. A long prompt's early rows run only up to the last key/value source
 /// (`promptTail`, `feed`).
-package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
+package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sendable {
     struct HC {
         let fn: FamilyWeights.Matrix
         let scale, base: MTLBuffer
@@ -113,6 +113,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         if n > 1, layers.contains(where: { $0.compressor != nil && $0.ratio > 1 }) {
             plan["pool-key"] = (c + 1) * headDim
             plan["pool-gate"] = (c + 1) * headDim
+            if verifiesRows { plan["verify-pool"] = max(1, layers.filter { $0.compressor?.gate != nil }.count) * poolKeepFloats }
         }
         if !engramLayers.isEmpty {
             for e in engramLayers.indices { plan["engram-rows-\(e)"] = n * (ngram - 1) * engramHeads * engramDim }
@@ -461,6 +462,7 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
     /// output, while the decode rings need one row less. So rows further back need only the layers up to that source,
     /// which keeps its own window and compressed rows for them (`feed`).
     package static func promptTail(layers: Int, lastSource: Int, window: Int) -> Int { 1 + (layers - 1 - lastSource) * (window - 1) }
+    override package var attentionGroupLayers: [Int] { Array(Set(indexSource.filter { $0 >= 0 })).sorted() }
     package var promptTail: Int? { Self.promptTail(layers: layers.count, lastSource: kvSource.last ?? -1, window: window) }
 
     /// Runs `tokens` after the conversation so far and returns the logits after the last one.
@@ -477,6 +479,74 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         let flat = try forward(tokens, sourcesOnly: false, generation: generation)
         return (0..<tokens.count).map { Array(flat[($0 * output.outputs)..<(($0 + 1) * output.outputs)]) }
     }
+
+    /// Speculative verification (`FamilySpeculation`): runs `tokens` (2 to 8 text tokens) after the conversation and
+    /// returns every row's logits, each with the bits `forward([token])` one at a time gives it (the same one-row
+    /// kernels a row up to 8 rows, decode's grouped experts per row, every row's head; `deepseek_verify_matches_decode`
+    /// checks it). Exact routing only. The state advances by all rows; `keepVerified` then keeps the first rows: the
+    /// window ring and compressed rows past the kept end are rewritten before they are read, and each pooling layer's
+    /// unfinished group is rebuilt from the rows the block kept (`verify-pool`). A failed block leaves the state as it was.
+    package func verify(_ tokens: [Int]) throws -> [[Float]] {
+        guard (2...8).contains(tokens.count), tokens.allSatisfy({ (0..<embed.outputs).contains($0) }) else {
+            throw EngineError("A verify block takes 2 to 8 text tokens", code: "verify_unsupported")
+        }
+        guard routing.isExact else { throw EngineError("Verify blocks run at exact quality only", code: "verify_unsupported") }
+        guard position + tokens.count <= contextLimit else {
+            throw EngineError(
+                "The conversation needs \(position + tokens.count) tokens; the context holds \(contextLimit)", code: "context_exceeded")
+        }
+        verifiesRows = true
+        defer { verifiesRows = false }
+        verifiedRows = 0
+        // The pooling groups' recurrent rows, put back if the block fails half way (a layer's experts that do not group).
+        let groups = [compKV, compScore].flatMap(\.values).map { ($0, Data(bytes: $0.contents(), count: $0.length)) }
+        do {
+            let rows = try forwardBlock(tokens, generation: true)
+            verifiedRows = tokens.count
+            return rows
+        } catch {
+            _ = try? flush(wait: true)
+            for (buffer, data) in groups {
+                data.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            }
+            throw error
+        }
+    }
+    /// Keeps the first `rows` rows of the last `verify` (1 ... all of them): the conversation ends after them.
+    package func keepVerified(_ rows: Int) throws {
+        let all = verifiedRows
+        guard all > 0, (1...all).contains(rows) else { throw EngineError("Nothing verified to keep \(rows) rows of") }
+        verifiedRows = 0
+        guard rows < all else { return }
+        let first = position - all
+        let end = first + rows
+        let keep = try work("verify-pool", 0).contents()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        for (l, layer) in layers.enumerated() where layer.compressor?.gate != nil {
+            let ratio = layer.ratio
+            let carry = first % ratio
+            let tail = end % ratio
+            guard tail > 0 else { continue }
+            // The kept unfinished group's rows, at their place in the block's carry + rows.
+            let at = end - tail - (first - carry)
+            let span = (carry + all) * headDim * 4
+            let base = keep + pooledBefore(l) * poolKeepFloats * 4
+            compKV[l]!.contents().copyMemory(from: base + at * headDim * 4, byteCount: tail * headDim * 4)
+            compScore[l]!.contents().copyMemory(from: base + span + at * headDim * 4, byteCount: tail * headDim * 4)
+        }
+        history.removeLast(all - rows)
+        restorePosition(end)
+    }
+    /// The rows of the last `verify` that `keepVerified` may keep (0 once kept or after any other pass).
+    private var verifiedRows = 0
+    /// A drafter's taps: none read here (prompt lookup).
+    package var tapLayers: [Int] = [], tapRows = 0
+    package var taps: (first: Int, rows: Int, values: [Float]) { (0, 0, []) }
+    /// A verify block's kept pooling rows (`poolRows`' keep): per pooling layer, the keys then the gates of its carry and
+    /// up to 8 rows.
+    private var poolKeepFloats: Int { 2 * ((layers.map(\.ratio).max() ?? 1) + 8) * headDim }
+    private func pooledBefore(_ l: Int) -> Int { layers[..<l].filter { $0.compressor?.gate != nil }.count }
 
     /// Runs `tokens` through the layers before the last key/value source and that source's window and compressed rows
     /// only; the rows must lie more than `promptTail` before the next kept point.
@@ -650,8 +720,9 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
             let ffnLo = l >= lastSource ? fed : 0
             // A one-row decode step (a couple of seconds at most) finishes: cancelling it would throw the conversation away;
             // the request honours cancellation between tokens. A prompt's rows stop between layers.
-            if n > 1 { layerProgress?(Double(l) / Double(layers.count)) }
-            guard n == 1 || shouldContinue() else {
+            if n > 1, !verifiesRows { layerProgress?(Double(l) / Double(layers.count)) }
+            // A verify block finishes as a decode step does.
+            guard n == 1 || verifiesRows || shouldContinue() else {
                 try flush(wait: true)
                 throw EngineError("Cancelled", code: "cancelled")
             }
@@ -888,6 +959,13 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
                 ints: [Int32(heads), Int32(d), Int32(selected), 0, 0, Int32(heads * d), Int32(d), Int32(ring)], floats: [0],
                 grid: MTLSize(width: ((eights ? d / 4 : d) + 63) / 64, height: m, depth: depth),
                 group: MTLSize(width: 64, height: 1, depth: 1))
+            if compressed {
+                // Compressed rows only (the window ring is attended by construction), offset by the ring.
+                try addAttention(
+                    scores: s, sel: picked, layer: l, heads: heads, selected: selected, rows: m, firstPosition: start + t,
+                    firstSlot: window, subtract: ring, ratio: layer.ratio, picks: layer.indexer != nil,
+                    group: attentionGroupLayers.firstIndex(of: indexSource[l]))
+            }
         }
         try ropeTail(Ref(o), layer: layer, dim: d, vectors: heads, rows: rows, first: start, inverse: true)
         // Grouped low-rank output: each group of heads through its own rows of wo_a, then wo_b.
@@ -922,7 +1000,8 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         } else {
             let done = try poolRows(
                 e, key: compKV[l]!, gate: compScore[l]!, ape: try noPositionBias(), output: latents,
-                first: first, rows: rows, dim: d, pool: ratio
+                first: first, rows: rows, dim: d, pool: ratio,
+                keep: verifiesRows ? Ref(try work("verify-pool", 0), pooledBefore(l) * poolKeepFloats * 4) : nil
             ) { key, gate in
                 try mm(e, c.kv, Ref(input), key, rows: rows)
                 try mm(e, c.gate!, Ref(input), gate, rows: rows)
@@ -976,8 +1055,14 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
         // Scoring and selection grow with the context: in slices of rows, each its own share of a buffer. From here on
         // the open encoder is `encoder`, not `e`. Every kernel is one dispatch over a slice's rows (row t at
         // position at + t), the same arithmetic per row as one row at a time.
+        // The tiled kernel gives index_scores' and index_scores_masked's bits, about 1.5x faster from 4 rows a dispatch;
+        // where blocks are discarded the packed kernel scores only the kept ones (index_scores_masked's bits; the tiled one
+        // skips them only per row of a tile).
+        let eights = indexHeads % 8 == 0 && indexDim == 128
+        let packed = eights && 32 % candidateBlock == 0 && candidates && l > candidateSource && blocks > candidateBlocks
+        let tiled = eights && !(candidates && l > candidateSource && blocks > candidateBlocks)
         let perRow = Self.indexWork(
-            entries: entries, heads: indexHeads, dim: indexDim, blocks: candidates && l == candidateSource ? blocks : 0)
+            entries: entries, heads: indexHeads, dim: indexDim, blocks: candidates && l == candidateSource ? blocks : 0, tiled: tiled)
         try sliced(rows, perRow: perRow) { done, n in
             let at = first + done
             let s = Ref(scores, done * entries * 4)
@@ -992,9 +1077,22 @@ package final class DeepSeekModel: FamilyRunner, @unchecked Sendable {
                 scoreRefs.append(k)
                 scoreInts += [Int32(candidateBlock), Int32(stride)]
             }
-            try kernels.dispatch(
-                encoder, masked ? "index_scores_masked" : "index_scores", scoreRefs, ints: scoreInts,
-                grid: MTLSize(width: (entries + 63) / 64, height: n, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+            if packed {
+                try kernels.dispatch(
+                    encoder, "index_scores_masked_packed", scoreRefs,
+                    ints: Array(scoreInts.prefix(5)) + [Int32(n)] + scoreInts.dropFirst(5),
+                    grid: MTLSize(width: (blocks + 127) / 128, height: n, depth: 1), group: MTLSize(width: 128, height: 1, depth: 1))
+            } else if tiled && n >= 4 {
+                try kernels.dispatch(
+                    encoder, masked ? "index_scores_tiled8_masked" : "index_scores_tiled8", scoreRefs,
+                    ints: Array(scoreInts.prefix(5)) + [Int32(n)] + scoreInts.dropFirst(5),
+                    grid: MTLSize(width: (n + 3) / 4, height: (entries + 31) / 32, depth: 1),
+                    group: MTLSize(width: 128, height: 1, depth: 1))
+            } else {
+                try kernels.dispatch(
+                    encoder, masked ? "index_scores_masked" : "index_scores", scoreRefs, ints: scoreInts,
+                    grid: MTLSize(width: (entries + 63) / 64, height: n, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+            }
             if candidates && l == candidateSource {
                 // keep[row][b]; rows share the stride so later layers find them.
                 try kernels.dispatch(

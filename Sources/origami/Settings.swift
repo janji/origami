@@ -84,6 +84,9 @@ struct Settings {
     /// GLM and DeepSeek: their context's per-position state in files on the context drive (true), in memory (false), or
     /// as its size decides (nil, `auto`).
     var contextOnDisk: Bool?
+    /// `state_precision f16`: NemoChonk keeps its per-position state (keys, values, indexer keys) in half; false (f32,
+    /// the default) keeps the model's own replies.
+    var halfState = false
     /// Streamed replies carry status lines as reasoning while they wait or read a long prompt.
     var statusMessages = false
     /// Look on GitHub for a newer release (`UpdateCheck`), at most once a day.
@@ -132,7 +135,7 @@ struct Settings {
     static let modelKeys =
         [
             "context", "quality", "reasoning_effort", "memory_limit", "hot_copy", "hot_copy_dir", "hot_copy_more", "hot_copy_keep",
-            "sampling",
+            "sampling", "state_precision",
         ]
         + SamplingDefaults.keys + ["sampling_override"] + qualityKnobs
     /// When a change applies to a running server (`origami config set` says it; the dashboard's "reload required"
@@ -261,6 +264,10 @@ struct Settings {
             "GLM-5.3 and DeepSeek-V4.1: keep the context in files on the context drive (true), in memory (false), or auto (the default: on disk when it would take more than a quarter of what Origami may use)"
         ),
         (
+            "state_precision",
+            "Mistral 5 Nano and Flash: f32 (the default, the model's own replies) or f16, which keeps the context's attention keys and values in half the memory (as llama.cpp does by default), leaving more for cached experts and halving saved prompts; replies differ slightly. Kept per model"
+        ),
+        (
             "list_models",
             "list one model, `origami`, the setup chosen in the dashboard (false, the default), or every model with its quality levels, a request switching between them by name (true)"
         ),
@@ -368,6 +375,7 @@ struct Settings {
         case "list_models": return "\(listModels)"
         case "stopped": return "\(stopped)"
         case "context_on_disk": return contextOnDisk.map { "\($0)" } ?? "auto"
+        case "state_precision": return halfState ? "f16" : "f32"
         case "status_messages": return "\(statusMessages)"
         case "update_check": return "\(updateCheck)"
         case "gpu_keepalive": return gpuKeepAlive.map { "\($0)" } ?? "auto"
@@ -649,6 +657,10 @@ struct Settings {
             guard let flag = parseBool(text) else { throw CLIError("context_on_disk \"\(text)\" is not true, false or auto") }
             settings.contextOnDisk = flag
         }
+        if let text = value("state_precision") {
+            guard ["f32", "f16"].contains(text) else { throw CLIError("state_precision \"\(text)\" is f32 or f16") }
+            settings.halfState = text == "f16"
+        }
         if let text = value("gpu_keepalive"), text != "auto" {
             guard let flag = parseBool(text) else { throw CLIError("gpu_keepalive \"\(text)\" is not true, false or auto") }
             settings.gpuKeepAlive = flag
@@ -901,6 +913,9 @@ struct Settings {
                 throw CLIError("prompt_cache_entries is \(PromptCache.entryRange.lowerBound) to \(PromptCache.entryRange.upperBound)")
             }
             return count
+        case "state_precision":
+            guard ["f32", "f16"].contains(text) else { throw CLIError("state_precision is f32 (the default) or f16") }
+            return text == "f32" ? nil : text
         case "sampling":
             guard ["recommended", "custom"].contains(text) else { throw CLIError("sampling is recommended (the model's own) or custom") }
             return text == "recommended" ? nil : text

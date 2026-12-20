@@ -9,7 +9,7 @@ extension FamilyRunner {
     @discardableResult
     package func poolRows(
         _ e: MTLComputeCommandEncoder, key: MTLBuffer, gate: MTLBuffer, ape: MTLBuffer,
-        output: MTLBuffer, first: Int, rows: Int, dim: Int, pool: Int,
+        output: MTLBuffer, first: Int, rows: Int, dim: Int, pool: Int, keep: Ref? = nil,
         project: (Ref, Ref) throws -> Void
     ) throws -> (first: Int, count: Int) {
         let carry = first % pool
@@ -32,6 +32,15 @@ extension FamilyRunner {
             }
         }
         try project(Ref(keys, carry * dim * 4), Ref(gates, carry * dim * 4))
+        if let keep, rows > 1 {
+            // A verify block keeps every row's key and gate from the carry on, so a rollback can rebuild its group.
+            let (grid, group) = grid2(dim, carry + rows)
+            for (z, source) in [keys, gates].enumerated() {
+                try kernels.dispatch(
+                    e, "copy_rows", [Ref(source), Ref(keep.buffer, keep.offset + z * (carry + rows) * dim * 4)],
+                    ints: [Int32(dim), Int32(carry + rows)], grid: grid, group: group)
+            }
+        }
         if count > 0 {
             try kernels.dispatch(
                 e, "kpool_pool", [Ref(keys), Ref(gates), Ref(ape), Ref(output, firstPool * dim * 4)],

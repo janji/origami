@@ -1474,6 +1474,22 @@ func familyPromptReadAhead() throws {
     }
     // One row short of the threshold reads nothing ahead.
     try require(try run(slots: 8, ahead: true, rows: rows - 1).2.readAheads == 0, "\(rows - 1) rows read ahead")
+    // A call's first MoE layer (1) is read ahead from the call's start: its first wave, from the threshold on, and
+    // nothing with `readsAcrossLayers` off.
+    for (count, across, expected) in [(rows, true, 4), (rows - 1, true, 0), (rows, false, 0)] {
+        let weights = try FamilyWeights(gguf: GGUFSource(gguf), device: device)
+        let runner = try FamilyRunner(weights: weights, context: 64)
+        runner.experts = try FamilyExperts(weights: weights, budget: UInt64(8 * (212_992 + 114_688)))
+        runner.readsAcrossLayers = across
+        runner.readFirstMoELayerAhead(rows: count)
+        let c = runner.experts.counters
+        try require(
+            c.readAheads == expected && runner.experts.slots(layer: 0) == 0,
+            "\(count) rows, across \(across): read ahead \(c.readAheads), not \(expected)")
+        _ = try runner.experts.fetch(layer: 1, experts: [0, 1, 2, 3])
+        try require(
+            runner.experts.counters.misses == 4 - expected, "\(count) rows: the first layer missed \(runner.experts.counters.misses)")
+    }
     // Eight slots: each layer is one wave (read ahead right after layer 1's fetch); two: four waves of one expert.
     for slots in [8, 2] {
         let wave = slots / 2

@@ -1269,6 +1269,8 @@ public struct ServingRequest: Sendable {
     public var teacherTokens: [Int]?
     /// `origami_return_tokens`: usage carries the reply's token IDs (`origami_tokens`).
     public var returnTokens = false
+    /// `origami_attention`: usage carries the attention each message of the prompt received (`AttentionTelemetry`).
+    public var attention = false
     /// The last message is a tool result: an agent's turn, which waits behind a person's message.
     public var agentTurn = false
     /// OpenRouter `reasoning.exclude`: think, but return only the answer.
@@ -1850,6 +1852,9 @@ public struct ServingRequest: Sendable {
             systemKey: systemKey(messages), statusMessages: try body["status_messages"].map { try boolean($0, default: false) },
             returnProgress: try boolean(body["return_progress"], default: false), tune: tuning)
         request.responseFormat = responseFormat
+        // `ORIGAMI_ATTENTION=1`: every request reports it unless it sets the field false.
+        request.attention = try boolean(
+            body["origami_attention"], default: ProcessInfo.processInfo.environment["ORIGAMI_ATTENTION"] == "1")
         if inCalls != sampling { request.toolCallSampling = inCalls }
         if body["origami_time_limit"] != nil {
             request.deadline = Date(timeIntervalSinceNow: try number("origami_time_limit", default: 0, range: 0...604_800))
@@ -2028,6 +2033,8 @@ public struct GenerationStatistics: Sendable {
     public let quality: QualityDial
     /// The reply's token IDs (`origami_return_tokens`) and its teacher-forced agreement (`origami_teacher_tokens`).
     public var outputTokens: [Int]?
+    /// `origami_attention`: the attention per message of the prompt (`AttentionTelemetry.json`).
+    public var attention: AttentionTelemetry?
     public var teacher: TeacherAgreement?
     /// Tokens inside the think block, and why the server closed it ("budget", "answer_room"), if it did.
     public var reasoningTokens: Int?
@@ -2287,6 +2294,7 @@ public enum ServingWire {
         // Exact usage keeps its exact-only bytes; any other level says which (X-Origami-Mode reports every level).
         if !stats.quality.isExact { usage["origami_mode"] = stats.quality.name(family) }
         if let tokens = stats.outputTokens { usage["origami_tokens"] = tokens }
+        if let attention = stats.attention { usage["origami_attention"] = attention.json }
         // Explicit diagnostic requests reuse already collected boundary data;
         // ordinary traffic adds neither measurement payload nor hot-path work.
         if stats.outputTokens != nil || stats.teacher != nil {

@@ -95,7 +95,7 @@ check 1 "No model to refresh" "$bin" refresh --model /nonexistent/model --yes
 check 1 "No model to refresh" "$bin" refresh --copy --model /nonexistent/model --yes
 check 0 "Usage: origami serve" "$bin" help serve
 check 0 "--single-model" "$bin" help serve
-check 0 "(Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast)" "$bin" help serve
+check 0 "(Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast; NemoChonk: dynamic, fast, fastest)" "$bin" help serve
 [ -e "$tmp/data" ] && { echo "FAIL  --help created $tmp/data"; failures=$((failures + 1)); }
 # The update command: what is installed, a check that fails quietly offline, and the off switch.
 check 0 "Could not read the newest release from GitHub" "$bin" update --check
@@ -1292,6 +1292,9 @@ check 0 "Only this Mac" "$bin" config set listen local
 check 0 "context_on_disk = true" "$bin" config set context_on_disk true
 check 1 "true, false or auto" "$bin" config set context_on_disk maybe
 check 0 "context_on_disk = auto" "$bin" config set context_on_disk auto
+check 0 "state_precision = f16" "$bin" config set state_precision f16
+check 1 "is f32 (the default) or f16" "$bin" config set state_precision f8
+check 0 "state_precision = f32" "$bin" config set state_precision f32
 check 0 "gpu_keepalive = false" "$bin" config set gpu_keepalive false
 check 1 "true, false or auto" "$bin" config set gpu_keepalive maybe
 check 0 "gpu_keepalive = auto" "$bin" config set gpu_keepalive auto

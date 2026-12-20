@@ -7,6 +7,7 @@ import Metal
 /// so each layer's experts are read once per prompt, the last layer's only for the last row (the head's); decode is the
 /// same code with one row.
 package final class GLMModel: FamilyRunner, @unchecked Sendable {
+    override package var attentionGroupLayers: [Int] { layers.indices.filter { layers[$0].dsa?.indexer != nil } }
     struct HC {
         let fn: FamilyWeights.Matrix
         let scale, base: MTLBuffer
@@ -573,6 +574,13 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                     floats: [0],
                     grid: MTLSize(width: ((eights ? kvRank / 4 : kvRank) + 63) / 64, height: m, depth: depth),
                     group: MTLSize(width: 64, height: 1, depth: 1))
+                if d.indexer != nil {
+                    // Rows that still select every pool, and the tail past the last whole pool, are attended by construction.
+                    try addAttention(
+                        scores: s, sel: picked, layer: l, heads: heads, selected: selected, rows: m, firstPosition: start + t,
+                        minPosition: (indexTop / pool + 1) * pool - 1, tailPool: pool, picks: true, pickEvery: pool,
+                        group: attentionGroupLayers.firstIndex(of: l))
+                }
             }
             batch += n
         }
@@ -616,13 +624,24 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
         let scores = try work("idx-scores", rows * poolCount)
         // Scoring and selection grow with the context: in slices of rows, each its own share of a buffer (the caller
         // reads `encoder` afresh after this). Row t of a slice is at position at + t, the same arithmetic per row.
-        try sliced(rows, perRow: Self.indexWork(entries: poolCount, heads: indexHeads, dim: indexDim)) { done, n in
+        // The tiled kernel gives index_scores' bits, about 1.5x faster from 4 rows a dispatch.
+        let tiled = indexHeads % 8 == 0 && indexDim == 128
+        try sliced(rows, perRow: Self.indexWork(entries: poolCount, heads: indexHeads, dim: indexDim, tiled: tiled)) { done, n in
             let at = first + done
             let s = Ref(scores, done * poolCount * 4)
-            try kernels.dispatch(
-                encoder, "index_scores", [Ref(iq, done * indexHeads * indexDim * 4), Ref(pools), Ref(w, done * indexHeads * 4), s],
-                ints: [Int32(indexHeads), Int32(indexDim), Int32(poolCount), Int32(pool), Int32(at)],
-                grid: MTLSize(width: (poolCount + 63) / 64, height: n, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+            let scoreRefs = [Ref(iq, done * indexHeads * indexDim * 4), Ref(pools), Ref(w, done * indexHeads * 4), s]
+            if tiled && n >= 4 {
+                try kernels.dispatch(
+                    encoder, "index_scores_tiled8", scoreRefs,
+                    ints: [Int32(indexHeads), Int32(indexDim), Int32(poolCount), Int32(pool), Int32(at), Int32(n)],
+                    grid: MTLSize(width: (n + 3) / 4, height: (poolCount + 31) / 32, depth: 1),
+                    group: MTLSize(width: 128, height: 1, depth: 1))
+            } else {
+                try kernels.dispatch(
+                    encoder, "index_scores", scoreRefs,
+                    ints: [Int32(indexHeads), Int32(indexDim), Int32(poolCount), Int32(pool), Int32(at)],
+                    grid: MTLSize(width: (poolCount + 63) / 64, height: n, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
+            }
             try kernels.dispatch(
                 encoder, "index_select", [s, Ref(sel, done * selected * 4)],
                 ints: [

@@ -19,7 +19,10 @@ private enum PinnedIndexerAssociation { nonisolated(unsafe) static var key: UInt
 /// Output [rows][blocks] FP32 feeds the top-512 block selection.
 public final class PinnedIndexer {
     private let device: MTLDevice, queue: MTLCommandQueue, ledger: MemoryLedger
-    private let dotsKernel, finishKernel, pagedDotsKernel: MTLComputePipelineState
+    private let dotsKernel, finishKernel, pagedDotsKernel, tiledScoresKernel, tiledPagedScoresKernel: MTLComputePipelineState
+    /// Rows from which the 32 x 32 tiled kernels run, finishing the scores themselves (same bits; `dots` is not written);
+    /// fewer, as in decode, are faster on the 8 x 8 kernels and the finish. The twin check sets it past 256 to run only those.
+    package var tiledMinimumRows = 4
     /// Encodes the page table `origami_indexer_dots_paged` reads; `QSAPooledPageTable` owns one per attention layer.
     package let pooledArguments: MTLArgumentEncoder
     /// Pages of 64 pooled blocks (256 tokens) the table holds: 1,024, or 4,096 for a context past
@@ -43,11 +46,18 @@ public final class PinnedIndexer {
         let library = try device.makeLibrary(source: Self.source(pages: pooledPages), options: options)
         guard let dots = library.makeFunction(name: "origami_indexer_dots"),
             let finish = library.makeFunction(name: "origami_indexer_finish"),
-            let paged = library.makeFunction(name: "origami_indexer_dots_paged")
+            let paged = library.makeFunction(name: "origami_indexer_dots_paged"),
+            let tiled = library.makeFunction(name: "origami_indexer_scores_tiled"),
+            let tiledPaged = library.makeFunction(name: "origami_indexer_scores_paged_tiled")
         else { throw EngineError("Pinned indexer kernels missing") }
         dotsKernel = try device.makeComputePipelineState(function: dots)
         finishKernel = try device.makeComputePipelineState(function: finish)
         pagedDotsKernel = try device.makeComputePipelineState(function: paged)
+        tiledScoresKernel = try device.makeComputePipelineState(function: tiled)
+        tiledPagedScoresKernel = try device.makeComputePipelineState(function: tiledPaged)
+        guard tiledScoresKernel.maxTotalThreadsPerThreadgroup >= 128, tiledPagedScoresKernel.maxTotalThreadsPerThreadgroup >= 128 else {
+            throw EngineError("Pinned indexer tiled kernels need 128 threads")
+        }
         pooledArguments = paged.makeArgumentEncoder(bufferIndex: 1)
     }
     /// The blocks the narrow table addresses (1,024 pages of 64): every context up to 262,144 tokens.
@@ -97,7 +107,7 @@ public final class PinnedIndexer {
         }
     }
 
-    /// Encodes one indexer stripe (dots, then finish) into `command` without allocation, submission
+    /// Encodes one indexer stripe (dots and finish) into `command` without allocation, submission
     /// or readback; the caller owns every span until the command joins. Same FP32 four-head
     /// dot/reduction schedule as `scores(query:pooledKeys:)`, including the host-computed Float
     /// denominator.
@@ -148,7 +158,6 @@ public final class PinnedIndexer {
         guard let encoder = command.makeComputeCommandEncoder() else {
             throw EngineError("Pinned indexer region encoder unavailable")
         }
-        encoder.setComputePipelineState(paged == nil ? dotsKernel : pagedDotsKernel)
         encoder.setBuffer(query, offset: queryOffset, index: 0)
         if let paged {
             encoder.setBuffer(paged.table, offset: 0, index: 1)
@@ -157,21 +166,43 @@ public final class PinnedIndexer {
         } else {
             encoder.setBuffer(pooledKeys, offset: 0, index: 1)
         }
-        encoder.setBuffer(dots, offset: 0, index: 2)
-        let shape = [UInt32(rows * 4), UInt32(blocks), UInt32(paged?.oldBlocks ?? blocks)]
+        try encodeStripe(
+            command, encoder, dots: dots, output: output, outputOffset: outputOffset, rows: rows, blocks: blocks,
+            old: paged?.oldBlocks ?? blocks, paged: paged != nil)
+    }
+
+    /// Dispatches a stripe of `rows` query rows (4 heads each) and `blocks` blocks on `encoder` (query and keys bound) and
+    /// ends it. From `tiledMinimumRows` the tiled kernels write the finished scores to `output`; fewer rows take the 8 x 8
+    /// dots into `dots`, then the finish.
+    private func encodeStripe(
+        _ command: MTLCommandBuffer, _ encoder: MTLComputeCommandEncoder, dots: MTLBuffer, output: MTLBuffer, outputOffset: Int,
+        rows: Int, blocks: Int, old: Int, paged: Bool
+    ) throws {
+        var denominator = sqrt(Float(128))
+        let shape = [UInt32(rows * 4), UInt32(blocks), UInt32(old), denominator.bitPattern]
         shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 3) }
+        if rows >= tiledMinimumRows {
+            encoder.setBuffer(output, offset: outputOffset, index: 2)
+            encoder.setComputePipelineState(paged ? tiledPagedScoresKernel : tiledScoresKernel)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (blocks + 31) / 32, height: (rows * 4 + 31) / 32, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            encoder.endEncoding()
+            return
+        }
+        encoder.setBuffer(dots, offset: 0, index: 2)
+        encoder.setComputePipelineState(paged ? pagedDotsKernel : dotsKernel)
         encoder.dispatchThreadgroups(
             MTLSize(width: (blocks + 7) / 8, height: (rows * 4 + 7) / 8, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         encoder.endEncoding()
         guard let finish = command.makeComputeCommandEncoder() else {
-            throw EngineError("Pinned indexer region finish encoder unavailable")
+            throw EngineError("Pinned indexer finish encoder unavailable")
         }
         finish.setComputePipelineState(finishKernel)
         finish.setBuffer(dots, offset: 0, index: 0)
         finish.setBuffer(output, offset: outputOffset, index: 1)
         var n = UInt32(blocks)
-        var denominator = sqrt(Float(128))
         withUnsafeBytes(of: &n) { finish.setBytes($0.baseAddress!, length: $0.count, index: 2) }
         withUnsafeBytes(of: &denominator) { finish.setBytes($0.baseAddress!, length: $0.count, index: 3) }
         finish.dispatchThreads(
@@ -201,30 +232,10 @@ public final class PinnedIndexer {
                         throw EngineError("Pinned indexer command allocation failed")
                     }
                     command.label = "pinned-indexer"
-                    encoder.setComputePipelineState(dotsKernel)
                     encoder.setBuffer(q, offset: lo * 512 * 4, index: 0)
                     encoder.setBuffer(k, offset: 0, index: 1)
-                    encoder.setBuffer(dots, offset: 0, index: 2)
-                    let shape = [UInt32(count * 4), UInt32(blocks)]
-                    shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 3) }
-                    encoder.dispatchThreadgroups(
-                        MTLSize(width: (blocks + 7) / 8, height: (count * 4 + 7) / 8, depth: 1),
-                        threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-                    encoder.endEncoding()
-                    guard let finish = command.makeComputeCommandEncoder() else {
-                        throw EngineError("Pinned indexer finish allocation failed")
-                    }
-                    finish.setComputePipelineState(finishKernel)
-                    finish.setBuffer(dots, offset: 0, index: 0)
-                    finish.setBuffer(out, offset: 0, index: 1)
-                    var n = UInt32(blocks)
-                    var denominator = sqrt(Float(128))
-                    withUnsafeBytes(of: &n) { finish.setBytes($0.baseAddress!, length: $0.count, index: 2) }
-                    withUnsafeBytes(of: &denominator) { finish.setBytes($0.baseAddress!, length: $0.count, index: 3) }
-                    finish.dispatchThreads(
-                        MTLSize(width: count * blocks, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-                    )
-                    finish.endEncoding()
+                    try encodeStripe(
+                        command, encoder, dots: dots, output: out, outputOffset: 0, rows: count, blocks: blocks, old: blocks, paged: false)
                     command.commit()
                     try command.waitBounded()
                     guard command.status == .completed else { throw EngineError.gpu("Pinned indexer GPU failed", command.error) }
@@ -271,6 +282,52 @@ public final class PinnedIndexer {
             }
             simdgroup_store(c,cc,8);threadgroup_barrier(mem_flags::mem_threadgroup);
             for(uint i=lane;i<64;i+=32){uint row=rowBase+i/8,block=blockBase+i%8;if(row<rows&&block<blocks)out[row*blocks+block]=cc[i];}
+        }
+        // The same float8x8 fragments and K-eight order as the kernels above, for prompt stripes: a 128-thread group owns
+        // 32 row-heads x 32 blocks (2 x 2 SIMD groups of 16 x 16) and stages d sixteen at a time, so a key is read once
+        // per 8 rows, not 2. Only the staging and the output ownership change; every output takes the same MMA chain.
+        struct OrigamiFlatKeys { device const float *k; float operator()(uint block, uint d) const { return k[block*128+d]; } };
+        struct OrigamiPagedKeys {
+            constant OrigamiPooledPages *pooled; device const float *fresh; uint old;
+            float operator()(uint block, uint d) const {
+                return block<old?as_type<float>(uint(pooled->pages[block/64][(block%64)*128+d])<<16):fresh[(block-old)*128+d];
+            }
+        };
+        // The tile's 32 row-heads are 8 query rows of 4 heads, so it also finishes them: origami_indexer_finish's arithmetic
+        // on the dots in threadgroup memory, written as the scores [rows][blocks] (the dots never reach device memory).
+        template <typename Keys>
+        inline void origami_indexer_tile(device const float *q,Keys keys,device float *out,uint rows,uint blocks,float denominator,uint2 group,uint t,uint sg,threadgroup float *tile) {
+            uint rowBase=group.y*32,blockBase=group.x*32,sr=(sg/2)*16,sb=(sg%2)*16;
+            threadgroup float *aa=tile,*bb=tile+512;
+            simdgroup_float8x8 a[2],b[2],c[2][2];
+            for(uint i=0;i<2;++i)for(uint j=0;j<2;++j)c[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+            for(uint d0=0;d0<128;d0+=16){
+                for(uint i=t;i<512;i+=128){uint r=i/16,dd=i%16;aa[i]=rowBase+r<rows?q[(rowBase+r)*128+d0+dd]:0.0f;bb[dd*32+r]=blockBase+r<blocks?keys(blockBase+r,d0+dd):0.0f;}
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for(uint dd=0;dd<16;dd+=8){
+                    for(uint i=0;i<2;++i){simdgroup_load(a[i],aa+(sr+i*8)*16+dd,16);simdgroup_load(b[i],bb+dd*32+sb+i*8,32);}
+                    for(uint i=0;i<2;++i)for(uint j=0;j<2;++j)simdgroup_multiply_accumulate(c[i][j],a[i],b[j],c[i][j]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for(uint i=0;i<2;++i)for(uint j=0;j<2;++j)simdgroup_store(c[i][j],tile+(sr+i*8)*32+sb+j*8,32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for(uint i=t;i<256;i+=128){
+                uint row=group.y*8+i/32,block=blockBase+i%32;if(row*4>=rows||block>=blocks)continue;
+                float values[4];
+                for(uint h=0;h<4;++h){float dot=tile[((i/32)*4+h)*32+i%32];float positive=isnan(dot)?dot:(dot>0.0f?dot:0.0f);values[h]=positive+0.0f;}
+                float sum=values[0];for(uint h=1;h<4;++h)sum=values[h]+sum;
+                out[row*blocks+block]=sum/denominator;
+            }
+        }
+        // shape: row-heads, blocks, blocks read from pages, the denominator's bits.
+        kernel void origami_indexer_scores_tiled(device const float *q [[buffer(0)]],device const float *k [[buffer(1)]],device float *out [[buffer(2)]],constant uint *shape [[buffer(3)]],uint2 group [[threadgroup_position_in_grid]],uint t [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]]) {
+            threadgroup float tile[1024];
+            origami_indexer_tile(q,OrigamiFlatKeys{k},out,shape[0],shape[1],as_type<float>(shape[3]),group,t,sg,tile);
+        }
+        kernel void origami_indexer_scores_paged_tiled(device const float *q [[buffer(0)]],constant OrigamiPooledPages &pooled [[buffer(1)]],device float *out [[buffer(2)]],constant uint *shape [[buffer(3)]],device const float *fresh [[buffer(4)]],uint2 group [[threadgroup_position_in_grid]],uint t [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]]) {
+            threadgroup float tile[1024];
+            origami_indexer_tile(q,OrigamiPagedKeys{&pooled,fresh,shape[2]},out,shape[0],shape[1],as_type<float>(shape[3]),group,t,sg,tile);
         }
         // One thread per (row, block): relu of each head's dot (NaN kept, -0 made +0), summed head 0 then
         // h + sum for heads 1..3, divided by the host's sqrt(128).

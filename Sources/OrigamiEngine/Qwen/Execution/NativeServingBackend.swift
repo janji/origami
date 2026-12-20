@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Metal
 
 /// One serial executor behind the transport's prepare/run contract.
 public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
@@ -524,6 +525,20 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                     }
                 }
             }
+            // `origami_attention`: the sums exist for this request alone (`PinnedAttention.telemetry`).
+            let attentionSpans = request.attention ? AttentionTelemetry.spans(request, tokenizer: driver.tokenizer, prompt: prompt) : nil
+            if let spans = attentionSpans, let device = MTLCreateSystemDefaultDevice() {
+                let sums = try FamilyAttentionSums(
+                    device: device, capacity: prompt.count + request.maximumTokens,
+                    map: AttentionTelemetry.positionMap(messages: spans.messages, tools: spans.tools, positions: prompt.count),
+                    width: spans.messages.count + 1, tokens: min(request.maximumTokens, 16_384),
+                    groupLayers: (0..<ModelLayout.shape.layers).filter {
+                        $0 % ModelLayout.shape.fullAttentionInterval == ModelLayout.shape.fullAttentionInterval - 1
+                    })
+                sums.promptCount = prompt.count
+                PinnedAttention.telemetry = sums
+            }
+            defer { PinnedAttention.telemetry = nil }
             let result = try driver.generate(
                 prompt: prompt, maximumOutput: request.maximumTokens,
                 seed: seed, parameters: request.sampling, toolCallParameters: request.toolCallSampling,
@@ -599,6 +614,15 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                 cachedTokens: min(result.conversation?.lastReusedTokens ?? 0, result.promptIDs.count),
                 finishReason: finish, quality: request.quality)
             stats.outputTokens = request.returnTokens ? result.outputIDs : nil
+            if let spans = attentionSpans, let sums = PinnedAttention.telemetry {
+                stats.attention = AttentionTelemetry.reduce(
+                    family: ModelFamily.qwen.rawValue, layers: sums.layers.count, generated: result.outputIDs.count,
+                    generatedPairs: sums.pairs.gen, generatedRows: max(0, result.outputIDs.count - 1),
+                    prefilled: result.promptIDs.count - stats.cachedTokens, prefilledPairs: sums.pairs.pre, promptCount: prompt.count,
+                    messages: spans.messages, tools: spans.tools, preMass: sums.section(0), genMass: sums.section(1),
+                    prePicks: sums.section(2), genPicks: sums.section(3), tokenMass: sums.tokenMass,
+                    groups: sums.groupLayers.enumerated().map { ($1, sums.section(4 + $0)) }, exact: true)
+            }
             stats.teacher = result.teacher
             stats.exactFrom = result.exactFrom
             stats.toolSamplingFrom = result.toolSamplingFrom

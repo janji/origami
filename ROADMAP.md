@@ -354,6 +354,9 @@ production is idle) and has a bit-for-bit twin check.
 - **Quality levels.** None passed on Qwen, where reads are a third of the token, or on the 1214. They passed only
   where reads dominate (DeepSeek IQ2_XXS +41% and +69%, GLM +20% and +43%). They reopen only if window 1 shows the
   read wait above half of Nano's token, and then as their own item, with rule 2's bar and its own window.
+  *State (2026-12-19):* reopened by the owner although the read wait is about 30% of Nano's token. Branch
+  `nemochonk-levels` offers Qwen's ladder on NemoChonk (opt-in; delayed experts refused) and checks it on the tiny
+  fixtures; its window (rule 2 on Nano, then B2 for each pass) is written, not run. The window trims the list.
 - **MTP speculation and drafting,** although both models ship a 3-token head: a checking step costs about 2.5 plain
   steps on 32 GB.
 - **On the family engine:**

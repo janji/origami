@@ -438,6 +438,10 @@ let tests: [(String, () throws -> Void)] =
         ("pinned_indexer_config_bounds", pinnedIndexerConfigurationAndBounds),
         ("pinned_indexer_known_answer_retirement", pinnedIndexerKnownAnswerAndRetirement),
         ("qsa_pooled_index_paged_scores", QSAPooledPageTableSelfChecks.pagedScoresMatchCopy),
+        ("qsa_indexer_tiled_dots_bytes", QSAIndexerTwinSelfChecks.tiledDots),
+        ("qsa_selection_radix_top_bytes", QSAIndexerTwinSelfChecks.radixSelection),
+        ("attention_telemetry_sums_spans_side_kernel", attentionTelemetryCheck),
+        ("qsa_selection_fused_mask_bytes", QSAIndexerTwinSelfChecks.fusedMask),
         ("pinned_rope_rounding_cache_retirement", pinnedRoPERoundingCacheAndRetirement),
         ("pinned_attention_batch_parity_retirement", pinnedAttentionBatchParityAndRetirement),
         ("pinned_attention_batch_denial", pinnedAttentionBatchScratchDenialRetiresBuffers),
@@ -957,11 +961,24 @@ let tests: [(String, () throws -> Void)] =
         ("family_converter_real", familyConverterReal),
         ("ggml_matrix_kernels_match_dequantized", ggmlMatrixKernelsMatchDequantized),
         ("ggml_matrix_batch_matches_single", ggmlMatrixBatchMatchesSingle),
+        ("ggml_matrix_multi_rows_match_single", ggmlMatrixMultiRowsMatchSingle),
+        ("ggml_matrix_wide_rows_match_ggml", ggmlMatrixWideRowsMatchGGML),
+        ("nemochonk_fused_kernels_match_separate", nemochonkFusedKernelsMatchSeparate),
+        ("nemochonk_verify_matches_decode", nemochonkVerifyMatchesDecode),
+        ("nemochonk_early_demand_matches_decode", nemochonkEarlyDemandMatchesDecode),
+        ("nemochonk_speculation_matches_decode", nemochonkSpeculationMatchesDecode),
+        ("nemochonk_quality_levels", nemochonkQualityLevels),
+        ("deepseek_verify_matches_decode", deepseekVerifyMatchesDecode),
+        ("deepseek_speculation_matches_decode", deepseekSpeculationMatchesDecode),
+        ("nemochonk_drafter_matches_reference", nemochonkDrafterMatchesReference),
+        ("nemochonk_half_state_kernels_match", nemochonkHalfStateKernelsMatch),
+        ("nemochonk_half_state_close_to_f32", nemochonkHalfStateCloseToF32),
         ("family_expert_runs_match_single", familyExpertRunsMatchSingle),
         ("family_kernels_match_reference", familyKernelsMatchReference),
         ("family_index_select_matches_previous", familyIndexSelectMatchesPrevious),
         ("family_index_scores_matches_previous", familyIndexScoresMatchesPrevious),
         ("family_index_scores_tiled_matches", familyIndexScoresTiledMatchesIndexScores),
+        ("family_index_scores_tiled8_matches", familyIndexScoresTiled8MatchesIndexScores),
         ("family_attention_heads8_matches_heads", familyAttentionHeads8MatchesHeads),
         ("family_hc_prepare_matches_previous", familyHCPrepareMatchesPrevious),
         ("family_routing_dial", familyRoutingDial),
@@ -1151,6 +1168,13 @@ if arguments.first == "--bench-deepseek-decode" {
     }
     exit(0)
 }
+if arguments == ["--bench-qsa-indexer"] {
+    do { try QSAIndexerTwinSelfChecks.bench() } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
 if arguments.first == "--bench-qwen" {
     do { try QwenBench.run(Array(arguments.dropFirst())) } catch {
         FileHandle.standardError.write(Data("\(error)\n".utf8))
@@ -1174,6 +1198,13 @@ if arguments.first == "--bench-gather-width" {
 }
 if arguments.first == "--bench-gather-tiles" {
     do { try gatherTileBench(Array(arguments.dropFirst())) } catch {
+        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        exit(1)
+    }
+    exit(0)
+}
+if arguments.first == "--bench-mv-wide" {
+    do { try mvWideBench(Array(arguments.dropFirst())) } catch {
         FileHandle.standardError.write(Data("\(error)\n".utf8))
         exit(1)
     }

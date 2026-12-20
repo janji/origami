@@ -17,7 +17,12 @@ func familyReferenceLogits() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
     let weights = try FamilyWeights(gguf: GGUFSource(URL(fileURLWithPath: path)), device: device)
     let budget = environment["ORIGAMI_FAMILY_EXPERT_GB"].flatMap(Double.init).map { UInt64($0 * 1e9) }  // nil: what is free
-    let model = try makeFamilyModel(weights, expertBudget: budget, context: 4096) { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+    // ORIGAMI_STATE_PRECISION f16: NemoChonk's per-position state in half (against an f16-cache reference).
+    let model = try makeFamilyModel(
+        weights, expertBudget: budget, context: 4096, halfState: environment["ORIGAMI_STATE_PRECISION"] == "f16"
+    ) {
+        FileHandle.standardError.write(Data(($0 + "\n").utf8))
+    }
     func cosine(_ a: [Float], _ b: [Float]) -> Double {
         var dot = 0.0
         var na = 0.0

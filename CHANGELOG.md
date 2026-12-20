@@ -4,6 +4,36 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.5.2 (2026-12-20)
+
+Replies at temperature 0 are unchanged at `exact` (every new kernel gives the same bits as the one it replaces, and
+drafting gives plain decode's tokens), but all three arithmetic digests changed: every model's saved prompts are read
+again once.
+
+- New: **NemoChonk quality levels** `dynamic`, `fast` and `fastest` (opt-in, as on every model). On Nano `fast` and
+  `fastest` took about 44% less time a token than exact, with no flipped word where exact was sure, and solved 11 and
+  12 of the 12-task check (exact 12).
+- New: **exact speculative decode for DeepSeek and Qwen** (`ORIGAMI_DEEPSEEK_DRAFTER=lookup`,
+  `ORIGAMI_QWEN_DRAFTER=lookup|mtp`, off by default), sharing NemoChonk's controller, which pauses drafting when it
+  does not pay. Tokens are plain decode's; the speed gain depends on the reply (0.6× to 1.8× in our runs), so it stays off.
+- New: NemoChonk `state_precision f16` (opt-in): attention keys, values and indexer keys in half, half the memory a
+  token of context. Replies differ slightly from `f32`.
+- Faster: NemoChonk decode reads a block's routed experts while its mixer runs (`ORIGAMI_NEMOCHONK_EARLY_READS=0`
+  turns it off), and fused decode kernels (the head, stream mixing, q/k/v convolution and norms, the recurrent scan),
+  all with the same bits.
+- Faster: long prompts read ahead across family layers without experts, and Qwen's selection reads its mask inside
+  the radix select (same bits).
+
+- Faster: **DeepSeek's and GLM's indexer scores in tiles** (`index_scores_tiled8`, plain and masked, 32 heads in groups
+  of 8 as before): 1.4× on a 256-row chunk at 16K–64K positions. DeepSeek's masked layers past 16K compressed positions
+  keep the old kernel, which was faster when the kept blocks are scattered.
+- Faster: **Qwen's long prompts.** The indexer's dot products in larger tiles (each key read once per 8 query rows, the
+  same matrix-multiply chain): 2.2–2.4× at 32K. The top-512 selection by a radix threshold, then a sort of the 512 (the
+  same set in the same order): 3.2× at 32K, 4.5× at 128K. About 45 s less GPU time on a 128K-token prompt, more beyond.
+- New: `"origami_attention": true` (chat completions) reports in the usage how much attention each prompt message got
+  from the reply, in every family; replies are unchanged, and nothing runs without the field
+  (`ORIGAMI_ATTENTION=1` turns it on for every request).
+
 ## 3.5.1.1 (2026-12-19)
 
 Replies at temperature 0 are unchanged (every change gives the same bits), but the family engines' arithmetic digest

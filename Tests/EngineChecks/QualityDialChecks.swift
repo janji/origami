@@ -131,7 +131,7 @@ private func qualityDialOfferedPerModel() throws {
         "Custom knobs or a delayed policy changed")
     try require(
         QualityDial.offeredByModel
-            == "exact or a quicker level the model offers (Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast)",
+            == "exact or a quicker level the model offers (Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast; NemoChonk: dynamic, fast, fastest)",
         "Per-model summary differs: \(QualityDial.offeredByModel)")
 }
 
@@ -142,11 +142,16 @@ private func qualityDialOfferedPerModel() throws {
 private func qualityDialLadder() throws {
     try require(
         QualityDial.offered(.qwen) == ["exact", "dynamic", "fast", "fastest"] && QualityDial.offered(.glm) == ["exact", "dynamic", "fast"]
-            && QualityDial.offered(.deepseek) == ["exact", "dynamic", "fast"], "Offered levels differ")
+            && QualityDial.offered(.deepseek) == ["exact", "dynamic", "fast"]
+            && QualityDial.offered(.nemochonk) == QualityDial.offered(.qwen), "Offered levels differ")
     let asked = ["exact", "dynamic", "fast", "fastest", "faster", "dynamic-fastest"]
     // Per family, for each asked name: the knob set that runs and the name users see.
     let expected: [ModelFamily: [(knobs: String, shown: String)]] = [
         .qwen: [
+            ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fastest", "fastest"), ("fast", "fast"),
+            ("dynamic", "dynamic"),
+        ],
+        .nemochonk: [
             ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fastest", "fastest"), ("fast", "fast"),
             ("dynamic", "dynamic"),
         ],

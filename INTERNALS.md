@@ -1398,6 +1398,10 @@ finished, or right after the only wave's fetch), `moe` calls `FamilyExperts.read
 bytes counted in `expert_read_gb`. The drive then works through the last wave, the next attention and shared expert.
 DeepSeek passes `next` only below `through` (a fed pass's last layer has no feed-forward), and neither model passes a
 prompt's `next` into the last layer (it reads only its last row's experts, below), so nothing is read ahead there.
+A MoE layer no MoE layer comes right before is read ahead too (`FamilyRunner.readsAcrossLayers`): a call's first one
+from the call's start (`forwardPass`, beside the layers before it and its attention), and NemoChonk's after layers
+without experts (8 of its 29 MoE layers) from the MoE layer before them, whose `next` then names that layer for this
+read only (a long call runs no router guess). Before, each of them read its first wave while the GPU waited.
 Notes: `prompt_read_ahead`, `_used`, `_late`.
 
 **A prompt's last layer** (`moe(keepRows:)`). A prompt forward's last layer (GLM's and DeepSeek's is MoE, and its
@@ -1922,7 +1926,24 @@ sampling keeps its distribution; at temperature 0 it accepts exactly when the dr
 `(1 + a) · plain > pair + (1 − a) · plain` with smoothed costs and acceptance a (`speculationPays`), pausing with a
 backoff of 32 tokens doubling to 512. Speculation is exact mode only, 4-bit affine experts only; it does not cover
 deeper drafts, file-backed contexts, fast mode or NVFP4 experts. NUMERIC: the two-row step's
-arithmetic differs from one-row decode.
+arithmetic differs from one-row decode (with two rows the dense FP32 matmuls — router, GDN b and a, the shared
+expert's gate, the indexer and HC injection — take MLX's split-K GEMM instead of GEMV or dot, and the HC up projection
+the two-row tile8).
+
+**Exact drafting** (`ORIGAMI_QWEN_DRAFTER`, opt-in, BITWISE). `SerialExecutor.forwardDecodeVerify` reads the token and
+one draft with each row on its own one-row decode workspace (`decodeTile(0)`, `decodeTile(1)`), so every kernel is the
+one plain decode runs for that row: per layer, row 0's attention, router and shared expert, joined and published, then
+row 1's on that state, then both rows' experts from one window over their union and both mixes in one command; layer 1
+adds the host PLE (BITWISE with the device PLE) per row; the readout is plain decode's. It also returns the state after
+row 0 alone (each layer's GDN and QSA values after row 0's publication, row 0's PLE state; restoring it rolls the QSA
+mirrors back to that count). `GenerationDriver` samples the next token from row 0's logits as plain decode would (the
+same draw from the same stream); the draft is kept if it is that token (row 1's logits are then the next step's), else
+the state goes back to row 0, so the reply is plain decode's token for token, greedy or sampled. A flagged layer or
+any other path plain decode would take differently restores the state and turns drafting off for the reply. Drafts:
+the MTP head's argmax (`mtp`) or `NemoChonkLookupDrafts` (`lookup`). Pay or stop: after four rounds, drafting pauses
+(32 tokens doubling to 512) while (1 + accepted) plain steps take less time than a round. The model-free cost bench
+(`--bench-qwen verify`, M2 Pro): two one-row passes cost 1.60× one row's covered GPU time, today's two-row pair step
+1.69×; three rows 2.36× (3.82× on the k-row path), so one draft a round.
 
 ---
 
@@ -2550,8 +2571,8 @@ touch.
 | Prefill, 8K reuse | `origami_qk_gqa_reuse_k16`, `origami_pv_full_width`, `origami_pv_direct_stripe_c64` | 256 rows, 256–7,680 keys: 96 rows (8 queries × 12 heads) share each key tile; the direct PV keeps fragments in registers (`qsa_exact_kernels`) | BITWISE vs the batched kernels |
 | Prefill, compact (≥ 16,384 keys) | `origami_compact_prepare`, `origami_compact_qk`, `origami_compact_softmax`, `origami_compact_pv` | per row: buckets of selected keys, K8 tile lists and tile masks (`CompactSelectedAttention.Layout`); softmax reproduces the long softmax's rounds, skipping rounds without a selected key (they add exactly 0) | BITWISE vs the batched kernels |
 | Prefill, fused compact (in-memory tiers from 32K, `fused_selected_prefill_attention`) | `origami_compact_union_prepare`, `origami_compact_qk_reuse_dbuf`, `origami_compact_softmax_reuse`, `origami_pv_direct_compact_c64`, `origami_compact_pv_reuse_kv` | a 32,768-bit threadgroup bitmap of K8 tiles gives the ascending union of 8 queries' tiles; QK over the union with double-buffered bf16 tiles; three head-quad units share each V tile | BITWISE vs the batched kernels, up to 256 rows × 262,144 keys |
-| Indexer | `origami_indexer_dots(_paged)`, `origami_indexer_finish` | 8 × 8 FP32 MMA over d = 128; the paged form widens bf16 pooled pages in place; finish: per-head relu (NaN kept, −0 → +0), sum heads in order, divide by the host's `Float(sqrt(128))` | BITWISE vs the host |
-| Selection | `selection_sorted_chunks`, `selection_merge_chunks`, `qsa_mask_positions`, `qsa_expand_positions`, `qsa_dense_positions` | bitonic sort of ≤ 1,024 (key, column) pairs, merge by rank; NaN below −∞, ±0 and subnormals tie, ties to the lower column; blocks in the future masked to −∞ before the sort; the same chunk kernel serves the MoE router | BITWISE vs `top_indices_reference` |
+| Indexer | `origami_indexer_dots(_paged)`, `origami_indexer_finish`, `origami_indexer_scores(_paged)_tiled` | 8 × 8 FP32 MMA over d = 128; from 4 rows the tiled forms give a 128-thread group 32 row-heads × 32 blocks (the same MMA chain per output, a key read once per 8 rows) and run the finish on the tile, so the dots stay in threadgroup memory (`qsa_indexer_tiled_dots_bytes`); the paged forms widen bf16 pooled pages in place; finish: per-head relu (NaN kept, −0 → +0), sum heads in order, divide by the host's `Float(sqrt(128))` | BITWISE vs the host |
+| Selection | `selection_sorted_chunks`, `selection_merge_chunks`, `selection_radix_top`, `qsa_mask_positions`, `qsa_expand_positions`, `qsa_dense_positions` | bitonic sort of ≤ 1,024 (key, column) pairs, merge by rank; past 2,048 blocks one group per row instead: an 8-bit-a-pass radix select of the 512th key, the better entries, the threshold's lowest columns, a bitonic sort of the 512 (the same pairs in the same order; `qsa_selection_radix_top_bytes`); NaN below −∞, ±0 and subnormals tie, ties to the lower column; blocks in the future masked to −∞ before the sort; the same chunk kernel serves the MoE router | BITWISE vs `top_indices_reference` |
 | RoPE | `origami_rope_inv`, `origami_rope_angles(_pairs)`, `origami_rope_trig`, `origami_rope_rotate` | tables computed on the GPU (CPU libm differs at some positions): inv = pow(10⁷, −2i/64), precise cos/sin rounded to bf16; out = bf16(bf16(x·cos) + bf16(rot·sin)) on dims < 64 | MLX at the pinned revision |
 | Scalars | `qsa_split`, `qsa_index_split`, `qsa_pool_tail`, `qsa_gate`, `qsa_narrow` | splits, the pooled block (sequential FP32 sum / 4 → bf16), the sigmoid gate (65,536-entry table), narrowing | equal to the host arithmetic |
 | Paged table | `origami_paged_argument_layout` | never dispatched: it exists so the host can make the argument encoder for the paged table | — |
@@ -2629,7 +2650,7 @@ takes a row count, so a prompt slice and a decode row run the same code.
 | `hc_collapse`, `hc_expand`, `hc_mean`, `hc_broadcast` | the four streams into one input (`pre`), back out with the residual (`post`, `comb`), their mean for the head, one row into all four |
 | `swiglu` | `silu(min(gate, limit)) * clamp(up, -limit, limit)` (limit 0: no clamp) |
 | `kda_conv`, `kda_gate`, `kda_scan`, `kda_out` | KDA: causal width-4 conv with SiLU and its carried state; the per-channel decay `lower * sigmoid(exp(A_log)(f + dt_bias))`; the gated delta rule over the tokens (256 threads per head and 32 value columns); RMSNorm of each head times the output gate |
-| `kpool_pool`, `index_scores`, `index_select` | DSA's indexer: pooled keys over each `pool` cached rows, every pool's score per token (ReLU-weighted head dots, -inf where not yet visible), the top pools plus the newest tail, deterministic on ties (a radix select of the threshold, then each of up to 1,024 threads writes its run of entries at the slots the runs before it filled; `family_index_select_matches_previous` holds it to the earlier one-writer bisection's output) |
+| `kpool_pool`, `index_scores`, `index_select` | DSA's indexer: pooled keys over each `pool` cached rows, every pool's score per token (ReLU-weighted head dots, -inf where not yet visible), the top pools plus the newest tail, deterministic on ties (a radix select of the threshold, then each simdgroup counts and writes its segment of entries, read a lane an entry, at the slots the segments before it filled; `family_index_select_matches_previous` holds it to the earlier one-writer bisection's output) |
 | `window_select`, `ring_select` | the last `selected` rows up to each token; DeepSeek's sliding window in its ring buffer |
 | `candidate_blocks`, `apply_block_mask` | DeepSeek's two-level top-k: blocks ranked by their best visible entry (the newest block pinned in, staged in device memory so any length works), then scores outside the kept blocks set to -inf |
 | `attend_scores`, `softmax_rows`, `attend_values` | latent attention over the selected rows of one shared KV row per token (two KV buffers may be joined), softmax with an optional per-head sink logit |

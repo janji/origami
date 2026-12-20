@@ -294,6 +294,50 @@ package final class FamilyKernels {
             }
             state[c] = s0; state[a.channels + c] = s1; state[2 * a.channels + c] = s2;
         }
+        struct Conv3Args { int w0; int w1; int w2; int tokens; };
+        // kda_conv of three projections in one dispatch (NemoChonk's q, k and v): channel c of w0 + w1 + w2 is in part p;
+        // part p's rows are x + tokens * (its first channel), `w_p` apart, its outputs into out_p, its state and weights at
+        // its first channel's (3 and 4 floats a channel, as consecutive kda_conv calls take them): the same arithmetic.
+        kernel void kda_conv3(device const float *x [[buffer(0)]], device float *state [[buffer(1)]], device const float *w [[buffer(2)]],
+                              device float *out0 [[buffer(3)]], device float *out1 [[buffer(4)]], device float *out2 [[buffer(5)]],
+                              constant Conv3Args &a [[buffer(6)]], uint g [[thread_position_in_grid]]) {
+            int c = (int)g, base = 0, width = a.w0;
+            device float *out = out0;
+            if (c >= a.w0 + a.w1 + a.w2) return;
+            if (c >= a.w0 + a.w1) { base = a.w0 + a.w1; width = a.w2; out = out2; }
+            else if (c >= a.w0) { base = a.w0; width = a.w1; out = out1; }
+            int i = c - base;
+            device float *st = state + 3 * base;
+            device const float *xp = x + (ulong)a.tokens * base;
+            float s0 = st[i], s1 = st[width + i], s2 = st[2 * width + i];
+            float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+            for (int t = 0; t < a.tokens; ++t) {
+                float v = xp[(ulong)t * width + i];
+                float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * v;
+                out[(ulong)t * width + i] = y / (1.0f + exp(-y));
+                s0 = s1; s1 = s2; s2 = v;
+            }
+            st[i] = s0; st[width + i] = s1; st[2 * width + i] = s2;
+        }
+        struct ConvKeepArgs { int channels; int tokens; int stride; int keepStride; };
+        // kda_conv that also writes the state after each token t to keep + t * keepStride (a speculative verify step's rows,
+        // so a rejected suffix rolls back to any row): the same arithmetic.
+        kernel void kda_conv_keep(device const float *x [[buffer(0)]], device float *state [[buffer(1)]], device const float *w [[buffer(2)]],
+                                  device float *out [[buffer(3)]], device float *keep [[buffer(4)]], constant ConvKeepArgs &a [[buffer(5)]],
+                                  uint c [[thread_position_in_grid]]) {
+            if ((int)c >= a.channels) return;
+            float s0 = state[c], s1 = state[a.channels + c], s2 = state[2 * a.channels + c];
+            float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
+            for (int t = 0; t < a.tokens; ++t) {
+                float v = x[(ulong)t * a.stride + c];
+                float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * v;
+                out[(ulong)t * a.channels + c] = y / (1.0f + exp(-y));
+                s0 = s1; s1 = s2; s2 = v;
+                device float *k = keep + (ulong)t * a.keepStride;
+                k[c] = s0; k[a.channels + c] = s1; k[2 * a.channels + c] = s2;
+            }
+            state[c] = s0; state[a.channels + c] = s1; state[2 * a.channels + c] = s2;
+        }
 
         struct GateArgs { int heads; int dim; int rows; int aIsLog; float lowerBound; };
         // KDA decay: g = lower * sigmoid(exp(A_log) (f + dt_bias)) with a lower bound, else -exp(A_log) softplus(f + dt_bias).
@@ -466,6 +510,43 @@ package final class FamilyKernels {
                 for (int h = 0; h < a.heads; ++h) acc[h] += pt[(ulong)h * a.selected + j] * v;
             }
             for (int h = 0; h < a.heads; ++h) out[t * a.outStride + (ulong)h * a.outHeadStride + i.x] = acc[h];
+        }
+        struct TelemetryArgs {
+            int heads; int selected; int firstSlot; int subtract; int ratio; int pickEvery; int countPicks; int firstPosition;
+            int minPosition; int tailPool; int capacity; int mass; int picks; int group; int token; int width;
+        };
+        // `origami_attention` (only encoded when a request asks): adds what each selected position's softmax weight, summed
+        // over heads / heads, gave it to acc[mass + position], from slot `firstSlot` on (earlier slots are a fixed window).
+        // sel[j] - subtract is a cache row covering `ratio` positions (a compressed row), its weight split equally. Not
+        // counted: rows before `minPosition` (they select every position), and tail rows past the last whole pool of
+        // `tailPool`. Picks count one per `pickEvery` slots at the first position. Optional: per group (acc[group + p]) and
+        // per message for this token (acc[token + map[p]], `width` messages). Only reads the scores and the selection.
+        kernel void attn_telemetry(device const float *p [[buffer(0)]], device const int *sel [[buffer(1)]], device atomic_float *acc [[buffer(2)]],
+                                   device const int *map [[buffer(3)]], constant TelemetryArgs &a [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+            int count = a.selected - a.firstSlot;
+            if ((int)i.x >= count) return;
+            ulong t = i.y;
+            // Each row's slots in a rotated order: rows select mostly the same sorted positions, and concurrent rows adding to
+            // one address at once serialize.
+            int j = a.firstSlot + (int)((i.x + t * 1031) % (ulong)count);
+            int pos = a.firstPosition + (int)t;
+            int v = sel[t * a.selected + j];
+            if (pos < a.minPosition || v < 0) return;
+            v -= a.subtract;
+            if (a.tailPool > 0 && v >= ((pos + 1) / a.tailPool) * a.tailPool) return;
+            float w = 0.0f;
+            for (int h = 0; h < a.heads; ++h) w += p[(t * a.heads + h) * a.selected + j];
+            float share = w / float(a.heads * a.ratio);
+            int first = v * a.ratio;
+            for (int k = 0; k < a.ratio; ++k) {
+                int q = first + k;
+                if (q >= a.capacity) break;
+                atomic_fetch_add_explicit(&acc[a.mass + q], share, memory_order_relaxed);
+                if (a.group >= 0) atomic_fetch_add_explicit(&acc[a.group + q], share, memory_order_relaxed);
+                if (a.token >= 0 && map[q] >= 0) atomic_fetch_add_explicit(&acc[a.token + map[q]], share, memory_order_relaxed);
+            }
+            if (a.countPicks && first < a.capacity && (j - a.firstSlot) % a.pickEvery == 0)
+                atomic_fetch_add_explicit(&acc[a.picks + first], 1.0f, memory_order_relaxed);
         }
         // Step 2 for few token rows (decode): one thread per (channel c, token t, head h), the sum over j in the same order
         // as `attend_values` (bitwise the same).
@@ -646,6 +727,61 @@ package final class FamilyKernels {
             }
         }
 
+        // index_scores for heads a multiple of 8 over dims of 128, tiled (DeepSeek's and GLM's indexers at long prompts): a
+        // threadgroup of 128 threads scores 4 rows x 32 entries, a simdgroup a row and a thread an entry. The 32 keys are read
+        // from device memory once, into threadgroup memory transposed (a simdgroup's reads fall in different banks); queries
+        // are read from device memory, one address across a simdgroup. Each score is index_scores' arithmetic (eight heads at
+        // a time, each a float4 sum over i in order, then x + y + z + w, max 0, times w, heads added in order), so the bits
+        // are the same. About 1.5x faster from 4 rows on an M2 Pro; staging the queries too, or more rows, entries or heads a
+        // thread, were no faster (with 32 heads the arithmetic bounds it, not the key reads as with four heads). The masked
+        // form gives index_scores_masked's bits but skips only a row's 32 entries all discarded, so it is no faster than
+        // index_scores_masked where kept blocks are scattered.
+        struct MaskedIndexTileArgs { IndexTileArgs base; int blockSize; int keepStride; };
+        template <bool MASKED>
+        inline void index_scores_tiled8_rows(device const float *q, device const float *pooled, device const float *w,
+                                             device float *scores, device const float *keep, int blockSize, int keepStride,
+                                             constant IndexTileArgs &a, uint2 tile, uint tid, threadgroup float4 (&ks)[32][32]) {
+            int t0 = (int)tile.x * 4, t = t0 + (int)tid / 32, c = (int)tid % 32, p0 = (int)tile.y * 32, p = p0 + c;
+            // Some entry of the tile is visible to some row of it (the same for the whole threadgroup).
+            if ((p0 + 1) * a.pool - 1 <= a.firstPosition + min(t0 + 4, a.rows) - 1) {
+                device const float4 *k4 = (device const float4 *)pooled;
+                for (int x = (int)tid; x < 1024; x += 128) {
+                    int kp = x / 32, ki = x % 32;
+                    ks[ki][kp] = p0 + kp < a.pools ? k4[(ulong)(p0 + kp) * 32 + ki] : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (t >= a.rows || p >= a.pools) return;
+            bool live = (p + 1) * a.pool - 1 <= a.firstPosition + t && (!MASKED || keep[(ulong)t * keepStride + p / blockSize] != 0.0f);
+            float s = 0.0f;
+            if (simd_any(live)) {
+                device const float4 *qt = (device const float4 *)(q + (ulong)t * a.heads * 128);
+                for (int h = 0; h < a.heads; h += 8) {
+                    float4 acc[8];
+                    for (int g = 0; g < 8; ++g) acc[g] = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        float4 k4 = ks[i][c];
+                        for (int g = 0; g < 8; ++g) acc[g] += qt[(h + g) * 32 + i] * k4;
+                    }
+                    for (int g = 0; g < 8; ++g) s += w[t * a.heads + h + g] * max(acc[g].x + acc[g].y + acc[g].z + acc[g].w, 0.0f);
+                }
+            }
+            scores[(ulong)t * a.pools + p] = live ? s : -INFINITY;
+        }
+        kernel void index_scores_tiled8(device const float *q [[buffer(0)]], device const float *pooled [[buffer(1)]], device const float *w [[buffer(2)]],
+                                        device float *scores [[buffer(3)]], constant IndexTileArgs &a [[buffer(4)]],
+                                        uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float4 ks[32][32];
+            index_scores_tiled8_rows<false>(q, pooled, w, scores, q, 1, 0, a, tile, tid, ks);
+        }
+        kernel void index_scores_tiled8_masked(device const float *q [[buffer(0)]], device const float *pooled [[buffer(1)]], device const float *w [[buffer(2)]],
+                                               device float *scores [[buffer(3)]], device const float *keep [[buffer(4)]],
+                                               constant MaskedIndexTileArgs &a [[buffer(5)]],
+                                               uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float4 ks[32][32];
+            index_scores_tiled8_rows<true>(q, pooled, w, scores, keep, a.blockSize, a.keepStride, a.base, tile, tid, ks);
+        }
+
         // The same ordered dot products as index_scores for surviving candidates. Keep the score layout and
         // index_select unchanged so causal visibility, tie ordering and selected IDs retain their baseline bits.
         struct MaskedIndexArgs { int heads; int dim; int pools; int pool; int firstPosition; int blockSize; int keepStride; };
@@ -683,6 +819,48 @@ package final class FamilyKernels {
             scores[t * a.pools + p.x] = s;
         }
 
+        // index_scores_masked's bits where the kept blocks are a scattered fraction of the row (DeepSeek's later index
+        // sources past its candidate blocks; heads a multiple of 8 over dims of 128, blocks dividing 32): a simdgroup takes
+        // a row's window of 32 blocks, lists its kept ones in order and scores them 32 entries at a time, so no lane idles
+        // on a discarded block (index_scores_masked's lanes do, its simdgroups spanning 32 entries) or computes one (the
+        // tiled kernel). With 2,048 kept blocks of 8 at 64K and 128K entries, scattered or alike across rows, about 1.6x and
+        // 1.9x faster than index_scores_masked on an M2 Pro; about the same where the kept blocks are contiguous.
+        kernel void index_scores_masked_packed(device const float *q [[buffer(0)]], device const float *pooled [[buffer(1)]], device const float *w [[buffer(2)]],
+                                               device float *scores [[buffer(3)]], device const float *keep [[buffer(4)]],
+                                               constant MaskedIndexTileArgs &m [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
+                                               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+            constant IndexTileArgs &a = m.base;
+            threadgroup ushort list[4][32];
+            int t = (int)group.y, pos = a.firstPosition + t, bs = m.blockSize;
+            int blocks = (a.pools + bs - 1) / bs, b0 = ((int)group.x * 4 + (int)sg) * 32, b = b0 + (int)lane;
+            if (b0 >= blocks) return;
+            bool kept = b < blocks && keep[(ulong)t * m.keepStride + b] != 0.0f;
+            uint rank = simd_prefix_exclusive_sum(kept ? 1u : 0u), count = simd_sum(kept ? 1u : 0u);
+            if (kept) list[sg][rank] = (ushort)lane;
+            device float *sr = scores + (ulong)t * a.pools;
+            if (!kept && b < blocks) for (int j = b * bs; j < min((b + 1) * bs, a.pools); ++j) sr[j] = -INFINITY;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            device const float4 *qt = (device const float4 *)(q + (ulong)t * a.heads * 128);
+            for (int k0 = 0; k0 < (int)count; k0 += 32 / bs) {
+                int k = k0 + (int)lane / bs, p = k < (int)count ? (b0 + list[sg][k]) * bs + (int)lane % bs : a.pools;
+                bool live = p < a.pools && (p + 1) * a.pool - 1 <= pos;
+                float s = 0.0f;
+                if (live) {
+                    device const float4 *k4 = (device const float4 *)(pooled + (ulong)p * 128);
+                    for (int h = 0; h < a.heads; h += 8) {
+                        float4 acc[8];
+                        for (int g = 0; g < 8; ++g) acc[g] = 0.0f;
+                        for (int i = 0; i < 32; ++i) {
+                            float4 kv = k4[i];
+                            for (int g = 0; g < 8; ++g) acc[g] += qt[(h + g) * 32 + i] * kv;
+                        }
+                        for (int g = 0; g < 8; ++g) s += w[t * a.heads + h + g] * max(acc[g].x + acc[g].y + acc[g].z + acc[g].w, 0.0f);
+                    }
+                }
+                if (p < a.pools) sr[p] = live ? s : -INFINITY;
+            }
+        }
+
         struct SelectArgs { int pools; int pool; int top; int selected; int firstPosition; int tail; int width; int offset; int stride; };
         // The rows a token attends: the `top` visible entries of highest score (all of them when fewer are visible; an entry
         // j is visible to the token at position pos when (j + 1) * pool - 1 <= pos), each written as `width` rows
@@ -690,9 +868,9 @@ package final class FamilyKernels {
         // GLM's pools: pool = width = 4; DeepSeek's compressed rows: pool = ratio, width 1, offset = the window ring size.
         // One threadgroup per token (up to 1,024 threads) finds the top-th largest score by a radix select over
         // order-preserving float bits (any count); the chosen entries are written in entry order, ties at the threshold
-        // lowest first, each thread's run of entries at the slots the runs before it filled, so the result is deterministic
-        // (llama.cpp orders by score; the set is what attention reads). `selected` slots of a row (`stride` apart) are
-        // written; unused ones are -1.
+        // lowest first, each simdgroup's segment of entries at the slots the segments before it filled, so the result is
+        // deterministic (llama.cpp orders by score; the set is what attention reads). `selected` slots of a row (`stride`
+        // apart) are written; unused ones are -1.
         inline uint ordered_bits(float f) { uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
         // Exclusive prefix sum of v over the threadgroup in thread order (exact integers); `total` gets the whole sum.
         inline uint group_prefix(uint v, threadgroup uint *scratch, uint tid, uint threads, thread uint &total) {
@@ -739,26 +917,37 @@ package final class FamilyKernels {
             int take = min(visible, a.top);
             bool partial = take < visible;
             uint lo = partial ? radix_threshold(sr, visible, take, hist, pick, tid, threads) : 0;
-            // Each thread takes a run of entries in thread order: the ties at lo before its run rank its own ties, and the
-            // entries chosen before it give its first slot.
-            int per = (visible + (int)threads - 1) / (int)threads, b = min(visible, (int)tid * per), e = min(visible, b + per);
-            uint myAbove = 0, myTies = 0;
-            if (partial) for (int i = b; i < e; ++i) { uint u = ordered_bits(sr[i]); myAbove += u > lo ? 1 : 0; myTies += u == lo ? 1 : 0; }
-            uint above, tiesTotal, chosenTotal, myChosen = 0;
-            group_prefix(myAbove, scratch, tid, threads, above);
-            uint tieRank = group_prefix(myTies, scratch, tid, threads, tiesTotal);
-            int ties = take - (int)above;
-            for (int i = b, r = (int)tieRank; i < e; ++i) {
-                bool chosen = !partial;
-                if (!chosen) { uint u = ordered_bits(sr[i]); chosen = u > lo || (u == lo && r++ < ties); }
-                // An entry the scores rule out entirely (-inf, as outside DeepSeek's candidate blocks) is not attended.
-                myChosen += chosen && sr[i] != -INFINITY ? 1 : 0;
+            // Each simdgroup takes a segment of entries in order, read a lane an entry (coalesced; a thread's own run was
+            // strided across a simdgroup and ran 2x slower at 100K entries on an M2 Pro). One pass counts the segment's
+            // entries above lo, its ties, and those chosen and not -inf; the ties at lo before a segment rank its own.
+            uint warps = (threads + 31) / 32, warp = tid / 32, lane = tid % 32, step = min(32u, threads - warp * 32);
+            int seg = (visible + (int)warps - 1) / (int)warps, sb = min(visible, (int)warp * seg), se = min(visible, sb + seg);
+            uint wAbove = 0, wTies = 0, wAboveLive = 0, wLive = 0;
+            for (int i = sb + (int)lane; i < se; i += (int)step) {
+                float f = sr[i]; uint u = ordered_bits(f); bool live = f != -INFINITY;
+                wAbove += u > lo ? 1 : 0; wTies += u == lo ? 1 : 0; wLive += live ? 1 : 0; wAboveLive += u > lo && live ? 1 : 0;
             }
-            uint slot = group_prefix(myChosen, scratch, tid, threads, chosenTotal);
-            for (int i = b, r = (int)tieRank; i < e; ++i) {
-                bool chosen = !partial;
-                if (!chosen) { uint u = ordered_bits(sr[i]); chosen = u > lo || (u == lo && r++ < ties); }
-                if (chosen && sr[i] != -INFINITY) { for (int m = 0; m < a.width; ++m) out[slot * a.width + m] = a.offset + i * a.width + m; ++slot; }
+            wAbove = simd_sum(wAbove); wTies = simd_sum(wTies); wLive = simd_sum(wLive); wAboveLive = simd_sum(wAboveLive);
+            bool lead = lane == 0;
+            uint above, tiesTotal, chosenTotal;
+            group_prefix(lead && partial ? wAbove : 0, scratch, tid, threads, above);
+            uint tieBase = simd_broadcast_first(group_prefix(lead && partial ? wTies : 0, scratch, tid, threads, tiesTotal));
+            int ties = take - (int)above;
+            // The ties at lo share its bits: all -inf (not attended) or none.
+            bool tiesLive = as_type<float>(lo & 0x80000000u ? lo & 0x7FFFFFFFu : ~lo) != -INFINITY;
+            uint wChosen = !partial ? wLive : wAboveLive + (tiesLive ? (uint)clamp(ties - (int)tieBase, 0, (int)wTies) : 0u);
+            uint slot = simd_broadcast_first(group_prefix(lead ? wChosen : 0, scratch, tid, threads, chosenTotal));
+            for (int i0 = sb; i0 < se; i0 += (int)step) {
+                int i = i0 + (int)lane; bool in = i < se;
+                float f = in ? sr[i] : -INFINITY; uint u = ordered_bits(f);
+                if (!simd_any(in && (!partial || u >= lo))) continue;  // most steps hold no entry at or above lo
+                bool tie = in && partial && u == lo;
+                uint rank = tieBase + simd_prefix_exclusive_sum(tie ? 1u : 0u);
+                // An entry the scores rule out entirely (-inf, as outside DeepSeek's candidate blocks) is not attended.
+                bool chosen = in && f != -INFINITY && (!partial || u > lo || (tie && (int)rank < ties));
+                uint at = slot + simd_prefix_exclusive_sum(chosen ? 1u : 0u);
+                if (chosen) for (int m = 0; m < a.width; ++m) out[at * a.width + m] = a.offset + i * a.width + m;
+                tieBase += simd_sum(tie ? 1u : 0u); slot += simd_sum(chosen ? 1u : 0u);
             }
             int filled = (int)chosenTotal * a.width;
             int tail = a.tail ? max(0, min(pos - visible * a.pool + 1, a.selected - filled)) : 0;
@@ -880,6 +1069,51 @@ package final class FamilyKernels {
             for (int s = 0; s < a.streams; ++s) acc += a.w[s] * xr[(ulong)s * a.n];
             out[(ulong)p.y * a.n + p.x] = acc;
         }
+        struct ReadNormArgs { int n; int streams; int twice; int writes; float eps; float w[4]; float w2[4]; float mix[16]; float u[4]; };
+        // nc_hc_read then rms_norm (with its weight) of each row in one dispatch, one threadgroup a row of rms_norm's size,
+        // the same expressions in the same order, so the same bits. With `twice`, a second read and norm into out2; with
+        // `writes`, nc_hc_write of update y into the row's streams first (the read takes the values it stores).
+        kernel void nc_hc_read_norm(device float *x [[buffer(0)]], device const float *nw [[buffer(1)]], device float *out [[buffer(2)]],
+                                    device const float *nw2 [[buffer(3)]], device float *out2 [[buffer(4)]], device const float *y [[buffer(5)]],
+                                    constant ReadNormArgs &a [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_position_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+            threadgroup float scratch[32];
+            device float *xr = x + (ulong)row * a.streams * a.n;
+            device float *o1 = out + (ulong)row * a.n, *o2 = out2 + (ulong)row * a.n;
+            float s1 = 0.0f, s2 = 0.0f;
+            for (int i = tid; i < a.n; i += threads) {
+                float cur[4];
+                if (a.writes) {
+                    float old[4];
+                    for (int s = 0; s < a.streams; ++s) old[s] = xr[(ulong)s * a.n + i];
+                    float v = y[(ulong)row * a.n + i];
+                    for (int o = 0; o < a.streams; ++o) {
+                        float acc = 0.0f;
+                        for (int s = 0; s < a.streams; ++s) acc += a.mix[o * a.streams + s] * old[s];
+                        cur[o] = acc + a.u[o] * v;
+                        xr[(ulong)o * a.n + i] = cur[o];
+                    }
+                } else {
+                    for (int s = 0; s < a.streams; ++s) cur[s] = xr[(ulong)s * a.n + i];
+                }
+                float acc = 0.0f;
+                for (int s = 0; s < a.streams; ++s) acc += a.w[s] * cur[s];
+                o1[i] = acc;
+                s1 += acc * acc;
+                if (a.twice) {
+                    float acc2 = 0.0f;
+                    for (int s = 0; s < a.streams; ++s) acc2 += a.w2[s] * cur[s];
+                    o2[i] = acc2;
+                    s2 += acc2 * acc2;
+                }
+            }
+            float scale = rsqrt(group_sum(s1, scratch, tid, threads) / float(a.n) + a.eps);
+            float scale2 = a.twice ? rsqrt(group_sum(s2, scratch, tid, threads) / float(a.n) + a.eps) : 0.0f;
+            for (int i = tid; i < a.n; i += threads) {
+                o1[i] = o1[i] * scale * nw[i];
+                if (a.twice) o2[i] = o2[i] * scale2 * nw2[i];
+            }
+        }
         // x[t][o] = sum_s w[o * streams + s] x[t][s] + u[o] y[t] in place (a block's write: the mix, then its output).
         kernel void nc_hc_write(device float *x [[buffer(0)]], device const float *y [[buffer(1)]], constant StreamArgs &a [[buffer(2)]],
                                 uint2 p [[thread_position_in_grid]]) {
@@ -924,43 +1158,75 @@ package final class FamilyKernels {
         // [row][step][head]), the decay exp(g) on the first and the query read on the last (o = scale S q). The state is
         // [head][value j][key i] (dim 128 keys); one threadgroup of 256 threads per (head, 32 value rows), thread
         // (j, part) holding S[j][16 part ..< 16 part + 16], as kda_scan.
-        kernel void nc_gdp_scan(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
-                                device const float *g [[buffer(3)]], device const float *beta [[buffer(4)]], device float *state [[buffer(5)]],
-                                device float *out [[buffer(6)]], constant GDPArgs &a [[buffer(7)]],
-                                uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
-            const int D = 128;
-            threadgroup float kq[2 * D];
-            int blocks = a.vdim / 32;
-            uint head = group / blocks, j = (group % blocks) * 32 + tid / 8, part = tid % 8;
-            device float *S = state + (ulong)head * a.vdim * D;
-            float s[16];
-            for (int r = 0; r < 16; ++r) s[r] = S[j * D + part * 16 + r];
-            for (int t = 0; t < a.tokens; ++t) {
-                float decay = exp(g[(ulong)t * a.heads + head]);
-                for (int st = 0; st < a.steps; ++st) {
-                    ulong row = (ulong)t * a.steps + st;
-                    bool last = st == a.steps - 1;
-                    if (tid < D) {
-                        kq[tid] = k[(row * a.heads + head) * D + tid];
-                        if (last) kq[D + tid] = q[((ulong)t * a.heads + head) * D + tid];
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    float b = beta[row * a.heads + head];
-                    float f = st == 0 ? decay : 1.0f;
-                    float mem = 0.0f;
-                    for (int r = 0; r < 16; ++r) { int i = part * 16 + r; s[r] *= f; mem += s[r] * kq[i]; }
-                    mem += simd_shuffle_xor(mem, 1); mem += simd_shuffle_xor(mem, 2); mem += simd_shuffle_xor(mem, 4);
-                    float delta = (v[(row * a.heads + head) * a.vdim + j] - mem) * b;
-                    float o = 0.0f;
-                    for (int r = 0; r < 16; ++r) { int i = part * 16 + r; s[r] += kq[i] * delta; o += s[r] * kq[D + i]; }
-                    if (last) {
-                        o += simd_shuffle_xor(o, 1); o += simd_shuffle_xor(o, 2); o += simd_shuffle_xor(o, 4);
-                        if (part == 0) out[((ulong)t * a.heads + head) * a.vdim + j] = o * a.scale;
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-            }
+        // nc_gdp_scan's body; `KEEP` runs after each token's updates (nc_gdp_scan_keep: the state written for that row).
+        // `STAGED`: a token's keys and query are loaded at once (two barriers a token, not two a step); the same arithmetic.
+        #define NC_GDP_SCAN_BODY(STAGED, KEEP) \
+            const int D = 128; \
+            threadgroup float kq[4 * D]; \
+            int blocks = a.vdim / 32; \
+            uint head = group / blocks, j = (group % blocks) * 32 + tid / 8, part = tid % 8; \
+            device float *S = state + (ulong)head * a.vdim * D; \
+            float s[16]; \
+            for (int r = 0; r < 16; ++r) s[r] = S[j * D + part * 16 + r]; \
+            for (int t = 0; t < a.tokens; ++t) { \
+                float decay = exp(g[(ulong)t * a.heads + head]); \
+                if (STAGED) { \
+                    for (int at = tid; at < (a.steps + 1) * D; at += 256) { \
+                        int st = at / D, i = at % D; \
+                        kq[at] = st < a.steps ? k[(((ulong)t * a.steps + st) * a.heads + head) * D + i] \
+                                              : q[((ulong)t * a.heads + head) * D + i]; \
+                    } \
+                    threadgroup_barrier(mem_flags::mem_threadgroup); \
+                } \
+                threadgroup const float *kQ = kq + (STAGED ? a.steps * D : D); \
+                for (int st = 0; st < a.steps; ++st) { \
+                    ulong row = (ulong)t * a.steps + st; \
+                    bool last = st == a.steps - 1; \
+                    if (!STAGED) { \
+                        if (tid < D) { \
+                            kq[tid] = k[(row * a.heads + head) * D + tid]; \
+                            if (last) kq[D + tid] = q[((ulong)t * a.heads + head) * D + tid]; \
+                        } \
+                        threadgroup_barrier(mem_flags::mem_threadgroup); \
+                    } \
+                    threadgroup const float *kK = kq + (STAGED ? st * D : 0); \
+                    float b = beta[row * a.heads + head]; \
+                    float f = st == 0 ? decay : 1.0f; \
+                    float mem = 0.0f; \
+                    for (int r = 0; r < 16; ++r) { int i = part * 16 + r; s[r] *= f; mem += s[r] * kK[i]; } \
+                    mem += simd_shuffle_xor(mem, 1); mem += simd_shuffle_xor(mem, 2); mem += simd_shuffle_xor(mem, 4); \
+                    float delta = (v[(row * a.heads + head) * a.vdim + j] - mem) * b; \
+                    float o = 0.0f; \
+                    for (int r = 0; r < 16; ++r) { int i = part * 16 + r; s[r] += kK[i] * delta; o += s[r] * kQ[i]; } \
+                    if (last) { \
+                        o += simd_shuffle_xor(o, 1); o += simd_shuffle_xor(o, 2); o += simd_shuffle_xor(o, 4); \
+                        if (part == 0) out[((ulong)t * a.heads + head) * a.vdim + j] = o * a.scale; \
+                    } \
+                    if (!STAGED) threadgroup_barrier(mem_flags::mem_threadgroup); \
+                } \
+                KEEP \
+                if (STAGED) threadgroup_barrier(mem_flags::mem_threadgroup); \
+            } \
             for (int r = 0; r < 16; ++r) S[j * D + part * 16 + r] = s[r];
+        #define NC_GDP_SCAN_ARGS device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], \
+            device const float *g [[buffer(3)]], device const float *beta [[buffer(4)]], device float *state [[buffer(5)]], \
+            device float *out [[buffer(6)]]
+        // Staged when a token's keys and query fit (`steps` up to 3).
+        kernel void nc_gdp_scan(NC_GDP_SCAN_ARGS, constant GDPArgs &a [[buffer(7)]],
+                                uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+            NC_GDP_SCAN_BODY(true, )
+        }
+        // nc_gdp_scan a step at a time, as before staging: only to compare with it.
+        kernel void nc_gdp_scan_unstaged(NC_GDP_SCAN_ARGS, constant GDPArgs &a [[buffer(7)]],
+                                         uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+            NC_GDP_SCAN_BODY(false, )
+        }
+        struct GDPKeepArgs { int heads; int tokens; int steps; int vdim; int keepStride; float scale; };
+        // nc_gdp_scan that also writes the state after each token t to keep + t * keepStride (a speculative verify step's
+        // rows, so a rejected suffix rolls back to any row): the same arithmetic.
+        kernel void nc_gdp_scan_keep(NC_GDP_SCAN_ARGS, device float *keep [[buffer(7)]], constant GDPKeepArgs &a [[buffer(8)]],
+                                     uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
+            NC_GDP_SCAN_BODY(true, for (int r = 0; r < 16; ++r) keep[(ulong)t * a.keepStride + (ulong)head * a.vdim * D + j * D + part * 16 + r] = s[r];)
         }
         struct GDPOutArgs { int dim; int heads; float eps; };
         // The recurrent layer's output: o * silu(gate), RMSNorm over each head's `dim` values, times the per-channel weight
@@ -979,6 +1245,209 @@ package final class FamilyKernels {
             }
             float scale = rsqrt(group_sum(s, scratch, tid, threads) / float(a.dim) + a.eps);
             for (int i = tid; i < a.dim; i += threads) o[base + i] *= scale * w[head * a.dim + i];
+        }
+
+        // NemoChonk's per-position state in half (`state_precision f16`): rows written as half (round to nearest even),
+        // and the attention and indexer kernels above with each cached value widened to float as it is loaded; every
+        // other step is theirs, in float, in the same order.
+        struct HalfArgs { int n; };
+        kernel void floats_to_half(device const float *x [[buffer(0)]], device half *y [[buffer(1)]], constant HalfArgs &a [[buffer(2)]],
+                                   uint i [[thread_position_in_grid]]) {
+            if ((int)i < a.n) y[i] = half(x[i]);
+        }
+        inline device const half *attend_row(device const half *kv, device const half *kv2, int row, int split, int dim) {
+            return row < split ? kv + (ulong)row * dim : kv2 + (ulong)(row - split) * dim;
+        }
+        kernel void attend_scores_f16(device const float *q [[buffer(0)]], device const half *kv [[buffer(1)]], device const half *kv2 [[buffer(2)]],
+                                      device const int *sel [[buffer(3)]], device float *scores [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                      uint2 p [[thread_position_in_grid]]) {
+            if ((int)p.x >= a.selected) return;
+            ulong t = p.y;
+            int row = sel[t * a.selected + p.x];
+            if (row < 0) { for (int h = 0; h < a.heads; ++h) scores[(t * a.heads + h) * a.selected + p.x] = -INFINITY; return; }
+            float acc[64];
+            for (int h = 0; h < a.heads; ++h) acc[h] = 0.0f;
+            device const half4 *kk = (device const half4 *)attend_row(kv, kv2, row, a.split, a.dim);
+            device const float *qt = q + t * a.qStride;
+            for (int i = 0; i < a.dim / 4; ++i) {
+                float4 k4 = float4(kk[i]);
+                for (int h = 0; h < a.heads; ++h) acc[h] += dot(((device const float4 *)(qt + (ulong)h * a.qHeadStride))[i], k4);
+            }
+            for (int h = 0; h < a.heads; ++h) scores[(t * a.heads + h) * a.selected + p.x] = acc[h] * a.scale;
+        }
+        kernel void attend_scores_heads_f16(device const float *q [[buffer(0)]], device const half *kv [[buffer(1)]], device const half *kv2 [[buffer(2)]],
+                                            device const int *sel [[buffer(3)]], device float *scores [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                            uint3 p [[thread_position_in_grid]]) {
+            if ((int)p.x >= a.selected || (int)p.z >= a.heads) return;
+            ulong t = p.y, h = p.z;
+            int row = sel[t * a.selected + p.x];
+            if (row < 0) { scores[(t * a.heads + h) * a.selected + p.x] = -INFINITY; return; }
+            float acc = 0.0f;
+            device const half4 *kk = (device const half4 *)attend_row(kv, kv2, row, a.split, a.dim);
+            device const float4 *qh = (device const float4 *)(q + t * a.qStride + h * a.qHeadStride);
+            for (int i = 0; i < a.dim / 4; ++i) acc += dot(qh[i], float4(kk[i]));
+            scores[(t * a.heads + h) * a.selected + p.x] = acc * a.scale;
+        }
+        kernel void attend_scores_heads8_f16(device const float *q [[buffer(0)]], device const half *kv [[buffer(1)]], device const half *kv2 [[buffer(2)]],
+                                             device const int *sel [[buffer(3)]], device float *scores [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                             uint3 p [[thread_position_in_grid]]) {
+            int h0 = (int)p.z * 8;
+            if ((int)p.x >= a.selected || h0 + 8 > a.heads) return;
+            ulong t = p.y;
+            int row = sel[t * a.selected + p.x];
+            if (row < 0) { for (int g = 0; g < 8; ++g) scores[(t * a.heads + h0 + g) * a.selected + p.x] = -INFINITY; return; }
+            float acc[8];
+            for (int g = 0; g < 8; ++g) acc[g] = 0.0f;
+            device const half4 *kk = (device const half4 *)attend_row(kv, kv2, row, a.split, a.dim);
+            for (int i = 0; i < a.dim / 4; ++i) {
+                float4 k4 = float4(kk[i]);
+                for (int g = 0; g < 8; ++g) acc[g] += dot(((device const float4 *)(q + t * a.qStride + (ulong)(h0 + g) * a.qHeadStride))[i], k4);
+            }
+            for (int g = 0; g < 8; ++g) scores[(t * a.heads + h0 + g) * a.selected + p.x] = acc[g] * a.scale;
+        }
+        kernel void attend_values_f16(device const float *p [[buffer(0)]], device const half *kv [[buffer(1)]], device const half *kv2 [[buffer(2)]],
+                                      device const int *sel [[buffer(3)]], device float *out [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                      uint2 i [[thread_position_in_grid]]) {
+            if ((int)i.x >= a.dim) return;
+            ulong t = i.y;
+            device const int *sr = sel + t * a.selected;
+            device const float *pt = p + t * a.heads * a.selected;
+            float acc[64];
+            for (int h = 0; h < a.heads; ++h) acc[h] = 0.0f;
+            for (int j = 0; j < a.selected; ++j) {
+                int row = sr[j];
+                if (row < 0) continue;
+                float v = float(attend_row(kv, kv2, row, a.split, a.dim)[i.x]);
+                for (int h = 0; h < a.heads; ++h) acc[h] += pt[(ulong)h * a.selected + j] * v;
+            }
+            for (int h = 0; h < a.heads; ++h) out[t * a.outStride + (ulong)h * a.outHeadStride + i.x] = acc[h];
+        }
+        kernel void attend_values_heads_f16(device const float *p [[buffer(0)]], device const half *kv [[buffer(1)]], device const half *kv2 [[buffer(2)]],
+                                            device const int *sel [[buffer(3)]], device float *out [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                            uint3 i [[thread_position_in_grid]]) {
+            if ((int)i.x >= a.dim || (int)i.z >= a.heads) return;
+            ulong t = i.y, h = i.z;
+            device const int *sr = sel + t * a.selected;
+            device const float *ph = p + (t * a.heads + h) * a.selected;
+            float acc = 0.0f;
+            for (int j = 0; j < a.selected; ++j) {
+                int row = sr[j];
+                if (row < 0) continue;
+                acc += ph[j] * float(attend_row(kv, kv2, row, a.split, a.dim)[i.x]);
+            }
+            out[t * a.outStride + h * a.outHeadStride + i.x] = acc;
+        }
+        kernel void attend_values_heads8_f16(device const float *p [[buffer(0)]], device const half *kv [[buffer(1)]], device const half *kv2 [[buffer(2)]],
+                                             device const int *sel [[buffer(3)]], device float *out [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                             uint3 i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                                             uint3 size [[threads_per_threadgroup]]) {
+            threadgroup int rows[64];
+            threadgroup float probs[8][64];
+            int h0 = (int)i.z * 8;
+            if (h0 + 8 > a.heads) return;  // the whole threadgroup
+            bool live = (int)i.x * 4 < a.dim;
+            ulong t = i.y;
+            device const int *sr = sel + t * a.selected;
+            device const float *pt = p + (t * a.heads + h0) * a.selected;
+            float4 acc[8];
+            for (int g = 0; g < 8; ++g) acc[g] = 0.0f;
+            for (int j0 = 0; j0 < a.selected; j0 += 64) {
+                int n = min(64, a.selected - j0);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int l = (int)lane; l < n; l += (int)size.x) {
+                    rows[l] = sr[j0 + l];
+                    for (int g = 0; g < 8; ++g) probs[g][l] = pt[(ulong)g * a.selected + j0 + l];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (!live) continue;
+                for (int j = 0; j < n; ++j) {
+                    int row = rows[j];
+                    if (row < 0) continue;
+                    float4 v = float4(((device const half4 *)attend_row(kv, kv2, row, a.split, a.dim))[i.x]);
+                    for (int g = 0; g < 8; ++g) acc[g] += probs[g][j] * v;
+                }
+            }
+            if (!live) return;
+            for (int g = 0; g < 8; ++g) {
+                device float *o = out + t * a.outStride + (ulong)(h0 + g) * a.outHeadStride + i.x * 4;
+                o[0] = acc[g].x;
+                o[1] = acc[g].y;
+                o[2] = acc[g].z;
+                o[3] = acc[g].w;
+            }
+        }
+        kernel void index_scores_f16(device const float *q [[buffer(0)]], device const half *pooled [[buffer(1)]], device const float *w [[buffer(2)]],
+                                     device float *scores [[buffer(3)]], constant IndexArgs &a [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
+            if ((int)p.x >= a.pools) return;
+            ulong t = p.y; int pos = a.firstPosition + (int)t;
+            float s = -INFINITY;
+            if ((int(p.x) + 1) * a.pool - 1 <= pos) {
+                s = 0.0f;
+                device const half4 *k = (device const half4 *)(pooled + (ulong)p.x * a.dim);
+                device const float4 *qt = (device const float4 *)(q + t * a.heads * a.dim);
+                int n4 = a.dim / 4, h = 0;
+                for (; h + 8 <= a.heads; h += 8) {
+                    float4 acc[8];
+                    for (int g = 0; g < 8; ++g) acc[g] = 0.0f;
+                    for (int i = 0; i < n4; ++i) {
+                        float4 k4 = float4(k[i]);
+                        for (int g = 0; g < 8; ++g) acc[g] += qt[(h + g) * n4 + i] * k4;
+                    }
+                    for (int g = 0; g < 8; ++g) s += w[t * a.heads + h + g] * max(acc[g].x + acc[g].y + acc[g].z + acc[g].w, 0.0f);
+                }
+                for (; h < a.heads; ++h) {
+                    float4 acc = 0.0f;
+                    for (int i = 0; i < n4; ++i) acc += qt[h * n4 + i] * float4(k[i]);
+                    s += w[t * a.heads + h] * max(acc.x + acc.y + acc.z + acc.w, 0.0f);
+                }
+            }
+            scores[t * a.pools + p.x] = s;
+        }
+        kernel void index_scores_tiled4_f16(device const float *q [[buffer(0)]], device const half *pooled [[buffer(1)]], device const float *w [[buffer(2)]],
+                                            device float *scores [[buffer(3)]], constant IndexTileArgs &a [[buffer(4)]],
+                                            uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float4 qs[16][4][8];
+            threadgroup float4 ks[32][9];
+            int t0 = (int)tile.x * 16, p0 = (int)tile.y * 32, r = (int)tid / 16, c = (int)tid % 16, n4 = a.dim / 4;
+            int lastPos = a.firstPosition + min(t0 + 16, a.rows) - 1;
+            bool any = (p0 + 1) * a.pool - 1 <= lastPos;
+            float4 acc[2][4];
+            for (int j = 0; j < 2; ++j) for (int h = 0; h < 4; ++h) acc[j][h] = 0.0f;
+            if (any) {
+                device const float4 *q4 = (device const float4 *)q;
+                device const half4 *k4 = (device const half4 *)pooled;
+                int kp = (int)tid / 8, ki = (int)tid % 8, p = p0 + kp;
+                for (int d = 0; d < n4; d += 8) {
+                    for (int x = (int)tid; x < 512; x += 256) {
+                        int qr = x / 32, qh = x / 8 % 4, qi = x % 8, t = t0 + qr;
+                        qs[qr][qh][qi] = t < a.rows ? q4[(ulong)(t * 4 + qh) * n4 + d + qi] : 0.0f;
+                    }
+                    ks[kp][ki] = p < a.pools ? float4(k4[(ulong)p * n4 + d + ki]) : 0.0f;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (int i = 0; i < 8; ++i) {
+                        float4 qv[4];
+                        for (int h = 0; h < 4; ++h) qv[h] = qs[r][h][i];
+                        for (int j = 0; j < 2; ++j) {
+                            float4 kv = ks[c + 16 * j][i];
+                            for (int h = 0; h < 4; ++h) acc[j][h] += qv[h] * kv;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            int t = t0 + r;
+            if (t >= a.rows) return;
+            int pos = a.firstPosition + t;
+            for (int j = 0; j < 2; ++j) {
+                int p = p0 + c + 16 * j;
+                if (p >= a.pools) break;
+                float s = -INFINITY;
+                if ((p + 1) * a.pool - 1 <= pos) {
+                    s = 0.0f;
+                    for (int h = 0; h < 4; ++h) s += w[t * 4 + h] * max(acc[j][h].x + acc[j][h].y + acc[j][h].z + acc[j][h].w, 0.0f);
+                }
+                scores[(ulong)t * a.pools + p] = s;
+            }
         }
         """#
 }

@@ -28,7 +28,7 @@ enum Commands {
             "request_log": value(settings.requestLog?.path), "listen_lan": settings.listenLAN, "lan_open": settings.lanOpen,
             "prompt_cache_entries": settings.promptCacheEntries,
             "sampling_custom": settings.samplingCustom, "sampling_values": settings.samplingValues,
-            "sampling_override": settings.samplingOverride,
+            "sampling_override": settings.samplingOverride, "state_precision": settings.display("state_precision"),
         ]
         var tags = try ObservationProvenance.tags(settings: values, environment: ProcessInfo.processInfo.environment)
         tags.merge([
@@ -728,12 +728,13 @@ enum Commands {
     /// the context and the decode path (`ORIGAMI_FAMILY_GROUPED_DECODE=0`: no check shows the two give the same bits end
     /// to end, so states never cross it).
     static func familyEpoch(
-        _ gguf: GGUFSource, identity: String, context: Int, arithmetic: String = ArithmeticDigest.family.value
+        _ gguf: GGUFSource, identity: String, context: Int, halfState: Bool, arithmetic: String = ArithmeticDigest.family.value
     ) throws -> String {
         let table = gguf.tensors.values.sorted { $0.name < $1.name }.map { "\($0.name):\($0.type):\($0.file):\($0.offset):\($0.length)" }
             .joined(separator: ",")
         let path = FamilyRunner.groupsDecodeExperts ? "" : "|ungrouped-decode"
-        return PromptCanary.epoch(identity + table + "\(context)" + path, arithmetic: arithmetic)
+        // Half and f32 per-position states never share a folder (their saves differ in size and bits).
+        return PromptCanary.epoch(identity + table + "\(context)" + path + (halfState ? "|state-f16" : ""), arithmetic: arithmetic)
     }
 
     static func serveFamily(settings: Settings, flags: [String: [String]], gguf url: URL, parent: pid_t) async throws {
@@ -760,6 +761,8 @@ enum Commands {
         guard let device = MTLCreateSystemDefaultDevice() else { throw CLIError("No Metal device") }
         let weights = try FamilyWeights(gguf: gguf, device: device)
         let context = min(settings.context, geometry.context)
+        let halfState = settings.halfState && geometry.family == .nemochonk
+        if settings.halfState && !halfState { log("state_precision f16 is for Mistral 5 Nano and Flash; this model keeps f32") }
         log(
             "\(geometry.family.displayName) from \(url.path): \(geometry.layers) layers, \(geometry.experts) experts (\(geometry.expertsPerToken) per token)"
         )
@@ -804,7 +807,8 @@ enum Commands {
                     "context: \(OrigamiPlan.gigabytes(bytes)) kept in files in \(contextFolder.path) ("
                         + (settings.contextOnDisk == true ? "context_on_disk" : "more than a quarter of what Origami may use here") + ")")
                 return contextFolder
-            }, ledger: ledger, log: log)
+            }, ledger: ledger, halfState: halfState, log: log)
+        if halfState { event("context: keys and values kept in half (state_precision f16); replies differ slightly from f32's") }
         // The hot copy: the most-missed expert records (counted while serving, kept per model in the data folder) copied
         // to the data folder's drive (or `hot_copy_dir`), read alongside the model's (`HotCopy.place` sizes it). Nothing is
         // built before the server listens: a finished copy is attached now, and `HotCopyKeeper` builds or grows one in the
@@ -921,11 +925,11 @@ enum Commands {
         // Saved prompts in Qwen's prompt cache, one folder per epoch: the engine's arithmetic (shared by the builds whose
         // canary matches, `PromptCanary`), the GGUF (its tokenizer and template included), the effective expert
         // representation and the context. The support files written from the GGUF at each start do not enter it.
-        let keyed = try familyEpoch(gguf, identity: identity, context: context)
+        let keyed = try familyEpoch(gguf, identity: identity, context: context, halfState: halfState)
         let root = settings.promptCacheRoot.appendingPathComponent(String(keyed.prefix(16)), isDirectory: true)
         // Saves 3.1.8.3 keyed on its single digest are this engine's while its files are unchanged since (`PromptCanary.adopt`).
         let earlier = try [ArithmeticDigest.family.before].compactMap { $0 }.map {
-            (epoch: try familyEpoch(gguf, identity: identity, context: context, arithmetic: $0), model: "")
+            (epoch: try familyEpoch(gguf, identity: identity, context: context, halfState: halfState, arithmetic: $0), model: "")
         }
         let epoch = PromptCanary.adopt(root, epoch: keyed, model: "", arithmetic: ArithmeticDigest.family.value, from: earlier).epoch
         let cacheLedger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)

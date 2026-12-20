@@ -23,6 +23,8 @@ private enum BatchedSelectionAssociation { nonisolated(unsafe) static var key: U
 /// top-k chunks are reduced through stable parallel-rank merges. A 65,536-column
 /// domain (262,144 keys) takes six merge encoders, the maximum 262,144 columns
 /// (1,048,576 keys) eight, and one final CPU wait.
+/// `encodeTopIndices` past 2,048 columns instead runs one radix-select group per row (`selection_radix_top`): the
+/// same pairs in the same order, since the order is total.
 /// Temporary Metal buffers own page-rounded ledger charges until the underlying
 /// resources retire. Input scores and returned index arrays remain caller-owned.
 /// The same schedule selects the QSA indexer's 512 blocks and the MoE router's 10 of 512 experts
@@ -33,7 +35,10 @@ public final class BatchedTopIndices {
     public static let maximumCount = 512
     private let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let chunkPipeline, smallTopPipeline, mergePipeline, maskPipeline: MTLComputePipelineState
+    private let chunkPipeline, smallTopPipeline, mergePipeline, maskPipeline, radixPipeline: MTLComputePipelineState
+    /// Columns from which `encodeTopIndices` takes one radix-select group per row instead of the chunk sort and merges
+    /// (the same pairs in the same order; at 2,048 columns the two are even). The twin check sets it past the maximum.
+    package var radixMinimumColumns = 2049
     private let ledger: MemoryLedger
 
     public init(ledger: MemoryLedger) throws {
@@ -49,7 +54,8 @@ public final class BatchedTopIndices {
         guard let chunk = library.makeFunction(name: "selection_sorted_chunks"),
             let smallTop = library.makeFunction(name: "selection_top_small"),
             let merge = library.makeFunction(name: "selection_merge_chunks"),
-            let mask = library.makeFunction(name: "selection_mask_columns")
+            let mask = library.makeFunction(name: "selection_mask_columns"),
+            let radix = library.makeFunction(name: "selection_radix_top")
         else {
             throw EngineError("Missing batched selection kernel")
         }
@@ -57,7 +63,8 @@ public final class BatchedTopIndices {
         smallTopPipeline = try device.makeComputePipelineState(function: smallTop)
         mergePipeline = try device.makeComputePipelineState(function: merge)
         maskPipeline = try device.makeComputePipelineState(function: mask)
-        guard chunkPipeline.maxTotalThreadsPerThreadgroup >= 256 else {
+        radixPipeline = try device.makeComputePipelineState(function: radix)
+        guard chunkPipeline.maxTotalThreadsPerThreadgroup >= 256, radixPipeline.maxTotalThreadsPerThreadgroup >= 256 else {
             throw EngineError("Batched selection requires 256-thread groups")
         }
         self.device = device
@@ -189,9 +196,11 @@ public final class BatchedTopIndices {
     /// Encode precisely the existing chunk-sort/merge schedule. Returned pairs
     /// are still in score order. No causal expansion, validation, or command
     /// completion is implied by returning this provisional device buffer.
+    /// `positions` (the radix path only, else nil): each row's position (uint32 per row); column c counts as -infinity
+    /// unless c * 4 + 3 <= the row's position, the bits `QSADeviceSelection`'s masked copy gave it.
     package func encodeTopIndices(
         _ command: MTLCommandBuffer, scores: MTLBuffer, first: MTLBuffer,
-        second: MTLBuffer?, rows: Int, columns: Int, count: Int
+        second: MTLBuffer?, rows: Int, columns: Int, count: Int, positions: MTLBuffer? = nil
     ) throws -> MTLBuffer {
         let p = try Self.bufferPlan(rows: rows, columns: columns, count: count)
         var spans = [(scores, rows * columns * 4), (first, p.firstBytes)]
@@ -202,6 +211,7 @@ public final class BatchedTopIndices {
         guard command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
             spans.allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
             Set(spans.map { ObjectIdentifier($0.0) }).count == spans.count,
+            positions.map({ columns >= radixMinimumColumns && $0.length >= rows * 4 }) ?? true,
             let e = command.makeComputeCommandEncoder()
         else { throw EngineError("Invalid encoded selection spans/command") }
         if columns <= 512, count <= 16 {
@@ -213,6 +223,21 @@ public final class BatchedTopIndices {
             e.dispatchThreadgroups(
                 MTLSize(width: 1, height: rows, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            e.endEncoding()
+            return first
+        }
+        if columns >= radixMinimumColumns {
+            var width = 1
+            while width < count { width *= 2 }
+            let threads = min(1024, radixPipeline.maxTotalThreadsPerThreadgroup / 32 * 32)
+            e.setComputePipelineState(radixPipeline)
+            e.setBuffer(scores, offset: 0, index: 0)
+            e.setBuffer(first, offset: 0, index: 1)
+            e.setBuffer(positions ?? scores, offset: 0, index: 2)
+            let shape = [columns, count, width, threads, positions == nil ? 0 : 1].map(UInt32.init)
+            shape.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: 3) }
+            e.dispatchThreadgroups(
+                MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             e.endEncoding()
             return first
         }
@@ -409,6 +434,91 @@ public final class BatchedTopIndices {
             // Disjoint input chunks have unique original indices. Stable total
             // ordering therefore assigns exactly one writer to each retained rank.
             if (rank < count) output[(row * outputChunks + pair) * count + rank] = value;
+        }
+        // One group per row, the same pairs in the same order as the chunk sort and merges (the order is total, so the
+        // best `count` and their order are unique): an MSB-first radix select (8 bits a pass) of the count-th best key,
+        // every better entry, then the threshold key's entries in column order until count, bitonic-sorted best first.
+        // shape = [columns, count, width (a power of two >= count, <= 1024), threads (a multiple of 32, <= 1024), masked].
+        // masked: column c is -infinity unless c * 4 + 3 <= positions[row] (QSA's causal mask, read in place of a copy).
+        kernel void selection_radix_top(device const uint *scoreBits [[buffer(0)]], device uint2 *output [[buffer(1)]],
+            device const uint *positions [[buffer(2)]], constant uint *shape [[buffer(3)]], uint tid [[thread_index_in_threadgroup]], uint row [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+            threadgroup atomic_uint histogram[256];
+            threadgroup uint2 entries[1024];
+            threadgroup uint threshold[2], totals[32];
+            threadgroup atomic_uint better;
+            uint columns = shape[0], count = shape[1], width = shape[2], threads = shape[3];
+            device const uint *scores = scoreBits + row * columns;
+            uint position = shape[4] ? positions[row] : 0xffffffffu;
+            #define RADIX_KEY(c) selection_key_bits(shape[4] == 0u || (c) * 4u + 3u <= position ? scores[c] : 0xff800000u)
+            uint prefix = 0, need = count;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                for (uint i = tid; i < 256; i += threads) atomic_store_explicit(&histogram[i], 0u, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint high = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
+                for (uint c = tid; c < columns; c += threads) {
+                    uint key = RADIX_KEY(c);
+                    if ((key & high) == prefix) atomic_fetch_add_explicit(&histogram[(key >> shift) & 255u], 1u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                // columns >= count, so the bins hold at least `need` entries and the walk stops at a bin.
+                if (tid == 0) {
+                    uint b = 255;
+                    for (;; --b) {
+                        uint h = atomic_load_explicit(&histogram[b], memory_order_relaxed);
+                        if (h >= need) break;
+                        need -= h;
+                    }
+                    threshold[0] = prefix | (b << shift);
+                    threshold[1] = need;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                prefix = threshold[0];
+                need = threshold[1];
+            }
+            // Exactly count - need entries have a better key than `prefix`; `need` entries take it, the lowest columns.
+            if (tid == 0) atomic_store_explicit(&better, 0u, memory_order_relaxed);
+            for (uint i = count + tid; i < width; i += threads) entries[i] = uint2(0u, 0xffffffffu - i);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint c = tid; c < columns; c += threads) {
+                uint key = RADIX_KEY(c);
+                if (key > prefix) entries[atomic_fetch_add_explicit(&better, 1u, memory_order_relaxed)] = uint2(key, c);
+            }
+            uint groups = threads / 32, taken = 0;
+            for (uint base = 0; base < columns && taken < need; base += threads) {
+                uint c = base + tid;
+                bool tie = c < columns && RADIX_KEY(c) == prefix;
+                uint before = simd_prefix_exclusive_sum(uint(tie)), sum = simd_sum(uint(tie));
+                if (lane == 0) totals[sg] = sum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint earlier = 0, all = 0;
+                for (uint g = 0; g < groups; ++g) {
+                    uint v = totals[g];
+                    earlier += g < sg ? v : 0u;
+                    all += v;
+                }
+                uint slot = taken + earlier + before;
+                if (tie && slot < need) entries[count - need + slot] = uint2(prefix, c);
+                taken += all;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint span = 2; span <= width; span <<= 1) {
+                for (uint distance = span >> 1; distance > 0; distance >>= 1) {
+                    for (uint i = tid; i < width; i += threads) {
+                        uint other = i ^ distance;
+                        if (other > i) {
+                            uint2 a = entries[i], b = entries[other];
+                            bool descending = (i & span) == 0;
+                            bool swap = descending ? selection_better(b, a) : selection_better(a, b);
+                            if (swap) { entries[i] = b; entries[other] = a; }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            for (uint i = tid; i < count; i += threads) output[row * count + i] = entries[i];
+            #undef RADIX_KEY
         }
         // scores[row][eligible + x] = NaN (shape = [columns, eligible]).
         kernel void selection_mask_columns(device uint *scoreBits [[buffer(0)]], constant uint *shape [[buffer(1)]],

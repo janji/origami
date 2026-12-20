@@ -149,11 +149,14 @@ enum Refresh {
                 guard let context, let gguf = try? ExpertVariant.source(url, settings: probe) else { return { _ in [] } }
                 // Under this build's digest, and 3.1.8.3's while it keys the same bits (`PromptCanary.adopt` takes those later).
                 let digests = [ArithmeticDigest.family.value] + [ArithmeticDigest.family.before].compactMap { $0 }
+                // Both state precisions' (`state_precision`): a model's saves of either are carried.
                 return { key in
-                    digests.compactMap {
-                        try? Commands.familyEpoch(
-                            gguf, identity: LocalModelIdentity.familyRepresentation(source: key), context: context,
-                            arithmetic: $0)
+                    digests.flatMap { digest in
+                        [false, true].compactMap {
+                            try? Commands.familyEpoch(
+                                gguf, identity: LocalModelIdentity.familyRepresentation(source: key), context: context, halfState: $0,
+                                arithmetic: digest)
+                        }
                     }
                 }
             }

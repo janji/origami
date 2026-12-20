@@ -417,7 +417,7 @@ and how memory, context and drives trade against each other: [docs/settings.md](
 **Exact by default.** At the default `quality exact`, Origami uses every expert the model picks, so replies are the
 model's own. Faster levels that skip experts are opt-in, and every model offers the same ladder: `dynamic` (shortcuts only where
 the model is sure of the next word), `fast` (the shortcut everywhere), and for Qwen also `fastest`, the only model on
-which it stayed usable on checkable tasks ([docs/models.md](docs/models.md#quality-dial)).
+which it stayed usable on checkable tasks (NemoChonk offers all three while they are measured) ([docs/models.md](docs/models.md#quality-dial)).
 [docs/settings.md](docs/settings.md#which-settings-change-replies) lists which settings can change replies.
 
 ## Connecting apps
