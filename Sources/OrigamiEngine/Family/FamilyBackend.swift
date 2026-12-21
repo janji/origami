@@ -1330,9 +1330,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             let savesToolAnchor = cache != nil && request.quality.isExact
             (model as? FamilyRunner)?.beginDecode()
             (model as? FamilyRunner)?.attentionSums?.generating = true
-            // Speculative decode (exact replies): the same tokens as plain decode (`FamilySpeculation`). Not with
-            // `origami_attention`: its sums count accepted tokens only, so that reply decodes a token at a time.
-            let speculation = request.quality.isExact && !request.attention ? owner.speculation() : nil
+            // Speculative decode (exact replies): the same tokens as plain decode (`FamilySpeculation`). With
+            // `origami_attention` its verify rows are staged and only the kept ones counted.
+            let speculation = request.quality.isExact ? owner.speculation() : nil
+            if let speculation, let sums = (model as? FamilyRunner)?.attentionSums { try sums.enableStaging(rows: speculation.maximum + 1) }
             let speculatedBefore = (model as? FamilyRunner)?.speculationCounts
             try speculation?.begin()
             let decodeStart = Date()
@@ -1465,6 +1466,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 finishReason: finish, quality: request.quality)
             if request.returnTokens { statistics.outputTokens = output }
             if let spans = attentionSpans, let runner = model as? FamilyRunner, let sums = runner.attentionSums {
+                sums.commitOnCPU()
                 statistics.attention = AttentionTelemetry.reduce(
                     family: runner.weights.geometry.family.rawValue, layers: sums.layers.count, generated: output.count,
                     generatedPairs: sums.pairs.gen, generatedRows: sums.row, prefilled: prompt.count - reused,

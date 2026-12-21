@@ -943,7 +943,8 @@ package class FamilyRunner: @unchecked Sendable {
             let result = try body()
             guard delayedRead == nil else { throw EngineError("Delayed family contribution escaped its token", code: "delayed_deadline") }
             position += rows
-            if let sums = attentionSums, sums.generating { sums.row += 1 }
+            // A verify pass's rows count when kept (`FamilyAttentionSums.keep`).
+            if let sums = attentionSums, sums.generating, !verifiesRows { sums.row += 1 }
             return result
         }
     }

@@ -337,13 +337,18 @@ public final class GenerationDriver {
             // JSON mode samples plainly: a draft's check would need the mask of the step after it.
             let speculates = quality.isExact && teacherTokens == nil && retry?.replay.isEmpty != false && constraint == nil
             // Exact drafting (`ORIGAMI_QWEN_DRAFTER`) replaces the numeric pair step; `mtp` drafts with the loaded head.
-            // Not with `origami_attention` (its sums count accepted tokens only): the same tokens, a token at a time.
-            // shortcut: a non-exact level's pair step still runs and counts both rows; skip it too if those levels need it.
-            let drafter =
-                speculates && PinnedAttention.telemetry == nil
-                    && (exactDrafter == "lookup" || (exactDrafter == "mtp" && speculation != nil)) ? exactDrafter : nil
+            let drafter = speculates && (exactDrafter == "lookup" || (exactDrafter == "mtp" && speculation != nil)) ? exactDrafter : nil
             let head = speculates && drafter == nil ? speculation : nil
             let draftHead = drafter == "mtp" ? speculation : nil
+            // `origami_attention`: a two-row step's rows are staged (`FamilyAttentionSums.staging`) and only the kept counted.
+            let telemetry = PinnedAttention.telemetry
+            if let telemetry, drafter != nil || head != nil { try telemetry.enableStaging(rows: 2) }
+            func staged<T>(_ from: Int, _ body: () throws -> T) rethrows -> T {
+                telemetry?.stagingFrom = from
+                defer { telemetry?.stagingFrom = nil }
+                return try body()
+            }
+            func keepRows(from: Int, _ kept: Int) { telemetry.map { $0.keep(verified: 2, kept: kept, firstRow: from - $0.promptCount) } }
             // A verify step waiting for the next sampled token: kept whole if it is the draft, else back to its first row.
             var verifying: (token: Int, draft: Int, offset: Int, logits: [[Float]], hidden: [[Float]], first: SerialExecutor.PairSnapshot)?
             var drafting = (plain: 0.0, round: 0.0, accepted: 1.0, rounds: 0, pausedUntil: 2, backoff: 32, off: false)
@@ -430,6 +435,7 @@ public final class GenerationDriver {
                         }
                         logits = v.logits[1]
                         hidden = v.hidden[1]
+                        keepRows(from: v.offset, 2)
                         settleRound(kept: 1)
                         guard try emitSample(token) else { break }
                         state.emittedButUnconsumed = nil
@@ -438,6 +444,7 @@ public final class GenerationDriver {
                     }
                     // Any other token: keep the first row only, as if plain decode had read the token alone.
                     try executor.restore(v.first, into: state)
+                    keepRows(from: v.offset, 1)
                     decodeForwardScopes += 1
                     if let conversation, let epoch {
                         try conversation.committed(
@@ -465,8 +472,9 @@ public final class GenerationDriver {
                     if !TokenizerStack.eos.contains(draft) {
                         do {
                             try conversation?.admitGrowth(tokens: 2)
-                            verified = try executor.forwardDecodePair([token, draft], state: state)
+                            verified = try staged(offset) { try executor.forwardDecodePair([token, draft], state: state) }
                         } catch let error as EngineError where error.code == "pair_unsupported" {
+                            keepRows(from: offset, 0)
                             speculationCounts.fallbacks += 1
                             pausedUntil = maximumOutput
                             FileHandle.standardError.write(Data("origami: speculation off for this reply: \(error)\n".utf8))
@@ -477,6 +485,8 @@ public final class GenerationDriver {
                         speculationCounts.attempts += 1
                         let check = try sampler.verify(
                             draft: draft, logits: verified.logits[0], parameters: sampling, generated: output.generated)  // `token` is already counted
+                        // Accepted: both rows count; rejected: neither (the token is read again alone).
+                        keepRows(from: offset, check.accepted ? 2 : 0)
                         if check.accepted {
                             speculationCounts.accepted += 1
                             pairSeconds = attempts == 1 ? elapsed(started) : 0.8 * pairSeconds + 0.2 * elapsed(started)
@@ -549,7 +559,7 @@ public final class GenerationDriver {
                         if let d = draft, !TokenizerStack.eos.contains(d) {
                             do {
                                 try conversation?.admitGrowth(tokens: 2)
-                                let v = try executor.forwardDecodeVerify([token, d], state: state)
+                                let v = try staged(offset) { try executor.forwardDecodeVerify([token, d], state: state) }
                                 verifying = (token, d, offset, v.logits, v.hidden, v.first)
                                 logits = v.logits[0]
                                 hidden = v.hidden[0]
@@ -558,6 +568,7 @@ public final class GenerationDriver {
                                 exactDraftingCounts.rounds += 1
                                 continue
                             } catch let error as EngineError where error.code == "verify_unsupported" {
+                                keepRows(from: offset, 0)
                                 exactDraftingCounts.fallbacks += 1
                                 drafting.off = true
                                 FileHandle.standardError.write(Data("origami: drafting off for this reply: \(error)\n".utf8))

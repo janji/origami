@@ -815,15 +815,27 @@ public final class PinnedAttention {
         }
         let first = sums.call.first
         sums.layers.insert(sums.call.layer)
-        let generated = max(0, min(rows, first + rows - sums.promptCount))
-        sums.pairs.gen += generated
-        sums.pairs.pre += rows - generated
+        // A kept verify step's rows go into the sums first, in this command, before this step adds or stages its own.
+        if sums.pendingKeep != nil, let encoder = command.makeComputeCommandEncoder() {
+            sums.encodeCommit(encoder)
+            encoder.endEncoding()
+        }
+        let staged = sums.stagingFrom.flatMap { from in sums.staging.map { (from, $0) } }
+        if staged != nil {
+            sums.stagedPairs += rows
+        } else {
+            let generated = max(0, min(rows, first + rows - sums.promptCount))
+            sums.pairs.gen += generated
+            sums.pairs.pre += rows - generated
+        }
         let args = [
             stride, first, sums.promptCount, sums.capacity, sums.groupLayers.firstIndex(of: sums.call.layer) ?? -1,
-            sums.groupLayers.count, sums.width, sums.tokens, Self.telemetryMinimumPosition,
+            sums.groupLayers.count, sums.width, sums.tokens, Self.telemetryMinimumPosition, staged == nil ? 0 : sums.rowStride,
+            staged?.0 ?? 0,
         ].map { Int32($0) }
         try encode(
-            command, telemetryPipeline!, [query, key, ids, counts, sums.buffer, sums.map], args.map { UInt32(bitPattern: $0) },
+            command, telemetryPipeline!, [query, key, ids, counts, staged?.1 ?? sums.buffer, sums.map],
+            args.map { UInt32(bitPattern: $0) },
             grid: MTLSize(width: rows, height: modelShape.kvHeads, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
     }
 
@@ -1238,7 +1250,8 @@ public final class PinnedAttention {
             device const int *map [[buffer(5)]], constant int *a [[buffer(6)]],
             uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
             uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-            // a: stride, firstPosition, promptCount, capacity, group (or -1), groups, width, tokens, minPosition
+            // a: stride, firstPosition, promptCount, capacity, group (or -1), groups, width, tokens, minPosition, and for a
+            // verify step's staged rows (`FamilyAttentionSums.staging`, bound as acc) the row stride and the step's first position
             threadgroup float scores[2052], weights[2052], scratch[32];
             uint row = group.x, kv = group.y;
             int pos = a[1] + (int)row;
@@ -1278,11 +1291,19 @@ public final class PinnedAttention {
             int tokenRow = pos - a[2];
             // Each row's keys in a rotated order: rows select mostly the same sorted keys, and concurrent rows adding to one
             // address at once serialize.
+            int staged = a[9] > 0 ? (pos - a[10]) * a[9] : -1;
             for (uint k = tid; k < n; k += 1024) {
                 uint i = (k + row * 1031) % n;
                 int v = (int)sel[i];
                 if (v >= whole || v >= c) continue;
                 float w = weights[i];
+                if (staged >= 0) {
+                    atomic_fetch_add_explicit(&acc[staged + v], w, memory_order_relaxed);
+                    if (a[4] >= 0) atomic_fetch_add_explicit(&acc[staged + (2 + a[4]) * c + v], w, memory_order_relaxed);
+                    if (map[v] >= 0) atomic_fetch_add_explicit(&acc[staged + (2 + a[5]) * c + map[v]], w, memory_order_relaxed);
+                    if (kv == 0 && v % 4 == 0) atomic_fetch_add_explicit(&acc[staged + c + v], 1.0f, memory_order_relaxed);
+                    continue;
+                }
                 atomic_fetch_add_explicit(&acc[(gen ? 1 : 0) * c + v], w, memory_order_relaxed);
                 if (gen && a[4] >= 0) atomic_fetch_add_explicit(&acc[(4 + a[4]) * c + v], w, memory_order_relaxed);
                 if (gen && tokenRow < a[7] && map[v] >= 0)

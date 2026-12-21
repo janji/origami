@@ -4,6 +4,13 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.5.2.2 (2026-12-20)
+
+Replies are unchanged; the family and Qwen arithmetic digests changed (saved prompts are read again once).
+
+- Fixed: `origami_attention` no longer turns speculative decoding off. A verify step's rows are counted aside and only
+  the kept ones are added, so drafting (NemoChonk, DeepSeek, Qwen's drafters and its pair step) runs as without the field.
+
 ## 3.5.2.1 (2026-12-20)
 
 Replies are unchanged; no digest changed.

@@ -86,7 +86,7 @@ func attentionTelemetryCheck() throws {
             let ints: [Int32] = [
                 heads, selected, shape.firstSlot, shape.subtract, shape.ratio, shape.pickEvery, 1, first, shape.minPosition,
                 shape.tailPool, capacity, generation ? capacity : 0, (generation ? 3 : 2) * capacity, generation ? 4 * capacity : -1,
-                token, width,
+                token, width, 0,
             ].map { Int32($0) }
             let before = (Data(bytes: p.contents(), count: p.length), Data(bytes: s.contents(), count: s.length))
             try run { e, _ in
@@ -157,7 +157,9 @@ func attentionTelemetryCheck() throws {
                 if on {
                     try kernels.dispatch(
                         e, "attn_telemetry", [.init(p), .init(sel), .init(acc), .init(mapBuffer)],
-                        ints: [Int32(heads), Int32(selected), 0, 0, 1, 1, 1, 30, 0, 0, Int32(capacity), 0, 2 * Int32(capacity), -1, -1, 4],
+                        ints: [
+                            Int32(heads), Int32(selected), 0, 0, 1, 1, 1, 30, 0, 0, Int32(capacity), 0, 2 * Int32(capacity), -1, -1, 4, 0,
+                        ],
                         grid: MTLSize(width: 1, height: rows, depth: 1), group: MTLSize(width: 64, height: 1, depth: 1))
                 }
                 try kernels.dispatch(
@@ -283,6 +285,56 @@ func attentionTelemetryCheck() throws {
         try require(side[2600] == 0 && side[2601] == 0, "Qwen counted the tail past the last whole block")
         try require(sums!.section(3).reduce(0, +) == 512, "Qwen picks \(sums!.section(3).reduce(0, +)), not 512 blocks")
         try require(sums!.pairs.gen == 1 && sums!.pairs.pre == 0, "Qwen row counts")
+        // A drafted step (`stagingFrom`): rows at `position` and the next, staged; the second rejected. The commit (in the next
+        // command, as a decode step encodes it) leaves the one-row step's sums, to 1e-5 relative.
+        let staged = try FamilyAttentionSums(
+            device: device, capacity: keys + 1, map: [Int32](repeating: 0, count: keys + 1), width: 1, tokens: 1, groupLayers: [3])
+        staged.promptCount = position
+        staged.call = (3, position)
+        try staged.enableStaging(rows: 2)
+        staged.stagingFrom = position
+        PinnedAttention.telemetry = staged
+        defer { PinnedAttention.telemetry = nil }
+        let k2 = try buffer(k + (0..<512).map { _ in bf(random() * 2 - 1) })
+        let v2 = try buffer(v + (0..<512).map { _ in bf(random() * 2 - 1) })
+        let q2 = try buffer(q + (0..<shape.heads * 256).map { _ in bf(random() * 2 - 1) })
+        let plan2 = try attention.bufferScratchPlan(rows: 2, keys: keys + 1)
+        let ids2 = try buffer([UInt32](repeating: 0, count: 2 * PinnedAttention.maximumSelectedKeys))
+        let counts2 = try buffer([UInt32](repeating: 0, count: 2))
+        let output2 = try buffer([Float](repeating: 0, count: 2 * shape.attentionWidth))
+        var command = queue.makeCommandBuffer()!
+        let positions2 = try attention.encodeHostPositions(
+            command, selected: [selection, Array(selection.dropFirst(4)) + [2602]], keys: keys + 1, ids: ids2, counts: counts2)
+        try attention.encodeAttention(
+            command, query: q2, key: k2, value: v2, positions: positions2, output: output2,
+            scratch: .init(
+                intermediate: try scratch(plan2.intermediateBytes), sums: try scratch(plan2.sumsBytes),
+                maxima: try scratch(plan2.maximaBytes), scores: try scratch(plan2.scoreBytes)))
+        command.commit()
+        command.waitUntilCompleted()
+        staged.stagingFrom = nil
+        staged.keep(verified: 2, kept: 1, firstRow: 0)
+        command = queue.makeCommandBuffer()!
+        let encoder = command.makeComputeCommandEncoder()!
+        staged.encodeCommit(encoder)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        try require(command.status == .completed && staged.pendingKeep == nil, "Qwen staged commit failed")
+        for (name, x, y) in [
+            ("mass", sums!.section(1), staged.section(1)), ("picks", sums!.section(3), staged.section(3)),
+            ("group", sums!.section(4), staged.section(4)), ("token row", sums!.tokenMass, staged.tokenMass),
+        ] {
+            let worst =
+                (0..<keys).map { i -> Float in
+                    let (p, r) = (i < x.count ? x[i] : 0, i < y.count ? y[i] : 0)
+                    return abs(p - r) / max(1e-6, max(abs(p), abs(r)))
+                }.max() ?? 0
+            try require(worst <= 1e-5 && y.contains { $0 != 0 }, "Qwen staged \(name) differs from the one-row step by \(worst)")
+        }
+        try require(staged.section(1)[keys] == 0 && staged.pairs.gen == 1, "Qwen counted the rejected row")
+        let left = UnsafeBufferPointer(start: staged.staging!.contents().assumingMemoryBound(to: Float.self), count: 2 * staged.rowStride)
+        try require(!left.contains { $0 != 0 }, "Qwen's staged rows were not cleared")
     }
 }
 

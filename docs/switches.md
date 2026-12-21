@@ -18,7 +18,7 @@ A switch that is "on" with `1` is off for any other value unless the table says 
 | `ORIGAMI_CONFIG` | `~/Library/Application Support/Origami/config.json` | Which settings file to read and write (same as `--config`), for example one per llama-swap entry. | setting |
 | `ORIGAMI_STORES` | unset | Store folders, comma-separated; replaces the configured stores for that run (no size limits). | setting |
 | `ORIGAMI_API_KEY` | unset | The API key every request must carry (the `api_key` setting); keeps it off the command line. | setting |
-| `ORIGAMI_ATTENTION` | unset | `1`: every chat request reports `origami_attention` in its usage (what a request asks with `"origami_attention": true`) unless it sets the field to false. Costs a little GPU time per request, and NemoChonk and DeepSeek drafting stay off for those requests. | setting |
+| `ORIGAMI_ATTENTION` | unset | `1`: every chat request reports `origami_attention` in its usage (what a request asks with `"origami_attention": true`) unless it sets the field to false. Costs a little GPU time per request; with drafting on, only the kept drafts are counted. | setting |
 | `ORIGAMI_EXPERT_BITS` | unset | Retired (`expert_bits` is gone): the model's own experts run, and start, `status` and `doctor` say the variable is still set. Remove it. | retired |
 
 `HF_TOKEN` (not an Origami variable) is used for gated Hugging Face downloads.

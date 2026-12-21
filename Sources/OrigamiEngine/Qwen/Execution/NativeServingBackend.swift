@@ -615,6 +615,7 @@ public final class NativeServingBackend: ServingBackend, @unchecked Sendable {
                 finishReason: finish, quality: request.quality)
             stats.outputTokens = request.returnTokens ? result.outputIDs : nil
             if let spans = attentionSpans, let sums = PinnedAttention.telemetry {
+                sums.commitOnCPU()
                 stats.attention = AttentionTelemetry.reduce(
                     family: ModelFamily.qwen.rawValue, layers: sums.layers.count, generated: result.outputIDs.count,
                     generatedPairs: sums.pairs.gen, generatedRows: max(0, result.outputIDs.count - 1),

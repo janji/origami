@@ -513,14 +513,15 @@ package final class FamilyKernels {
         }
         struct TelemetryArgs {
             int heads; int selected; int firstSlot; int subtract; int ratio; int pickEvery; int countPicks; int firstPosition;
-            int minPosition; int tailPool; int capacity; int mass; int picks; int group; int token; int width;
+            int minPosition; int tailPool; int capacity; int mass; int picks; int group; int token; int width; int rowStride;
         };
         // `origami_attention` (only encoded when a request asks): adds what each selected position's softmax weight, summed
         // over heads / heads, gave it to acc[mass + position], from slot `firstSlot` on (earlier slots are a fixed window).
         // sel[j] - subtract is a cache row covering `ratio` positions (a compressed row), its weight split equally. Not
         // counted: rows before `minPosition` (they select every position), and tail rows past the last whole pool of
         // `tailPool`. Picks count one per `pickEvery` slots at the first position. Optional: per group (acc[group + p]) and
-        // per message for this token (acc[token + map[p]], `width` messages). Only reads the scores and the selection.
+        // per message for this token (acc[token + map[p]], `width` messages). With `rowStride`, row t's offsets move by
+        // t x rowStride (a verify pass's staged rows, `FamilyAttentionSums.staging`). Only reads the scores and the selection.
         kernel void attn_telemetry(device const float *p [[buffer(0)]], device const int *sel [[buffer(1)]], device atomic_float *acc [[buffer(2)]],
                                    device const int *map [[buffer(3)]], constant TelemetryArgs &a [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
             int count = a.selected - a.firstSlot;
@@ -537,16 +538,17 @@ package final class FamilyKernels {
             float w = 0.0f;
             for (int h = 0; h < a.heads; ++h) w += p[(t * a.heads + h) * a.selected + j];
             float share = w / float(a.heads * a.ratio);
-            int first = v * a.ratio;
+            int first = v * a.ratio, shift = (int)t * a.rowStride;
+            int mass = a.mass + shift, picks = a.picks + shift, grp = a.group < 0 ? -1 : a.group + shift, token = a.token < 0 ? -1 : a.token + shift;
             for (int k = 0; k < a.ratio; ++k) {
                 int q = first + k;
                 if (q >= a.capacity) break;
-                atomic_fetch_add_explicit(&acc[a.mass + q], share, memory_order_relaxed);
-                if (a.group >= 0) atomic_fetch_add_explicit(&acc[a.group + q], share, memory_order_relaxed);
-                if (a.token >= 0 && map[q] >= 0) atomic_fetch_add_explicit(&acc[a.token + map[q]], share, memory_order_relaxed);
+                atomic_fetch_add_explicit(&acc[mass + q], share, memory_order_relaxed);
+                if (grp >= 0) atomic_fetch_add_explicit(&acc[grp + q], share, memory_order_relaxed);
+                if (token >= 0 && map[q] >= 0) atomic_fetch_add_explicit(&acc[token + map[q]], share, memory_order_relaxed);
             }
             if (a.countPicks && first < a.capacity && (j - a.firstSlot) % a.pickEvery == 0)
-                atomic_fetch_add_explicit(&acc[a.picks + first], 1.0f, memory_order_relaxed);
+                atomic_fetch_add_explicit(&acc[picks + first], 1.0f, memory_order_relaxed);
         }
         // Step 2 for few token rows (decode): one thread per (channel c, token t, head h), the sum over j in the same order
         // as `attend_values` (bitwise the same).

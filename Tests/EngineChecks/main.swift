@@ -441,6 +441,7 @@ let tests: [(String, () throws -> Void)] =
         ("qsa_indexer_tiled_dots_bytes", QSAIndexerTwinSelfChecks.tiledDots),
         ("qsa_selection_radix_top_bytes", QSAIndexerTwinSelfChecks.radixSelection),
         ("attention_telemetry_sums_spans_side_kernel", attentionTelemetryCheck),
+        ("attention_telemetry_with_speculation", deepseekAttentionWithSpeculation),
         ("qsa_selection_fused_mask_bytes", QSAIndexerTwinSelfChecks.fusedMask),
         ("pinned_rope_rounding_cache_retirement", pinnedRoPERoundingCacheAndRetirement),
         ("pinned_attention_batch_parity_retirement", pinnedAttentionBatchParityAndRetirement),

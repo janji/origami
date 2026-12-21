@@ -140,6 +140,7 @@ package final class FamilySpeculation {
         guard let p = pending else { return }
         pending = nil
         try model.keepVerified(p.kept)
+        (model as? FamilyRunner)?.keptAttention(verified: p.rows.count, kept: p.kept)
         let width = p.taps.count / p.rows.count
         if width > 0 { try drafts.read(position: p.start, rows: p.kept, taps: Array(p.taps.prefix(p.kept * width))) }
         accepted = 0.8 * accepted + 0.2 * Double(p.kept - 1)
