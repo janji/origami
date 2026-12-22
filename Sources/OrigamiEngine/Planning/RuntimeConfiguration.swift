@@ -19,18 +19,12 @@ public struct RuntimeConfiguration: Sendable {
     public var fileBackedContext: Bool { contextLimit >= ConversationGeometry.minimumFileContext && !contextInMemory }
     public var computeTile = 256
     public var readScope = 256
-    public var pinnedRMS = false
-    public var batchedSelector = false
-    public var pinnedReductions = false
-    public var pinnedAttention = false
-    public var qsaDecodeReuse = false
-    public var batchedPinnedAttention = false
     public var fusedSelectedPrefillAttention = false
     /// Grouped compact PV (one threadgroup per query pair and KV head, sharing V tile loads; bit-identical to the
     /// per-head-quad PV); requires fused_selected_prefill_attention.
     public var compactPVGrouped = false
     /// Exact QSA prefill kernels (double-buffered compact QK, direct register-fragment PV on both
-    /// prefill paths); requires batched pinned attention. Path proof: qsaExactPVTiles > 0.
+    /// prefill paths). Path proof: qsaExactPVTiles > 0.
     public var qsaExactKernels = false
     /// Fused sparse prompt attention (FusedSparsePrefillAttention: block lists, one QK + online softmax + PV
     /// kernel and a split reduce on the compact-reuse path; changes output bits within checked bounds); requires
@@ -39,19 +33,15 @@ public struct RuntimeConfiguration: Sendable {
     /// Exact hc_ple fusion. Tile HCs run one fused narrow + grouped RMS + narrow entry instead of
     /// three dispatches, and encoded pinned projections with 2-31 split-K partitions reduce with one thread per
     /// output (the current lane order replayed); 32+ partitions keep the current reducer (counted). Requires
-    /// fused_hc_prefill and simd_matrix. Path proofs: hcFusedEntryTiles > 0, serialSplitReduces > 0.
+    /// simd_matrix. Path proofs: hcFusedEntryTiles > 0, serialSplitReduces > 0.
     public var hcExactFusion = false
     /// Exact fused row-one (decode) hyper-connection. Each row HC runs four dispatches instead of
     /// ten (fused narrow + grouped RMS + narrow entry; QMV down + activation lookup; QMV up + sigmoid/sum4 epilogue
-    /// + mixed narrowing; injection GEMV + lookup), every stored word unchanged. Requires fused_hc_decode.
+    /// + mixed narrowing; injection GEMV + lookup), every stored word unchanged.
     /// Path proofs: hcDecodeFusedRows > 0, hcDecodeFusedEntries > 0; hcDecodeFusionFallbacks == 0.
     public var hcDecodeFusion = false
-    public var batchedRoPE = false
-    public var pinnedRoPE = false
-    public var pinnedIndexer = false
     public var gpuKeepAlive = false
     public var registerQSADecode = false
-    public var pinnedDense = false
     public var denseResidentBytes: UInt64 = 0
     public var persistentConversation = false
     public var conversationFrontierDiskBytes: UInt64 = 0
@@ -65,24 +55,15 @@ public struct RuntimeConfiguration: Sendable {
     public var prefixDiskBytes: UInt64 = 0
     public var prefixDirectory: URL?
     public var residentBytes: UInt64 = 0
-    public var residentSmallTensors = false
-    public var groupedExpertPrefill = false
     public var groupedExpertTiled = false
     public var groupedExpertBM32 = false
     public var groupedExpertBM32MinRows = 128
-    public var fusedExperts = false
     public var expertCommandBatch = 1
     public var expertScratchReuse = false
-    public var moeDevicePrefill = false
     public var simdMatrix = false
     public var quantizedTiled = false
     public var quantizedTiledBM32 = false
     public var quantizedBM32MinRows = 32
-    public var gdnInputComposition = false
-    public var gatheredExpertDecode = false
-    public var moeSharedReadOverlap = false
-    public var gdnBufferRegion = false
-    public var gdnDeviceBlock = false
     public var wholeExecutionSchedule = false
     public var raggedPrefillScope = false
     public var decodeEarlyDemand = false
@@ -131,19 +112,14 @@ public struct RuntimeConfiguration: Sendable {
     /// 0 = off; otherwise grouped BM32 expert jobs with at least this many rows (64...256) use the
     /// bfloat-MMA kernel. Requires quantized_mma_bf16 and grouped_expert_bm32.
     public var groupedExpertMMAMinRows = 0
-    /// Experiments (one release): the bfloat-MMA kernel with clamped tail rows and no SIMD-group barriers (bitwise,
-    /// `QuantizedMMABF16Kernel.oneBarrierSource`), or Splash's register-activation tile with K interleaved inside each
-    /// K32 group (changes bits; wins over one_barrier). Dense and grouped-expert MMA projections; not on M5 (TensorOps).
-    /// Require quantized_mma_bf16.
+    /// The bfloat-MMA kernel with clamped tail rows and no SIMD-group barriers (bitwise,
+    /// `QuantizedMMABF16Kernel.oneBarrierSource`). Dense and grouped-expert MMA projections; not on M5 (TensorOps).
+    /// Requires quantized_mma_bf16.
     public var quantizedMMAOneBarrier = false
-    public var quantizedMMAInterleaved = false
     /// Eight-row register-tiled GDN recurrence and vector-load preparation convolution (both exact).
-    /// Requires fused_gdn_preparation.
     public var gdnExactKernels = false
     /// Experiment: the pinned dense split-K and its partition sum in one register-operand dispatch (same bits).
     public var denseSplitKRegisters = false
-    /// Experiment: prompt-tile GDN recurrence over inputs staged in threadgroup memory, `gdn_exact_rows8`'s bits.
-    public var gdnStagedInputs = false
     /// Experiment: prompt-tile GDN recurrence on Splash's staged scan (changes bits; bounded by its check).
     public var gdnStagedScan = false
     /// Experiment: a scope's ragged last tile (1...255 rows) runs the 256-row device tile path, padded; its rows get the
@@ -154,16 +130,10 @@ public struct RuntimeConfiguration: Sendable {
     /// Requests without it stay exact; fast requests are NUMERIC. See FastLateMissSkip.
     public var fastOptInTau: Double?
     public var elasticDecodeResidency = false
-    public var fusedHCDecode = false
-    public var fusedHCPrefill = false
     public var fusedHCEpilogue = false
     public var fusedHCMinRows = 8
-    public var gdnResidentState = false
-    public var fusedGDNPreparation = false
     public var fusedGDNMinRows = 8
-    public var fusedResidualInjection = false
     public var fusedResidualMinRows = 8
-    public var pinnedUnary = false
     public var experts = ExpertExecutionConfiguration()
     /// The hot copy's folder (`HotCopyKeeper` builds and attaches it while serving), when the copy is on.
     public var hotCopyFolder: URL?
@@ -192,22 +162,18 @@ public struct RuntimeConfiguration: Sendable {
             "expert_source_online_calibration", "expert_source_online_bounds", "expert_tail_replicas", "expert_prefill_read_ahead",
             "expert_prefill_layer_command", "expert_reuse_admission", "preallocate_decode_slabs", "wire_decode_slabs", "expert_pack_drives",
             "expert_layer_waves", "simd_matrix", "gguf_expert_fused_tile",
-            "pinned_unary", "gathered_expert_decode", "moe_shared_read_overlap", "gdn_buffer_region", "gdn_device_block",
             "decode_early_demand", "decode_preencoded_layers", "decode_token_plan", "device_ple", "io_reader_pool",
             "host_stage_prefetch",
             "prefill_double_buffer", "decode_next_layer_prerouting", "decode_prerouting_slot_override", "decode_prerouting_read_hygiene",
             "decode_ple_internal_race", "prefill_ple_overlap", "quantized_mma_bf16", "quantized_mma_one_barrier",
-            "quantized_mma_interleaved", "gdn_exact_kernels", "dense_splitk_registers",
-            "gdn_staged_inputs", "gdn_staged_scan", "prefill_device_tail",
-            "whole_execution_schedule", "ragged_prefill_scope", "elastic_decode_residency", "gdn_input_composition",
-            "resident_small_tensors", "gdn_resident_state", "fused_hc_prefill", "fused_hc_decode", "fused_gdn_preparation",
-            "fused_hc_epilogue", "fused_residual_injection", "quantized_tiled_bm32", "quantized_tiled_prefetch", "quantized_tiled",
-            "pinned_rms", "batched_selector", "pinned_reductions", "pinned_attention", "qsa_decode_reuse",
-            "batched_pinned_attention", "fused_selected_prefill_attention", "compact_pv_grouped", "qsa_exact_kernels",
+            "gdn_exact_kernels", "dense_splitk_registers", "gdn_staged_scan", "prefill_device_tail",
+            "whole_execution_schedule", "ragged_prefill_scope", "elastic_decode_residency",
+            "fused_hc_epilogue", "quantized_tiled_bm32", "quantized_tiled_prefetch", "quantized_tiled",
+            "fused_selected_prefill_attention", "compact_pv_grouped", "qsa_exact_kernels",
             "fused_sparse_prefill_attention",
-            "hc_exact_fusion", "hc_decode_fusion", "batched_rope", "pinned_rope", "pinned_indexer",
-            "register_qsa_decode", "gpu_keepalive", "pinned_dense", "grouped_expert_bm32",
-            "grouped_expert_tiled", "moe_device_prefill", "expert_scratch_reuse", "fused_experts", "grouped_expert_prefill",
+            "hc_exact_fusion", "hc_decode_fusion",
+            "register_qsa_decode", "gpu_keepalive", "grouped_expert_bm32",
+            "grouped_expert_tiled", "expert_scratch_reuse",
             "fused_gdn_min_rows", "fused_hc_min_rows", "fused_residual_min_rows", "quantized_bm32_min_rows",
             "grouped_expert_bm32_min_rows", "grouped_expert_mma_min_rows", "expert_command_batch", "resident_tensor_bytes",
             "dense_resident_bytes", "decode_prerouting_margin", "decode_prerouting_override_width",
@@ -225,7 +191,15 @@ public struct RuntimeConfiguration: Sendable {
     static let retiredExecutionSwitches = [
         "hc_four_stage", "expert_striped_reads", "expert_all_hot_striping", "profile_expert_reads",
         "exact_greedy_128", "decode_device_frontier", "last_prompt_expert_warm", "dense_row_invariant", "pre_routing_capture_directory",
-        "batched_qsa", "decode_arriving_first",
+        "batched_qsa", "decode_arriving_first", "quantized_mma_interleaved", "gdn_staged_inputs",
+    ]
+    /// Retired switches for what this engine now always does; ignored, with a warning when set to anything but true.
+    static let alwaysOnExecutionSwitches = [
+        "batched_rope", "gdn_device_block", "gathered_expert_decode", "moe_shared_read_overlap", "moe_device_prefill",
+        "fused_hc_decode", "fused_hc_prefill", "fused_residual_injection", "batched_selector", "resident_small_tensors",
+        "qsa_decode_reuse", "batched_pinned_attention", "pinned_rope", "pinned_indexer", "pinned_reductions", "pinned_dense",
+        "pinned_unary", "pinned_attention", "fused_experts", "grouped_expert_prefill", "gdn_input_composition", "gdn_buffer_region",
+        "fused_gdn_preparation", "pinned_rms", "gdn_resident_state",
     ]
 
     /// Keys this engine ignores in `object`, as dotted paths, for a warning.
@@ -268,7 +242,10 @@ public struct RuntimeConfiguration: Sendable {
         store: PackStore, ledger: MemoryLedger, contextLimitOverride: Int? = nil,
         additionalPhaseOwnerBytes: UInt64 = 0
     ) throws -> SerialExecutor {
-        guard !wholeExecutionSchedule || contextLimitOverride == nil || contextLimitOverride == contextLimit else {
+        guard wholeExecutionSchedule else {
+            throw EngineError("The engine requires whole_execution_schedule", code: "invalid_configuration")
+        }
+        guard contextLimitOverride == nil || contextLimitOverride == contextLimit else {
             throw EngineError("Whole schedule context override differs from its configured owners", code: "invalid_configuration")
         }
         if hotCopyFolder != nil {
@@ -289,23 +266,15 @@ public struct RuntimeConfiguration: Sendable {
         return try SerialExecutor(
             store: store, ledger: ledger, contextLimit: (contextLimitOverride ?? contextLimit),
             fileBackedContext: contextLimitOverride == nil ? fileBackedContext : nil,
-            experts: experts, additionalPhaseOwnerBytes: phaseOwners, simdMatrix: simdMatrix, pinnedUnary: pinnedUnary,
-            pinnedRMS: pinnedRMS, residentBytes: residentBytes, residentSmallTensors: residentSmallTensors,
-            groupedExpertPrefill: groupedExpertPrefill,
-            pinnedReductions: pinnedReductions, batchedSelector: batchedSelector, denseResidentBytes: denseResidentBytes,
-            fusedExperts: fusedExperts, pinnedAttention: pinnedAttention, registerQSADecode: registerQSADecode,
-            batchedPinnedAttention: batchedPinnedAttention, fusedSelectedPrefillAttention: fusedSelectedPrefillAttention,
-            compactPVGrouped: compactPVGrouped, pinnedDense: pinnedDense, expertCommandBatch: expertCommandBatch,
-            groupedExpertTiled: groupedExpertTiled, batchedRoPE: batchedRoPE, pinnedRoPE: pinnedRoPE, pinnedIndexer: pinnedIndexer,
+            experts: experts, additionalPhaseOwnerBytes: phaseOwners, simdMatrix: simdMatrix,
+            residentBytes: residentBytes, denseResidentBytes: denseResidentBytes, registerQSADecode: registerQSADecode,
+            fusedSelectedPrefillAttention: fusedSelectedPrefillAttention, compactPVGrouped: compactPVGrouped,
+            expertCommandBatch: expertCommandBatch, groupedExpertTiled: groupedExpertTiled,
             quantizedTiled: quantizedTiled, fusedHCEpilogue: fusedHCEpilogue, fusedHCMinRows: fusedHCMinRows,
-            fusedResidualInjection: fusedResidualInjection, fusedResidualMinRows: fusedResidualMinRows,
-            fusedGDNPreparation: fusedGDNPreparation, fusedGDNMinRows: fusedGDNMinRows, quantizedTiledBM32: quantizedTiledBM32,
+            fusedResidualMinRows: fusedResidualMinRows, fusedGDNMinRows: fusedGDNMinRows, quantizedTiledBM32: quantizedTiledBM32,
             quantizedBM32MinRows: quantizedBM32MinRows, groupedExpertBM32: groupedExpertBM32,
-            groupedExpertBM32MinRows: groupedExpertBM32MinRows, expertScratchReuse: expertScratchReuse, gdnResidentState: gdnResidentState,
-            qsaDecodeReuse: qsaDecodeReuse, fusedHCDecode: fusedHCDecode, fusedHCPrefill: fusedHCPrefill,
-            moeDevicePrefill: moeDevicePrefill, gdnInputComposition: gdnInputComposition, gdnBufferRegion: gdnBufferRegion,
-            gatheredExpertDecode: gatheredExpertDecode, moeSharedReadOverlap: moeSharedReadOverlap, gdnDeviceBlock: gdnDeviceBlock,
-            wholeExecutionSchedule: wholeExecutionSchedule, raggedPrefillScope: raggedPrefillScope, decodeEarlyDemand: decodeEarlyDemand,
+            groupedExpertBM32MinRows: groupedExpertBM32MinRows, expertScratchReuse: expertScratchReuse,
+            raggedPrefillScope: raggedPrefillScope, decodeEarlyDemand: decodeEarlyDemand,
             decodePreencodedLayers: decodePreencodedLayers, decodeTokenPlan: decodeTokenPlan,
             elasticDecodeResidency: elasticDecodeResidency, devicePLE: devicePLE, hostStagePrefetch: hostStagePrefetch,
             quantizedTiledPrefetch: quantizedTiledPrefetch, decodeRowPool: decodeRowPool, prefillDoubleBuffer: prefillDoubleBuffer,
@@ -316,8 +285,7 @@ public struct RuntimeConfiguration: Sendable {
             decodePreroutingReadHygiene: decodePreroutingReadHygiene,
             decodePLERacePool: decodePLERacePool, hcDecodeFusion: hcDecodeFusion, prefillPLERacePool: prefillPLERacePool,
             fastOptInTau: fastOptInTau, quantizedMMAOneBarrier: quantizedMMAOneBarrier,
-            quantizedMMAInterleaved: quantizedMMAInterleaved,
-            denseSplitKRegisters: denseSplitKRegisters, gdnStagedInputs: gdnStagedInputs, gdnStagedScan: gdnStagedScan,
+            denseSplitKRegisters: denseSplitKRegisters, gdnStagedScan: gdnStagedScan,
             prefillDeviceTail: prefillDeviceTail)
     }
 
@@ -333,14 +301,18 @@ public struct RuntimeConfiguration: Sendable {
     /// because the dependent kernel paths would not exist.
     public static func load(object: [String: Any], warn: (String) -> Void = { _ in }) throws -> RuntimeConfiguration {
         var object = object
-        for key in unknownKeys(object) { warn("ignoring unknown configuration key \(key)") }
         if var execution = object["execution"] as? [String: Any] {
-            for key in retiredExecutionSwitches where execution[key] != nil {
-                if (execution[key] as? Bool) == true || !(execution[key] is Bool) { warn("ignoring retired switch execution.\(key)") }
-                execution.removeValue(forKey: key)
+            for (keys, fixed) in [(retiredExecutionSwitches, false), (alwaysOnExecutionSwitches, true)] {
+                for key in keys where execution[key] != nil {
+                    if (execution[key] as? Bool) != fixed {
+                        warn("ignoring retired switch execution.\(key): it is always \(fixed ? "on" : "off")")
+                    }
+                    execution.removeValue(forKey: key)
+                }
             }
             object["execution"] = execution
         }
+        for key in unknownKeys(object) { warn("ignoring unknown configuration key \(key)") }
         func integer(_ object: [String: Any], _ key: String, _ fallback: Int) throws -> Int {
             guard let value = object[key] else { return fallback }
             guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -534,17 +506,7 @@ public struct RuntimeConfiguration: Sendable {
             }
             result.simdMatrix = number.boolValue
         }
-        if let value = execution["pinned_unary"] {
-            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
-                throw EngineError("pinned_unary must be boolean")
-            }
-            result.pinnedUnary = number.boolValue
-        }
         for (key, assign) in [
-            ("gathered_expert_decode", { (value: Bool) in result.gatheredExpertDecode = value }),
-            ("moe_shared_read_overlap", { (value: Bool) in result.moeSharedReadOverlap = value }),
-            ("gdn_buffer_region", { (value: Bool) in result.gdnBufferRegion = value }),
-            ("gdn_device_block", { (value: Bool) in result.gdnDeviceBlock = value }),
             ("decode_early_demand", { (value: Bool) in result.decodeEarlyDemand = value }),
             ("decode_preencoded_layers", { (value: Bool) in result.decodePreencodedLayers = value }),
             ("decode_token_plan", { (value: Bool) in result.decodeTokenPlan = value }),
@@ -559,50 +521,28 @@ public struct RuntimeConfiguration: Sendable {
             ("prefill_ple_overlap", { (value: Bool) in result.prefillPLEOverlap = value }),
             ("quantized_mma_bf16", { (value: Bool) in result.quantizedMMABF16 = value }),
             ("quantized_mma_one_barrier", { (value: Bool) in result.quantizedMMAOneBarrier = value }),
-            ("quantized_mma_interleaved", { (value: Bool) in result.quantizedMMAInterleaved = value }),
             ("gdn_exact_kernels", { (value: Bool) in result.gdnExactKernels = value }),
             ("dense_splitk_registers", { (value: Bool) in result.denseSplitKRegisters = value }),
-            ("gdn_staged_inputs", { (value: Bool) in result.gdnStagedInputs = value }),
             ("gdn_staged_scan", { (value: Bool) in result.gdnStagedScan = value }),
             ("prefill_device_tail", { (value: Bool) in result.prefillDeviceTail = value }),
             ("whole_execution_schedule", { (value: Bool) in result.wholeExecutionSchedule = value }),
             ("ragged_prefill_scope", { (value: Bool) in result.raggedPrefillScope = value }),
             ("elastic_decode_residency", { (value: Bool) in result.elasticDecodeResidency = value }),
-            ("gdn_input_composition", { (value: Bool) in result.gdnInputComposition = value }),
-            ("resident_small_tensors", { (value: Bool) in result.residentSmallTensors = value }),
-            ("gdn_resident_state", { (value: Bool) in result.gdnResidentState = value }),
-            ("fused_hc_prefill", { (value: Bool) in result.fusedHCPrefill = value }),
-            ("fused_hc_decode", { (value: Bool) in result.fusedHCDecode = value }),
-            ("fused_gdn_preparation", { (value: Bool) in result.fusedGDNPreparation = value }),
             ("fused_hc_epilogue", { (value: Bool) in result.fusedHCEpilogue = value }),
-            ("fused_residual_injection", { (value: Bool) in result.fusedResidualInjection = value }),
             ("quantized_tiled_bm32", { (value: Bool) in result.quantizedTiledBM32 = value }),
             ("quantized_tiled_prefetch", { (value: Bool) in result.quantizedTiledPrefetch = value }),
             ("quantized_tiled", { (value: Bool) in result.quantizedTiled = value }),
-            ("pinned_rms", { (value: Bool) in result.pinnedRMS = value }),
-            ("batched_selector", { (value: Bool) in result.batchedSelector = value }),
-            ("pinned_reductions", { (value: Bool) in result.pinnedReductions = value }),
-            ("pinned_attention", { (value: Bool) in result.pinnedAttention = value }),
-            ("qsa_decode_reuse", { (value: Bool) in result.qsaDecodeReuse = value }),
-            ("batched_pinned_attention", { (value: Bool) in result.batchedPinnedAttention = value }),
             ("fused_selected_prefill_attention", { (value: Bool) in result.fusedSelectedPrefillAttention = value }),
             ("compact_pv_grouped", { (value: Bool) in result.compactPVGrouped = value }),
             ("qsa_exact_kernels", { (value: Bool) in result.qsaExactKernels = value }),
             ("fused_sparse_prefill_attention", { (value: Bool) in result.fusedSparsePrefillAttention = value }),
             ("hc_exact_fusion", { (value: Bool) in result.hcExactFusion = value }),
             ("hc_decode_fusion", { (value: Bool) in result.hcDecodeFusion = value }),
-            ("batched_rope", { (value: Bool) in result.batchedRoPE = value }),
-            ("pinned_rope", { (value: Bool) in result.pinnedRoPE = value }),
-            ("pinned_indexer", { (value: Bool) in result.pinnedIndexer = value }),
             ("register_qsa_decode", { (value: Bool) in result.registerQSADecode = value }),
             ("gpu_keepalive", { (value: Bool) in result.gpuKeepAlive = value }),
-            ("pinned_dense", { (value: Bool) in result.pinnedDense = value }),
             ("grouped_expert_bm32", { (value: Bool) in result.groupedExpertBM32 = value }),
             ("grouped_expert_tiled", { (value: Bool) in result.groupedExpertTiled = value }),
-            ("moe_device_prefill", { (value: Bool) in result.moeDevicePrefill = value }),
             ("expert_scratch_reuse", { (value: Bool) in result.expertScratchReuse = value }),
-            ("fused_experts", { (value: Bool) in result.fusedExperts = value }),
-            ("grouped_expert_prefill", { (value: Bool) in result.groupedExpertPrefill = value }),
         ] {
             if let value = execution[key] {
                 guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
@@ -612,9 +552,8 @@ public struct RuntimeConfiguration: Sendable {
             }
         }
         result.fusedGDNMinRows = try integer(execution, "fused_gdn_min_rows", 8)
-        guard (1...256).contains(result.fusedGDNMinRows), !result.fusedGDNPreparation || result.pinnedReductions else {
-            throw EngineError(
-                "fused_gdn_preparation requires pinned_reductions and fused_gdn_min_rows in 1...256", code: "invalid_configuration")
+        guard (1...256).contains(result.fusedGDNMinRows) else {
+            throw EngineError("fused_gdn_min_rows must be in 1...256", code: "invalid_configuration")
         }
         result.fusedHCMinRows = try integer(execution, "fused_hc_min_rows", 8)
         result.fusedResidualMinRows = try integer(execution, "fused_residual_min_rows", 8)
@@ -639,9 +578,8 @@ public struct RuntimeConfiguration: Sendable {
         guard !result.quantizedMMABF16 || result.quantizedTiledPrefetch else {
             throw EngineError("quantized_mma_bf16 requires quantized_tiled_prefetch", code: "invalid_configuration")
         }
-        guard result.quantizedMMABF16 || !(result.quantizedMMAOneBarrier || result.quantizedMMAInterleaved) else {
-            throw EngineError(
-                "quantized_mma_one_barrier and quantized_mma_interleaved require quantized_mma_bf16", code: "invalid_configuration")
+        guard result.quantizedMMABF16 || !result.quantizedMMAOneBarrier else {
+            throw EngineError("quantized_mma_one_barrier requires quantized_mma_bf16", code: "invalid_configuration")
         }
         result.groupedExpertMMAMinRows = try integer(execution, "grouped_expert_mma_min_rows", 0)
         guard
@@ -651,9 +589,6 @@ public struct RuntimeConfiguration: Sendable {
             throw EngineError(
                 "grouped_expert_mma_min_rows requires quantized_mma_bf16, grouped_expert_bm32 and a floor in 64...256",
                 code: "invalid_configuration")
-        }
-        guard !result.gdnExactKernels || result.fusedGDNPreparation else {
-            throw EngineError("gdn_exact_kernels requires fused_gdn_preparation", code: "invalid_configuration")
         }
         result.expertCommandBatch = try integer(execution, "expert_command_batch", 1)
         result.residentBytes = UInt64(try integer(execution, "resident_tensor_bytes", 0))
@@ -675,104 +610,36 @@ public struct RuntimeConfiguration: Sendable {
         guard result.prefixMemoryBytes == 0 || (result.contextLimit + result.computeTile - 1) / result.computeTile <= 8192 else {
             throw EngineError("Prefix reuse requires at most 8192 compute segments within the configured context")
         }
-        guard
-            !result.moeDevicePrefill
-                || (result.fusedExperts && result.groupedExpertPrefill && result.pinnedReductions && result.expertCommandBatch > 1
-                    && result.experts.mode != .legacyOriginal)
-        else {
-            throw EngineError(
-                "moe_device_prefill requires fused grouped slab experts, pinned reductions and command batching",
-                code: "invalid_configuration")
+        guard (1...8).contains(result.expertCommandBatch), result.expertCommandBatch == 1 || mode != .legacyOriginal else {
+            throw EngineError("expert_command_batch requires one to eight jobs and a slab expert mode", code: "invalid_configuration")
         }
-        guard !result.expertScratchReuse || result.fusedExperts else {
-            throw EngineError("expert_scratch_reuse requires fused_experts", code: "invalid_configuration")
-        }
-        guard !result.fusedExperts || mode != .legacyOriginal else { throw EngineError("fused_experts requires a slab expert mode") }
-        guard (1...8).contains(result.expertCommandBatch),
-            result.expertCommandBatch == 1 || (result.fusedExperts && mode != .legacyOriginal)
-        else {
-            throw EngineError("expert_command_batch requires one to eight jobs and fused slab execution", code: "invalid_configuration")
-        }
-        guard !result.groupedExpertTiled || (result.fusedExperts && result.simdMatrix && result.groupedExpertPrefill) else {
-            throw EngineError(
-                "grouped_expert_tiled requires fused_experts, simd_matrix, and grouped_expert_prefill", code: "invalid_configuration")
-        }
-        guard !result.qsaDecodeReuse || result.pinnedAttention else { throw EngineError("qsa_decode_reuse requires pinned_attention") }
-        guard !result.fusedSelectedPrefillAttention || (result.batchedPinnedAttention && result.pinnedAttention) else {
-            throw EngineError("fused_selected_prefill_attention requires batched_pinned_attention")
+        guard !result.groupedExpertTiled || result.simdMatrix else {
+            throw EngineError("grouped_expert_tiled requires simd_matrix", code: "invalid_configuration")
         }
         guard !result.compactPVGrouped || result.fusedSelectedPrefillAttention else {
             throw EngineError("compact_pv_grouped requires fused_selected_prefill_attention", code: "invalid_configuration")
         }
-        guard !result.qsaExactKernels || (result.batchedPinnedAttention && result.pinnedAttention) else {
-            throw EngineError("qsa_exact_kernels requires batched_pinned_attention", code: "invalid_configuration")
-        }
         guard !result.fusedSparsePrefillAttention || result.fusedSelectedPrefillAttention else {
             throw EngineError("fused_sparse_prefill_attention requires fused_selected_prefill_attention", code: "invalid_configuration")
         }
-        guard !result.hcExactFusion || (result.fusedHCPrefill && result.simdMatrix) else {
-            throw EngineError("hc_exact_fusion requires fused_hc_prefill and simd_matrix", code: "invalid_configuration")
-        }
-        guard !result.hcDecodeFusion || result.fusedHCDecode else {
-            throw EngineError("hc_decode_fusion requires fused_hc_decode", code: "invalid_configuration")
-        }
-        guard !result.batchedPinnedAttention || result.pinnedAttention else {
-            throw EngineError("batched_pinned_attention requires pinned_attention")
+        guard !result.hcExactFusion || result.simdMatrix else {
+            throw EngineError("hc_exact_fusion requires simd_matrix", code: "invalid_configuration")
         }
         guard !result.quantizedTiled || result.simdMatrix else {
             throw EngineError("quantized_tiled requires simd_matrix", code: "invalid_configuration")
         }
         guard
-            !(result.fusedHCDecode || result.fusedHCPrefill)
-                || (result.pinnedReductions && result.pinnedDense && result.pinnedUnary && result.residentBytes > 0
-                    && result.denseResidentBytes > 0)
-        else {
-            throw EngineError(
-                "fused_hc_decode requires pinned_reductions, pinned_dense, pinned_unary and positive resident caches",
-                code: "invalid_configuration")
-        }
-        guard !result.gdnInputComposition || (result.pinnedDense && result.residentBytes > 0 && result.denseResidentBytes > 0) else {
-            throw EngineError("gdn_input_composition requires pinned_dense and positive resident caches", code: "invalid_configuration")
-        }
-        guard !result.residentSmallTensors || result.residentBytes > 0 else {
-            throw EngineError("resident_small_tensors requires a positive existing resident tensor cache", code: "invalid_configuration")
-        }
-        guard !result.moeSharedReadOverlap || result.gatheredExpertDecode else {
-            throw EngineError("moe_shared_read_overlap requires gathered_expert_decode", code: "invalid_configuration")
-        }
-        guard
-            !result.gatheredExpertDecode
-                || (result.fusedExperts && result.pinnedReductions && result.experts.mode != .legacyOriginal
-                    && result.experts.demandWindow >= 10)
-        else {
-            throw EngineError(
-                "gathered_expert_decode requires fused slab experts, pinned reductions and a window of at least ten",
-                code: "invalid_configuration")
-        }
-        guard !result.gdnBufferRegion || (result.pinnedRMS && result.gdnResidentState) else {
-            throw EngineError("gdn_buffer_region requires pinned_rms and gdn_resident_state", code: "invalid_configuration")
-        }
-        guard
-            !result.gdnDeviceBlock
-                || (result.gdnInputComposition && result.gdnBufferRegion && result.fusedGDNPreparation && result.pinnedUnary
-                    && result.pinnedReductions)
-        else {
-            throw EngineError(
-                "gdn_device_block requires composed GDN, fused preparation and pinned unary/reductions", code: "invalid_configuration")
-        }
-        guard
             !result.registerQSADecode
                 || (result.wholeExecutionSchedule
-                    && ConversationGeometry.inMemory(result.contextLimit, fileBacked: result.fileBackedContext)
-                    && result.pinnedAttention && result.batchedPinnedAttention)
+                    && ConversationGeometry.inMemory(result.contextLimit, fileBacked: result.fileBackedContext))
         else {
             throw EngineError("Register QSA requires explicit in-memory whole decode", code: "invalid_configuration")
         }
-        guard !result.decodeTokenPlan || (result.decodeEarlyDemand && result.gdnResidentState && result.wholeExecutionSchedule) else {
-            throw EngineError("Token plan requires whole decode, exact early demand and resident GDN", code: "invalid_configuration")
+        guard !result.decodeTokenPlan || (result.decodeEarlyDemand && result.wholeExecutionSchedule) else {
+            throw EngineError("Token plan requires whole decode and exact early demand", code: "invalid_configuration")
         }
-        guard !result.devicePLE || (result.wholeExecutionSchedule && result.pinnedReductions && result.residentBytes > 0) else {
-            throw EngineError("Device PLE requires whole execution, pinned reductions and resident tensors", code: "invalid_configuration")
+        guard !result.devicePLE || (result.wholeExecutionSchedule && result.residentBytes > 0) else {
+            throw EngineError("Device PLE requires whole execution and resident tensors", code: "invalid_configuration")
         }
         guard !result.hostStagePrefetch || (result.wholeExecutionSchedule && result.residentBytes > 0 && result.denseResidentBytes > 0)
         else {
@@ -826,13 +693,11 @@ public struct RuntimeConfiguration: Sendable {
         guard
             !result.wholeExecutionSchedule
                 || (ConversationGeometry.contexts.contains(result.contextLimit)
-                    && result.computeTile == 256 && result.readScope == 8192 && result.gdnDeviceBlock && result.gatheredExpertDecode
-                    && result.moeSharedReadOverlap && result.moeDevicePrefill && result.fusedHCDecode && result.fusedHCPrefill
-                    && result.fusedResidualInjection && result.batchedSelector && result.residentSmallTensors
-                    && result.qsaDecodeReuse && result.batchedPinnedAttention && result.pinnedRoPE && result.pinnedIndexer)
+                    && result.computeTile == 256 && result.readScope == 8192 && result.residentBytes > 0 && result.denseResidentBytes > 0
+                    && result.experts.mode != .legacyOriginal && result.experts.demandWindow >= 10 && result.expertCommandBatch > 1)
         else {
             throw EngineError(
-                "whole_execution_schedule requires declared conversation geometry and R8192/C256 pinned device paths",
+                "whole_execution_schedule requires declared conversation geometry, R8192/C256, both resident caches, a slab expert mode with a window of at least ten and command batching",
                 code: "invalid_configuration")
         }
         let conversationGeometry =
@@ -878,8 +743,8 @@ public struct RuntimeConfiguration: Sendable {
         else {
             throw EngineError("Mixed-tail scope requires complete whole-prefill conversation admission", code: "invalid_configuration")
         }
-        guard !result.experts.prefillLayerCommand || (result.moeDevicePrefill && result.groupedExpertPrefill && result.fusedExperts) else {
-            throw EngineError("Layer command requires grouped device expert execution", code: "invalid_configuration")
+        guard !result.experts.prefillLayerCommand || result.wholeExecutionSchedule else {
+            throw EngineError("Layer command requires whole execution", code: "invalid_configuration")
         }
         guard
             !result.experts.prefillReadAhead

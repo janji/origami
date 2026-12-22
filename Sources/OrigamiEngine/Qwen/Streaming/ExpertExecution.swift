@@ -947,7 +947,6 @@ public final class ExpertExecution {
         if activeWindow === window { activeWindow = nil }
     }
     fileprivate func didConsume() { consumed += 1 }
-    package func makeDelayedRead() -> ExpertDelayedRead { ExpertDelayedRead(owner: self) }
     /// A demand the window uses that found its record outside memory, including a prediction still reading that the
     /// demand adopted (the miss it saved); counted once per window, since each key enters it once.
     fileprivate func countMiss(_ request: ExpertLoadRequest) {
@@ -1039,66 +1038,6 @@ public final class ExpertExecution {
 /// demandWindow records may hold pending handoff pins at once. Ordinary
 /// consumption follows expert order; selective prefill explicitly permits ready
 /// groups whose independent canonical destinations are reduced only at the end.
-/// A reusable request-owned handoff. Retains each source read/slot until its original expert has
-/// consumed it at a later attention boundary. Unlike skipped reads each contributes once.
-package final class ExpertDelayedRead {
-    private let owner: ExpertExecution
-    private var requests: [ExpertKey: ExpertLoadRequest] = [:]
-    package var isPending: Bool { !requests.isEmpty }
-    /// Held reads without an outcome yet: each takes one of the skipped-read reserve's records.
-    package var unfinished: Int { requests.values.filter { !owner.loader.readFinished($0) }.count }
-    fileprivate init(owner: ExpertExecution) { self.owner = owner }
-    fileprivate func adopt(_ request: ExpertLoadRequest) throws {
-        guard requests[request.key] == nil else { throw EngineError("Delayed expert slot already occupied") }
-        requests[request.key] = request
-    }
-    /// The read of `key` has an outcome (never blocks).
-    package func landed(_ key: ExpertKey) -> Bool { requests[key].map { owner.loader.readFinished($0) } ?? false }
-    package func consume(shouldContinue: () -> Bool, _ body: (ExpertBuffer) throws -> Void) throws {
-        guard requests.count == 1, let key = requests.keys.first else { throw EngineError("Delayed expert request is absent") }
-        try consume([key], shouldContinue: shouldContinue) { try body($0[0]) }
-    }
-    /// Joins and pins `keys`' reads (in order), runs `body` over their records, then retires the pins.
-    package func consume(_ keys: [ExpertKey], shouldContinue: () -> Bool, _ body: ([ExpertBuffer]) throws -> Void) throws {
-        guard !keys.isEmpty, Set(keys).count == keys.count, keys.allSatisfy({ requests[$0] != nil }) else {
-            throw EngineError("Delayed expert request is absent")
-        }
-        var leases: [LoadedExpert] = []
-        func retire() throws {
-            var failure: Error?
-            for lease in leases {
-                do { try lease.retireAfterGPUCompletion() } catch { if failure == nil { failure = error } }
-            }
-            leases.removeAll()
-            if let failure { throw failure }
-        }
-        do {
-            for key in keys {
-                leases.append(try owner.joinAndPin(requests[key]!, shouldContinue: shouldContinue))
-                requests[key] = nil
-            }
-            try body(leases.map(\.buffer))
-        } catch {
-            try? retire()
-            throw error
-        }
-        try retire()
-    }
-    /// Cancels and joins one held read (its contribution is no longer wanted).
-    package func discard(_ key: ExpertKey) {
-        guard let request = requests.removeValue(forKey: key) else { return }
-        _ = owner.loader.cancel(request)
-        owner.loader.joinDiscarding(request)
-    }
-    package func discard() {
-        let held = Array(requests.values)
-        requests.removeAll()
-        for request in held { _ = owner.loader.cancel(request) }
-        for request in held { owner.loader.joinDiscarding(request) }
-    }
-    deinit { discard() }
-}
-
 public final class ExpertDemandWindow {
     public let keys: [ExpertKey]
     private let owner: ExpertExecution
@@ -1364,7 +1303,6 @@ public final class ExpertDemandWindow {
         dropped: [Int] = [],
         residentEarly: Bool = false,
         early earlyExperts: Set<Int>? = nil,
-        delayed: ExpertDelayedRead? = nil,
         ready: ([Int], [ExpertBuffer]) throws -> Void,
         finish: ([Int], [ExpertBuffer]) throws -> T
     ) throws -> T {
@@ -1423,12 +1361,7 @@ public final class ExpertDemandWindow {
                         guard skipped.count == named.count, skipped.count < keys.count, skipped.count <= capacity else {
                             throw EngineError("Fast skip must name distinct late records within the read reserve and keep one")
                         }
-                        if let delayed, !skipped.isEmpty {
-                            guard substitute == nil else { throw EngineError("Delayed decode does not substitute") }
-                            for key in skipped { try delayed.adopt(pending.removeValue(forKey: key)!) }
-                        } else {
-                            owner.detachLateReads(skipped.map { pending.removeValue(forKey: $0)! })
-                        }
+                        owner.detachLateReads(skipped.map { pending.removeValue(forKey: $0)! })
                     }
                     var buffers = try pin(later.filter { !skipped.contains($0) })
                     var replacements: [ExpertKey: ExpertBuffer] = [:]

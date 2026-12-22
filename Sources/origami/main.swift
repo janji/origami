@@ -1,7 +1,7 @@
 import Foundation
 import OrigamiEngine
 
-let version = "3.5.2.2"
+let version = "3.5.3"
 
 /// Options that set a setting; every command that reads settings accepts them. Help lists them in this order: the
 /// ones people change most first, the quality knobs last.
@@ -343,6 +343,7 @@ do {
     guard rest.count <= spec.arguments else {
         throw CLIError.usage("Unexpected argument \"\(rest[spec.arguments])\". See `origami \(name) --help`.")
     }
+    if ProcessInfo.processInfo.environment["ORIGAMI_JOB"] != nil { Commands.stopWithParent() }
     switch name {
     case "setup": try await Commands.setup(flags: flags, switches: switches)
     case "serve": try await Commands.serve(flags: flags, single: switches.contains("single-model"))

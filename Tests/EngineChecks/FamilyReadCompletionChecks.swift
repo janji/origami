@@ -61,37 +61,31 @@ func familyDemandJoinPublication() throws {
 
 func familyReadCompletionsOverlap() throws {
     let scheduler = try familyCheckScheduler(jobs: 2)
-    // Every demand worker must be submitted before the new callback, even in the blocking path. Hold the
+    // Every demand worker must be submitted before the callback, even in the blocking path. Hold the
     // workers until that callback observes both starts, then release them. No timing-based speed assertion.
     for spin: Double? in [nil, 0.1] {
-        for streaming in [false, true] {
-            final class Submitted: Sendable {
-                let began = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
-                let timedOut = Atomic<Bool>(false), finished = Atomic<Int>(0)
+        final class Submitted: Sendable {
+            let began = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let timedOut = Atomic<Bool>(false), finished = Atomic<Int>(0)
+        }
+        let state = Submitted()
+        var calls = 0
+        let callback = {
+            calls += 1
+            for _ in 0..<2 {
+                if state.began.wait(timeout: .now() + 5) == .timedOut { state.timedOut.store(true, ordering: .releasing) }
             }
-            let state = Submitted()
-            var calls = 0
-            let callback = {
-                calls += 1
-                for _ in 0..<2 {
-                    if state.began.wait(timeout: .now() + 5) == .timedOut { state.timedOut.store(true, ordering: .releasing) }
-                }
-                state.release.signal()
-                state.release.signal()
-            }
-            let read: @Sendable (Int) -> Void = { _ in
-                state.began.signal()
-                if state.release.wait(timeout: .now() + 5) == .timedOut { state.timedOut.store(true, ordering: .releasing) }
-                state.finished.add(1, ordering: .releasing)
-            }
-            if streaming {
-                try FamilyExperts.perform(2, on: scheduler, spin: spin, submitted: callback, meanwhile: {}, read)
-            } else {
-                try FamilyExperts.perform(2, on: scheduler, spin: spin, submitted: callback, read)
-            }
-            guard calls == 1, !state.timedOut.load(ordering: .acquiring), state.finished.load(ordering: .acquiring) == 2 else {
-                throw EngineError("Family demand submission callback ran before submission or failed to join")
-            }
+            state.release.signal()
+            state.release.signal()
+        }
+        let read: @Sendable (Int) -> Void = { _ in
+            state.began.signal()
+            if state.release.wait(timeout: .now() + 5) == .timedOut { state.timedOut.store(true, ordering: .releasing) }
+            state.finished.add(1, ordering: .releasing)
+        }
+        try FamilyExperts.perform(2, on: scheduler, spin: spin, meanwhile: callback, read)
+        guard calls == 1, !state.timedOut.load(ordering: .acquiring), state.finished.load(ordering: .acquiring) == 2 else {
+            throw EngineError("Family demand submission callback ran before submission or failed to join")
         }
     }
     var calls = 0

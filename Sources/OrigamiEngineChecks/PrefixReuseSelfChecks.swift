@@ -383,7 +383,21 @@ package enum PrefixReuseSelfChecks {
                 target.tokenCount == 0 && controller.statistics.lastDecision == "diskUnavailable" && cache.contains(ids[...]),
                 "A saved prompt that did not fit the arena was dropped as damaged")
             held.removeAll()
-            let file = parent.appendingPathComponent("0123456789abcdef/entry-0/checkpoint.origami").path
+            let root = parent.appendingPathComponent("0123456789abcdef")
+            let file = root.appendingPathComponent("entry-0/checkpoint.origami").path
+            // A read the drive refuses, and a drive that is not connected, prove nothing about the entry.
+            let away = parent.appendingPathComponent("away")
+            for (what, begin, end) in [
+                ("unreadable", { chmod(file, 0) }, { chmod(file, 0o600) }),
+                ("on a missing drive", { rename(root.path, away.path) }, { rename(away.path, root.path) }),
+            ] {
+                try require(begin() == 0, "Saved prompt setup failed")
+                defer { _ = end() }
+                try controller.restoreConversation(requestIDs: request, into: target)
+                try require(
+                    target.tokenCount == 0 && controller.statistics.lastDecision == "diskUnavailable" && cache.contains(ids[...]),
+                    "A saved prompt \(what) was forgotten (\(controller.statistics.lastDecision))")
+            }
             let fd = open(file, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw EngineError("Saved prompt fixture missing") }
             var byte: UInt8 = 0
@@ -459,6 +473,114 @@ package enum PrefixReuseSelfChecks {
         // after its signal (seen under Thread Sanitizer on a loaded runner).
         for _ in 0..<500 where ledger.snapshot().reserved != 0 { usleep(10_000) }
         try require(ledger.snapshot().reserved == 0, "Prompt cache disk fixture leaked a reservation")
+    }
+
+    /// `Index.read` goes on over a restart, and an index whose marks run ahead of it (builds before 3.5.3 restarted it at
+    /// 0) gets one counter in order of use again, so the stalest conversation is evicted and not the one in use.
+    package static func readCounterOverRestart() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let parent = try folder()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        /// The marks by slot, and the counter, after a start on an index of `entries` (used, mark) and `read`.
+        func started(_ name: String, epoch: String = "fixture", read: Int, _ entries: [(Double, Int)]) throws -> (
+            [Int: Int], PromptCache.Index
+        ) {
+            let root = parent.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let file = root.appendingPathComponent("index.json")
+            // Slots 0..<3 hold conversations, the rest system prompts.
+            let rows = entries.enumerated().map { n, entry in
+                #""\#(n)":{"tokens":1000,"prefix":"\#(n)","used":\#(entry.0),"mark":\#(entry.1)\#(n < 3 ? "" : #","kind":"system""#)}"#
+            }
+            try Data(#"{"epoch":"\#(epoch)","read":\#(read),"entries":{\#(rows.joined(separator: ","))}}"#.utf8).write(to: file)
+            try autoreleasepool {
+                _ = try PromptCache(
+                    root: root, epoch: "fixture", entries: 3, systemEntries: 2,
+                    entryBytes: PagedCheckpointFormat.layout(capacity: 8192, tokens: 8192, hasLogits: true).bytes * 2, ledger: ledger,
+                    capacity: 8192, minimumFreeBytes: 0)
+            }
+            let index = try JSONDecoder().decode(PromptCache.Index.self, from: Data(contentsOf: file))
+            return (Dictionary(uniqueKeysWithValues: index.entries.map { (Int($0.key)!, $0.value.mark ?? 0) }), index)
+        }
+        let kept = try started("0123456789abcdea", read: 5_000, [(1, 1_000), (2, 4_000)])
+        try require(kept.1.read == 5_000 && kept.0 == [0: 1_000, 1: 4_000], "A restart changed a sound index: \(kept)")
+        // Slot 2 is in use since the counter restarted; 0, 1 and the system prompts 3 and 4 are from before, and 4 after.
+        let healed = try started("0123456789abcdeb", read: 100, [(3, 1_000), (2, 900), (6, 90), (1, 800), (5, 20)])
+        try require(
+            healed.1.read == 1_100 && healed.0 == [3: 800, 1: 900, 0: 1_000, 4: 1_020, 2: 1_090],
+            "Marks ahead of the counter were not put in order of use: \(healed)")
+        func victim(_ kind: String?) -> Int? {
+            PromptCache.slot(for: "new", tokens: 1, kind: kind, entries: healed.1.entries, regular: 3, total: 5, read: healed.1.read ?? 0)
+        }
+        try require(victim(nil) == 1 && victim("system") == 3, "Not the stalest entries go: \(String(describing: victim(nil)))")
+        let other = try started("0123456789abcdec", epoch: "another", read: 5_000, [(1, 1_000)])
+        try require(other.1.read ?? 0 == 0 && other.0.isEmpty, "Another epoch's counter was kept: \(other)")
+    }
+
+    /// A family engine's saved state goes only when it is proven unusable (`PromptCache.forget(_:after:)`): not for a read
+    /// that failed, nor with its drive away, where a failed save keeps it too; and an index that cannot be read at start
+    /// costs no saved state.
+    package static func readErrorKeepsState() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let parent = try folder()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let root = parent.appendingPathComponent("0123456789abcdef")
+        let away = parent.appendingPathComponent("away")
+        let tokens = Array(1...600)
+        let ids = tokens.map(Int64.init)
+        func save(_ tokens: [Int], to folder: URL) throws {
+            try FamilyStateFile.write([], logits: [1, 2, 3], tokens: tokens, epoch: "fixture", to: folder)
+        }
+        try autoreleasepool {
+            let cache = try cache(root, ledger)
+            try cache.writeState(tokens: tokens, bytes: 0) { try save(tokens, to: $0) }
+            let state = cache.stateFolder(0)
+            func read() throws {
+                _ = try FamilyStateFile.read(state, header: FamilyStateFile.header(state, epoch: "fixture", prompt: tokens), into: [])
+            }
+            func forgotten() throws -> Bool {
+                do { try read() } catch { return cache.forget(0, after: error) }
+                throw EngineError("A broken saved state was read")
+            }
+            for file in [FamilyStateFile.dataURL(state), FamilyStateFile.headerURL(state)] {
+                try require(chmod(file.path, 0) == 0, "Saved state setup failed")
+                try require(try !forgotten() && cache.contains(ids[...]), "An unreadable \(file.lastPathComponent) lost the saved state")
+                try require(chmod(file.path, 0o600) == 0, "Saved state setup failed")
+            }
+            try rejects {
+                try cache.writeState(tokens: tokens + [7], replacing: 0, bytes: 0) { _ in
+                    try require(rename(root.path, away.path) == 0, "Saved state setup failed")
+                    throw EngineError("the drive went")
+                }
+            }
+            try require(try !forgotten() && cache.contains(ids[...]), "A missing drive lost the saved state")
+            try require(rename(away.path, root.path) == 0, "Saved state setup failed")
+            try read()
+        }
+        let index = root.appendingPathComponent("index.json")
+        try require(chmod(index.path, 0) == 0, "Index setup failed")
+        try require(PromptCanary.holdsEntries(root) && !PromptCanary.holdsEntries(parent), "An unreadable index passed for an empty one")
+        try autoreleasepool {
+            let cache = try cache(root, ledger)
+            try require(
+                cache.savesOff?.contains("could not be read") == true && cache.entries.isEmpty, "An unreadable index passed for one")
+        }
+        try require(chmod(index.path, 0o600) == 0, "Index setup failed")
+        try autoreleasepool {
+            let cache = try cache(root, ledger)
+            let state = cache.stateFolder(0)
+            try require(
+                cache.contains(ids[...]) && FileManager.default.fileExists(atPath: FamilyStateFile.headerURL(state).path),
+                "An index that could not be read once cost the saved states")
+            // Proven damage still goes: a truncated payload.
+            try require(truncate(FamilyStateFile.dataURL(state).path, 4) == 0, "Saved state setup failed")
+            do {
+                _ = try FamilyStateFile.read(state, header: FamilyStateFile.header(state, epoch: "fixture", prompt: tokens), into: [])
+            } catch {
+                try require(cache.forget(0, after: error) && !cache.contains(ids[...]), "A truncated saved state was kept: \(error)")
+            }
+            try require(cache.entries.isEmpty, "A truncated saved state was read")
+        }
     }
 
     /// Another build's folder unused for 14 days goes at start, but not one whose index is there and cannot be read (it may
@@ -1425,6 +1547,19 @@ package enum PrefixReuseSelfChecks {
                 row?["reason"] as? String == "saved_by_other_build" && row?["reason_words"] as? String == PromptCanary.beforeUpgrades
                     && d.unusableNote?.contains("saved before upgrades kept saved prompts") == true,
                 "A restore or the start did not say the save predates the canary: \(d.unusableNote ?? "no note")")
+            try d.write(image(ledger, ids: saved))
+            idleCanary(d)
+        }
+        // Its own save of that prompt, made before a restart and evicted after it: evicted, not another build's.
+        try autoreleasepool {
+            let d = try canaryCache(parent.appendingPathComponent("fedcba9876543210"), ledger, build: "build-d", epoch: "new")
+            try require(d.contains(saved[...]), "The restart lost the save")
+            for start in [3_001, 5_001] { try d.write(image(ledger, ids: (start..<start + 600).map(Int64.init))) }
+            d.explainRestore(saved.map(Int.init) + [7], restored: 0)
+            let row = d.takeRestore()
+            try require(
+                !d.contains(saved[...]) && row?["reason"] as? String == "entry_evicted" && row?["wanted"] as? Int == saved.count,
+                "An evicted save read as another build's: \(row ?? [:])")
         }
         // An empty folder with another build's canary holds nothing to protect: no probe at load, and it becomes this build's.
         try autoreleasepool {

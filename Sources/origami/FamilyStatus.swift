@@ -89,8 +89,6 @@ final class FamilyStatus: @unchecked Sendable {
         return (notes["expert_lookups"] as? Int ?? 0, split["memory"] ?? 0, hot, split["model_drive"] ?? 0)
     }
 
-    /// The Experts card's hot copy row: the first place's (`hot_copy_dir`), as `hotSources` gives it.
-    func hotSource(notes: [String: Any]? = nil) -> [String: Any] { hotSources(notes: notes)[0] }
     /// The Experts card's hot copy rows, one per place (`HotCopy.rows`): each keeper's state with its detail in the
     /// card's words, where it may go (`choices`), whether `Build now` applies, and the share of reads it served.
     func hotSources(notes: [String: Any]? = nil) -> [[String: Any]] {

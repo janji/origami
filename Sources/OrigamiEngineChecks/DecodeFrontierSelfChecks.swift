@@ -89,7 +89,7 @@ package enum DecodeFrontierSelfChecks {
                 let command = queue.makeCommandBuffer()!
                 _ = try selector.encodeTopIndices(command, scores: input, first: pairs, second: nil, rows: 1, columns: 512, count: 10)
                 try scalar.encodeRouterGather(command, logits: input, pairs: pairs, selected: selected, exceptions: flag)
-                try reductions.encodeRouterSoftmax10(command, input: selected, output: weights)
+                try reductions.encodeRouterRows(command, input: selected, output: weights, rows: 1)
                 try joined(command)
                 let p = pairs.contents().assumingMemoryBound(to: UInt32.self)
                 try require(
@@ -109,7 +109,7 @@ package enum DecodeFrontierSelfChecks {
             let input = try buffer(x, device)
             let output = try buffer([Float(0)], device)
             let command = queue.makeCommandBuffer()!
-            try dense.encodeSharedGateRow(command, input: input, weights: w, output: output)
+            try dense.encodeSharedGateRows(command, input: input, weights: w, output: output, rows: 1)
             try joined(command)
             try equal(values(output, 1), expected, "matrix-is-input shared gate")
         }

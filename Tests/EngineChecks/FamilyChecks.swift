@@ -677,7 +677,7 @@ func familyCommandSplit() throws {
     let matrix = FamilyWeights.Matrix(buffer: weights, offset: 0, type: 8, width: width, outputs: outputs, name: "ones")
     let calls = 200
     let per = Double(rows * width * outputs)
-    // Three products a buffer (about a ninth of the starting limit): far shorter than `commitSeconds` on any Mac, so the
+    // Three products a buffer (about a ninth of the starting limit): far shorter than `CommandBudget.seconds` on any Mac, so the
     // limit stays put.
     let limit = 3 * per
     runner.commitLimit = limit
@@ -1004,7 +1004,7 @@ func familyVictimChoice() throws {
 /// the last fetch returned or ones being read; a guess never asked for is the first to go, counted as wasted. A GGUF
 /// record's three parts are three reads; reads begun and used are counted by rank in the guess; a depth caps the reads.
 /// `FamilyExperts.perform` (on a family read scheduler) runs every job once and `meanwhile` once, and returns after the last, spinning or not; `spin` stops at its bound;
-/// the prefetch check passes with decode's waits blocking too (ORIGAMI_FAMILY_SPIN=0), as it does spinning.
+/// the prefetch check passes with decode's waits blocking too (`FamilyExperts.spins` off), as it does spinning.
 func familySpinWait() throws {
     final class Ran: @unchecked Sendable {
         var counts = [Int](repeating: 0, count: 24)
@@ -1407,7 +1407,6 @@ func familyResidentFirst() throws {
         runner.end()
         runner.experts.waitForReads()
         try require(runner.experts.counters.hits >= 2, "\(runner.experts.counters.hits) hits")
-        try require(runner.experts.counters.earlyBatches == 0, "a fetch without a delayed expert used early submission")
         return (
             outs.flatMap { Array(UnsafeBufferPointer(start: $0.contents().bindMemory(to: Float.self, capacity: h), count: h)) },
             runner.timing.commits
@@ -2465,23 +2464,6 @@ func familyServingDial() throws {
     }
     try require(
         (try run(backend, ["Hi"], ["origami_teacher_tokens": call, "max_tokens": call.count])).exactFrom == nil, "an exact reply switched")
-    // `origami_thinking_only`: the level holds inside the think block and turns exact on the step after `</think>`
-    // (258 here) or after a tool call's opener, whichever comes first; a reply without thinking is exact throughout.
-    let thought = [97, 98, 258, 99, 100]
-    for (teacher, effort, from) in [(thought, "high", 3), (call, "high", 12), (thought, "none", 1)] {
-        stub.forwards = []
-        let t = try run(
-            backend, ["Hi"],
-            [
-                "origami_mode": "fast", "origami_thinking_only": true, "reasoning_effort": effort,
-                "origami_teacher_tokens": teacher, "max_tokens": teacher.count,
-            ])
-        let knobs = stub.forwards.dropFirst().map(\.dial)
-        try require(
-            t.exactFrom == from && knobs.count == teacher.count - 1 && knobs.prefix(from - 1).allSatisfy { $0.signature == "t0.1m-think" }
-                && knobs.dropFirst(from - 1).allSatisfy(\.isExact),
-            "thinking only (\(effort)): exact from \(String(describing: t.exactFrom)), \(knobs.map(\.signature))")
-    }
     // A client that leaves during a decode step: the step finishes (a one-row step never stops mid-way), the request
     // stops before the next token, and the conversation stays: the next turn continues it without a reset.
     let departing = GenerationControl()

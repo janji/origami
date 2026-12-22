@@ -320,7 +320,9 @@ public final class MemoryGovernor: @unchecked Sendable {
             "\(change.reason): budget \(OrigamiPlan.gigabytes(change.from)) -> \(OrigamiPlan.gigabytes(change.to))"
                 + (change.steps > 1 ? " in \(change.steps) steps" : "")
                 + (change.to < change.from
-                    ? "; cache ownership retired \(OrigamiPlan.gigabytes(change.retired)) (busy owners may retire later)" : "")
+                    ? change.retired > 0
+                        ? "; cache freed at once \(OrigamiPlan.gigabytes(change.retired))"
+                        : "; no cache freed at once (a reply under way frees what is over at its next step)" : "")
                 + "; decision \(decisionFormatter.string(from: change.first))"
                 + (change.steps > 1 ? " ... \(decisionFormatter.string(from: change.last))" : ""))
     }

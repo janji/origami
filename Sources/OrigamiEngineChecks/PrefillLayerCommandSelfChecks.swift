@@ -593,7 +593,7 @@ package enum PrefillLayerCommandSelfChecks {
             "Layer command owner is absent from admission")
         for (key, value) in [
             ("prefill_expert_cache_slots", refused as Any), ("expert_prefill_read_ahead", false),
-            ("moe_device_prefill", false), ("expert_prefill_layer_command", 1),
+            ("expert_prefill_layer_command", 1),
         ] {
             var object = original
             var execution = original["execution"] as! [String: Any]

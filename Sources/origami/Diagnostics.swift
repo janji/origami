@@ -296,6 +296,11 @@ enum Diagnostics {
         if settings.listenLAN && settings.remoteKey != nil {
             print("warn  network: listen lan sends the key in clear over plain HTTP; for TLS, see docs/integration.md#tls")
         }
+        if settings.listenLAN && settings.remoteKey == nil {
+            print(
+                "warn  network: any device on this network can use Origami, change its settings, stop it and start jobs (lan_key off); "
+                    + "`origami config set lan_key on` makes other devices send a key")
+        }
         // A retired `expert_bits` still set, and the smaller experts an earlier Origami made: told, never deleted here.
         if let note = settings.expertBitsNote { print("warn  " + note) }
         if let note = settings.unknownKeysNote { print("warn  settings: " + note) }

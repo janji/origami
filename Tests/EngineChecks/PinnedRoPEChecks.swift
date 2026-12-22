@@ -6,20 +6,6 @@ private func ropeRequire(_ condition: @autoclosure () throws -> Bool, _ message:
     guard try condition() else { throw EngineError(message) }
 }
 func pinnedRoPEConfigurationAndGeometry() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-rope-config-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func config(_ value: Any) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": ["pinned_rope": value]])
-            .write(to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    try ropeRequire(!RuntimeConfiguration().pinnedRoPE, "Pinned RoPE must default off")
-    try ropeRequire(try config(true).pinnedRoPE, "Pinned RoPE flag was not loaded")
-    for value in [1, "true"] as [Any] {
-        var rejected = false
-        do { _ = try config(value) } catch is EngineError { rejected = true }
-        try ropeRequire(rejected, "Pinned RoPE accepted nonboolean config")
-    }
     let ledger = try MemoryLedger()
     try autoreleasepool {
         let rope = try PinnedRoPE(ledger: ledger)

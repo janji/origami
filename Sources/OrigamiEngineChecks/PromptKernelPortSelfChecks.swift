@@ -250,51 +250,26 @@ package enum PromptKernelPortSelfChecks {
         }
         return (oldTimes.sorted()[3] * 1000, newTimes.sorted()[3] * 1000)
     }
-    private static func gdnKernels(staged: Bool, scan: Bool) throws -> ReferenceKernels {
-        try ReferenceKernels(gdnExactKernels: true, gdnStagedInputs: staged, gdnStagedScan: scan)
-    }
-
-    /// `gdn_staged_inputs`: over a 2,048-token prompt in eight chained 256-token tiles and an edge prompt (-0.0, huge and
-    /// tiny values, masked tokens) in tiles of 1, 17, 16, 15 and 33 tokens, every output word and the handed and final
-    /// state equal `gdn_exact_rows8`'s. Timing: one 256-token tile, interleaved, 7 pairs.
-    package static func gdnStagedInputs() throws {
-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
-            throw EngineError("No Metal device for the staged GDN check")
-        }
-        let old = try gdnKernels(staged: false, scan: false)
-        let new = try gdnKernels(staged: true, scan: false)
-        for (tiles, edges) in [([Int](repeating: 256, count: 8), false), ([1, 17, 16, 15, 33], true)] {
-            let prompt = GDNPrompt(tokens: tiles.reduce(0, +), edges: edges, seed: edges ? 11 : 7)
-            let a = try gdnChain(old, prompt, tiles: tiles, device: device, queue: queue)
-            let b = try gdnChain(new, prompt, tiles: tiles, device: device, queue: queue)
-            try require(a.outputs == b.outputs, "staged GDN outputs differ from gdn_exact_rows8 (tiles \(tiles))")
-            try require(a.state == b.state, "staged GDN final state differs from gdn_exact_rows8 (tiles \(tiles))")
-        }
-        let times = try gdnInterleaved(old, new, device: device, queue: queue)
-        let report: [String: Any] = ["name": "gdn_staged_inputs", "tile_tokens": 256, "rows8_ms": times.0, "staged_rows8_ms": times.1]
-        CheckFixtures.measurements.append(report)
-        FileHandle.standardError.write(Data(("gdn_staged_inputs \(report)\n").utf8))
+    private static func gdnKernels(scan: Bool) throws -> ReferenceKernels {
+        try ReferenceKernels(gdnExactKernels: true, gdnStagedScan: scan)
     }
 
     /// The GDN recurrences at the shape's value heads (each reads key head value head / values per key head):
-    /// `gdn_exact_rows8` and the staged rows8 kernel equal `gdn_reference` word for word over chained tiles and an edge
-    /// prompt, and stay near a double-precision reference (outputs within BF16 rounding of the largest, 2^-7; the FP32
+    /// `gdn_exact_rows8` equals `gdn_reference` word for word over chained tiles and an edge
+    /// prompt, and stays near a double-precision reference (outputs within BF16 rounding of the largest, 2^-7; the FP32
     /// state within 1e-4), which a wrong head mapping or stride would miss by far.
     package static func gdnRecurrenceKernelsAgree() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("No Metal device for the GDN recurrence check")
         }
         let reference = try ReferenceKernels()
-        let exact = try gdnKernels(staged: false, scan: false)
-        let staged = try gdnKernels(staged: true, scan: false)
+        let exact = try gdnKernels(scan: false)
         for (tiles, edges) in [([96, 64], false), ([1, 17, 16, 15, 33], true)] {
             let tokens = tiles.reduce(0, +)
             let prompt = GDNPrompt(tokens: tokens, edges: edges, seed: edges ? 13 : 5)
             let a = try gdnChain(reference, prompt, tiles: tiles, device: device, queue: queue)
             let b = try gdnChain(exact, prompt, tiles: tiles, device: device, queue: queue)
-            let c = try gdnChain(staged, prompt, tiles: tiles, device: device, queue: queue)
             try require(a.outputs == b.outputs && a.state == b.state, "gdn_exact_rows8 differs from gdn_reference (tiles \(tiles))")
-            try require(a.outputs == c.outputs && a.state == c.state, "staged GDN differs from gdn_reference (tiles \(tiles))")
             guard !edges else { continue }
             let truth = gdnReference(prompt, tokens: tokens)
             let scale = truth.outputs.reduce(0) { max($0, abs($1)) }
@@ -316,8 +291,8 @@ package enum PromptKernelPortSelfChecks {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("No Metal device for the staged GDN scan check")
         }
-        let old = try gdnKernels(staged: false, scan: false)
-        let scan = try gdnKernels(staged: false, scan: true)
+        let old = try gdnKernels(scan: false)
+        let scan = try gdnKernels(scan: true)
         let tiles = [Int](repeating: 256, count: 8)
         let tokens = tiles.reduce(0, +)
         let prompt = GDNPrompt(tokens: tokens, edges: false, seed: 7)

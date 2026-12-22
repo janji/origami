@@ -109,14 +109,14 @@ code that runs the GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs (section 4, Famil
 | Folder | What it is | Files | Main types |
 |---|---|---|---|
 | `Core` | Low-level pieces every part uses: bf16 rounding, exact file reads, the GPU-interruption retry and command-buffer limit, the `Host` and `Origin` rule, the GPU keep-alive | `ArithmeticDigest`, `BF16`, `CommandBudget`, `ExactFile`, `GPURetry`, `HostGuard`, `RequestGPUKeepAlive` | `BF16`, `CommandBudget`, `ExactFile`, `FileIdentity`, `EngineError`, `GPURetry`, `HostGuard`, `RequestGPUKeepAlive` |
-| `Models` | What a model is: Qwen's architecture contract, checkpoint view and layout; the family geometry read from a GGUF; the tokenizer and chat template; model identity and compatibility | `LocalModelIdentity`, `ModelCompatibility`, `ModelContract`, `ModelFamily`, `ModelLayout`, `ModelSource`, `TokenizerStack`, `VerifiedContentReceipt` | `ModelContract`, `ModelSource`, `QuantizationScheme`, `AffineFormat`, `ModelLayout`, `ModelFamily`, `ModelGeometry`, `TokenizerStack`, `ReplyText`, `ModelCompatibility` |
+| `Models` | What a model is: Qwen's architecture contract, checkpoint view and layout; the family geometry read from a GGUF; the tokenizer and chat template; a prompt's images; model identity and compatibility | `LocalModelIdentity`, `ModelCompatibility`, `ModelContract`, `ModelFamily`, `ModelLayout`, `ModelSource`, `PromptImages`, `TokenizerStack`, `VerifiedContentReceipt` | `ModelContract`, `ModelSource`, `QuantizationScheme`, `AffineFormat`, `ModelLayout`, `ModelFamily`, `ModelGeometry`, `PromptImage`, `RoPEPositionMap`, `TokenizerStack`, `ReplyText`, `ModelCompatibility` |
 | `Formats` | Formats on disk and converters: packs and stores, GGUF parsing, dequantization and quantization, ggml-metal's matrix kernels (used by both engines), the checkpoint converters | `CheckpointConverter`, `GGMLMatrixKernels`, `GGUF`, `GGUFConversion`, `GGUFExperts`, `GGUFGrids`, `GGUFQuantize`, `PackStore`, `StoreBuilder`, `StoreFormat` | `CheckpointConverter`, `GGUFSource`, `GGUFQuant`, `GGUFQuantize`, `GGUFExperts`, `GGUFExpertKernels`, `GGMLMatrixKernels`, `PackStore`, `TensorSpan`, `StoreBuilder`, `StoreHeader` |
 | `Memory` | Memory accounting and its policies (the ledger and the governor serve both engines), phase budgets, Qwen's resident tensor caches | `ConversationPhaseBudget`, `MemoryAdmission`, `MemoryAllocationAdmission`, `MemoryBudgetPolicy`, `MemoryCacheRelief`, `MemoryGovernor`, `MemoryLedger`, `ResidentFloatTensorCache`, `ResidentTensorCache`, `WiredMemoryPolicy` | `MemoryLedger`, `MemoryGovernor`, `MemoryGovernorPolicy`, `MemoryBudgetMode`, `ConversationPhaseBudget`, `ResidentTensorCache`, `ResidentFloatTensorCache`, `WiredMemoryPolicy` |
 | `Streaming` | The engine-neutral parts of expert streaming: the IO scheduler, the expert slot core (both engines' caches run on it), the hot copy and its keeper, and pieces both engines already use | `ExpertReadReplica`, `ExpertSlotCore`, `FastLateMissSkip`, `HotCopy`, `HotCopyCurve`, `HotCopyKeeper`, `HotCopyPlaces`, `HotCopyRefreshPlan`, `HotCopySet`, `IOScheduler`, `QualityDial` | `IOScheduler`, `HotCopy`, `HotCopySource`, `HotCopyKeeper`, `QualityDial`, `FastLateMissSkip` |
-| `Qwen/Streaming` | Qwen's expert streaming: the expert cache and its reuse policy, the loader, the read pools, the hot copy's ranking (`RoutingProfile`; the copy itself is `Streaming/HotCopy`), drive calibration, hedge replicas (the race and its arena are `Streaming/ExpertReadReplica`), PLE and host-stage prefetch | `DelayedExpertContribution`, `ExpertCache`, `ExpertExecution`, `ExpertReuseCalibration`, `ExpertReusePolicy`, `ExpertSourceOnlineCalibration`, `ExpertSourceSelection`, `HostStagePrefetch`, `HotExpertRanking`, `KnownPLERows`, `PLERowPrefetch`, `PairResidencyBackoff`, `RoutingProfile`, `SourceExpertLoader`, `SpanReadPool` | `ExpertCache`, `ExpertExecution`, `ExpertDemandWindow`, `SourceExpertLoader`, `SpanReadPool`, `ExpertReadReplica`, `ExpertReplicaArena`, `ExpertReusePolicy`, `HotExpertRanking`, `RoutingProfile`, `PLERowPrefetch` |
+| `Qwen/Streaming` | Qwen's expert streaming: the expert cache and its reuse policy, the loader, the read pools, the hot copy's ranking (`RoutingProfile`; the copy itself is `Streaming/HotCopy`), drive calibration, hedge replicas (the race and its arena are `Streaming/ExpertReadReplica`), PLE and host-stage prefetch | `ExpertCache`, `ExpertExecution`, `ExpertReuseCalibration`, `ExpertReusePolicy`, `ExpertSourceOnlineCalibration`, `ExpertSourceSelection`, `HostStagePrefetch`, `HotExpertRanking`, `KnownPLERows`, `PLERowPrefetch`, `PairResidencyBackoff`, `RoutingProfile`, `SourceExpertLoader`, `SpanReadPool` | `ExpertCache`, `ExpertExecution`, `ExpertDemandWindow`, `SourceExpertLoader`, `SpanReadPool`, `ExpertReadReplica`, `ExpertReplicaArena`, `ExpertReusePolicy`, `HotExpertRanking`, `RoutingProfile`, `PLERowPrefetch` |
 | `Qwen/Kernels` | Qwen's quantized and dense Metal kernels and the host arithmetic they reproduce | `DecodeProjectionKernel`, `ExpertMultirowQMV`, `FusedExpertExecution`, `GatheredExpertDecode`, `GatheredExpertTiledKernel`, `GroupedExpertKernel`, `LayerArithmetic`, `LayerMath`, `LayerUnaryArithmetic`, `PinnedDenseLinear`, `PinnedReductions`, `QuantizedMMABF16Kernel`, `QuantizedSchedule`, `QuantizedTensorOpsKernel`, `QuantizedTiled32Kernel`, `QuantizedTiled32PrefetchKernel`, `ReferenceKernels` | `ReferenceKernels`, `QuantizedSchedule`, `GatheredExpertDecode`, `FusedExpertExecution`, `PinnedDenseLinear`, `PinnedReductions`, `LayerMath`, `LayerArithmetic` |
 | `Qwen/Attention` | QSA sparse attention: kernels, indexer, RoPE, selection, paged and file-backed key/value storage | `BatchedTopIndices`, `CompactPrefillReuse`, `CompactSelectedAttention`, `PinnedAttention`, `PinnedIndexer`, `PinnedRoPE`, `PrefillAttentionReuseKernel`, `QSADecodeStorage`, `QSADeviceSelection`, `QSAExactPrefillKernels`, `QSAExecutionBlock`, `QSAExecutionScalars`, `QSAFilePageStore`, `QSAFileStaging`, `QSAFileVector`, `QSAPagedAttentionStorage`, `QSAPages`, `RegisterAttentionKernel` | `PinnedAttention`, `QSAExecutionBlock`, `QSADeviceSelection`, `BatchedTopIndices`, `QSAPageArena`, `QSAPagedStorage`, `QSAImmutablePage`, `QSAFilePageStore`, `QSAFileStaging` |
-| `Qwen/Layers` | Qwen's other layers on the GPU and the host (GDN, hyper-connections, residual injection, PLE), the vision tower and image preprocessing, the MTP head | `DevicePLE`, `FusedGDNPreparation`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `GDNBufferRegion`, `GDNDeviceBlock`, `GDNExactKernels`, `GDNInputProjections`, `GDNRecurrentStorage`, `HCDecodeFusionKernels`, `HCExactFusionKernels`, `MTPHead`, `PromptImages`, `ReferencePLE`, `VisionEncoder` | `GDNDeviceBlock`, `GDNRecurrentStorage`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `DevicePLE`, `ReferencePLE`, `PLEHash`, `PromptImage`, `RoPEPositionMap`, `VisionEncoder`, `MTPHead` |
+| `Qwen/Layers` | Qwen's other layers on the GPU and the host (GDN, hyper-connections, residual injection, PLE), the vision tower, the MTP head | `DevicePLE`, `FusedGDNPreparation`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `GDNBufferRegion`, `GDNDeviceBlock`, `GDNExactKernels`, `GDNInputProjections`, `GDNRecurrentStorage`, `HCDecodeFusionKernels`, `HCExactFusionKernels`, `MTPHead`, `ReferencePLE`, `VisionEncoder` | `GDNDeviceBlock`, `GDNRecurrentStorage`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `DevicePLE`, `ReferencePLE`, `PLEHash`, `VisionEncoder`, `MTPHead` |
 | `Qwen/Execution` | Running Qwen: the serial executor, whole-scope prefill and fused decode, early demand and pre-routing, the prefill read-ahead and its policy, reference weights and workspaces, the MTP pair step's schedule, the Qwen serving backend | `DecodeEarlyDemand`, `DecodeFrontierScalars`, `DecodeFrontierWeights`, `DecodePrerouting`, `NativeServingBackend`, `PrefillExpertReadAhead`, `PrefillMoEWorkspace`, `PrefillReadPolicy`, `PrefillReadSchedule`, `PrefillTilePipeline`, `QwenPairSchedule`, `QwenVerifierCostProbe`, `ReferencePhaseWorkspace`, `ReferenceWeights`, `SerialExecutor`, `WholeExecutionScalars`, `WholeExecutionSchedule`, `WholeExecutionWorkspace`, `WholeLayerExecution`, `WholeLayerWeights`, `WholePrefillScope` | `SerialExecutor`, `WholeExecutionSchedule`, `WholeLayerExecution`, `WholePrefillScope`, `DecodeEarlyDemand`, `DecodePrerouting`, `PrefillExpertReadAhead`, `PrefillReadPolicy`, `PrefillMoEWorkspace`, `ReferenceWeights`, `NativeServingBackend`, `ThinkCloser` |
 | `Family` | The family engine: the shared runner, its kernels and routing, the serving backend, saved-state files, tokenizer support, the GLM converter, and opt-in observers | `FamilyBackend`, `FamilyConverter`, `FamilyHostPhaseTiming`, `FamilyKernels`, `FamilyRouteTrace`, `FamilyRouting`, `FamilyRunner`, `FamilyScratchOwnership`, `FamilyStateFile`, `FamilySupport` | `FamilyRunner`, `FamilyModel`, `FamilyServingBackend`, `FamilyKernels`, `FamilyRouting`, `FamilyStateFile`, `FamilySupport`, `FamilyConverter` |
 | `Family/Models` | The forward passes and DeepSeek's Engram reads | `DeepSeekEngramRead`, `DeepSeekModel`, `GLMModel` | `GLMModel`, `DeepSeekModel`, `DeepSeekEngramHash` |
@@ -127,9 +127,8 @@ code that runs the GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs (section 4, Famil
 | `SelfChecks` | What the checks need inside the engine: where their fixtures are, and the skip error | `CheckFixtures` | `CheckFixtures`, `FixtureUnavailable` |
 
 The checks that need the engine's `package` internals are the `OrigamiEngineChecks` target (`CompactAttentionSelfChecks`
-to `WholeTokenPlanSelfChecks`, `HostStagePrefetchSelfChecks`, `SpanReadPoolSelfChecks`). Two stay beside the code
-they check because they inject faults through its `fileprivate` file descriptors (`ConversationFrontierSelfChecks`,
-`QSAFilePageSelfChecks`); the rest of the checks are in `Tests/EngineChecks`.
+to `WholeTokenPlanSelfChecks`, `HostStagePrefetchSelfChecks`, `SpanReadPoolSelfChecks`); the rest of the
+checks are in `Tests/EngineChecks`.
 
 **One shared streaming core, later.** `Streaming/` holds the pieces both engines already share and is where the
 shared expert-streaming core will grow (item S1 of the 3.3.9 roadmap). Today each engine still has its own expert cache and
@@ -157,15 +156,15 @@ read path: `Qwen/Streaming` (slabs, packs, the hot copy and replicas; section 6;
   on, section 4), `FamilySlabStorage` (slab wiring and ledger ownership), `FamilyPoolState`
   (`FamilyRunner.poolRows`: pooled keys for a run of rows without keeping completed groups' keys and gates),
   `HotCopyRefreshPlan` (the hot copy's free-space and payload-name rules), `FamilyScratchOwnership` (scratch buffers
-  whose lifetimes never overlap share storage; on by default, `ORIGAMI_SCRATCH_COMPACTION=0` keeps the reference
-  layout; Qwen's whole-execution workspace uses it too).
+  whose lifetimes never overlap share storage; checks compare it with the reference layout; Qwen's
+  whole-execution workspace uses it too).
 - Opt-in research code, off unless switched on (bounded, and none of it changes an exact reply unless it says so):
   - family observers: `FamilyRouteTrace` (`ORIGAMI_FAMILY_ROUTE_TRACE=1`), `FamilyHostPhaseTiming` (`ORIGAMI_FAMILY_PHASE_TIMING=1`),
     `FamilyPrefetchObservations` (`ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS=1`);
   - the non-exact resident Q4 pack (`ORIGAMI_FAMILY_RESIDENT_Q4_PACK`) was deleted in 3.3.5, never made the default;
     the research port of the DSpark draft model for DeepSeek-V4.1 was deleted on 2026-11-18 (drafting is parked);
-  - experiments reached only through `origami_tune` request overrides (`TuneOverrides`, for this Mac's own tools):
-    `DelayedExpertContribution` (`delayed_experts`, approximate, Qwen), `QwenVerifierCostProbe` (`qwen_pair_probe`, a local diagnostic).
+  - an experiment reached only through an `origami_tune` request override (`TuneOverrides`, for this Mac's own tools):
+    `QwenVerifierCostProbe` (`qwen_pair_probe`, a local diagnostic).
 - MTP support: `QwenPairSchedule` (refuses a pair step the cache cannot hold) and `PairResidencyBackoff` (how often
   the resident-only pair step is retried after a miss).
 
@@ -782,7 +781,7 @@ folder is found at its new name and its files re-stamped again), so a stop is fi
 | Family usage counts and data-folder hot copy | `<data_dir>/family/<key>/{uses,misses}.json`, `hot*/index.json` `identity` = key + representation | folder renamed, key replaced in the index |
 | Family hot copy in `hot_copy_dir`, packs in stores | `<folder>/family-<key>/hot*/index.json`, `pack-*/pack.json` `identity` | folder renamed, key replaced |
 | Family support files | `<data_dir>/support/<key>` | renamed (rewritten at each start anyway) |
-| Family saved prompts | `<context_dir>/<epoch16>`; `index.json` and `entry-*/state.json` carry the epoch, a hash over the arithmetic digest, the key, the pack, the tensor table, the context and `ORIGAMI_FAMILY_GROUPED_DECODE=0` | for the current settings: epoch replaced in both files, folder renamed. A state's own SHA-256 covers its tokens and bytes, not the epoch. Other settings' and builds' folders stay and age out as other builds' do |
+| Family saved prompts | `<context_dir>/<epoch16>`; `index.json` and `entry-*/state.json` carry the epoch, a hash over the arithmetic digest, the key, the pack, the tensor table and the context | for the current settings: epoch replaced in both files, folder renamed. A state's own SHA-256 covers its tokens and bytes, not the epoch. Other settings' and builds' folders stay and age out as other builds' do |
 | Qwen packs, further copies, hot copy | `<store>/<name>-<fingerprint12>`, `StoreHeader.model_fingerprint`, `hot/index.json` `identity` `qwen <fingerprint> <layout>` | every store, the home store and `hot_copy_dir`: folder renamed, fingerprint replaced |
 | Qwen routing counts | `<data_dir>/routing-<fingerprint12>.json` | renamed |
 | Qwen calibration (before 3.1) | `calibration.json` keys `<fingerprint16>|<drive>|<drive>` (no longer read; `drive-speeds.json` is per drive) | key prefix replaced |
@@ -924,7 +923,7 @@ slices as the prompt has, while the extra working memory takes at most half of w
 none and leaves it its two-wave floor. Each call's actual scratch is admitted as before (`prepareScratch` shrinks the
 pool first, the ledger's limit holds), and `beginDecode` gives the pool its bytes back. A prompt longer than that takes
 the fewest calls that fit. Not with `expert_memory` (a fixed pool) or a smaller grouping chosen
-(`ORIGAMI_FAMILY_PREFILL_SLICES`, tuning). A cancel goes back to the last kept point, the end of the last whole call,
+(tuning). A cancel goes back to the last kept point, the end of the last whole call,
 so a single call keeps none inside the prompt (`synthetic_prompt_loan`, `synthetic_prompt_cancel_resumes`): a call is
 layer-major, so no slice in it has every layer until its last layer has run. A point after fed rows (a long DeepSeek
 prompt's early slices) is kept with where its fed rows end, and the conversation continues from it only into a prompt
@@ -959,13 +958,13 @@ next layer's attention and router. That makes three buffers a decode layer, with
 **Cancellation.** A forward that throws resets the conversation, so a one-row decode step does not check
 cancellation: it finishes (a couple of seconds at most) and the request's check between tokens stops the reply with
 the conversation kept (`family_decode_step_finishes_on_cancel`). Prompt passes still stop per layer and per wave.
-A cancel during a wait for reclaimed memory (up to about 1 s) or a few-row draft-verification step still loses the
-conversation. On the model-free `engine-checks --bench-deepseek-decode`
+A draft-verification step finishes too, but a cancel before its drafts are all emitted, or during a wait for reclaimed
+memory (up to about 1 s), still loses the conversation. On the model-free `engine-checks --bench-deepseek-decode`
 (M2 Pro, `[read µs]` adds the router's top-k and a spin per layer for the reads) it took the GPU's idle time from 8.2
 to 0.9 ms a DeepSeek token with no reads and by 2.3-4 ms with 0.3-3 ms of reads a layer: the reads start only after
 the router's wait, so only the host's encoding and wake-up are hidden.
 
-**Spinning while the reads run** (`FamilyExperts.spins`; `ORIGAMI_FAMILY_SPIN=0` blocks). The bench's slept reads
+**Spinning while the reads run** (`FamilyExperts.spins`). The bench's slept reads
 (`1500s`) misled: this process's timers fire about 8 ms late (a 1.5 ms usleep or mach_wait_until takes ~9 ms), so they
 were 10 ms gaps, and long GPU gaps alone slow the GPU (spun on a lane, so no timer: 4 ms gaps 100 ms a token, 8 ms 123,
 12 ms 150, whether the serving thread blocks or spins). Real reads (a fifth argument, a file on the drive, opened
@@ -976,7 +975,7 @@ spinning through the reads it stays at 101-104, and the reads also end sooner. S
 - its reads run on the family read scheduler while the serving thread spins on the count done (`FamilyExperts.perform`);
 - an awaited guess still being read is spun for, each for up to twice its bytes at the slower drive's measured rate
   (2 GB/s until measured; the GGUF drive's alone without a hot copy, measured with or without one), then blocked;
-- prompts block at once, and Low Power Mode blocks as SPIN=0 does (a core spinning through every read costs
+- prompts block at once, and Low Power Mode blocks too (a core spinning through every read costs
   battery).
 
 What did not help: a shorter spin (1 ms of a 3.5 ms read) keeps most of the loss, and polling the router's buffer
@@ -987,7 +986,7 @@ idle it steps down to a half or a third and needs about 15 ms of continuous work
 ms. The request keep-alive holds it up, so family decode runs under it (`gpu_keepalive`, below); an earlier bench that
 found it no help freed the keep-alive at once. Spinning the committing thread helps for the same reason: the GPU idles
 less. Bench, M2 Pro, external SSD, uncached,
-ORIGAMI_FAMILY_SPIN 0 -> 1 (same output digests): two records a layer wall 333-348 -> 231-235 ms a token (GPU 188-208
+blocking -> spinning (same output digests): two records a layer wall 333-348 -> 231-235 ms a token (GPU 188-208
 -> 101-104) at 1K-20K, four records 437-450 -> 337-339 ms (GPU 185-195 -> 101-104); the process's CPU time +25-65 ms
 a token (one core spinning through the reads).
 
@@ -1009,7 +1008,7 @@ Long prompt work is cut into command buffers of at most `FamilyRunner.commitLimi
 shared with Qwen's layer command below), committed at points
 where the code takes the encoder afresh, because macOS stopped a long buffer when the display needed the GPU
 (kIOGPUCommandBufferCallbackErrorImpactingInteractivity). The limit starts at 3×10¹⁰ (`commitWork`, about 17 ms of `mm`
-on an M2 Pro) and follows the GPU time completed buffers measure: one longer than 25 ms (`commitSeconds`: a slower
+on an M2 Pro) and follows the GPU time completed buffers measure: one longer than 25 ms (`CommandBudget.seconds`: a slower
 GPU, or one another app is using) cuts it to fit, an abort halves it (so the retry runs smaller buffers), never below
 `commitWork / 64`, and it doubles back when a prompt has been read (`beginDecode`). Buffers past the bound are counted
 (`Timing.overBound`; the prefill bench prints them and the longest per run). On the bench (M2 Pro) they are a few a
@@ -1336,7 +1335,7 @@ GGUF's drive); `evictionMirrorMismatch` (checks only) compares the phases
 #### Next-layer guess and read-ahead
 
 **Decode guess** (`guessesNext`). Decode guesses the next MoE layer's experts, on both models
-(`FamilyRunner.guessesByDefault`); `ORIGAMI_FAMILY_PREFETCH` 1 or 0 overrides it. GLM-5.3 had it off while the policy
+(`FamilyRunner.guessesByDefault`). GLM-5.3 had it off while the policy
 counted resident hits (a third of its guesses went unused); with the policy below, 200 decode tokens on an M2 Pro with
 a hot copy had a third fewer demand misses and took about 10% less time less the drive's slow seconds (two
 interleaved runs each), replies identical. Its guess routes on the next layer's own mix and norm, which costs a little
@@ -1348,7 +1347,7 @@ GPU time (about 2 s per 200 tokens).
 - Once this layer's records are in, `FamilyExperts.prefetch` reads the guessed top-k that are not resident as
   prefetch-priority jobs on the pool's scheduler (`reads`, the drive mapping of demand): a GGUF record's gate, up and
   down as three jobs as `fetch` reads them, at most as many running per drive as a token has experts, demand first, one
-  FIFO for guesses and read-ahead (`ORIGAMI_FAMILY_PREFETCH_DEPTH=N`, internal, reads only the best N not resident).
+  FIFO for guesses and read-ahead (`guessDepth`, checks and tuning, reads only the best N not resident).
 - The guesses' victims are never the last fetch's slots (the only ones GPU work may still use: everything earlier
   finished at the router's wait), a slot reserved, being read or pinned, or a guessed record already resident. A guess enters
   with almost no heat (first to go unless asked for).
@@ -1458,7 +1457,7 @@ Kernels touch rows below the position only and buffers are bound at encode time,
 size on its own thread while a request runs.
 
 **The memory governor** (Qwen's `MemoryGovernor`, section 8) holds the family pool too. `serveFamily` makes a ledger
-(`memory_limit`, else 70% of the Mac's memory; floor max(3 GB, RAM/8), OrigamiPlan's) holding the dense weights and
+(`memory_limit`, else `OrigamiPlan.automaticMemory`, as Qwen; floor max(3 GB, RAM/8), OrigamiPlan's) holding the dense weights and
 working buffers, the held state (moved by `reserveState`) and each expert slab while allocated.
 
 - The pool's slots are counted for its most (`poolMaximum`: `expert_memory`, else the ceiling less the whole state,
@@ -1616,7 +1615,7 @@ sequenceDiagram
   participant E as SerialExecutor
   participant Q as save queue
   C->>N: TCP accept (64 request connections plus 2 for health and status)
-  N->>N: BoundedHTTPRequestDecoder: headers ≤ 32 KiB, body ≤ 24 MiB, 30 s to arrive
+  N->>N: BoundedHTTPRequestDecoder: headers ≤ 32 KiB, body ≤ 24 MiB, 30 s to arrive plus 1 s per 128 KiB
   N->>W: launch; watch for disconnect (cancels the request)
   W->>W: Host and Origin checks; JSON structure bound; route
   W->>W: WireTranslation → OpenAI chat body → ServingRequest.parse
@@ -1640,7 +1639,7 @@ sequenceDiagram
   end
   D->>Q: queue saves: prompt image, reply image, turn and system snapshots
   W-->>C: final frames, usage; request record
-  W->>W: release the slot
+  W->>W: release the slot, then write the record's texts (request_texts)
 ```
 
 ### Arrival, parsing and the queue
@@ -1702,16 +1701,14 @@ the same text read whole.
 The rest of the prompt is read by `PrefillReadSchedule`: read scopes of up to 8,192 tokens, each split into 256-row
 compute tiles (`prefill.read_scope`, `prefill.compute_tile`). With `ragged_prefill_scope` a short last tile joins the
 scope instead of becoming a scope of its own. For each scope the driver admits the state's growth, stages frontier
-captures at 256-token offsets and calls `SerialExecutor.forwardConversationScope`. How a scope is computed (the whole
-scope on the GPU or the per-layer path) is below; how its experts are read is in section 6.
+captures at 256-token offsets and calls `SerialExecutor.forwardConversationScope`. How a scope is computed is below;
+how its experts are read is in section 6.
 
-**Which prefill path.** `WholePrefillScope.layout(tokens:)` decides. A scope runs the whole-scope path
-(`forwardWholePrefill`) only if its device buffers and host maps fit the allowance the per-layer path already has,
-`max(0, R − 256) × 240,000` bytes, without touching the fixed 2 GB phase reserve. The device cost is about 174 KB per
-token (residual 40 KB, MoE input 10 KB, ten ranked contributions 100 KB, shared and routed outputs 10 KB each), the
-host cost about 21 KB. So the smallest whole scope is 1,536 tokens (1,515 with a ragged tail). Shorter prompts and
-suffixes, the one-row replay and short tail parts use the per-layer path (`forwardScopeImpl`): host `[Float]` tensors
-per tile, demand reads without read-ahead, and the device MoE only for scopes of 512 tokens or more.
+**A scope's memory.** `WholePrefillScope.layout(tokens:)` sizes a scope's device buffers and host maps against an
+allowance of `max(0, R − 256) × 240,000` bytes, without touching the fixed 2 GB phase reserve. The device cost is about
+174 KB per token (residual 40 KB, MoE input 10 KB, ten ranked contributions 100 KB, shared and routed outputs 10 KB
+each), the host cost about 21 KB. So a scope fits from 1,536 tokens (1,515 with a ragged tail); a shorter one (a short
+prompt or suffix, the one-row replay) charges the shortfall on top. Every scope runs the whole-scope path.
 
 **The whole-scope path** (`forwardWholePrefill`), per scope:
 
@@ -2314,8 +2311,7 @@ cache. Fast decode rows carry their own timeline epoch, so an exact request neve
 `QualityDial` (`Sources/OrigamiEngine/Streaming/QualityDial.swift`) is family-neutral: a level name maps to five
 plain knobs, `expertsPerToken: Int?` (nil = all routed), `tailSkip: Double?` (share of the routed gate mass),
 `tailSkipMissesOnly: Bool`, `lateMiss: .wait | .skip | .substitute` and `confidentAbove: Double?` (nil = every decode
-step uses the others), plus `delayedExperts`, an experimental policy that is nil unless an `origami_tune` request sets
-it (`DelayedExpertContribution`, section 2). A family backend reads the request's dial
+step uses the others). A family backend reads the request's dial
 (`ServingRequest.quality`, `GenerationDriver.generate(quality:)`) and applies what it supports; `keptRanks` and
 `gates` give the kept routed ranks and their renormalised gates for one token, `substitutes` and `substituteWeight`
 the late-miss substitution. `exact` must stay the unchanged path, and `validated()` refuses impossible knobs.
@@ -2847,8 +2843,8 @@ own level; fresh pressure
 within 40 s of a growth doubles the waits (`recoveryBackoff`, at most twice), and each 120 s stable halves them again
 before the next raise. A level the Mac cannot hold stays down: each raise is cut again, and short free memory stops them.
 
-Two ledger flags gate optional work. `optionalGrowthAllowed` (new slabs: cache growth, the family pools, delayed-expert
-storage, startup preparation) closes on any distress and reopens after 20 s quiet (×2 per backoff step).
+Two ledger flags gate optional work. `optionalGrowthAllowed` (new slabs: cache growth, the family pools,
+startup preparation) closes on any distress and reopens after 20 s quiet (×2 per backoff step).
 `optionalReadsAllowed` (Qwen prompt read-ahead; the family engines' guesses and read-ahead only fill existing slots and
 do not read it) closes only while pressure is live:
 an elevated level, a swap relief, a hard-ceiling overrun or (automatic) short free memory at this check, or a cut still
@@ -3187,7 +3183,8 @@ cache prune` removes them. An index of another epoch is discarded at start.
 
 **The index on disk.** Every write is staged as `.index.json.staging`, flushed with `F_FULLFSYNC`, renamed over
 `index.json` and the folder flushed, one writer at a time, so a crash or power cut leaves the old index or the new
-one. An index that cannot be read at start is set aside as `index.json.unreadable` and the entries are read back from
+one. An index the drive refuses to read turns saving off for the run (`savesOff`) and touches nothing. One that is
+damaged is set aside as `index.json.unreadable` and the entries are read back from
 their slots, which hold their tokens; names, pins and image digests are lost (an entry with images then serves no
 request). Before 3.0 an unreadable index deleted every slot. `prompt_cache_unreadable_index_second_server` checks
 this with a family state slot; rebuilding from Qwen checkpoint slots is untested.
@@ -3202,8 +3199,16 @@ level is passed over and kept); `family_<glm|deepseek>_exact_never_restores_fast
 conversation in memory when the server stops, unloads or switches models
 (`FamilyServingBackend.saveLiveConversation`, cancelled past the save bound).
 
+**A saved prompt that does not restore** goes only when it is proven unusable (`PromptCache.forget(_:after:)`, both
+engines): damaged, incomplete or another build's (`prompt_cache_mismatch`), or its file missing from a slot folder that
+is there. A read the drive refuses, or a drive that is away, keeps the entry; either way the request reads its prompt.
+Checks: `prompt_cache_read_error_keeps_state`, `prompt_cache_restore_keeps_entry_on_quota`.
+
 **Which entry goes.** A save takes the same tokens' entry, else a free slot of its pool, else the unpinned entry with
 the most prompt tokens read since its last use per token of its own, so a long conversation outlives many short chats.
+That counter (`Index.read`) goes on over a restart; an index whose marks are ahead of it (builds before 3.5.3 restarted
+it at 0, so only the conversation in use could be evicted) gets one counter in order of use again
+(`PromptCache.oneCounter`).
 If every slot of the pool is pinned, the save is skipped with a message that says which command frees one. Before
 writing, `makeRoom` makes the save leave 10 GB free on the drive (plus the context file's room at 256K): first other
 builds' folders go, then the hot copies on that drive give back what is still missing (the disk budget, below), then
@@ -3380,7 +3385,8 @@ switch, also while a reload waits for the running reply: then `/health`, `/v1/st
 being stopped (a stop waits for the reads already lent). While none runs the front answers `/health` (`loading` or
 `failed`) itself. A reload's 202 carries `pending` when a reply runs. The listings (`/v1/models`, `/api/tags`, `/api/version`, and `/api/show` for a model not running,
 from `LocalHTTPServer.ollamaDescription`) are the front's, with the API key checked as the child checks it. A child
-stops when its parent is gone (`getppid` changes), so a killed front never leaves a model loaded. A model that cannot
+stops when its parent is gone (`Commands.stopWithParent`: `getppid` changes, also while the model loads), as a dashboard
+job does, so a killed front never leaves a model loaded. A model that cannot
 start leaves the front up, `failed` with the reason: the child's standard error passes through the front, which keeps
 its last `origami: …` line for the page. A child that has not started listening within the queue's wait (an hour,
 `ModelFront.startWait`) is killed and the request gets a 503 that says so, so a load stuck on a drive does not hold the
@@ -3620,7 +3626,7 @@ start had to degrade, `X-Origami-Note`.
 | Messages, tools, tool calls per message | 4,096, 512, 64 |
 | Names | 128 bytes |
 | Output | 4 MiB of text; a serialised response at most 6 × that (507 beyond) |
-| Time to receive a request, to write a frame | 30 s each; at the front, the request line and headers within 10 s and a body at 16 KiB per 5 s at least (408), and a client that takes no byte of a reply for 30 s is dropped |
+| Time to receive a request, to write a frame | 30 s each; at the front, the request line and headers within 10 s, a request a second more per 128 KiB of body received, and a body at 16 KiB per 5 s at least (408), and a client that takes no byte of a reply for 30 s is dropped |
 | Unclassified connections from another device | 8 per address, 32 in all (503); this Mac's are not capped below the 66 |
 | Wrong keys from another device | 10 a minute per address (or trusted proxy's client), then 429 until the minute ends |
 | Wait for the slot or for the model to load | 3,600 s |
@@ -3732,8 +3738,12 @@ N saved tokens", "reading the prompt: a of b". Clients that send the thinking ba
 `DashboardPage`, `DashboardStyles` and `DashboardScript` assemble one self-contained page with a hashed script
 CSP. Run, Models & Storage and Settings share a versioned `GET /v1/dashboard` snapshot: configuration revision,
 model generation, active and configured models, saved settings, job, availability and tuning results. Polling is
-serialized and bounded; a watchdog disables mutations when observations expire. Auxiliary inventories refresh
-independently with revision guards. Async setup and folder responses are tied to their generation/dialog session.
+serialized and bounded: every 2 s, 1 s during a reload, 5 s while the model is ready with nothing running, never for a
+hidden page. A watchdog disables mutations when observations expire. Auxiliary inventories refresh each minute and
+after a change, with revision guards; the storage map, which reads every drive, only for Models & Storage: when it
+opens, after a change, and on Refresh. A model process that gives the front no report within 3 s is answered with its
+last one for up to 15 s, marked `report_age_seconds`; that never counts as idle. Async setup and folder responses are
+tied to their generation/dialog session.
 Edits survive ordinary refreshes; `If-Match` rejects stale saves. The common save bar includes sampling changes
 and distinguishes draft, saved and reload-required state. The host folder browser supports raw paths, filtering,
 2,000-name pages and writability checks. Unknown or offline inventory items cannot be destructively guessed.
@@ -3820,7 +3830,8 @@ folder), with one row per request: time, duration, how it finished, the effort, 
 User-Agent token), stream, message and tool counts, whether it was an agent turn, prompt, cached and completion
 tokens, time to first token, prefill and decode rates, tool calls, a 12-hex session key from the first user message,
 and the SHA-256 of the system prompt and of the tool list. Each distinct system prompt and tool list is stored once
-under `units/<sha256>.txt` (0600). Day files older than 30 days are deleted. No other prompt text is written; the
+under `units/<sha256>.txt` (0600), after the generation slot is released. Day files and units older than 30 days are
+deleted; at 200 MB of units new ones are not kept, which the serve log says once. No other prompt text is written; the
 server log gets failure causes and cache and keep lines, not prompts.
 
 ---
@@ -3934,7 +3945,7 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
 | `verify [--deep]` | Re-hashes every record of each pack and further copy, and checks every hot copy record (either engine's) against its CRC32; `--deep` also compares each record with the model's own. |
 | `content verify\|import\|check` | Checks an explicit, ordered list of files against pinned SHA-256 digests and writes or checks a receipt bound to those files ([docs/content-receipts.md](docs/content-receipts.md)); loads no model. |
 | `refresh [--model <name>] [--yes]` | Rewrites the model's weight files in place and moves what was keyed by their old identity to the new one (`ModelRefresh`, see "Refreshing model files" under Digests and identity). Refuses while a server answers on the port or holds a prompt-cache `.lock`. |
-| `uninstall [--yes]` | Refuses while a server runs; lists, then deletes, Origami's per-model folders in every store and the home store, the family engines' `family-<key>/hot` and `pack-<type>` folders there and their `family/<key>` counts, its prompt-cache folders, `drive-speeds.json`, `calibration.json`, `models.json`, `fast-mode.json`, `former-folders.json`, `moving.json`, routing counts, the config file and the log folder. Inside a custom `data_dir` or `context_dir` it removes only what Origami made. Model weights and `models/` stay. |
+| `uninstall [--yes]` | Refuses while a server runs; lists, then deletes, Origami's per-model folders in every store and the home store, the family engines' `family-<key>/hot` and `pack-<type>` folders there and their `family/<key>` counts, its prompt-cache folders, `drive-speeds.json`, `calibration.json`, `models.json`, `fast-mode.json`, `former-folders.json`, `moving.json`, routing counts, the config file and the log folder. Inside a custom `data_dir` or `context_dir` it removes only what Origami made. Model weights and `models/` stay: a registered model, or a folder with `.gguf` or `.safetensors` files, inside a folder it would delete is left out and named (`modelPlaces`). |
 | `dashboard` | Runs `/usr/bin/open http://127.0.0.1:<port>/dashboard` (no shell). |
 | `doctor` | Checks, without loading the model: settings, the GPU (Apple7+, unified memory, 32 KiB threadgroup memory), the model and fingerprint, that the chat template renders and honours `enable_thinking`, stores, read routing and calibration, the memory plan, 10 GB free in the data folder, the server's state. Prints `ok`/`fix` lines; exits 1 on any `fix`. |
 | `inspect [folder\|file.gguf] [--json]` | Groups a folder's safetensors headers (or a GGUF's tensor table) by family (experts, attention, linear attention, PLE, HC, router, …) with format, count and size, and says whether Origami runs it, converts it, or refuses it and why. |
@@ -4176,7 +4187,8 @@ observers and experiments behind `ORIGAMI_FAMILY_*` variables, and the request-s
   fragment (never sent to a server) or the user pastes when the page asks. The page removes the fragment from the
   address bar and keeps the key in the browser's `localStorage` (`origami-key`), so it outlasts the tab and stays in
   that browser until its site data is cleared. The key is never shown (`config`, `/v1/status`)
-  and never taken as a flag; the settings file is written 0600.
+  and never taken as a flag; the settings file is created 0600 and replaced in one step, through a link
+  if it is one (`StateFile.replacePrivate`).
 
 **Requests.**
 - Headers are at most 32 KiB, bodies at most 24 MB, and the JSON structure and nesting (bytes outside strings, depth 64)

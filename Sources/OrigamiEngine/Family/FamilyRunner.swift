@@ -88,92 +88,15 @@ package class FamilyRunner: @unchecked Sendable {
     package var routing = QualityDial.exact
     /// The router's selection bias is added to its logits, not its probabilities (NemoChonk Flash).
     var routerBiasOnLogits = false
-    /// Opt-in scheduling of an already selected delayed contribution. The policy remains approximate;
-    /// its original input, gate and fixed next-attention injection boundary stay unchanged.
-    package var earlyDelayedReads = false
-    /// Benches only: a pause before each decode layer's experts, as a read leaves the GPU idle (`--bench-family-prefill`).
-    package var benchReadGap: TimeInterval = 0
-    package var benchGapSpins = false
+    /// Benches only: runs before each decode layer's experts (a pause, as a read leaves the GPU idle:
+    /// `--bench-family-prefill`), given when `demandEarly` began the layer's reads, or now.
+    package var benchBeforeExperts: ((DispatchTime) -> Void)?
     package var routeTrace: FamilyRouteTrace?
     package let wantsRouteTrace = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_ROUTE_TRACE"] == "1"
     package var shouldContinue: () -> Bool = { true }
     /// A prompt call's share of its layers begun (0 ..< 1), at each layer: one call reads every row through a layer
     /// before the next, so its rows are all done only at the end (`FamilyServingBackend` turns this into tokens read).
     package var layerProgress: ((Double) -> Void)?
-    /// `origami_attention`'s sums while a request that asked runs (`addAttention`); nil otherwise.
-    package var attentionSums: FamilyAttentionSums?
-    /// `origami_attention`'s `by_source` groups: each one's source layer (the model's indexer layers).
-    package var attentionGroupLayers: [Int] { [] }
-    package private(set) var delayedExpertCounters = DelayedExpertCounters()
-    private var delayedStorage: DelayedExpertStorage?
-    private final class DelayedRead: @unchecked Sendable {
-        var source = 0, target = 0
-        var gate: Float = 0, limit: Float = 0
-        let done = DispatchSemaphore(value: 0)
-        var slots: [FamilyExperts.Slot] = []
-        var error: Error?
-        func prepare(source: Int, gate: Float, limit: Float) {
-            self.source = source
-            target = source + 1
-            self.gate = gate
-            self.limit = limit
-            slots.removeAll(keepingCapacity: true)
-            error = nil
-        }
-    }
-    private var delayedReadSlot: DelayedRead?
-    private var delayedRead: DelayedRead?
-    /// Once per request, outside a forward; no buffers are allocated for a disabled policy.
-    package func prepareDelayedExpertStorage(for quality: QualityDial) throws {
-        guard command == nil, delayedRead == nil else { throw EngineError("Delayed policy changes require an idle family runner") }
-        delayedExpertCounters = .init()
-        delayedStorage = nil
-        delayedReadSlot = nil
-        guard let policy = quality.delayedExperts else { return }
-        guard try policy.validated().version == 1 else {
-            throw EngineError("Delayed experts version 2 is built for Qwen only", code: "invalid_configuration")
-        }
-        guard let ledger, ledger.optionalGrowthAllowed else {
-            delayedExpertCounters.capacityRefusals += 1
-            return
-        }
-        do {
-            delayedStorage = try DelayedExpertStorage(device: weights.device, ledger: ledger, hidden: hidden)
-            delayedReadSlot = DelayedRead()
-        } catch let error as EngineError where error.code == "insufficient_memory" { delayedExpertCounters.capacityRefusals += 1 }
-    }
-    package func releaseDelayedExpertStorage() {
-        // Teardown never recycles a cache slot while its reader or an encoded command still owns it.
-        if let read = delayedRead {
-            read.done.wait()
-            delayedRead = nil
-        }
-        delayedStorage = nil
-        delayedReadSlot = nil
-    }
-    /// Fixed same-token deadline, after next attention has written its streams and before its FFN HC.
-    /// No cache mutation can occur between starting the delayed fetch and this joined boundary.
-    package func injectDelayedExperts(at layer: Int, streams: MTLBuffer, combine: MTLBuffer) throws {
-        guard let read = delayedRead else { return }
-        guard layer == read.target, let slot = delayedStorage else { throw EngineError("Delayed family contribution crossed its deadline") }
-        _ = try flush(wait: false)  // independent attention runs while the already-authorized source read finishes
-        onReads { read.done.wait() }
-        delayedRead = nil
-        delayedExpertCounters.deadlineJoins += 1
-        // The semaphore is consumed exactly once, including when encoding or the GPU join fails.
-        // `read` and the reusable request slot keep its record owners alive through forwardPass.end().
-        if let error = read.error { throw error }
-        memset(slot.output.contents(), 0, hidden * 4)
-        try runExperts(encoder, slots: read.slots, input: slot.input, output: slot.output, weights: [read.gate], limit: read.limit)
-        let (grid, group) = grid2(hidden, 1)
-        try kernels.dispatch(
-            encoder, "hc_delayed_add", [Ref(slot.output), Ref(slot.post), Ref(combine), Ref(streams)],
-            ints: [Int32(hidden)], grid: grid, group: group)
-        // The fetch's stamps protect records until this join. A following MoE may then reuse its slots.
-        try flush(wait: true)
-        delayedRead = nil
-        delayedExpertCounters.appliedContributions += 1
-    }
 
     /// Where forward time goes (seconds, summed over calls): waiting for the GPU, the GPU's own execution time, waiting
     /// for expert reads, and in all; `commits` counts the command buffers committed, `longest` is the longest one's GPU
@@ -217,12 +140,12 @@ package class FamilyRunner: @unchecked Sendable {
     }
 
     /// The expert slot pool, its slots counted for the most it may hold (`poolMaximum`): `budget` bytes
-    /// (`expert_memory`), else what `memoryLimit`, else 70% of the Mac's memory (the rest stays with other apps, as
-    /// Origami's planner leaves it below 80 GB), leaves once the dense weights, working buffers and the whole context's
-    /// state are counted (`expertBudget`), with the per-position state past `stateCapacity` (not allocated) lent on top;
-    /// `reserveState` takes it back before the state needs it. With `ledger` (the memory governor's), the weights and
-    /// working buffers, the state and every slab are reserved in it. Automatic mode fits free memory; explicit mode
-    /// targets the chosen allowance unless macOS already reports pressure. Returns free memory before the pool.
+    /// (`expert_memory`), else what `memoryLimit`, else OrigamiPlan's automatic memory, leaves once the dense weights,
+    /// working buffers and the whole context's state are counted (`expertBudget`), with the per-position state past
+    /// `stateCapacity` (not allocated) lent on top; `reserveState` takes it back before the state needs it. With
+    /// `ledger` (the memory governor's), the weights and working buffers, the state and every slab are reserved in it.
+    /// Automatic mode fits free memory; explicit mode targets the chosen allowance unless macOS already reports
+    /// pressure. Returns free memory before the pool.
     func makeExperts(budget: UInt64?, memoryLimit: UInt64?, ledger: MemoryLedger?) throws -> UInt64 {
         // Startup reserves one real one-row forward plan and the mandatory expert floor, not the largest prompt step.
         // Larger requests admit their actual geometry before any scratch allocation (`prepareScratch`).
@@ -238,13 +161,13 @@ package class FamilyRunner: @unchecked Sendable {
         }
         currentWorkingBytes.store(minimum, ordering: .relaxed)
         let free = availableMemoryBytes()
-        let share = ProcessInfo.processInfo.physicalMemory / 10 * 7
+        let limit = try memoryLimit ?? OrigamiPlan.automaticMemory(host: .current())
         let lent = lendsState ? positionStateBytes(at: contextLimit) - positionStateBytes(at: stateCapacity) : 0
-        poolMaximum = budget ?? expertBudget(within: memoryLimit ?? share) + lent
+        poolMaximum = budget ?? expertBudget(within: limit) + lent
         lendsPromptWorking = budget == nil
         // A limit without room for two layers' experts per token is refused (insufficient_memory); a busy Mac only starts small.
         let start = try FamilyExperts.startBytes(weights)
-        if budget == nil { try requireLimit(memoryLimit ?? share, start: start, floor: 0, margin: ledger?.transientMargin ?? 0) }
+        if budget == nil { try requireLimit(limit, start: start, floor: 0, margin: ledger?.transientMargin ?? 0) }
         // Capacity is metadata only. A measured working plan can lend unused scratch without rebuilding pools;
         // the active startup limit still charges the full allowance until the first completed-boundary plan.
         experts = try FamilyExperts(weights: weights, budget: poolMaximum + (lendsPromptWorking ? workingBytes : 0))
@@ -409,7 +332,7 @@ package class FamilyRunner: @unchecked Sendable {
     /// Decode reads the next MoE layer's guessed experts while this one runs (`moe`'s `next`), as `FamilyPrefetchPolicy`
     /// admits them. Measured on an M2 Pro with one external SSD and a hot copy: DeepSeek-V4.1 decodes 12-29% faster with
     /// it; GLM-5.3 about 10% faster (a third fewer demand misses) once the policy judged ranks by the reads they start. A
-    /// model may set its own default; ORIGAMI_FAMILY_PREFETCH=1 or 0 overrides it, to measure another Mac.
+    /// model may set its own default.
     package class var guessesByDefault: Bool { true }
     /// Each MoE layer commits its router and then its shared expert before the host waits for the router, and decode
     /// commits its routed experts as soon as they are encoded, so the GPU works while the host picks, reads and encodes
@@ -425,12 +348,9 @@ package class FamilyRunner: @unchecked Sendable {
     /// experts then (`demandEarly`), so the drive works while the GPU runs the mixer. Reads only: the same bits.
     /// `ORIGAMI_NEMOCHONK_EARLY_READS=0`: off, for the real-model window's old arm (temporary, docs/switches.md).
     nonisolated(unsafe) package static var demandsEarly = ProcessInfo.processInfo.environment["ORIGAMI_NEMOCHONK_EARLY_READS"] != "0"
-    /// Benches only: when `demandEarly` began the layer's reads (`benchReadGap` then counts from there).
+    /// Benches only: when `demandEarly` began the layer's reads (`benchBeforeExperts`).
     private var benchReadsBegan: DispatchTime?
-    /// Qualification switches retain the existing independent projection/expert path as an exact reference.
-    nonisolated(unsafe) package static var groupsDecodeExperts = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_GROUPED_DECODE"] != "0"
-    nonisolated(unsafe) package static var groupsGateUp = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_GROUPED_GATE_UP"] != "0"
-    package lazy var guessesNext = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_PREFETCH"].map { $0 != "0" } ?? Self.guessesByDefault
+    package lazy var guessesNext = Self.guessesByDefault
     private let trimLock = NSLock()
     /// The limit fitted to `poolTarget`: at a request's start, for a trim that arrived while one ran, and once the
     /// governor raised its budget again.
@@ -724,8 +644,6 @@ package class FamilyRunner: @unchecked Sendable {
     /// at the start, fitted to measured GPU time, halved after an abort). At the floor GLM's attention runs a row a
     /// dispatch: a third slower.
     package static let commitWork = CommandBudget.work
-    package static let commitSeconds = CommandBudget.seconds
-    package static let commitFloor = CommandBudget.floor
     private let commandBudget = CommandBudget()
     /// Settable for checks.
     package var commitLimit: Double {
@@ -838,13 +756,13 @@ package class FamilyRunner: @unchecked Sendable {
         encoder.endEncoding()
         let work = pendingWork
         command!.addCompletedHandler { [timingLock] done in
+            let kind = (done.label ?? "").split(separator: " ").filter { Int($0) == nil && !$0.contains("+") && $0 != "rows" }.joined(
+                separator: " ")
             timingLock.lock()
             self.timingState.largestWork = max(self.timingState.largestWork, work)
             if done.status == .completed { self.commandBudget.fit(work: work, seconds: done.gpuEndTime - done.gpuStartTime) }
             self.timingState.gpu += done.gpuEndTime - done.gpuStartTime
             if done.gpuEndTime - done.gpuStartTime > CommandBudget.seconds { self.timingState.overBound += 1 }
-            let kind = (done.label ?? "").split(separator: " ").filter { Int($0) == nil && !$0.contains("+") && $0 != "rows" }.joined(
-                separator: " ")
             self.timingState.gpuByCommandLabels[kind, default: 0] += done.gpuEndTime - done.gpuStartTime
             if done.gpuEndTime - done.gpuStartTime > self.timingState.longest {
                 self.timingState.longest = done.gpuEndTime - done.gpuStartTime
@@ -930,10 +848,6 @@ package class FamilyRunner: @unchecked Sendable {
             begin()
             if !generation { readFirstMoELayerAhead(rows: rows) }
             defer {
-                if let read = delayedRead {
-                    read.done.wait()
-                    delayedRead = nil
-                }
                 end()
                 timingLock.lock()
                 timingState.total += Date().timeIntervalSince(started)
@@ -941,10 +855,7 @@ package class FamilyRunner: @unchecked Sendable {
                 timingLock.unlock()
             }
             let result = try body()
-            guard delayedRead == nil else { throw EngineError("Delayed family contribution escaped its token", code: "delayed_deadline") }
             position += rows
-            // A verify pass's rows count when kept (`FamilyAttentionSums.keep`).
-            if let sums = attentionSums, sums.generating, !verifiesRows { sums.row += 1 }
             return result
         }
     }
@@ -1078,7 +989,7 @@ package class FamilyRunner: @unchecked Sendable {
             }
             if let ledger {
                 // The temporary governor target sizes optional cache, not mandatory request scratch. Count ALL
-                // charged owners (history, delayed storage and escaped buffers too), plus the complete replacement
+                // charged owners (history and escaped buffers too), plus the complete replacement
                 // allocation. Model geometry alone can leave a small overrun after a pressure/recovery transition.
                 let reserved = ledger.reservedBytes
                 let usable = ledger.usableBytes
@@ -1330,8 +1241,8 @@ package class FamilyRunner: @unchecked Sendable {
         layer l: Int, router: FamilyWeights.Matrix, bias: [Float], shared: FFN, input: MTLBuffer, output: MTLBuffer, rows n: Int,
         probability: @escaping @Sendable (Float) -> Float, normalize: Bool, scale: Float, sum: @Sendable (Float) -> Float, limit: Float,
         next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)? = nil, slice: Int = FamilyRunner.promptSlice,
-        keepRows: Range<Int>? = nil, imageRows: (bias: [Float], rows: [Bool])? = nil, delayedPost: MTLBuffer? = nil,
-        mayDefer: Bool = false, sharedInput: MTLBuffer? = nil, experts expertIO: (input: MTLBuffer, output: MTLBuffer)? = nil
+        keepRows: Range<Int>? = nil, imageRows: (bias: [Float], rows: [Bool])? = nil,
+        sharedInput: MTLBuffer? = nil, experts expertIO: (input: MTLBuffer, output: MTLBuffer)? = nil
     ) throws {
         // NemoChonk: the router reads `input`, the shared expert `sharedInput`, and the routed experts add into their
         // own latent rows (`expertIO`); the others read `input` and add into `output` throughout.
@@ -1396,21 +1307,9 @@ package class FamilyRunner: @unchecked Sendable {
                 ).map(\.expert))
         }
         guard !used.isEmpty else { return }
-        if n == 1, benchReadGap > 0 {
-            // Woken by another thread as a read's completion is (a timed sleep can overshoot many times over here), or
-            // with `benchGapSpins` spun through as `FamilyExperts.spins` spins for an awaited read.
-            let until = (benchReadsBegan ?? .now()) + benchReadGap
+        if n == 1, let benchBeforeExperts {
+            benchBeforeExperts(benchReadsBegan ?? .now())
             benchReadsBegan = nil
-            if benchGapSpins {
-                while DispatchTime.now() < until {}
-            } else {
-                let done = DispatchSemaphore(value: 0)
-                DispatchQueue.global(qos: .userInitiated).async {
-                    while DispatchTime.now() < until {}
-                    done.signal()
-                }
-                done.wait()
-            }
         }
         // The logical cache target can exceed its allocated slabs while growth is inhibited.
         // Admit both overlapping waves before any slot consumer starts; a later pressure signal
@@ -1422,13 +1321,13 @@ package class FamilyRunner: @unchecked Sendable {
             return
         }
         // Decode: every used expert in one wave, then four dispatches for all of them (seven when the resident ones run first).
-        if Self.groupsDecodeExperts, n == 1, used.count <= wave, 2 * used.count <= GGMLMatrixKernels.batchCapacity,
+        if n == 1, used.count <= wave, 2 * used.count <= GGMLMatrixKernels.batchCapacity,
             let types = experts.bank(l)?.types,
             types.allSatisfy({ matrices.batches(type: $0) })
         {
             try runGroupedDecodeExperts(
-                layer: l, used: used, weightsOf: weightsOf, input: input, output: output, limit: limit, dial: dial,
-                delayedPost: delayedPost, mayDefer: mayDefer, prefetchNext: prefetchNext)
+                layer: l, used: used, weightsOf: weightsOf, input: input, output: output, limit: limit,
+                prefetchNext: prefetchNext)
             return
         }
         try runExpertWaves(
@@ -1445,7 +1344,7 @@ package class FamilyRunner: @unchecked Sendable {
         let picked = FamilyRouting.select(
             probs: (0..<e).map { probability(q[$0]) }, bias: bias, k: g.expertsPerToken, dial: routing, resident: nil,
             normalize: false, scale: 1, sum: { $0 }, logits: routerBiasOnLogits ? Array(UnsafeBufferPointer(start: q, count: e)) : nil)
-        if benchReadGap > 0 { benchReadsBegan = .now() }
+        if benchBeforeExperts != nil { benchReadsBegan = .now() }
         experts.demand(layer: l, experts: picked.map(\.expert))
     }
 
@@ -1551,66 +1450,14 @@ package class FamilyRunner: @unchecked Sendable {
         }
     }
 
-    /// `moe`'s decode path: every used expert in one wave (or one deferred, `mayDefer`).
+    /// `moe`'s decode path: every used expert in one wave.
     private func runGroupedDecodeExperts(
-        layer l: Int, used: [Int], weightsOf: [[Float]], input: MTLBuffer, output: MTLBuffer, limit: Float, dial: QualityDial,
-        delayedPost: MTLBuffer?, mayDefer: Bool, prefetchNext: () -> Void
+        layer l: Int, used: [Int], weightsOf: [[Float]], input: MTLBuffer, output: MTLBuffer, limit: Float,
+        prefetchNext: () -> Void
     ) throws {
-        let h = hidden
         step = "layer \(l) experts"
         let readStarted = Date()
         let w = used.map { weightsOf[$0][0] }
-        if mayDefer, let policy = dial.delayedExperts, let storage = delayedStorage, let delayedPost, let read = delayedReadSlot,
-            delayedRead == nil, ledger?.optionalGrowthAllowed != false
-        {
-            let resident = experts.resident(layer: l)
-            let late = Set(used.indices.filter { !resident.contains(used[$0]) })
-            if let rank = policy.rank(weights: w, late: late, capacity: experts.allocatedSlots(layer: l) - used.count) {
-                let immediate = used.indices.filter { $0 != rank }
-                let outstandingBefore = experts.counters.earlyOutstandingBatches
-                var issuedEarly = false
-                let submit: (() -> Void)? =
-                    earlyDelayedReads
-                    ? { [self] in
-                        // fetch has already assigned and protected every immediate slot. Its submission
-                        // callback permits only existing storage, and skips settling unrelated readers.
-                        // No further cache activity occurs before the delayed fetch below joins this record.
-                        let before = experts.counters.readAheads
-                        experts.readAhead(layer: l, experts: [used[rank]])
-                        issuedEarly = experts.counters.readAheads > before
-                    } : nil
-                let slots = try onReads {
-                    try experts.fetch(layer: l, experts: immediate.map { used[$0] }, decode: true, submitted: submit)
-                }
-                if issuedEarly {
-                    delayedExpertCounters.earlyReadSubmissions += 1
-                    if experts.counters.earlyOutstandingBatches > outstandingBefore {
-                        delayedExpertCounters.earlySubmissionsWithDemand += 1
-                    }
-                }
-                try runExperts(encoder, slots: slots, input: input, output: output, weights: immediate.map { w[$0] }, limit: limit)
-                // Router completion already joined the source activation/post. Copy before phase scratch aliases it.
-                storage.input.contents().copyMemory(from: input.contents(), byteCount: h * 4)
-                storage.post.contents().copyMemory(from: delayedPost.contents(), byteCount: 16)
-                _ = try flush(wait: false)
-                read.prepare(source: l, gate: w[rank], limit: limit)
-                let pool = experts!
-                let expert = used[rank]
-                delayedRead = read
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do { read.slots = try pool.fetch(layer: l, experts: [expert], decode: true, keepingLast: true) } catch {
-                        read.error = error
-                    }
-                    read.done.signal()
-                }
-                // Once selected, the policy always uses its declared next-attention boundary.
-                // A quickly completed read must not silently choose different source-layer arithmetic.
-                delayedExpertCounters.deferredExperts += 1
-                delayedExpertCounters.deferredMass += Double(w[rank] / w.reduce(0, +))
-                // No guessing/next cache activity until injectDelayedExperts joins this read and GPU consumer.
-                return
-            }
-        }
         // The resident experts run while the others are read (`runsResidentFirst`), in rows of their own.
         var first: [Int] = []
         let slots = try onReads {
@@ -1657,7 +1504,7 @@ package class FamilyRunner: @unchecked Sendable {
         layer l: Int, used: [Int], wave: Int, rowsOf: [[Int32]], weightsOf: [[Float]], rows n: Int, input: MTLBuffer,
         output: MTLBuffer, limit: Float
     ) throws {
-        guard Self.groupsDecodeExperts, used.count <= wave, 2 * g.expertsPerToken <= GGMLMatrixKernels.batchCapacity,
+        guard used.count <= wave, 2 * g.expertsPerToken <= GGMLMatrixKernels.batchCapacity,
             let types = experts.bank(l)?.types, types.allSatisfy({ matrices.batches(type: $0) })
         else { throw EngineError("This layer's experts do not run grouped for a verify block", code: "verify_unsupported") }
         step = "layer \(l) experts"
@@ -1824,7 +1671,7 @@ package class FamilyRunner: @unchecked Sendable {
         let gates = matrices(0, width: h, outputs: width)
         let ups = matrices(1, width: h, outputs: width)
         let up = Ref(gu.buffer, gu.offset + k * width * 4)
-        if Self.groupsGateUp, gates[0].type == ups[0].type {
+        if gates[0].type == ups[0].type {
             try mmBatch(e, gates + ups, input, inputStride: 0, gu, outputStride: width * 4, rows: 1)
         } else {
             try mmBatch(e, gates, input, inputStride: 0, gu, outputStride: width * 4, rows: 1)

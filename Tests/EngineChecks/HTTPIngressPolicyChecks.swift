@@ -77,6 +77,18 @@ private func httpIngressPhaseDeadlinesAndRate() throws {
         try BoundedHTTPIngress.receive($0, timeout: 5, minimumRate: 4_096, rateWindow: 0.25)
     }
     try ingressRequire(failure == nil && progressed == 100_000, "an upload above the rate was refused: \(String(describing: failure))")
+    // Each 128 KB received allows a second more than the total: a large body on a slow link is served in full, and one
+    // slower than that still ends soon after the total. (A throttled Mac makes a 60 ms sleep 200 ms: the margins are wide.)
+    let large = head.replacingOccurrences(of: "100000", with: "1000000")
+    (failure, took, progressed) = try outcome(large, every: 150_000, piece: 200_000, count: 5) {
+        try BoundedHTTPIngress.receive($0, timeout: 0.6, minimumRate: 0)
+    }
+    try ingressRequire(
+        failure == nil && progressed == 1_000_000 && took > 0.6, "a steady upload was cut at the total: \(String(describing: failure))")
+    (failure, took, _) = try outcome(head, every: 20_000, piece: 1_000, count: 100) {
+        try BoundedHTTPIngress.receive($0, timeout: 0.3, minimumRate: 0)
+    }
+    try ingressRequire(failure?.status == 408 && took >= 0.3 && took < 1.5, "a slow upload outlived its allowance: \(took)")
     // A small body smaller than the rate needs only its own bytes in a window.
     (failure, _, progressed) = try outcome(
         "POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n", every: 1_000, piece: 1, count: 10

@@ -73,6 +73,8 @@ final class ModelFront: @unchecked Sendable {
     /// `/health` reuses for 5 s.
     private var slowSeen: [String: String] = [:]
     private var lastSlowed: (at: Date, list: [[String: Any]])?
+    /// The last report of the running model by path (`report`).
+    private var lastReports: [String: (at: Date, process: Int32, state: [String: Any])] = [:]
     private let connectionBudget = HTTPConnectionBudget(maximumRequests: maximumConnections)
     /// Wrong keys from another device (or a trusted proxy's client): 10 a minute, then 429 until the minute ends.
     private let authLimiter = HTTPAuthLimiter()
@@ -1247,7 +1249,7 @@ final class ModelFront: @unchecked Sendable {
                 defer { scheduler.releaseRunning() }
                 let pending = lock.withLock { pendingReload }
                 if ["/health", "/v1/health", "/v1/status", "/"].contains(path) {
-                    var state = DashboardState.status(port: running.child.port, key: settings.apiKey, path: path)
+                    var state = report(running.child, path: path)
                     if let pending { state["pending"] = pending }
                     markDegraded(&state)
                     withHistory(&state, running.child)
@@ -1293,6 +1295,7 @@ final class ModelFront: @unchecked Sendable {
         let queue = state["queue"] as? [String: Any] ?? [:]
         let idle =
             available && queue["busy"] as? Bool != true && (queue["queued"] as? Int ?? 0) == 0 && job?["state"] as? String != "running"
+            && state["report_age_seconds"] == nil
         let runningConfiguration = scheduler.current?.child.configuration ?? [:]
         let reloadRequired = reloadRequired(fresh, state: state)
         let pending =
@@ -1340,7 +1343,7 @@ final class ModelFront: @unchecked Sendable {
         } else if let running = scheduler.acquireRunning() {
             generation = String(running.child.process.processIdentifier)
             active = running.id
-            state = DashboardState.status(port: running.child.port, key: settings.apiKey)
+            state = report(running.child)
             scheduler.releaseRunning()
             markDegraded(&state)
             withHistory(&state, running.child)
@@ -1359,6 +1362,25 @@ final class ModelFront: @unchecked Sendable {
         if let pending = lock.withLock({ pendingReload }), active != nil { state["pending"] = pending }
         markSlowed(&state)
         return (state, active, generation)
+    }
+
+    /// The running child's report for a reader. When it gives none in time (it can be short of processor time while it
+    /// reads a prompt), its last one, up to 15 s old and with its age (`report_age_seconds`), so a busy model does not read
+    /// as gone. One that exited, or answered with an error, is reported as such.
+    private func report(_ child: Child, path: String = "/v1/status") -> [String: Any] {
+        let state = DashboardState.status(port: child.port, key: settings.apiKey, path: path)
+        let process = child.process.processIdentifier
+        let running = child.process.isRunning
+        return lock.withLock {
+            guard state["status"] as? String == "unavailable" else {
+                lastReports[path] = (Date(), process, state)
+                return state
+            }
+            guard state["upstream_http_status"] == nil, running, let last = lastReports[path], last.process == process,
+                case let age = Date().timeIntervalSince(last.at), age < 15
+            else { return state }
+            return last.state.merging(["report_age_seconds": age]) { $1 }
+        }
     }
 
     /// The running child's status with the stopped models' finished requests before its own (`history`), the last 50.
@@ -2518,7 +2540,7 @@ final class ModelFront: @unchecked Sendable {
             log(
                 "also listening on the network (listen lan): " + Access.urls(port: Int(port)).joined(separator: ", ")
                     + (settings.remoteKey == nil
-                        ? "; other devices need no key (lan_key off)"
+                        ? "; other devices need no key (lan_key off), also to change settings, stop it and start jobs"
                         : "; other devices need the key (\(settings.apiKey != nil ? "api_key" : "lan_key")), which travels in clear "
                             + "over plain HTTP: for TLS, see docs/integration.md#tls"))
         }

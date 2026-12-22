@@ -177,17 +177,6 @@ package final class FamilyKernels {
                 next[r * 4 * a.n + d * a.n + p.x] = v * post[r * 4 + d] + c[d] * s0 + c[d + 4] * s1 + c[d + 8] * s2 + c[d + 12] * s3;
             }
         }
-        // Approximate delayed FFN delta at the next attention boundary. Source post is transported
-        // through the frozen next-attention residual combine; the attention branch is not replayed.
-        kernel void hc_delayed_add(device const float *delta [[buffer(0)]], device const float *post [[buffer(1)]],
-                                   device const float *comb [[buffer(2)]], device float *streams [[buffer(3)]],
-                                   constant int &n [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
-            if ((int)p.x >= n) return;
-            for (int d = 0; d < 4; ++d) {
-                float scale = comb[d] * post[0] + comb[d + 4] * post[1] + comb[d + 8] * post[2] + comb[d + 12] * post[3];
-                streams[d * n + p.x] += delta[p.x] * scale;
-            }
-        }
         // The mean of the four streams (the head reads it).
         kernel void hc_mean(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], constant HCMixArgs &a [[buffer(2)]],
                             uint2 p [[thread_position_in_grid]]) {
@@ -321,8 +310,8 @@ package final class FamilyKernels {
         }
         struct ConvKeepArgs { int channels; int tokens; int stride; int keepStride; };
         // kda_conv that also writes the state after each token t to keep + t * keepStride (a speculative verify step's rows,
-        // so a rejected suffix rolls back to any row): the same arithmetic.
-        kernel void kda_conv_keep(device const float *x [[buffer(0)]], device float *state [[buffer(1)]], device const float *w [[buffer(2)]],
+        // so a rejected suffix rolls back to any row) and leaves `state` as it was: the same arithmetic.
+        kernel void kda_conv_keep(device const float *x [[buffer(0)]], device const float *state [[buffer(1)]], device const float *w [[buffer(2)]],
                                   device float *out [[buffer(3)]], device float *keep [[buffer(4)]], constant ConvKeepArgs &a [[buffer(5)]],
                                   uint c [[thread_position_in_grid]]) {
             if ((int)c >= a.channels) return;
@@ -336,7 +325,6 @@ package final class FamilyKernels {
                 device float *k = keep + (ulong)t * a.keepStride;
                 k[c] = s0; k[a.channels + c] = s1; k[2 * a.channels + c] = s2;
             }
-            state[c] = s0; state[a.channels + c] = s1; state[2 * a.channels + c] = s2;
         }
 
         struct GateArgs { int heads; int dim; int rows; int aIsLog; float lowerBound; };
@@ -510,45 +498,6 @@ package final class FamilyKernels {
                 for (int h = 0; h < a.heads; ++h) acc[h] += pt[(ulong)h * a.selected + j] * v;
             }
             for (int h = 0; h < a.heads; ++h) out[t * a.outStride + (ulong)h * a.outHeadStride + i.x] = acc[h];
-        }
-        struct TelemetryArgs {
-            int heads; int selected; int firstSlot; int subtract; int ratio; int pickEvery; int countPicks; int firstPosition;
-            int minPosition; int tailPool; int capacity; int mass; int picks; int group; int token; int width; int rowStride;
-        };
-        // `origami_attention` (only encoded when a request asks): adds what each selected position's softmax weight, summed
-        // over heads / heads, gave it to acc[mass + position], from slot `firstSlot` on (earlier slots are a fixed window).
-        // sel[j] - subtract is a cache row covering `ratio` positions (a compressed row), its weight split equally. Not
-        // counted: rows before `minPosition` (they select every position), and tail rows past the last whole pool of
-        // `tailPool`. Picks count one per `pickEvery` slots at the first position. Optional: per group (acc[group + p]) and
-        // per message for this token (acc[token + map[p]], `width` messages). With `rowStride`, row t's offsets move by
-        // t x rowStride (a verify pass's staged rows, `FamilyAttentionSums.staging`). Only reads the scores and the selection.
-        kernel void attn_telemetry(device const float *p [[buffer(0)]], device const int *sel [[buffer(1)]], device atomic_float *acc [[buffer(2)]],
-                                   device const int *map [[buffer(3)]], constant TelemetryArgs &a [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
-            int count = a.selected - a.firstSlot;
-            if ((int)i.x >= count) return;
-            ulong t = i.y;
-            // Each row's slots in a rotated order: rows select mostly the same sorted positions, and concurrent rows adding to
-            // one address at once serialize.
-            int j = a.firstSlot + (int)((i.x + t * 1031) % (ulong)count);
-            int pos = a.firstPosition + (int)t;
-            int v = sel[t * a.selected + j];
-            if (pos < a.minPosition || v < 0) return;
-            v -= a.subtract;
-            if (a.tailPool > 0 && v >= ((pos + 1) / a.tailPool) * a.tailPool) return;
-            float w = 0.0f;
-            for (int h = 0; h < a.heads; ++h) w += p[(t * a.heads + h) * a.selected + j];
-            float share = w / float(a.heads * a.ratio);
-            int first = v * a.ratio, shift = (int)t * a.rowStride;
-            int mass = a.mass + shift, picks = a.picks + shift, grp = a.group < 0 ? -1 : a.group + shift, token = a.token < 0 ? -1 : a.token + shift;
-            for (int k = 0; k < a.ratio; ++k) {
-                int q = first + k;
-                if (q >= a.capacity) break;
-                atomic_fetch_add_explicit(&acc[mass + q], share, memory_order_relaxed);
-                if (grp >= 0) atomic_fetch_add_explicit(&acc[grp + q], share, memory_order_relaxed);
-                if (token >= 0 && map[q] >= 0) atomic_fetch_add_explicit(&acc[token + map[q]], share, memory_order_relaxed);
-            }
-            if (a.countPicks && first < a.capacity && (j - a.firstSlot) % a.pickEvery == 0)
-                atomic_fetch_add_explicit(&acc[picks + first], 1.0f, memory_order_relaxed);
         }
         // Step 2 for few token rows (decode): one thread per (channel c, token t, head h), the sum over j in the same order
         // as `attend_values` (bitwise the same).
@@ -1160,7 +1109,8 @@ package final class FamilyKernels {
         // [row][step][head]), the decay exp(g) on the first and the query read on the last (o = scale S q). The state is
         // [head][value j][key i] (dim 128 keys); one threadgroup of 256 threads per (head, 32 value rows), thread
         // (j, part) holding S[j][16 part ..< 16 part + 16], as kda_scan.
-        // nc_gdp_scan's body; `KEEP` runs after each token's updates (nc_gdp_scan_keep: the state written for that row).
+        // nc_gdp_scan's body up to the state's write, `NC_GDP_SCAN_WRITE`; `KEEP` runs after each token's updates
+        // (nc_gdp_scan_keep: the state written for that row).
         // `STAGED`: a token's keys and query are loaded at once (two barriers a token, not two a step); the same arithmetic.
         #define NC_GDP_SCAN_BODY(STAGED, KEEP) \
             const int D = 128; \
@@ -1208,8 +1158,8 @@ package final class FamilyKernels {
                 } \
                 KEEP \
                 if (STAGED) threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            for (int r = 0; r < 16; ++r) S[j * D + part * 16 + r] = s[r];
+            }
+        #define NC_GDP_SCAN_WRITE for (int r = 0; r < 16; ++r) S[j * D + part * 16 + r] = s[r];
         #define NC_GDP_SCAN_ARGS device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], \
             device const float *g [[buffer(3)]], device const float *beta [[buffer(4)]], device float *state [[buffer(5)]], \
             device float *out [[buffer(6)]]
@@ -1217,15 +1167,17 @@ package final class FamilyKernels {
         kernel void nc_gdp_scan(NC_GDP_SCAN_ARGS, constant GDPArgs &a [[buffer(7)]],
                                 uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
             NC_GDP_SCAN_BODY(true, )
+            NC_GDP_SCAN_WRITE
         }
         // nc_gdp_scan a step at a time, as before staging: only to compare with it.
         kernel void nc_gdp_scan_unstaged(NC_GDP_SCAN_ARGS, constant GDPArgs &a [[buffer(7)]],
                                          uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
             NC_GDP_SCAN_BODY(false, )
+            NC_GDP_SCAN_WRITE
         }
         struct GDPKeepArgs { int heads; int tokens; int steps; int vdim; int keepStride; float scale; };
         // nc_gdp_scan that also writes the state after each token t to keep + t * keepStride (a speculative verify step's
-        // rows, so a rejected suffix rolls back to any row): the same arithmetic.
+        // rows, so a rejected suffix rolls back to any row) and leaves `state` as it was: the same arithmetic.
         kernel void nc_gdp_scan_keep(NC_GDP_SCAN_ARGS, device float *keep [[buffer(7)]], constant GDPKeepArgs &a [[buffer(8)]],
                                      uint group [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {
             NC_GDP_SCAN_BODY(true, for (int r = 0; r < 16; ++r) keep[(ulong)t * a.keepStride + (ulong)head * a.vdim * D + j * D + part * 16 + r] = s[r];)

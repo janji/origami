@@ -125,9 +125,11 @@ func nemochonkHalfStateKernelsMatch() throws {
 func nemochonkHalfStateCloseToF32() throws {
     let full = try tinyNemoChonk()
     let half = try tinyNemoChonk(halfState: true)
+    let tokensPath =
+        ProcessInfo.processInfo.environment["ORIGAMI_NEMOCHONK_TINY_TOKENS"] ?? NSHomeDirectory()
+        + "/nemochonk-work/fixture/seq40.tokens.json"
     let tokens =
-        try JSONSerialization.jsonObject(
-            with: Data(contentsOf: URL(fileURLWithPath: NSHomeDirectory() + "/nemochonk-work/fixture/seq40.tokens.json"))) as? [Int]
+        try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: tokensPath))) as? [Int]
         ?? [1] + (0..<39).map { 1000 + ($0 * 97) % 536 }
     var problems: [String] = []
     // The per-position part halves; the recurrent part stays.

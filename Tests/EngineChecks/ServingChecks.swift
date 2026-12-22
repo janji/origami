@@ -655,6 +655,21 @@ func servingLoopbackSSEBusyCancellationAndRecovery() throws {
     let queued = session.dataTask(with: try completion(["think": false])) { queuedResult.finish($0, $1, $2) }
     queued.resume()
     try servingAssert(queuedResult.done.wait(timeout: .now() + 0.3) == .timedOut, "Concurrent inference bypassed single-sequence admission")
+    // One that disconnects while it waits is woken to leave the queue.
+    func waiting() throws -> Int? {
+        let (health, _) = try servingURL(URLRequest(url: root.appendingPathComponent("health")), session: session)
+        return (try JSONSerialization.jsonObject(with: health) as? [String: Any])?["queued"] as? Int
+    }
+    let gone = session.dataTask(with: try completion(["think": false]))
+    gone.resume()
+    for (count, step) in [(2, "joined"), (1, "left")] {
+        let until = Date(timeIntervalSinceNow: 5)
+        while try waiting() != count {
+            guard Date() < until else { throw EngineError("The disconnected request never \(step) the queue") }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        gone.cancel()
+    }
     task.cancel()
     guard queuedResult.done.wait(timeout: .now() + 5) == .success, let (queuedReply, queuedStatus) = try? queuedResult.value() else {
         throw EngineError("Queued request never completed")
@@ -1879,8 +1894,20 @@ func servingRequestRecords() throws {
             && !hash.isEmpty && !FileManager.default.fileExists(atPath: unit.path) && permissions == 0o600,
         "Request record: \(row), permissions \(String(describing: permissions))")
     // `request_texts`: the body as sent and the system prompt, once each by hash, so the request can be sent again.
+    // They are written once the generation slot is free.
+    final class Slot: @unchecked Sendable {
+        let lock = NSLock()
+        weak var server: LocalHTTPServer?
+        var held: [Bool] = []
+    }
+    let slot = Slot()
     configuration.recordRequestTextUnits = true
+    configuration.recordRequest = { row, units in
+        if !units.isEmpty { slot.lock.withLock { slot.held.append(slot.server?.isGenerating ?? true) } }
+        recorder.record(row, units: units)
+    }
     let keeping = try LocalHTTPServer(configuration: configuration, backend: ServingTestBackend(), ledger: ledger)
+    slot.lock.withLock { slot.server = keeping }
     try keeping.start()
     defer { _ = keeping.stopAndJoin() }
     request.url = URL(string: "http://127.0.0.1:\(keeping.boundPort!)/v1/chat/completions")!
@@ -1897,11 +1924,35 @@ func servingRequestRecords() throws {
     try servingAssert(
         kept == request.httpBody && FileManager.default.fileExists(atPath: unit.path),
         "request_texts did not keep the body and system prompt")
+    let held = slot.lock.withLock { slot.held }
+    try servingAssert(held == [false], "request texts were written while the generation slot was held: \(held)")
     // The same request twice is the same session: its hash is made from JSON with sorted keys.
     let sessions = try String(contentsOf: day, encoding: .utf8).split(separator: "\n").compactMap {
         (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["session"] as? String
     }
     try servingAssert(sessions.count == 2 && Set(sessions).count == 1, "One request sent twice gave two sessions: \(sessions)")
+    // At 200 MB no more texts are kept, and the serve log says so, once.
+    let full = folder.appendingPathComponent("full", isDirectory: true)
+    let bounded = try RequestRecorder(folder: full)
+    let filler = full.appendingPathComponent("units/filler.txt")
+    FileManager.default.createFile(atPath: filler.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: filler)
+    try handle.truncate(atOffset: 200_000_000)
+    try handle.close()
+    final class Lines: @unchecked Sendable {
+        let lock = NSLock()
+        var lines: [String] = []
+    }
+    let said = Lines()
+    let dropLog = HTTPRequestMetrics.dropLog
+    HTTPRequestMetrics.dropLog = { line in said.lock.withLock { said.lines.append(line) } }
+    defer { HTTPRequestMetrics.dropLog = dropLog }
+    for text in ["one", "two"] { bounded.record(["event": "request_text_units"], units: [text: text]) }
+    let dropped = said.lock.withLock { said.lines }
+    let units = try FileManager.default.contentsOfDirectory(atPath: full.appendingPathComponent("units").path)
+    try servingAssert(
+        units == ["filler.txt"] && dropped.count == 1 && dropped[0].contains("holds 200 MB"),
+        "Full request texts: \(units), said \(dropped)")
 }
 
 /// `ORIGAMI_KERNEL_PROFILE` through the serving record path (the worker's `LocalHTTPServer` → `HTTPRequestMetrics` →

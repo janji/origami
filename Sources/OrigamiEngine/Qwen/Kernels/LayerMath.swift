@@ -4,8 +4,8 @@ import Foundation
 /// entry (`hyperConnection`: 4 x 2560 residual streams -> one 2560 input plus 4 injection gates; sizes are the
 /// shape's, `ModelLayout.shape`, Flash's quoted), the
 /// gated delta net (`gdn`, layers with layer % 4 != 3) and sparse attention (`qsa`, layer % 4 == 3).
-/// The whole-execution schedule is the normal serving path; this class serves short prefill scopes,
-/// the readout mixer, replays after a flagged numerical exception, cache bypasses and the MTP pair step.
+/// The whole-execution schedule is the normal serving path; this class serves the readout mixer,
+/// replays after a flagged numerical exception, cache bypasses and the MTP pair step.
 /// `linear`/`tensor` callbacks keep storage and residency outside the math. Every optional helper
 /// (pinned kernels, fused HC/GDN, device block) is BITWISE against the host arithmetic it replaces, and
 /// a helper that returns nil falls back to that arithmetic with the unchanged input state. Layer state
@@ -94,7 +94,6 @@ public final class LayerMath {
     private let gdnPreparation: FusedGDNPreparation?
     private let gdnBufferRegion: GDNBufferRegion?
     public var shouldContinue: () -> Bool = { true }
-    private let batchedRoPE: Bool
     private let pinnedRoPE: PinnedRoPE?
     private let pinnedIndexer: PinnedIndexer?
     public typealias HCDecode = ([Float], String, Bool, Bool, () -> Bool) throws -> FusedHCDecode.Result?
@@ -108,7 +107,7 @@ public final class LayerMath {
     public init(
         kernels: ReferenceKernels, linear: @escaping Linear, tensor: @escaping Tensor,
         reductions: PinnedReductions? = nil, selector: BatchedTopIndices? = nil,
-        pinnedAttention: PinnedAttention? = nil, batchedRoPE: Bool = false, pinnedRoPE: PinnedRoPE? = nil,
+        pinnedAttention: PinnedAttention? = nil, pinnedRoPE: PinnedRoPE? = nil,
         pinnedIndexer: PinnedIndexer? = nil, hyperConnectionEpilogue: FusedHyperConnection? = nil,
         gdnPreparation: FusedGDNPreparation? = nil, gdnBufferRegion: GDNBufferRegion? = nil
     ) {
@@ -119,7 +118,6 @@ public final class LayerMath {
         self.linear = linear
         self.tensor = tensor
         self.pinnedAttention = pinnedAttention
-        self.batchedRoPE = batchedRoPE
         self.pinnedRoPE = pinnedRoPE
         self.pinnedIndexer = pinnedIndexer
         self.reductions = reductions
@@ -147,7 +145,6 @@ public final class LayerMath {
 
     private func rotate(_ x: [Float], width: Int, heads: Int, positions: [Int]) throws -> [Float] {
         if let pinnedRoPE { return try pinnedRoPE.rotation(x, width: width, heads: heads, positions: positions) }
-        if batchedRoPE { return try kernels.ropeBatch(x: x, width: width, heads: heads, positions: positions) }
         var output: [Float] = []
         output.reserveCapacity(x.count)
         for (row, position) in positions.enumerated() {
@@ -477,7 +474,6 @@ public final class LayerMath {
             var attended: [Float] = []
             if let pinnedAttention {
                 let positions = try (0..<tokens).map { try selectedPositions(for: $0) }
-                PinnedAttention.telemetry?.call = (layer, offset)
                 if state.pages != nil {
                     let storage: QSAPagedAttentionStorage?
                     if let decodeRequestID {

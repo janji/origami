@@ -50,4 +50,31 @@ public enum StateFile {
         }
         return try body()
     }
+
+    /// Replaces `file`'s contents in one step, readable by this user only from the first byte (it may hold a key). A
+    /// link is followed and kept: the file it names is replaced; one that leads nowhere is an error.
+    public static func replacePrivate(_ file: URL, with data: Data) throws {
+        func failure(_ path: String) -> Error {
+            NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: path])
+        }
+        var target = file.path
+        var info = stat()
+        if lstat(target, &info) == 0 {
+            guard let real = realpath(target, nil) else { throw failure(target) }
+            target = String(cString: real)
+            free(real)
+        }
+        let staging = (target as NSString).deletingLastPathComponent + "/.\((target as NSString).lastPathComponent)-\(UUID().uuidString)"
+        let fd = open(staging, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw failure(staging) }
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            guard rename(staging, target) == 0 else { throw failure(target) }
+        } catch {
+            unlink(staging)
+            throw error
+        }
+    }
 }

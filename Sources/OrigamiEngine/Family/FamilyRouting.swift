@@ -16,12 +16,6 @@ package enum FamilyRouting {
         probs: [Float], bias: [Float], k: Int, dial: QualityDial, resident: Set<Int>?, normalize: Bool, scale: Float,
         sum normaliser: (Float) -> Float, logits: [Float]? = nil
     ) -> [(expert: Int, weight: Float)] {
-        // Deferral replaces skipping; retain the trained original gates for both immediate and delayed work.
-        if dial.delayedExperts != nil {
-            return select(
-                probs: probs, bias: bias, k: k, dial: .exact, resident: nil, normalize: normalize, scale: scale, sum: normaliser,
-                logits: logits)
-        }
         let n = probs.count
         let count = max(1, min(k, dial.expertsPerToken ?? k))
         let base = logits ?? probs

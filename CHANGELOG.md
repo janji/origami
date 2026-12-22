@@ -4,6 +4,40 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.5.3 (2026-12-22)
+
+Replies at temperature 0 are unchanged, but the arithmetic digests changed (files they cover were cleaned up): every
+model's saved prompts are read again once. About 3,900 lines fewer. From an analysis of 3.5.2.2 in use.
+
+- **Saved prompts are kept in more cases.** The conversation evicted first after a restart is the stalest, no longer the
+  one in use; a read error or a drive that is away keeps the entry (only proven damage or another build's save is
+  forgotten); a drive that macOS numbers anew keeps its models' saved prompts, counts and copies, and a stopped
+  `origami refresh` can be resumed on it.
+- **One automatic memory budget for every model.** GLM, DeepSeek and NemoChonk now start from the same formula as Qwen
+  instead of a flat 70% of memory. Tested on a 32 GB Mac only. A nightly measurement that kept no limit is no longer
+  repeated every night.
+- **Quieter server.** The dashboard asks every 5 s when nothing runs, and looks at the drives only on Models & Storage.
+  Its polls are no longer written to the record files (34–58 MB a day). When a busy model gives no report in time, the
+  last one is used, and `/v1/status` says how old it is (`report_age_seconds`). Writing request texts no longer holds
+  up the next request, and the log says when they stop at 200 MB.
+- **Large images on slow connections** get more time to arrive.
+- **Failures.** A lost GPU no longer leaves a Qwen prompt read waiting; a DeepSeek or NemoChonk drafting step that fails
+  leaves the conversation as it was; a model process or dashboard job stops when the server that started it is killed,
+  also while the model loads; a drive that does not answer holds one thread, not one more per check.
+- **`origami uninstall` keeps every model file** inside Origami's folders and names what it keeps.
+- **Settings.** The settings file and the service's plist are readable by you only from the moment they are created, and
+  a linked settings file stays a link; stores added at the same time by two commands are both kept; `origami doctor`
+  warns that with `lan_key off` any device on the network can also change settings, stop Origami and start jobs.
+- **Clearer words.** The slow-drive advice gives the bytes `origami refresh` rewrites and an honest time; hot copy lines
+  give what the copy holds, not the file's size with its empty slots; speeds measured on one M2 Pro are labelled so.
+- **Removed.** Attention reporting (`origami_attention`, `ORIGAMI_ATTENTION`, new in 3.5.2). `origami_thinking_only`:
+  a request that still sends it with `origami_mode: fast` gets the non-exact level for the whole answer.
+  `requests.http.recent`, `front_http.recent` and `delayed_experts` in `/v1/status`. Experiments that no release
+  setting turned on, with their switches and kernels, among them `ORIGAMI_FAMILY_SAME_DRIVE_HOT_COPY` and seven debug
+  switches of the GLM, DeepSeek and NemoChonk engine ([docs/switches.md](docs/switches.md) lists what is left). A
+  hand-written configuration that still names a retired switch loads, with a warning where the value no longer
+  applies.
+
 ## 3.5.2.2 (2026-12-20)
 
 Replies are unchanged; the family and Qwen arithmetic digests changed (saved prompts are read again once).

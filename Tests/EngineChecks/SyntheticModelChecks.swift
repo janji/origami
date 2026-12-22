@@ -897,6 +897,18 @@ private func syntheticRestoreCancelKeeps(_ family: ModelFamily) throws {
     }
     try require(got.kept == restored && got.result.reused == restored, "kept \(got.kept), reused \(got.result.reused), not \(restored)")
     try require(got.result == reference, "not bitwise: \(got.result) vs \(reference)")
+    // Saved prompts the drive cannot read now: the request reads its prompt instead, and none is removed for it.
+    try autoreleasepool {
+        let (_, backend, cache) = try server()
+        let files = cache.candidates(for: ids).map { FamilyStateFile.dataURL(cache.stateFolder($0.slot)).path }
+        try require(!files.isEmpty && files.allSatisfy { chmod($0, 0) == 0 }, "no saved prompt to make unreadable")
+        nonisolated(unsafe) var lines: [String] = []
+        backend.log = { lines.append($0) }
+        let stats = try backend.prepare(second, cancellation: GenerationControl()).run { _ in true }
+        try require(
+            stats.cachedTokens == 0 && stats.outputTokens?.count == 6 && lines.filter { $0.contains("it is kept") }.count == files.count,
+            "an unreadable saved prompt: \(stats.cachedTokens) reused, \(lines)")
+    }
 }
 
 /// Memory pressure (the ledger refusing optional growth for a whole request) keeps prompt read-ahead and decode guesses

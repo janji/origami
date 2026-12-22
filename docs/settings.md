@@ -104,7 +104,7 @@ is no repetition penalty, so `repetition_penalty` in a model's files is not read
 | `port` | 11439 | HTTP port |
 | `listen` | `local` | `local`: this Mac only (127.0.0.1); `lan`: also other devices on the network (see [integration.md](integration.md#other-devices-on-your-network)) |
 | `api_key` | off | a key every request must carry, 16 to 256 characters (see [integration.md](integration.md#security)) |
-| `lan_key` | made when `listen lan` is set | the key other devices send when no `api_key` is set; `off` lets every device in without one (less safe). It travels in clear over plain HTTP: for TLS, see [integration.md](integration.md#tls) |
+| `lan_key` | made when `listen lan` is set | the key other devices send when no `api_key` is set; `off` lets every device in without one, also to change settings, stop Origami and start jobs (less safe). It travels in clear over plain HTTP: for TLS, see [integration.md](integration.md#tls) |
 | `trusted_proxy` | `off` | `loopback`: a TLS proxy on this Mac forwards other devices' requests, and `X-Forwarded-For` from 127.0.0.1 names each client, which then needs `api_key` (see [integration.md](integration.md#tls)); `off`: that header is ignored |
 | `list_models` | `false` | list every model and switch between them by name, instead of one model called `origami` |
 | `commands` | `true` | answer `origami <verb>` chat messages |
@@ -161,7 +161,7 @@ measured 22.5 GB", "memory: automatic, starting at the measured 11.6 GB, more wh
 
 With `origami config set memory_auto_measure true` (or **Measure by itself when idle** on the dashboard's Memory line), a
 running server does that measurement itself when no limit is measured for the loaded model and context, or the one
-measured went stale or kept none. It starts only when all hold: no `memory_limit` is set; no request for 30 minutes;
+measured went stale. It starts only when all hold: no `memory_limit` is set; no request for 30 minutes;
 no other dashboard job runs; the Mac is on power and not in low power mode; and no automatic try in the last day,
 whatever its end. Each model and context has its own try and its own day of back-off, and it measures the model
 that is loaded, whichever that is. A request from an app that arrives meanwhile (from the dashboard's own search or
@@ -258,7 +258,8 @@ One server owns a saved-prompt folder: a second server started on the same `cont
 build) saves and reuses no prompts, keeps no usage counts (only the first one writes them) and says so at start; give
 each server its own `context_dir`. If the list of
 saved prompts cannot be read (a crash while it was written), it is kept as `index.json.unreadable` and rebuilt from
-the saved files, without their names and pins.
+the saved files, without their names and pins. If the drive refuses the read, saving is off until the next start and the
+files stay as they are.
 
 ### Drives and stores
 
@@ -347,8 +348,6 @@ In exact mode at temperature 0 a reply is deterministic. **BITWISE** means byte-
 | `state_precision f16` (Mistral 5 Nano and Flash) | **NUMERIC**: attention reads keys and values rounded to half |
 | `quality` other than `exact`, `experts_per_token` below 10, `tail_skip`, `late_miss` `skip` or `substitute`, `confident_above` with other knobs | **NUMERIC**: fewer or different experts per token; with `late_miss`, replies can also differ between runs |
 | `quality exact`, `experts_per_token all`, `tail_skip off`, `late_miss wait`, `confident_above` alone | **BITWISE** |
-| A request's `origami_tune.delayed_experts` (experiment, Qwen, from this Mac; [switches.md](switches.md)) | **NUMERIC**: late experts join a few layers later; replies can also differ between runs. Needs a level other than exact |
-| A request's `origami_thinking_only` (experiment) | **NUMERIC** inside the think block only, where the level applies; answer text and tool calls decode exact. On exact it changes nothing |
 | `speculation` (MTP) | **NUMERIC**: the two-token step's arithmetic differs |
 | Prompt cache reuse (a saved prompt, a chat's next turn) | **NUMERIC**: the restored part was computed in other steps than a cold run, which can round differently. Replies agree until a near tie (in a test, 1 of 6 next turns was identical to a cold run and the first token matched in all 6) |
 | Tuned `qwen_prefill_scope` | **NUMERIC**: prompt groups can use different grouped arithmetic; saved prompts are kept apart |

@@ -158,19 +158,16 @@ enum GDNExactKernels {
         }
         """#
 
-    static let stagedRowsName = "gdn_staged_rows8"
     static let stagedScanName = "gdn_staged_scan"
 
-    /// Prompt-path recurrences over staged inputs, 128 threads per threadgroup: blocks of 16 tokens of the key head's
+    /// Prompt-path recurrence over staged inputs, 128 threads per threadgroup: blocks of 16 tokens of the key head's
     /// q and k, the threadgroup's value rows of v, decay, beta and mask are fetched into registers while the block
     /// before runs and then staged in threadgroup memory, so the per-token chain reads no device memory (after
-    /// Splash's runtime/metal/kernels/prefill/gdn.metal, Apache-2.0). Same bindings, grid of `stagedThreadgroups`,
-    /// q/k/v bindings 16-byte aligned.
-    /// - `gdn_staged_rows8` (`gdn_staged_inputs`): `gdn_exact_rows8`'s arithmetic unchanged, four SIMD groups of eight
-    ///   value rows (32 rows of one head) per threadgroup. Same bits.
-    /// - `gdn_staged_scan` (`gdn_staged_scan`, contracted updates only): Splash's scan: 16 value rows per threadgroup, a
-    ///   lane owns 16 key columns of one row (eight lanes per row), state *= d and fma partials on four float4,
-    ///   (x + y) + (z + w) then three shuffle-xor steps for each dot product, no Kahan sum. Changes bits.
+    /// Splash's runtime/metal/kernels/prefill/gdn.metal, Apache-2.0). Same bindings as `gdn_exact_rows8`,
+    /// q/k/v bindings 16-byte aligned. `gdn_staged_scan` (contracted updates only) is Splash's scan: 16 value rows per
+    /// threadgroup, a lane owns 16 key columns of one row (eight lanes per row), state *= d and fma partials on four
+    /// float4, (x + y) + (z + w) then three shuffle-xor steps for each dot product, no Kahan sum. Not
+    /// `gdn_exact_rows8`'s bits.
     static let stagedSource = #"""
         template <uint Rows>
         struct GDNStaging {
@@ -205,95 +202,6 @@ enum GDNExactKernels {
                 if (tid < 16) { gates[tid] = d; gates[16 + tid] = b; masks[tid] = m; }
             }
         };
-
-        kernel void gdn_staged_rows8(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
-            device const float *v [[buffer(2)]], device const float *decay [[buffer(3)]],
-            device const float *beta [[buffer(4)]], device const float *initial [[buffer(5)]],
-            device const uint *mask [[buffer(6)]], constant uint *shape [[buffer(7)]], device float *out [[buffer(8)]],
-            uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-            threadgroup float4 keys[512], queries[512], values[128];
-            threadgroup float gates[32];
-            threadgroup uint masks[16];
-            const uint rowBase = (group * 32) % 128, row0 = group * 32 + sg * 8, hv = row0 / 128, dv0 = row0 % 128;
-            const uint tokens = shape[0], kvHead = hv / SHAPE_GDN_VALUES_PER_KEY;
-            const bool contract = shape[1] != 0;
-            float4 state[8];
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 8; ++r) {
-                state[r] = *reinterpret_cast<device const float4 *>(initial + (row0 + r) * 128 + lane * 4);
-            }
-            GDNStaging<32> staging;
-            staging.fetch(q, k, v, decay, beta, mask, 0, tokens, kvHead, hv, rowBase, tid);
-            staging.stage(keys, queries, values, gates, masks, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const threadgroup float *staged = reinterpret_cast<const threadgroup float *>(values);
-            for (uint start = 0; start < tokens; start += 16) {
-                const bool more = start + 16 < tokens;
-                if (more) staging.fetch(q, k, v, decay, beta, mask, start + 16, tokens, kvHead, hv, rowBase, tid);
-                const uint count = min(16u, tokens - start);
-                for (uint i = 0; i < count; ++i) {
-                    const uint t = start + i;
-                    const float4 kk = keys[i * 32 + lane];
-                    const float4 qq = queries[i * 32 + lane];
-                    const float d = gates[i], b = gates[16 + i];
-                    const uint m = masks[i];
-                    const uint valueBase = t * SHAPE_GDN_VALUE_HEADS * 128 + hv * 128 + dv0;
-                    if (m) {
-                        float memory[8];
-                        #pragma clang loop unroll(full)
-                        for (uint r = 0; r < 8; ++r) {
-                            memory[r] = 0.0f;
-                            {
-                                #pragma clang fp reassociate(off)
-                                #pragma clang fp contract(off)
-                                float compensation = 0.0f;
-                                #pragma clang loop unroll(full)
-                                for (uint j = 0; j < 4; ++j) {
-                                    state[r][j] = state[r][j] * d;
-                                    float product = state[r][j] * kk[j];
-                                    float corrected = product - compensation;
-                                    float next = memory[r] + corrected;
-                                    compensation = (next - memory[r]) - corrected;
-                                    memory[r] = next;
-                                }
-                            }
-                        }
-                        #pragma clang loop unroll(full)
-                        for (uint r = 0; r < 8; ++r) memory[r] = simd_sum(memory[r]);
-                        float value[8];
-                        #pragma clang loop unroll(full)
-                        for (uint r = 0; r < 8; ++r) {
-                            const float delta = (staged[i * 32 + sg * 8 + r] - memory[r]) * b;
-                            value[r] = 0.0f;
-                            #pragma clang loop unroll(full)
-                            for (uint j = 0; j < 4; ++j) {
-                                state[r][j] = contract ? fma(kk[j], delta, state[r][j]) : state[r][j] + kk[j] * delta;
-                                value[r] = contract ? fma(state[r][j], qq[j], value[r]) : value[r] + state[r][j] * qq[j];
-                            }
-                        }
-                        #pragma clang loop unroll(full)
-                        for (uint r = 0; r < 8; ++r) value[r] = simd_sum(value[r]);
-                        if (lane == 0) {
-                            #pragma clang loop unroll(full)
-                            for (uint r = 0; r < 8; ++r) out[valueBase + r] = round_bf16(value[r]);
-                        }
-                    } else if (lane == 0) {
-                        #pragma clang loop unroll(full)
-                        for (uint r = 0; r < 8; ++r) out[valueBase + r] = 0.0f;
-                    }
-                }
-                if (more) {
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    staging.stage(keys, queries, values, gates, masks, tid);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-            }
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 8; ++r) {
-                *reinterpret_cast<device float4 *>(out + tokens * SHAPE_GDN_VALUE_HEADS * 128 + (row0 + r) * 128 + lane * 4) = state[r];
-            }
-        }
 
         kernel void gdn_staged_scan(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
             device const float *v [[buffer(2)]], device const float *decay [[buffer(3)]],

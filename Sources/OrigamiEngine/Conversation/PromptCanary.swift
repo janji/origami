@@ -126,11 +126,12 @@ public enum PromptCanary {
         }
         return .unchecked
     }
-    /// The folder's index holds a saved entry.
+    /// The folder's index holds a saved entry, or may: one that cannot be read (a drive error, damage) counts.
     package static func holdsEntries(_ folder: URL) -> Bool {
-        (try? Data(contentsOf: folder.appendingPathComponent("index.json"))).flatMap {
-            try? JSONDecoder().decode(PromptCache.Index.self, from: $0)
-        }.map { !$0.entries.isEmpty } ?? false
+        do {
+            let data = try Data(contentsOf: folder.appendingPathComponent("index.json"))
+            return try !JSONDecoder().decode(PromptCache.Index.self, from: data).entries.isEmpty
+        } catch CocoaError.fileReadNoSuchFile { return false } catch { return true }
     }
 
     /// The reason code of a restore that found the prompt saved in a folder this build cannot read

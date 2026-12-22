@@ -30,12 +30,13 @@ package final class DecodeProjectionKernel {
     static func supports(width: Int, outputs: Int) -> Bool {
         let shape = ModelLayout.shape
         return [shape.hidden, shape.attentionWidth, shape.gdnInner, shape.wide].contains(width) && width % 512 == 0 && outputs > 0
-            && outputs <= 248320 && outputs % 8 == 0
+            && outputs <= shape.vocab && outputs % 8 == 0
     }
     /// Two rows also take the HC up projection (width 320, twenty active lanes); one row keeps the pinned schedule.
     static func supports(width: Int, outputs: Int, inputRows: Int) -> Bool {
         supports(width: width, outputs: outputs)
-            || (inputRows == 2 && width == ModelLayout.shape.lowRank && width % 16 == 0 && outputs % 8 == 0 && outputs <= 248320)
+            || (inputRows == 2 && width == ModelLayout.shape.lowRank && width % 16 == 0 && outputs % 8 == 0
+                && outputs <= ModelLayout.shape.vocab)
     }
     init(device: MTLDevice) throws {
         self.device = device

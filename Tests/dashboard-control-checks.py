@@ -1101,7 +1101,7 @@ SLOW = WORKER.replace("{'status': 'ready', 'queue': {'busy': False, 'queued': 0}
         'in_force': 'memory: automatic; this Mac has changed since the memory limit was measured (cut on 3 days since): run `origami tune --memory`',
         'limit_advice': {'applied': False, 'limit_bytes': None, 'measured': '2026-11-16T23:29:01Z', 'stale': 'cut on 3 days since', 'suggested_bytes': 25500000000, 'text': 'Chosen: 25.5GB'}},
     'experts_from': {'sources': [
-        {'role': 'all', 'drive': 'Models', 'state': 'reading', 'slow_reads': {'high': True, 'share': 0.31, 'hour_share': 0.2, 'bytes': 1e12},
+        {'role': 'all', 'drive': 'Models', 'state': 'reading', 'bytes': 54800000000, 'slow_reads': {'high': True, 'healthy_bytes_per_second': 110000000, 'share': 0.31, 'hour_share': 0.2, 'bytes': 1e12},
          'detail': 'The model drive read its files below a third of its own speed for 31% of its reading time. (at least 25 min for 54.8 GB).'},
         {'role': 'hot', 'drive': 'internal drive', 'state': 'building', 'progress': {'done_bytes': 12000000000, 'total_bytes': 40000000000, 'seconds_left': 600}}]}}""", 1)
 assert SLOW != WORKER
@@ -1143,7 +1143,7 @@ with tempfile.TemporaryDirectory(prefix='origami-slowed-') as temporary:
         lines = cli.splitlines()
         slowed = [i for i, line in enumerate(lines) if line.startswith('Slowed by ')]
         check(len(slowed) >= 3 and lines[slowed[0]].startswith('Slowed by Memory: Origami holds itself to 14.7 GB of the 24.1 GB') and lines[slowed[0] + 1].startswith('          Other apps hold ')
-              and any(lines[i].startswith("Slowed by The model's drive reads slowly: 31%") and 'run `origami refresh`' in lines[i + 1] and '(at least 25 min)' in lines[i + 1] for i in slowed)
+              and any(lines[i].startswith("Slowed by The model's drive reads slowly: 31%") and 'run `origami refresh`' in lines[i + 1] and '(at least 25 min for 54.8 GB, ' in lines[i + 1] for i in slowed)
               and any(lines[i].startswith('Slowed by The hot copy is still being built (12.0 GB of 40.0 GB)') and 'in about 10 min' in lines[i + 1] for i in slowed)
               and slowed[0] < min(i for i, line in enumerate(lines) if line.startswith('Live')),
               'origami status prints each condition and its fix, before the live lines: ' + repr([lines[i] for i in slowed]))
@@ -1283,6 +1283,51 @@ with tempfile.TemporaryDirectory(prefix='origami-stopped-polls-') as temporary:
         written = [(r.get('method'), r.get('path'), r.get('http_status'), r.get('error_code')) for r in rows]
         check(codes == [503] * 4 and written == [('POST', '/v1/chat/completions', 503, 'stopped')],
               'while stopped, status and health polls are not written to the request records, a refused request is: ' + repr(written))
+    except Exception:
+        log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
+    finally:
+        process.terminate()
+        try: process.wait(timeout=8)
+        except subprocess.TimeoutExpired: process.kill(); process.wait()
+        log.close()
+
+# A model process that gives no report in time (short of processor time while it reads a prompt): the front answers with
+# its last one and that one's age, then says it is unavailable.
+STALLED = WORKER.replace("    def do_GET(self):", """    def do_GET(self):
+        if pathlib.Path(os.environ['STALL_MARKER']).exists() and self.path.startswith('/v1/status'): time.sleep(60)""", 1).replace("import http.server", "import os, pathlib, time, http.server", 1)
+with tempfile.TemporaryDirectory(prefix='origami-stalled-') as temporary:
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
+    (model / 'config.json').write_text('{}')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    worker = root / 'worker.py'; worker.write_text(STALLED); worker.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+    config = root / 'config.json'
+    config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port})); config.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
+    env['ORIGAMI_TEST_WORKER'] = str(worker); env['STALL_MARKER'] = str(root / 'stall')
+    log = open(root / 'server.log', 'w+')
+    process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
+    base = f'http://127.0.0.1:{port}/'
+    def get(path):
+        try:
+            with urllib.request.urlopen(base + path, timeout=15) as response: return response.status, json.load(response)
+        except urllib.error.HTTPError as error: return error.code, json.load(error)
+        except (OSError, urllib.error.URLError): return 0, {}
+    try:
+        for _ in range(200):
+            if get('v1/dashboard')[1].get('status') == 'ready': break
+            time.sleep(.05)
+        fresh = get('v1/status')
+        (root / 'stall').touch()
+        code, status = get('v1/status')
+        page = get('v1/dashboard')[1]
+        check(fresh[0] == 200 and 'report_age_seconds' not in fresh[1] and code == 200 and status['status'] == 'ready' and 2 < status.get('report_age_seconds', 0) < 15,
+              'a model that does not answer in time is reported as it last was, with the age: ' + repr((code, status.get('status'), status.get('report_age_seconds'))))
+        check(page['status'] == 'ready' and page['report_age_seconds'] > 2 and not page['dashboard']['can_tune'], 'the dashboard too, and that never counts as idle')
+        time.sleep(12)
+        code, status = get('v1/status')
+        check(code == 503 and status['status'] == 'unavailable', 'after 15 s without a report it is unavailable: ' + repr((code, status.get('status'))))
     except Exception:
         log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
     finally:

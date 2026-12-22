@@ -2,12 +2,10 @@ import Foundation
 import Metal
 import OrigamiEngine
 
-/// `quantized_mma_one_barrier` and `quantized_mma_interleaved` against the current 64 x 64 bfloat-MMA kernel, model-free,
-/// on the kernel's own bindings and split-K partials (the reduce is shared and unchanged): one_barrier bit for bit;
-/// interleaved bounded against the current kernel and a double-precision reference, deterministic, and a row's bits
-/// independent of the other rows of its tile and dispatch. Ragged tiles, one row, split-K, groups 64 and 32, -0,
-/// large, tiny and subnormal activations and one non-finite weight group. Then GPU time per kernel, interleaved
-/// (A, B, C, ...) at the production split-K of eight Qwen prompt shapes; `measurements` (indicative only).
+/// `quantized_mma_one_barrier` against the plain 64 x 64 bfloat-MMA kernel bit for bit, and the plain kernel against a
+/// double-precision reference, model-free, on the kernel's own bindings and split-K partials (the reduce is shared and
+/// unchanged). Ragged tiles, one row, split-K, groups 64 and 32, -0, large, tiny and subnormal activations and one
+/// non-finite weight group. Then GPU time per kernel, interleaved (A, B, A, B) at the production split-K of eight Qwen prompt shapes; `measurements` (indicative only).
 package enum QuantizedMMAVariantSelfChecks {
     private static func require(_ value: @autoclosure () throws -> Bool, _ message: String) throws {
         guard try value() else { throw EngineError("quantized_mma variants: " + message) }
@@ -28,7 +26,7 @@ package enum QuantizedMMAVariantSelfChecks {
 
     private struct Fixture {
         let rows, width, outputs, group: Int
-        var x: [UInt16]
+        let x: [UInt16]
         let packed: [UInt8]
         let scales, biases: [UInt16]
     }
@@ -64,17 +62,17 @@ package enum QuantizedMMAVariantSelfChecks {
             self.device = device
             self.queue = queue
         }
-        /// `kind`: reference, one_barrier or interleaved; `extra` defines go before the kernel.
-        func pipeline(_ kind: String, group: Int, extra: String = "") throws -> MTLComputePipelineState {
-            let key = "\(kind)/\(group)/\(extra)"
+        /// `kind`: reference or one_barrier.
+        func pipeline(_ kind: String, group: Int) throws -> MTLComputePipelineState {
+            let key = "\(kind)/\(group)"
             if let cached = pipelines[key] { return cached }
             let options = MTLCompileOptions()
             options.languageVersion = .version3_1
             options.mathMode = .safe
             options.mathFloatingPointFunctions = .precise
             let state = try QuantizedTensorOpsKernel.pipeline(
-                device: device, defines: "#define QBITS 4\n#define QGROUP \(group)\n#define QFP4 0\n" + extra, options: options,
-                oneBarrier: kind == "one_barrier", interleaved: kind == "interleaved")
+                device: device, defines: "#define QBITS 4\n#define QGROUP \(group)\n#define QFP4 0\n", options: options,
+                oneBarrier: kind == "one_barrier")
             pipelines[key] = state
             return state
         }
@@ -149,63 +147,21 @@ package enum QuantizedMMAVariantSelfChecks {
             (256, 2560, 640, 64, 2), (100, 640, 2560, 64, 1), (65, 6144, 256, 64, 16), (1, 2560, 128, 64, 1),
             (64, 320, 1024, 64, 1), (100, 2048, 512, 32, 4),
         ]
-        var worst: (old: Double, new: Double, oldNew: Double, relOldNew: Double) = (0, 0, 0, 0)
         for (index, (rows, width, outputs, group, splitK)) in cases.enumerated() {
             let f = fixture(rows: rows, width: width, outputs: outputs, group: group, seed: UInt64(index + 1), special: true)
             let current = try runner.run(try runner.pipeline("reference", group: group), f, splitK: splitK)
             let oneBarrier = try runner.run(try runner.pipeline("one_barrier", group: group), f, splitK: splitK)
             try require(oneBarrier == current, "one_barrier differs at M\(rows)/K\(width)/N\(outputs)/g\(group)/s\(splitK)")
-            let interleavedState = try runner.pipeline("interleaved", group: group)
-            let interleaved = try runner.run(interleavedState, f, splitK: splitK)
-            try require(try runner.run(interleavedState, f, splitK: splitK) == interleaved, "interleaved is not deterministic")
             // Bounds: each FP32 partial is within the BF16 rounding plus FP32 accumulation of the exact sum.
             let (exact, magnitudes) = doubleReference(f, splitK: splitK)
             let accumulation = Double(width / splitK) * 0x1p-24
             for e in 0..<exact.count {
                 let old = Double(Float(bitPattern: current[e]))
-                let new = Double(Float(bitPattern: interleaved[e]))
-                try require(old.isNaN == new.isNaN && old.isInfinite == new.isInfinite, "interleaved non-finite class differs at \(e)")
                 guard old.isFinite else { continue }
                 let bound = 0x1p-8 * abs(exact[e]) + accumulation * magnitudes[e] + 0x1p-140
                 try require(abs(old - exact[e]) <= bound, "reference kernel outside the bound at \(e): \(old) / \(exact[e])")
-                try require(abs(new - exact[e]) <= bound, "interleaved outside the bound at \(e): \(new) / \(exact[e])")
-                worst.old = max(worst.old, abs(old - exact[e]) / max(magnitudes[e], 0x1p-140))
-                worst.new = max(worst.new, abs(new - exact[e]) / max(magnitudes[e], 0x1p-140))
-                worst.oldNew = max(worst.oldNew, abs(new - old))
-                if old != 0 { worst.relOldNew = max(worst.relOldNew, abs(new - old) / abs(old)) }
-            }
-            // Row independence: other rows replaced, and each row alone (one-row dispatch), give the same bits.
-            var other = f
-            var rng = RNG(state: UInt64(index + 99))
-            for r in 0..<rows where r % 3 != 0 {
-                for k in 0..<width { other.x[r * width + k] = bf16(Float(rng.below(4096)) - 2048) }
-            }
-            let mixed = try runner.run(interleavedState, other, splitK: splitK)
-            for s in 0..<splitK {
-                for r in stride(from: 0, to: rows, by: 3) {
-                    let range = ((s * rows + r) * outputs)..<((s * rows + r + 1) * outputs)
-                    try require(Array(mixed[range]) == Array(interleaved[range]), "interleaved row \(r) depends on other rows")
-                }
-            }
-            for r in [0, rows - 1] {
-                let alone = Fixture(
-                    rows: 1, width: width, outputs: outputs, group: group, x: Array(f.x[(r * width)..<((r + 1) * width)]),
-                    packed: f.packed, scales: f.scales, biases: f.biases)
-                let single = try runner.run(interleavedState, alone, splitK: splitK)
-                for s in 0..<splitK {
-                    let range = ((s * rows + r) * outputs)..<((s * rows + r + 1) * outputs)
-                    try require(
-                        Array(single[(s * outputs)..<((s + 1) * outputs)]) == Array(interleaved[range]),
-                        "interleaved row \(r) alone differs")
-                }
             }
         }
-        CheckFixtures.measurements.append([
-            "name": "quantized_mma_interleaved_error",
-            "max_error_over_product_magnitudes_reference_kernel": worst.old,
-            "max_error_over_product_magnitudes_interleaved": worst.new,
-            "max_abs_interleaved_minus_reference": worst.oldNew, "max_rel_interleaved_minus_reference": worst.relOldNew,
-        ])
         try timing(runner)
     }
 
@@ -213,9 +169,6 @@ package enum QuantizedMMAVariantSelfChecks {
     /// weights are not all cache-resident), at the production split-K of each prompt shape.
     private static func timing(_ runner: Runner) throws {
         let shapes = [(2560, 10240), (6144, 2560), (2560, 6144), (10240, 320), (2560, 12288), (320, 10240), (2560, 640), (640, 2560)]
-        let kernels: [(String, String, String)] = [
-            ("reference", "reference", ""), ("one_barrier", "one_barrier", ""), ("interleaved", "interleaved", ""),
-        ]
         let rounds = Int(ProcessInfo.processInfo.environment["ORIGAMI_MMA_TIMING_ROUNDS"] ?? "") ?? 5
         for rows in [256, 64, 100] {
             for (width, outputs) in shapes {
@@ -232,8 +185,8 @@ package enum QuantizedMMAVariantSelfChecks {
                 var times: [String: [Double]] = [:]
                 let repeats = 16
                 for _ in 0..<rounds {
-                    for (label, kind, extra) in kernels {
-                        let state = try runner.pipeline(kind, group: 64, extra: extra)
+                    for kind in ["reference", "one_barrier"] {
+                        let state = try runner.pipeline(kind, group: 64)
                         guard let command = runner.queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
                             throw EngineError("quantized_mma variants: command unavailable")
                         }
@@ -253,13 +206,13 @@ package enum QuantizedMMAVariantSelfChecks {
                         command.commit()
                         command.waitUntilCompleted()
                         guard command.status == .completed else { throw EngineError.gpu("quantized_mma timing failed", command.error) }
-                        times[label, default: []].append((command.gpuEndTime - command.gpuStartTime) * 1000 / Double(repeats))
+                        times[kind, default: []].append((command.gpuEndTime - command.gpuStartTime) * 1000 / Double(repeats))
                     }
                 }
                 var entry: [String: Any] = [
                     "name": "quantized_mma_variant_ms", "rows": rows, "width": width, "outputs": outputs, "split_k": splitK,
                 ]
-                for (label, values) in times { entry[label] = values.sorted()[values.count / 2] }
+                for (kind, values) in times { entry[kind] = values.sorted()[values.count / 2] }
                 CheckFixtures.measurements.append(entry)
             }
         }

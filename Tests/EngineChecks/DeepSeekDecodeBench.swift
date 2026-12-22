@@ -39,7 +39,7 @@ func deepSeekDecodeBench(_ arguments: [String]) throws {
     // the drive the experts are read from, opened uncached), <µs> is instead the records a MoE layer reads (the
     // layer's experts' sizes, at spread offsets): "p" as `FamilyExperts.fetch` (concurrentPerform, three parts each,
     // this thread one of the readers), "q" on lanes while this thread blocks, "r" while it spins on the count of parts
-    // read (up to <bound> µs, then blocks; 0: no bound). "p" spins as decode's fetch does unless ORIGAMI_FAMILY_SPIN=0.
+    // read (up to <bound> µs, then blocks; 0: no bound). "p" spins as decode's fetch does.
     let readArg = arguments.count > 2 ? arguments[2] : "0"
     let readMicros = UInt32(readArg.prefix { $0.isNumber }) ?? 0
     let readMode = String(readArg.drop { $0.isNumber }.prefix { !$0.isNumber })
@@ -213,8 +213,8 @@ final class DeepSeekDecodeBench {
             nonisolated(unsafe) let target = readTarget!.contents()
             let base = readCount
             readCount += records
-            // `FamilyExperts.perform`, as decode's `fetch` reads: "p" with its bound (twice the bytes at the unmeasured 2 GB/s;
-            // ORIGAMI_FAMILY_SPIN=0: blocking), "q" and "r" spinning 0 and <bound> µs.
+            // `FamilyExperts.perform`, as decode's `fetch` reads: "p" with its bound (twice the bytes at the unmeasured 2 GB/s),
+            // "q" and "r" spinning 0 and <bound> µs.
             let spin: Double? =
                 readMode == "p"
                 ? (FamilyExperts.spins ? 2 * Double(records * record) / 2e9 : nil)

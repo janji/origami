@@ -18,7 +18,7 @@ One request runs at a time; the others wait in a queue.
 | `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama model list and details |
 | `GET /v1/models`, `GET /v1/models/<id>` | the model list (`?all` lists every model) |
 | `GET /health` | `loading` (with `loading.seconds` and the model's last log line, `loading.line`), `ready`, `degraded` (the model's drive went away: `degraded` says what to do; it clears by itself when the drive is back) or `failed`, the queue and the server defaults; `stopping` or `stopped` (with a 503) after `origami stop`; `pending` while a reload waits for the current reply; `slowed_by` as in `/v1/status` |
-| `GET /v1/status` | memory (`temporarily_reduced` while the budget is below `recovery_target_bytes`, the most it may use, which it climbs to, in either mode; `last_cut`: the last cut's reason and time; `learned_start_bytes`: automatic mode's start, learned from this Mac's memory use, which it grows past as memory frees), the running request, recent requests, saved prompts, drives and the last 50 log lines (`events`), and `slowed_by`, as JSON |
+| `GET /v1/status` | `report_age_seconds` when the model gave no report within 3 s and this is its last one (at most 15 s old); memory (`temporarily_reduced` while the budget is below `recovery_target_bytes`, the most it may use, which it climbs to, in either mode; `last_cut`: the last cut's reason and time; `learned_start_bytes`: automatic mode's start, learned from this Mac's memory use, which it grows past as memory frees), the running request, recent requests, saved prompts, drives and the last 50 log lines (`events`), and `slowed_by`, as JSON |
 | `GET /v1/plan?context=&memory_limit=&expert_memory=&hot_copy=&context_dir=&quality=` | a preview of the memory plan for those settings |
 | `POST /v1/config` | saves settings for the next start (used by the dashboard) |
 | `POST /v1/stop`, `POST /v1/start` | the same as `origami stop` and `origami start` |
@@ -368,7 +368,7 @@ written (any other failed or refused one is). Useful to see what a harness
 really sends. `origami config set request_texts true` also keeps each distinct system prompt, tool
 list and whole request body once under `units/` (named by the line's `system_sha256`, `tools_sha256` and
 `body_sha256`), so a bad reply can be sent again exactly. They hold your conversations: readable by you only, kept 30
-days, at most 200 MB.
+days, at most 200 MB (the serve log says when new ones are no longer kept).
 
 ## Security
 
@@ -394,11 +394,11 @@ curl -H "Authorization: Bearer <key>" http://127.0.0.1:11439/v1/models    # or t
 - Do not expose the port through a proxy or tunnel without the key or other authentication.
 
 Slow or stuck clients cannot hold the server: the request line and headers must arrive within 10 s and the whole
-request within 30 s, a body must keep arriving at 16 KB per 5 s at least (408 otherwise), and a large upload that is
-too far behind to finish in time gives its buffer to another request that needs it (503). A client that stops reading
-a reply is dropped after 30 s without taking a byte, and its request is cancelled as if it had disconnected (the
-conversation is kept); the model never waits on it meanwhile. Another device may have at most 8 connections whose
-request has not fully arrived yet, and all other devices together 32.
+request within 30 s plus a second per 128 KB received, a body must keep arriving at 16 KB per 5 s at least (408
+otherwise), and a large upload that would need more than 30 s gives its buffer to another request that needs it (503).
+A client that stops reading a reply is dropped after 30 s without taking a byte, and its request is cancelled as if it
+had disconnected (the conversation is kept); the model never waits on it meanwhile. Another device may have at most 8
+connections whose request has not fully arrived yet, and all other devices together 32.
 
 ## Other devices on your network
 
@@ -417,7 +417,7 @@ origami config set listen lan     # prints http://<name>.local:11439/dashboard#k
   Scan it, or open the address and paste the key when the page asks (it is kept in that browser).
 - `Host` must be this Mac's `<name>.local`, its bare name or one of its addresses, so DNS rebinding still fails.
 - `origami config set lan_key off` lets every device on the network in without a key: less safe, since anyone on
-  your Wi-Fi can then use Origami and change its settings. `on` makes a new key.
+  your Wi-Fi can then use Origami, change its settings, stop it and start jobs. `on` makes a new key.
 - Traffic is plain HTTP on your network, the key included: anyone who can watch your Wi-Fi can read it
   (`origami doctor` warns). For TLS, put a proxy in front instead ([below](#tls)); from elsewhere, use a VPN. With the
   macOS firewall on, allow incoming connections for `origami` when macOS asks.

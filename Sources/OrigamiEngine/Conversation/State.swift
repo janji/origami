@@ -65,7 +65,7 @@ public struct GDNState: Sendable {
         recurrentStorage = storage
         hostRecurrent = []
     }
-    func withRecurrentBytes<Result>(_ body: (UnsafeRawBufferPointer) throws -> Result) rethrows -> Result {
+    package func withRecurrentBytes<Result>(_ body: (UnsafeRawBufferPointer) throws -> Result) rethrows -> Result {
         if let recurrentStorage { return try recurrentStorage.withBytes(body) }
         return try hostRecurrent.withUnsafeBytes(body)
     }

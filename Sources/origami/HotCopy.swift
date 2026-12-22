@@ -5,11 +5,6 @@ import OrigamiEngine
 /// and saving a change from the card (`POST v1/hot-copy`). The card names drives, not folders: Origami's data folder
 /// on its own drive, `<volume>/Origami/hot-copy` on any other.
 enum HotCopy {
-    /// A same-drive copy cannot add another drive's bandwidth, but its contiguous records may
-    /// reduce read/dispatch overhead. Keep this experiment explicit; capacity rules still apply.
-    static var sameDriveExperiment: Bool {
-        ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_SAME_DRIVE_HOT_COPY"] == "1"
-    }
     /// The card's name for a drive: "This Mac" for the internal one.
     static func shown(_ volume: Stores.Volume) -> String { volume.name == "internal drive" ? "This Mac" : volume.name }
     /// A drive's name when it is not connected: its folder under /Volumes.
@@ -18,33 +13,39 @@ enum HotCopy {
         return parts.count > 2 && parts[1] == "Volumes" ? parts[2] : shown(Stores.volume(url))
     }
 
+    /// Why no copy goes anywhere, before its folder is looked at: turned off, not needed, or a `hot_copy_dir` out of reach.
+    private static func unplaced(_ settings: Settings, resident: Bool) -> HotCopyKeeper.Place? {
+        if settings.hotCopy == 0 { return .none(state: "off", detail: "Turned off in the settings.") }
+        if let none = HotCopyKeeper.Place.unneeded(resident: resident, size: settings.hotCopy) { return none }
+        if let dir = settings.hotCopyDir {
+            if !Stores.volume(dir).mounted {
+                return .none(state: "not_connected", detail: "\(name(dir)) is not connected; reading from the model's drive only.")
+            }
+            if !Stores.answers(dir, within: 3) {
+                return .none(
+                    state: "not_allowed", detail: "macOS has not let Origami use \(name(dir)) yet; reading from the model's drive only."
+                )
+            }
+        }
+        return nil
+    }
+
     /// The copy's place for the GGUF at `model` (`routed`: its routed experts' bytes), from `hot_copy` and
     /// `hot_copy_dir`. Automatic, it starts at half the routed experts' bytes, at most 40 GB and what leaves the drive's reserve free, at
-    /// least 20 GB, and grows from the usage counts while the curve pays (`HotCopyCurve.automatic`); by default it is possible only off the model's drive and with room for 20 GB (or the size asked, if smaller)
+    /// least 20 GB, and grows from the usage counts while the curve pays (`HotCopyCurve.automatic`); it is possible only off the model's drive and with room for 20 GB (or the size asked, if smaller)
     /// that still leaves the reserve free (`HotCopyKeeper.keepFree`). A copy already there counts as room (`heldHere`).
     /// `resident`: the expert memory holds every routed expert, so an automatic copy is not built (`Place.unneeded`).
     static func place(_ settings: Settings, model: URL, key: String, routed: UInt64, resident: Bool = false) -> (
         _ heldHere: (URL) -> UInt64
     ) -> HotCopyKeeper.Place {
         { heldHere in
-            if settings.hotCopy == 0 { return .none(state: "off", detail: "Turned off in the settings.") }
-            if let none = HotCopyKeeper.Place.unneeded(resident: resident, size: settings.hotCopy) { return none }
-            if let dir = settings.hotCopyDir {
-                if !Stores.volume(dir).mounted {
-                    return .none(state: "not_connected", detail: "\(name(dir)) is not connected; reading from the model's drive only.")
-                }
-                if !Stores.answers(dir, within: 3) {
-                    return .none(
-                        state: "not_allowed", detail: "macOS has not let Origami use \(name(dir)) yet; reading from the model's drive only."
-                    )
-                }
-            }
+            if let none = unplaced(settings, resident: resident) { return none }
             let folder = FamilySetup.hotFolder(settings, key: key)
             let identity = LocalModelIdentity.familyRepresentation(source: key)
             let volume = Stores.volume(settings.hotCopyDir ?? settings.dataDir)
             let modelVolume = Stores.volume(model)
-            if volume.disk == modelVolume.disk && !sameDriveExperiment {
-                return .none(state: "not_possible", detail: "A copy on the model's own drive is disabled by default.")
+            if volume.disk == modelVolume.disk {
+                return .none(state: "not_possible", detail: "No copy is kept on the model's own drive.")
             }
             let held = heldHere(folder)
             // What idle models' copies on this drive may give counts as room (`IdleHotCopy`, taken as the copy grows).
@@ -78,18 +79,7 @@ enum HotCopy {
         HotCopyKeeper.Place
     {
         { heldHere in
-            if settings.hotCopy == 0 { return .none(state: "off", detail: "Turned off in the settings.") }
-            if let none = HotCopyKeeper.Place.unneeded(resident: resident, size: settings.hotCopy) { return none }
-            if let dir = settings.hotCopyDir {
-                if !Stores.volume(dir).mounted {
-                    return .none(state: "not_connected", detail: "\(name(dir)) is not connected; reading from the model's drive only.")
-                }
-                if !Stores.answers(dir, within: 3) {
-                    return .none(
-                        state: "not_allowed", detail: "macOS has not let Origami use \(name(dir)) yet; reading from the model's drive only."
-                    )
-                }
-            }
+            if let none = unplaced(settings, resident: resident) { return none }
             let found = Stores.scan(model: model, settings: settings)
             guard let folder = Stores.plan(model: model, settings: settings, found: found).hotCopyFolder else {
                 return .none(
@@ -152,7 +142,7 @@ enum HotCopy {
         let attached = !start.isEmpty && backend.attachHotCopies(start)
         if attached {
             for copy in start {
-                event("hot copy: \(copy.keys.count) expert records (\(OrigamiPlan.gigabytes(UInt64(copy.bytes)))) from \(copy.folder.path)")
+                event("hot copy: \(copy.keys.count) expert records (\(OrigamiPlan.gigabytes(copy.heldBytes))) from \(copy.folder.path)")
             }
         }
         let keeper = HotCopyPlaces(
@@ -419,7 +409,7 @@ enum HotCopy {
             let keep = given ?? HotCopyKeeper.keepFree(capacity: volume.total)
             let room = free > keep ? free - keep : 0
             let status =
-                volume.disk == modelDisk && !sameDriveExperiment
+                volume.disk == modelDisk
                 ? "holds all experts" : volume.disk == here ? "goes here" : room >= need ? "has room" : "too small"
             var row: [String: Any] = [
                 "drive": volume.name, "path": root.path, "free_bytes": volume.free, "room_bytes": room, "status": status,
@@ -438,7 +428,7 @@ enum HotCopy {
     }
 
     /// Saves a change from the card: `drive` (a drive's path, or `auto`) as `hot_copy_dir`, `size` (`40GB`, `auto`,
-    /// `off`) as `hot_copy`. A family model's own drive is refused unless its layout experiment is enabled. The keys saved.
+    /// `off`) as `hot_copy`. A family model's own drive is refused. The keys saved.
     /// For Qwen (`qwen`), `copy` (a drive's path) adds that drive's store (`store(forDrive:)`) to `stores`, where
     /// `origami setup` writes all experts or, beside a pack elsewhere, a further copy.
     static func save(_ body: [String: Any], settings: Settings, model: URL?, qwen: Bool = false) throws -> [String] {
@@ -456,7 +446,7 @@ enum HotCopy {
         if body["drive"] as? String == "auto" {
             changes.updateValue(nil, forKey: "hot_copy_dir")
         } else if let url = try connected("drive") {
-            if let model, Stores.volume(model).disk == Stores.volume(url).disk, !sameDriveExperiment {
+            if let model, Stores.volume(model).disk == Stores.volume(url).disk {
                 throw ServingFailure(onModelDrive, status: 409)
             }
             changes.updateValue(folder(forDrive: url, settings: settings, qwen: qwen)?.path, forKey: "hot_copy_dir")
@@ -493,7 +483,7 @@ enum HotCopy {
                 } else {
                     throw ServingFailure("each place is {\"drive\": \"/Volumes/<drive>\"} or {\"folder\": \"<full path>\"}, with a size")
                 }
-                if let model, Stores.volume(model).disk == Stores.volume(folder).disk, !sameDriveExperiment {
+                if let model, Stores.volume(model).disk == Stores.volume(folder).disk {
                     throw ServingFailure(onModelDrive, status: 409)
                 }
                 entries.append(["folder": folder.path, "size": entry["size"] as? String ?? "auto"])
@@ -562,7 +552,7 @@ enum HotCopy {
             FileManager.default.fileExists(atPath: $0.path) && (try? FileManager.default.removeItem(at: $0)) != nil
         }
     }
-    static let onModelDrive = "a hot copy on the model's own drive is disabled by default"
+    static let onModelDrive = "no hot copy is kept on the model's own drive"
 
     /// The model this server loaded, as the disk budget names it (`HotCopyKeeper.model`), once `shareDrives` ran.
     nonisolated(unsafe) static var loadedModel = ""

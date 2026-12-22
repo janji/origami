@@ -957,8 +957,8 @@ enum Storage {
         case "pack":
             guard !settings.stores.contains(where: { $0.path == move.folder }), move.folder != settings.homeStore.path else { return }
             remember(settings)
-            let listed = (try Settings.readConfig(settings.configFile)["stores"] as? [[String: Any]]) ?? []
-            try Settings.write(["stores": listed + [["path": move.folder]]], to: settings.configFile)
+            var changed = settings
+            try changed.changeStores { $0.append(.init(path: move.folder)) }
         case "hot":
             // The place that holds it follows it; a copy in a folder no longer used changes no setting.
             var target = try owner(item, settings: settings)

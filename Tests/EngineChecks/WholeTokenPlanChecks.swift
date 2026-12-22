@@ -21,7 +21,7 @@ func wholeTokenPlanConfiguration() throws {
         guard try load(object).decodeTokenPlan else { throw EngineError("Token plan flag was lost") }
         for (key, value) in [
             ("decode_token_plan", 1 as Any), ("decode_token_plan", "true" as Any),
-            ("decode_early_demand", false), ("whole_execution_schedule", false), ("gdn_resident_state", false),
+            ("decode_early_demand", false), ("whole_execution_schedule", false),
         ] {
             var candidate = object
             var changed = execution

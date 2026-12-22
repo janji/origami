@@ -26,23 +26,6 @@ func pinnedAttentionBatchPlanBounds() throws {
         do { _ = try PinnedAttention.unfusedBatchPlan(queries: rows, keys: keys) } catch is EngineError { rejected = true }
         try batchRequire(rejected, "Invalid batched attention plan accepted")
     }
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-batch-config-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func config(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-            to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    try batchRequire(!RuntimeConfiguration().batchedPinnedAttention, "Attention batching must default off")
-    try batchRequire(
-        try config(["pinned_attention": true, "batched_pinned_attention": true]).batchedPinnedAttention,
-        "Attention batching config was not wired")
-    let invalid: [[String: Any]] = [["batched_pinned_attention": true], ["batched_pinned_attention": 1]]
-    for execution in invalid {
-        var rejected = false
-        do { _ = try config(execution) } catch is EngineError { rejected = true }
-        try batchRequire(rejected, "Invalid attention batching config accepted")
-    }
 }
 
 func pinnedAttentionBatchParityAndRetirement() throws {

@@ -287,12 +287,14 @@ public enum BoundedHTTPRelay {
     }
 }
 
-/// Blocking socket ingress with monotonic, absolute deadlines: the request line and headers within `headerTimeout`, the
-/// whole request within `timeout`, both from the start; progress never resets them. While the body arrives, every
-/// `rateWindow` seconds must bring `minimumRate` bytes (or the rest of the body), so a trickled upload is cut off
-/// early. poll plus nonblocking recv avoids extending a deadline by a fresh SO_RCVTIMEO after every trickled byte.
+/// Blocking socket ingress with monotonic deadlines from the start: the request line and headers within `headerTimeout`,
+/// the whole request within `timeout` plus a second per `bodyPace` body bytes received, so large images on a slow link
+/// arrive and a body slower than that pace still ends. While the body arrives, every `rateWindow` seconds must bring
+/// `minimumRate` bytes (or the rest of the body), so a trickled upload is cut off early. poll plus nonblocking recv
+/// avoids extending a deadline by a fresh SO_RCVTIMEO after every trickled byte.
 /// `progress` gets the body bytes as they arrive.
 public enum BoundedHTTPIngress {
+    static let bodyPace = 128.0 * 1_024
     public static func receive(
         _ fd: Int32, timeout: TimeInterval = 30, headerTimeout: TimeInterval = 10, minimumRate: Int = 16 * 1_024,
         rateWindow: TimeInterval = 5, maximumHeaderBytes: Int = 32 * 1_024, maximumBodyBytes: Int = 24 * 1_024 * 1_024,
@@ -302,7 +304,6 @@ public enum BoundedHTTPIngress {
         precondition(rateWindow.isFinite && rateWindow > 0 && minimumRate >= 0)
         func nanoseconds(_ seconds: TimeInterval) -> UInt64 { UInt64(min(seconds * 1e9, Double(UInt64.max / 2))) }
         let start = DispatchTime.now().uptimeNanoseconds
-        let total = nanoseconds(timeout)
         let window = nanoseconds(rateWindow)
         var deadline = nanoseconds(min(headerTimeout, timeout))
         var decoder = BoundedHTTPRequestDecoder(maximumHeaderBytes: maximumHeaderBytes, maximumBodyBytes: maximumBodyBytes, lan: lan)
@@ -350,13 +351,15 @@ public enum BoundedHTTPIngress {
             } else if let announced = decoder.announced {
                 try headers(announced.target, announced.headers, decoder.announcedBodyBytes ?? 0)
                 checked = true
-                deadline = total
                 let arrived = request?.body.count ?? decoder.receivedBodyBytes ?? 0
                 remaining = (decoder.announcedBodyBytes ?? 0) - arrived
                 progress(arrived)
                 windowStart = DispatchTime.now().uptimeNanoseconds
                 windowBytes = 0
                 windowNeed = min(minimumRate, remaining)
+            }
+            if checked {
+                deadline = nanoseconds(timeout + Double((decoder.announcedBodyBytes ?? 0) - remaining) / bodyPace)
             }
             if let request { return request }
         }

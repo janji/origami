@@ -9,11 +9,13 @@ import Foundation
 package enum LocalModelIdentity {
     // An unreadable/non-regular source must never acquire an identity reusable after a process restart.
     private static let unavailableEpoch = UUID().uuidString
-    /// Where the change time each file had when first seen is kept (`<data_dir>/file-stamps.json`, set by the settings).
+    /// Where the change time and device number each file had when first seen are kept (`<data_dir>/file-stamps.json`,
+    /// set by the settings).
     /// A hard link made or removed (`ln`), a permission or attribute change moves a file's change time and nothing else:
     /// with this set, the change time first seen stays in the identity while path, file object, size, modification and
-    /// birth times are unchanged, so counts, saved prompts and copies keyed by it survive. A file first seen hashes its
-    /// change time as it is, as builds before this one did. Nil (checks, tools): the change time as it is now.
+    /// birth times are unchanged, so counts, saved prompts and copies keyed by it survive. So does the device number first
+    /// seen: macOS numbers drives as they attach, so a replug or a restart may change it. A file first seen hashes its
+    /// change time and device as they are, as builds before this one did. Nil (checks, tools): the change time as it is now.
     package static var stamps: URL? {
         get { stampsLock.withLock { storedStamps } }
         set { stampsLock.withLock { storedStamps = newValue } }
@@ -28,39 +30,41 @@ package enum LocalModelIdentity {
         guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             return fields(["unavailable-v1", unavailableEpoch, url.path])
         }
+        let device = String(info.st_dev)
         let held = [
-            String(info.st_dev), String(info.st_ino), String(info.st_size), String(info.st_mtimespec.tv_sec),
+            String(info.st_ino), String(info.st_size), String(info.st_mtimespec.tv_sec),
             String(info.st_mtimespec.tv_nsec), String(info.st_birthtimespec.tv_sec), String(info.st_birthtimespec.tv_nsec),
         ]
-        let changed =
-            stamps.map { firstChange(url.path, held: held, now: info.st_ctimespec, in: $0) }
-            ?? [String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
-        return fields(["local-file-incarnation-v1", url.path] + held[0..<5] + changed + held[5...])
+        let now = [String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
+        let first = stamps.map { firstSeen(url.path, held: held, device: device, changed: now, in: $0) } ?? (device: device, changed: now)
+        return fields(["local-file-incarnation-v1", url.path, first.device] + held[0..<4] + first.changed + held[4...])
     }
 
-    /// The change time `path` had when first seen with the same `held` fields, recorded now if it has none (under an
-    /// flock, so servers and commands that look at once keep one record). A record that cannot be read or written: now.
-    private static func firstChange(_ path: String, held: [String], now: timespec, in file: URL) -> [String] {
-        let current = [String(now.tv_sec), String(now.tv_nsec)]
+    /// The device number and change time `path` had when first seen with the same `held` fields, recorded now if it has
+    /// none (under an flock, so servers and commands that look at once keep one record): `device`, `held`, `changed`. A
+    /// record that cannot be read or written: the ones given.
+    private static func firstSeen(_ path: String, held: [String], device: String, changed: [String], in file: URL) -> (
+        device: String, changed: [String]
+    ) {
         func read() -> [String: [String]] {
             (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
         }
-        if let known = read()[path], known.count == held.count + 2, Array(known.prefix(held.count)) == held {
-            return Array(known.suffix(2))
+        func first(_ record: [String]?) -> (device: String, changed: [String])? {
+            guard let record, record.count == held.count + 3, Array(record[1...held.count]) == held else { return nil }
+            return (record[0], Array(record.suffix(2)))
         }
+        if let known = first(read()[path]) { return known }
         let lock = Darwin.open(file.path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard lock >= 0 else { return current }
+        guard lock >= 0 else { return (device, changed) }
         defer { Darwin.close(lock) }
         flock(lock, LOCK_EX)
         var all = read()
-        if let known = all[path], known.count == held.count + 2, Array(known.prefix(held.count)) == held {
-            return Array(known.suffix(2))
-        }
-        all[path] = held + current
+        if let known = first(all[path]) { return known }
+        all[path] = [device] + held + changed
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         try? encoder.encode(all).write(to: file, options: .atomic)
-        return current
+        return (device, changed)
     }
 
     /// Length-prefix fields so arbitrary paths cannot make two sequences have the same serialized form.

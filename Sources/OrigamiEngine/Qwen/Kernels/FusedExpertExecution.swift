@@ -118,8 +118,7 @@ public final class FusedExpertExecution {
     public init(
         arithmetic: LayerUnaryArithmetic, ledger: MemoryLedger, groupedTiled: Bool = false,
         groupedBM32: Bool = false, groupedBM32MinRows: Int = 128, scratchReuse: Bool = false,
-        groupedPrefetch: Bool = false, groupedMMAMinRows: Int = 0, groupedMMAOneBarrier: Bool = false,
-        groupedMMAInterleaved: Bool = false
+        groupedPrefetch: Bool = false, groupedMMAMinRows: Int = 0, groupedMMAOneBarrier: Bool = false
     ) throws {
         // The prefetch and MMA loaders read affine 4-bit words; NVFP4 takes the BM32 kernel.
         let affine4 = ModelLayout.experts.bits == 4 && !ModelLayout.experts.fp4
@@ -191,12 +190,10 @@ public final class FusedExpertExecution {
         mmaPipeline =
             groupedMMAMinRows > 0
             ? try QuantizedTensorOpsKernel.pipeline(
-                device: device, defines: ModelLayout.expertMetalDefines, options: options, oneBarrier: groupedMMAOneBarrier,
-                interleaved: groupedMMAInterleaved) : nil
+                device: device, defines: ModelLayout.expertMetalDefines, options: options, oneBarrier: groupedMMAOneBarrier) : nil
         if let mmaPipeline {
             guard mmaPipeline.threadExecutionWidth == 32, mmaPipeline.maxTotalThreadsPerThreadgroup >= 128,
-                mmaPipeline.staticThreadgroupMemoryLength
-                    == QuantizedMMABF16Kernel.threadgroupBytes(oneBarrier: groupedMMAOneBarrier, interleaved: groupedMMAInterleaved),
+                mmaPipeline.staticThreadgroupMemoryLength == QuantizedMMABF16Kernel.threadgroupBytes,
                 mmaPipeline.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength
             else {
                 throw EngineError("Grouped MMA pipeline exceeds the 128-thread device contract")

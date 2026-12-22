@@ -568,7 +568,7 @@ enum DashboardScript {
           if ((x = m(/^not measured yet: (.*)$/))) return "Origami will measure the best limit by itself while the Mac is idle. It has not yet, because " + x[1].replace(/ since /, " (since ") + (/ since /.test(x[1]) ? ")" : "") + ".";
           if (/^measuring automatically/.test(t)) return "Origami is measuring the best limit by itself now. A request from an app stops it.";
           if ((x = m(/^automatic measurement (stopped|did not finish)[:(]? ?(.*?)\)?; will try again tomorrow$/))) return "Origami's own measurement " + (x[1] === "stopped" ? "stopped" : "did not finish") + (x[2] ? " (" + x[2] + ")" : "") + ". It tries again tomorrow.";
-          if (/^automatic measurement found no limit/.test(t)) return "Origami's own measurement found no limit this Mac kept. It tries again tomorrow.";
+          if (/^automatic measurement found no limit/.test(t)) return "Origami's own measurement found no limit this Mac kept.";
           if ((x = m(/^automatic measurement (cancelled|ended); restoring/))) return "Origami's own measurement " + x[1] + ". The model reloads with your saved limit.";
           return "";
         };
@@ -723,6 +723,7 @@ enum DashboardScript {
         // A new reload clears the marks an earlier failed one left.
         function reloadStarted(by) {
           reloading = true; reloadBy = by; reloadAt = Date.now(); reloadSeen = false; setupFor = null;
+          clearTimeout(timer); timer = setTimeout(refresh, 1000);
           ["apply", "use-model", "notice-retry", "folders-reload", "sm-apply", "power"].forEach((id) => failed($(id), false));
         }
         // A control that cannot act now is disabled; `working` gives it its spinner, and a failed try's mark goes. The keyboard
@@ -985,6 +986,7 @@ enum DashboardScript {
           } catch (error) {}
           clearTimeout(loadFound.t);
           if (found && found.searching && foundPolls++ < 20) loadFound.t = setTimeout(() => loadFound(false, true), 3000);
+          else if (again) storageAt = 0;  // a storage map read while the search ran is incomplete
         }
         // A model set by its folder shows the folder's name.
         const named = (m) => m.origami && /^[\/~]/.test(m.origami.setting) ? m.origami.setting.replace(/\/+$/, "").split("/").pop() : m.id;
@@ -1809,6 +1811,8 @@ enum DashboardScript {
           }
           // The drives the experts are read from: one that reads far below its own speed says so, with the cure.
           const sources = from.sources || [], speeds2 = s.drive_speeds || [], drives = new Set();
+          // Names the served model: a plain `origami refresh` takes the default one.
+          const served = dashboard && dashboard.active_model, refresh = "origami refresh" + (served ? " --model " + (/^[\w.-]+$/.test(served) ? served : "'" + served.replaceAll("'", "'\\''") + "'") : "");
           for (const r of sources) {
             if (r.role === "hot" || r.role === "more" || r.state === "not_read" || drives.has(r.drive)) continue;
             drives.add(r.drive);
@@ -1822,7 +1826,7 @@ enum DashboardScript {
               : [slow && slow.busy_seconds > 0 ? "reads at its own speed" : since && since.bytes ? "" : "nothing read yet", rate ? one.format(rate) + " GB/s measured" : ""].filter(Boolean).join(" · ");
             rows.push(row(bad ? "fail" : high || due ? "warn" : "ok", "Drive", ["<b>" + esc(place(r.drive)) + "</b>", body, since ? tbs(since.bytes) + " read" : ""].filter(Boolean).join(" · "),
               bad || (slow && slow.high) ? esc(r.detail || "") : since ? esc((since.text || "").replace(/^[\d.,]+ [TG]B read s/, "S")) : "",
-              high || due ? '<button type="button" class="small" data-key="copy-refresh" data-copy-text="origami refresh">Copy the command</button>' : ""));
+              high || due ? '<button type="button" class="small" data-key="copy-refresh" data-copy-text="' + esc(refresh) + '">Copy the command</button>' : ""));
           }
           const hot = sources.find((r) => r.role === "hot");
           // The copy's drive can slow down on heavily read blocks too: a rebuilt copy is written on fresh blocks.
@@ -2328,8 +2332,9 @@ enum DashboardScript {
               if (xSavedAt != null && seq > xSavedAt) { xSavedAt = null; xPlaces = null; }
               render(last);
               if (last.dashboard) { front = true; showJob(last.dashboard.job); }
-              if (Date.now() - auxAt > 15000) { auxAt = Date.now(); loadModels(); loadFolders(); loadAccess(); loadConnect(); }
-              if (Date.now() - storageAt > (workspace === "library" ? 6000 : 20000)) { storageAt = Date.now(); loadStorage(); }
+              if (Date.now() - auxAt > 60000) { auxAt = Date.now(); loadModels(); loadFolders(); loadAccess(); loadConnect(); }
+              // A scan reads every drive: only for the view that shows it, after a change (`storageAt = 0`) or a failed one.
+              if (workspace === "library" && (!storageAt || !storageMap && Date.now() - storageAt > 20000)) { storageAt = Date.now(); loadStorage(); }
               syncSaved(); gate();
             }
             // A key that was missing or wrong now works: what the first loads could not read comes in.
@@ -2348,10 +2353,12 @@ enum DashboardScript {
           }
           finally {
             pollBusy = false; clearTimeout(timer);
-            if (!document.hidden) timer = setTimeout(refresh, failures ? Math.min(10000, 2000 * failures) : reloading ? 1000 : 2000);
+            if (!document.hidden) timer = setTimeout(refresh, failures ? Math.min(10000, 2000 * failures) : reloading ? 1000 : quiet() ? 5000 : 2000);
           }
         }
-        document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+        // Nothing moves on the page: the model is ready, with no request, reload or job.
+        const quiet = () => liveState === "ready" && !!last && !(last.requests && last.requests.current) && !(last.queue && last.queue.queued) && !last.pending && !running();
+        document.addEventListener("visibilitychange", () => { if (!document.hidden) { if (workspace === "library") storageAt = 0; refresh(); } });
         const redraw = () => { layoutArt(); drawArt(null); drawTrace(); requestAnimationFrame(drawStrip); };
         window.addEventListener("resize", () => { clearTimeout(redraw.t); redraw.t = setTimeout(redraw, 120); });
         ["context", "quality", "reasoning"].forEach((id) => $(id).addEventListener("input", () => dialMoved(id)));
@@ -2750,7 +2757,7 @@ enum DashboardScript {
         const roleName = (i) => { const bits = i.role === "pack" && /(?:q|\b)(\d)(?:_|-?bit)/i.exec(i.name + " " + (i.note || "")); return bits ? "All experts, " + bits[1] + "-bit" : roleNames[i.role] || i.role; };
         const itemName = (i) => !i.model ? i.name : i.role === "support" ? i.model + " support files" : i.role === "hot copy" && i.name === "hot" ? i.model + " hot copy" : i.name;
         async function loadStorage() {
-          if (storageLoading) return;
+          if (storageLoading) { storageAt = 0; return; }  // what changed during a scan is read by the next poll's
           storageLoading = true; gate();
           const expected = revision;
           $("storage-read").setAttribute("aria-busy", "true");
@@ -3098,7 +3105,7 @@ enum DashboardScript {
           ["run", "setup", "library", "settings", "advanced"].forEach(v => $("view-" + v).hidden = v !== view);
           if (view === "run") redraw();
           document.querySelectorAll("button[data-view]").forEach(b => { if (b.dataset.view === view) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); });
-          if (view === "library") loadStorage();
+          if (view === "library") { storageAt = Date.now(); loadStorage(); }
           if (view === "settings") { loadAccess(); loadConnect(); }
           if (view === "advanced") advShow(true);
           requestAnimationFrame(drawStrip);

@@ -68,7 +68,7 @@ public struct ExpertSourceOnlineSnapshot: Codable, Sendable {
     }
     public let settings: ExpertSourceOnlineCalibration
     public let internalSSD, externalSSD: Source
-    /// Kept for older status consumers. Mirror observations now have their own curve and are not skipped.
+    /// Kept for older status consumers. Mirror observations now have their own curve and are not skipped: always 0.
     public let hotInternalReadsSkipped: UInt64
     public let hotMirror: Source
     /// Earliest-completion selections supplied a curve; `Differing` counts adjusted curves,
@@ -99,7 +99,6 @@ public final class ExpertSourceOnlineEstimator: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var internalState = State(), externalState = State(), hotState = State()
-    private var hotSkipped: UInt64 = 0
     private var placements: UInt64 = 0, differingPlacements: UInt64 = 0
     private var demandPlacements: UInt64 = 0
     private var hedgeDelays: UInt64 = 0, hedgeDelaysDiffering: UInt64 = 0
@@ -168,13 +167,6 @@ public final class ExpertSourceOnlineEstimator: @unchecked Sendable {
         } else {
             update(&externalState)
         }
-    }
-
-    /// Legacy counter for callers that cannot identify a mirror observation.
-    public func skipHotInternalRead() {
-        lock.lock()
-        hotSkipped &+= 1
-        lock.unlock()
     }
 
     private func multipleLocked(_ source: IOSource, hotInternal: Bool = false) -> Double {
@@ -263,7 +255,7 @@ public final class ExpertSourceOnlineEstimator: @unchecked Sendable {
         }
         return .init(
             settings: settings, internalSSD: describe(.internalSSD, internalState),
-            externalSSD: describe(.externalSSD, externalState), hotInternalReadsSkipped: hotSkipped,
+            externalSSD: describe(.externalSSD, externalState), hotInternalReadsSkipped: 0,
             hotMirror: describe(.internalSSD, hotState, hotInternal: true),
             placementDecisions: placements, placementDecisionsDiffering: differingPlacements,
             hedgeDelays: hedgeDelays, hedgeDelaysDiffering: hedgeDelaysDiffering,

@@ -1,5 +1,4 @@
 import Foundation
-import Jinja
 
 /// A request's prompt token ids: normalized messages (images become markers), the `tool_choice` instruction appended
 /// to the last user turn, then the chat template. Used by request preparation and by `origami save`.
@@ -9,10 +8,7 @@ public enum ServingPrompt {
         return try encode(request, tokenizer: tokenizer, images: &images)
     }
     /// The prompt holds one image token per image (`<|image_pad|>`, or DeepSeek's); `images` receives their URLs in the same order.
-    /// `tools` replaces the request's declarations (`AttentionTelemetry.spans` renders the prompt without them).
-    public static func encode(
-        _ request: ServingRequest, tokenizer: TokenizerStack, images: inout [String], tools: [Jinja.Value]? = nil
-    ) throws -> [Int] {
+    public static func encode(_ request: ServingRequest, tokenizer: TokenizerStack, images: inout [String]) throws -> [Int] {
         var messages = try TokenizerStack.normalizeMessages(
             request.messages, images: &images, imageBlocks: tokenizer.imageToken != nil, mistral: tokenizer.mistralControls)
         let instruction: String?
@@ -30,7 +26,7 @@ public enum ServingPrompt {
                 messages.append(["role": .string("user"), "content": .string(instruction)])
             }
         }
-        return try tokenizer.encodeNormalized(messages, tools: tools ?? request.tools, reasoningEffort: request.reasoningEffort)
+        return try tokenizer.encodeNormalized(messages, tools: request.tools, reasoningEffort: request.reasoningEffort)
     }
 }
 

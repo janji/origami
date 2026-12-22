@@ -18,6 +18,7 @@ Sources/OrigamiEngine/Streaming/ expert read and cache code shared by all models
 Sources/OrigamiEngine/Qwen/      the Qwen3.8-Flash-Next engine
 Sources/OrigamiEngine/Family/    the GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk engine
 Sources/OrigamiEngine/{Conversation,Serving,Planning}/   saved prompts; HTTP, APIs, dashboard; the memory plan
+Sources/OrigamiEngine/SelfChecks/   the fixtures the engine's own self-checks share
 Sources/OrigamiEngineChecks/     checks that need engine internals; only engine-checks links them
 Sources/CExactIO/                C helpers for uncached file reads
 Tests/                           engine-checks (Tests/EngineChecks/), CLI and dashboard check scripts

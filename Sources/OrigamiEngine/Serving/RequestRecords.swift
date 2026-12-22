@@ -5,13 +5,14 @@ import Foundation
 /// share, timings, how it finished), and each system prompt and tool list once under `units/<sha256>.txt`, so the
 /// prompt a harness really sends can be studied without logging every message (with `request_texts`; also each request's
 /// body). Files are readable by the owner only; day files and units older than 30 days go, and units stop being written
-/// beyond 200 MB.
+/// beyond 200 MB, which the serve log says once.
 public final class RequestRecorder: @unchecked Sendable {
     private let folder: URL, units: URL
     private let lock = NSLock()
     private var pruned = Date.distantPast
     /// Bytes under `units/`: listed once, then counted as units are written.
     private var unitBytes: Int?
+    private var saidFull = false
 
     public init(folder: URL) throws {
         self.folder = folder
@@ -35,12 +36,21 @@ public final class RequestRecorder: @unchecked Sendable {
             self.unitBytes
             ?? ((try? fm.contentsOfDirectory(at: units, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
             .reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
-        for (hash, text) in texts where unitBytes < 200_000_000 {
+        if unitBytes < 200_000_000 { saidFull = false }
+        for (hash, text) in texts {
             let url = units.appendingPathComponent(hash + ".txt")
-            if !fm.fileExists(atPath: url.path),
-                fm.createFile(atPath: url.path, contents: Data(text.utf8), attributes: [.posixPermissions: 0o600])
-            {
+            if fm.fileExists(atPath: url.path) { continue }
+            if unitBytes >= 200_000_000 {
+                if !saidFull {
+                    HTTPRequestMetrics.dropLog(
+                        "request texts are no longer kept: \(units.path) holds 200 MB. Files older than 30 days go by themselves; delete some to keep new ones sooner"
+                    )
+                }
+                saidFull = true
+            } else if fm.createFile(atPath: url.path, contents: Data(text.utf8), attributes: [.posixPermissions: 0o600]) {
                 unitBytes += text.utf8.count
+            } else {
+                HTTPRequestMetrics.dropLog("request text not written to \(url.path)")
             }
         }
         self.unitBytes = unitBytes

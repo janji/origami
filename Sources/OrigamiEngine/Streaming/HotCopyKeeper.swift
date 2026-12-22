@@ -362,7 +362,7 @@ package final class HotCopyKeeper: @unchecked Sendable {
             // Unavailable or disabled: detach the copy, retaining its files for reuse.
             if let current, detach(current) {
                 event(
-                    "Hot copy detached (\(current.keys.count) experts, \(OrigamiPlan.gigabytes(UInt64(current.bytes)))): \(detail) Its files are kept."
+                    "Hot copy detached (\(current.keys.count) experts, \(OrigamiPlan.gigabytes(current.heldBytes))): \(detail) Its files are kept."
                 )
             }
             lock.withLock {
@@ -401,7 +401,7 @@ package final class HotCopyKeeper: @unchecked Sendable {
                 copy = found
                 since = Date()
             }
-            event("Hot copy attached again: \(found.keys.count) experts, \(OrigamiPlan.gigabytes(UInt64(found.bytes))) in \(folder.path).")
+            event("Hot copy attached again: \(found.keys.count) experts, \(OrigamiPlan.gigabytes(found.heldBytes)) in \(folder.path).")
             current = found
         }
         // Records that failed their checksum are written again from the model while idle, then a fresh open reads them.

@@ -1269,8 +1269,6 @@ public struct ServingRequest: Sendable {
     public var teacherTokens: [Int]?
     /// `origami_return_tokens`: usage carries the reply's token IDs (`origami_tokens`).
     public var returnTokens = false
-    /// `origami_attention`: usage carries the attention each message of the prompt received (`AttentionTelemetry`).
-    public var attention = false
     /// The last message is a tool result: an agent's turn, which waits behind a person's message.
     public var agentTurn = false
     /// OpenRouter `reasoning.exclude`: think, but return only the answer.
@@ -1821,15 +1819,8 @@ public struct ServingRequest: Sendable {
         // set's precision: from the token that opens a call the reply samples with it (the request's own values over both).
         let inCalls = thinking && !definitions.isEmpty ? try resolved(defaults.sampling.tools) : sampling
         let decoder = JSONDecoder()
-        let tuning = try tune(body["origami_tune"], quality: named ?? defaults.quality)
-        var resolvedQuality = named ?? defaults.quality
-        if tuning?.delayedExpertsOff == true {
-            resolvedQuality.delayedExperts = nil
-        } else if let policy = tuning?.delayedExperts {
-            resolvedQuality.delayedExperts = policy
-        }
-        // `origami_thinking_only`: the level applies inside the think block only (nothing to scope on exact).
-        if try boolean(body["origami_thinking_only"], default: false), !resolvedQuality.isExact { resolvedQuality.thinkingOnly = true }
+        let resolvedQuality = named ?? defaults.quality
+        let tuning = try tune(body["origami_tune"], quality: resolvedQuality)
         if tuning?.qwenPairProbe == true, (teacher?.count ?? 0) < 2 {
             throw ServingFailure("qwen_pair_probe requires at least two origami_teacher_tokens")
         }
@@ -1852,9 +1843,6 @@ public struct ServingRequest: Sendable {
             systemKey: systemKey(messages), statusMessages: try body["status_messages"].map { try boolean($0, default: false) },
             returnProgress: try boolean(body["return_progress"], default: false), tune: tuning)
         request.responseFormat = responseFormat
-        // `ORIGAMI_ATTENTION=1`: every request reports it unless it sets the field false.
-        request.attention = try boolean(
-            body["origami_attention"], default: ProcessInfo.processInfo.environment["ORIGAMI_ATTENTION"] == "1")
         if inCalls != sampling { request.toolCallSampling = inCalls }
         if body["origami_time_limit"] != nil {
             request.deadline = Date(timeIntervalSinceNow: try number("origami_time_limit", default: 0, range: 0...604_800))
@@ -1894,19 +1882,14 @@ public struct ServingRequest: Sendable {
         }
     }
 
-    /// Most tuner switches remain exact-only. The explicitly approximate local
-    /// experiment can be selected only on an already non-exact quality mode.
+    /// The tuner's switches are exact-only, but `qwen_prefill_scope`.
     private static func tune(_ raw: Any?, quality: QualityDial) throws -> TuneOverrides? {
         guard let raw else { return nil }
         let overrides = try TuneOverrides(json: raw)
         // An empty marker pauses background copying for a local quality comparison; no timing switches change.
-        if quality.isExact, overrides.delayedExperts != nil {
-            throw ServingFailure("delayed_experts requires dynamic, fast or fastest mode")
-        }
         // Prefill remains exact in approximate decode modes. A bounded prefill scope also forces
         // isolated prompt state, so qualification requests cannot reuse another mode's frontier.
-        let approximateKeys: Set<String> = ["delayed_experts", "family_early_delayed_reads", "qwen_prefill_scope"]
-        guard quality.isExact || Set(overrides.wire.keys).isSubset(of: approximateKeys) else {
+        guard quality.isExact || Set(overrides.wire.keys).isSubset(of: ["qwen_prefill_scope"]) else {
             throw ServingFailure("These origami_tune switches need origami_mode \"exact\"")
         }
         return overrides
@@ -2033,8 +2016,6 @@ public struct GenerationStatistics: Sendable {
     public let quality: QualityDial
     /// The reply's token IDs (`origami_return_tokens`) and its teacher-forced agreement (`origami_teacher_tokens`).
     public var outputTokens: [Int]?
-    /// `origami_attention`: the attention per message of the prompt (`AttentionTelemetry.json`).
-    public var attention: AttentionTelemetry?
     public var teacher: TeacherAgreement?
     /// Tokens inside the think block, and why the server closed it ("budget", "answer_room"), if it did.
     public var reasoningTokens: Int?
@@ -2294,7 +2275,6 @@ public enum ServingWire {
         // Exact usage keeps its exact-only bytes; any other level says which (X-Origami-Mode reports every level).
         if !stats.quality.isExact { usage["origami_mode"] = stats.quality.name(family) }
         if let tokens = stats.outputTokens { usage["origami_tokens"] = tokens }
-        if let attention = stats.attention { usage["origami_attention"] = attention.json }
         // Explicit diagnostic requests reuse already collected boundary data;
         // ordinary traffic adds neither measurement payload nor hot-path work.
         if stats.outputTokens != nil || stats.teacher != nil {

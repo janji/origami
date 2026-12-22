@@ -171,11 +171,6 @@ package final class FamilyWeights: @unchecked Sendable {
         return Matrix(buffer: try load(tensor), offset: 0, type: tensor.type, width: width, outputs: outputs, name: tensor.name)
     }
 
-    package func optionalMatrix(_ names: String..., layer: Int? = nil) throws -> Matrix? {
-        guard tensor(names, layer: layer) != nil else { return nil }
-        return try matrix(names, layer: layer)
-    }
-
     /// Any tensor decoded to f32 on the CPU (norms, biases, small tables).
     package func floats(_ names: String..., layer: Int? = nil) throws -> [Float] {
         try floats(require(names, layer: layer))
@@ -362,8 +357,6 @@ package final class FamilyExperts: @unchecked Sendable {
         package var predicted = 0, predictedRight = 0, guessIssued: [Int] = [], guessUsed: [Int] = []
         package var readAheads = 0, readAheadUsed = 0, readAheadLate = 0
         package var guessRejectedConfidence = 0, guessRejectedQueue = 0, guessRejectedDeadline = 0, guessRejectedPressure = 0
-        package var earlyBatches = 0, earlyOutstandingBatches = 0
-        package var earlyDemandBytes = 0, earlyDemandHotBytes = 0
         /// Decode misses read by `demand` before their fetch (also in `misses`).
         package var earlyDemandReads = 0
         /// Hedged demand reads (`fetch`): replicas fired (a record both drives hold whose read failed or outlasted its
@@ -524,14 +517,7 @@ package final class FamilyExperts: @unchecked Sendable {
                 "experimental": true, "enabled": false, "requested": wantsPrefetchObservations,
                 "admission_refused": observationAdmissionRefused, "reserved_bytes": 0,
             ]
-        notes["early_submission"] = [
-            "batches": counters.earlyBatches, "with_outstanding_demand": counters.earlyOutstandingBatches,
-            "demand_bytes_at_submission": counters.earlyDemandBytes,
-            "hot_demand_bytes_at_submission": counters.earlyDemandHotBytes,
-        ]
         if wantsPrefetchObservations { notes["hedge_trace"] = hedgeDecisions }
-        notes["early_submission_scope"] =
-            "cumulative; pending logical bytes by planned source at callback; fetch competitor bins remain entrance snapshots"
         return notes
     }
     /// Called once after fixed startup owners, while the mandatory expert floor is still lazy. The bounded
@@ -682,7 +668,6 @@ package final class FamilyExperts: @unchecked Sendable {
     package var hotCopySet: HotCopySet? { hot }
     private var readLatency = (hot: 0.0, gguf: 0.0)
     private var unservedHotBatches = 0, unservedGGUFBatches = 0
-    private var inDemandSubmission = false
     package private(set) var counters = Counters()
     /// Guessed records still being read, by key; their slots are reserved or being read, never a victim. `unread`: guessed records no
     /// fetch has asked for yet (true: read ahead). `guessed`: the last guess, scored by the next decode fetch of its layer
@@ -719,8 +704,8 @@ package final class FamilyExperts: @unchecked Sendable {
     private var prefetchPolicy = FamilyPrefetchPolicy()
     /// Checks only: false issues every guessed read (`FamilyPrefetchPolicy` skips none), for fixtures that count them.
     package var adaptiveGuesses = true
-    /// Reads a decode guess may begin, its best non-resident experts first (nil: all; ORIGAMI_FAMILY_PREFETCH_DEPTH).
-    package var guessDepth = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_PREFETCH_DEPTH"].flatMap { Int($0) }.map { max(0, $0) }
+    /// Reads a decode guess may begin, its best non-resident experts first (nil: all).
+    package var guessDepth: Int?
     private let guessLock = NSLock()
     /// Checks only: runs in `settle` after it kept a guess and before it looks whether its read ended, the window in
     /// which a queued read may still cancel itself.
@@ -1250,9 +1235,9 @@ package final class FamilyExperts: @unchecked Sendable {
     /// Decode waits for its reads by spinning on the serving thread (up to twice their expected time, then blocking):
     /// measured on the model-free bench with uncached reads from an external SSD (M2 Pro), a serving thread asleep
     /// while every read sleeps in the drive left the GPU about 1.9x slower on the next layers' work, and spinning kept
-    /// it at full speed and woke sooner. Timing only: the same bytes land in the same slots. ORIGAMI_FAMILY_SPIN=0
-    /// blocks, to measure another Mac; so does Low Power Mode (a core spinning through every read costs battery).
-    nonisolated(unsafe) package static var spins = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_SPIN"].map { $0 != "0" } ?? true
+    /// it at full speed and woke sooner. Timing only: the same bytes land in the same slots. Low Power
+    /// Mode blocks (a core spinning through every read costs battery).
+    nonisolated(unsafe) package static var spins = true
     /// Checks only: reads at once on the GGUF's drive and on the hot copy's, in place of 64 (a check stalls a drive).
     nonisolated(unsafe) package static var checkReadLimits: (main: Int, hot: Int)?
 
@@ -1288,7 +1273,7 @@ package final class FamilyExperts: @unchecked Sendable {
         let left: (Int) -> Bool
     }
 
-    /// `body` for 0 ..< count as demand jobs on `scheduler` (job i on `source(i)`, `bytes(i)` long), then `submitted` and
+    /// `body` for 0 ..< count as demand jobs on `scheduler` (job i on `source(i)`, `bytes(i)` long), then
     /// `meanwhile` on this thread; then waits, spinning up to `spin` seconds before it blocks. Every submitted job is
     /// joined before it returns or throws (but those
     /// `hedging` leaves): a refused submission, or a job that did not run, throws once the others ended. With `hedging`
@@ -1298,7 +1283,7 @@ package final class FamilyExperts: @unchecked Sendable {
     /// their own, which then runs `stalled` (the caller frees the slots there, never before).
     package static func perform(
         _ count: Int, on scheduler: IOScheduler, source: (Int) -> IOSource = { _ in .externalSSD },
-        bytes: (Int) -> Int = { _ in 1 }, spin: Double?, submitted: (() -> Void)? = nil,
+        bytes: (Int) -> Int = { _ in 1 }, spin: Double?,
         meanwhile: () -> Void = {}, hedging: Hedging? = nil, stall: Double? = nil, stalled: (@Sendable () -> Void)? = nil,
         _ body: @escaping @Sendable (Int) -> Void
     ) throws {
@@ -1333,10 +1318,7 @@ package final class FamilyExperts: @unchecked Sendable {
                 break
             }
         }
-        if refused == nil {
-            submitted?()
-            meanwhile()
-        }
+        if refused == nil { meanwhile() }
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, spin ?? 0) * 1e9)
         let stallAt = stall.map { DispatchTime.now() + $0 } ?? .distantFuture
         var observed = 0
@@ -1487,10 +1469,8 @@ package final class FamilyExperts: @unchecked Sendable {
     /// was cancelled is read here as a miss. Guesses not asked for and not begun are cancelled first, so their reads do
     /// not queue before these. `ready`: called once on this thread while the others are still read, with the indices
     /// (ascending) and slots of the resident records. Its error is thrown once the reads end.
-    /// `submitted` runs once on this owner after all fresh demand jobs have been submitted, including all-cold
-    /// batches. It may start a delayed expert's read ahead; it must not recursively fetch or change the cache budget.
     package func fetch(
-        layer: Int, experts: [Int], decode: Bool = false, keepingLast: Bool = false, submitted: (() -> Void)? = nil,
+        layer: Int, experts: [Int], decode: Bool = false, keepingLast: Bool = false,
         ready: (([Int], [Slot]) throws -> Void)? = nil
     ) throws -> [Slot] {
         guard let bank = banks[layer], let p = poolOf[layer] else { throw EngineError("Layer \(layer) has no routed experts") }
@@ -1552,7 +1532,7 @@ package final class FamilyExperts: @unchecked Sendable {
             do { try ready(resident, resident.map(describe)) } catch { readyError = error }
         }
         var prompt = decode ? nil : locked { policy.passed(usable(p), start: start, pool: p, core) }
-        // Reads the records of `experts[indices]` not yet placed (`first`: with `ready` and `submitted`).
+        // Reads the records of `experts[indices]` not yet placed (`first`: with `ready`).
         func readMissing(_ indices: [Int], first: Bool) throws {
             var missing: [(index: Int, slot: Int, expert: Int, ticket: ExpertSlotTicket)] = []
             try acquireMissing(
@@ -1613,10 +1593,6 @@ package final class FamilyExperts: @unchecked Sendable {
                 }
             }
             let progress = Progress(records: misses.count)
-            let tracksSubmission = first && submitted != nil
-            if tracksSubmission {
-                for job in work { progress.pendingBytes[job.part == -1 ? 0 : 1] += job.part < 0 ? bank.record : bank.bytes[job.part] }
-            }
             let queuedAt = DispatchTime.now().uptimeNanoseconds
             if decode, first, routerAwaitsDemand, routerAt > 0 {
                 routerAwaitsDemand = false
@@ -1638,7 +1614,6 @@ package final class FamilyExperts: @unchecked Sendable {
                     let scheduledSource = part == -1 ? 0 : 1
                     progress.queueSeconds[scheduledSource] += Double(begun - queuedAt) / 1e9
                     progress.jobs[scheduledSource] += 1
-                    if tracksSubmission { progress.pendingBytes[part == -1 ? 0 : 1] -= part < 0 ? bank.record : bank.bytes[part] }
                     progress.fromHot[i] = deliveredFromHot
                     progress.first[d] = min(progress.first[d], begun)
                     progress.last[d] = max(progress.last[d], ended)
@@ -1664,20 +1639,6 @@ package final class FamilyExperts: @unchecked Sendable {
                 }
             }
             let spin = spinPerByte.map { $0 * Double(misses.count * bank.record) }
-            let afterSubmission: (() -> Void)? = (first ? submitted : nil).map { callback in
-                {
-                    progress.lock.lock()
-                    let pending = progress.pendingBytes
-                    progress.lock.unlock()
-                    self.inDemandSubmission = true
-                    self.counters.earlyBatches += 1
-                    self.counters.earlyOutstandingBatches += pending.reduce(0, +) > 0 ? 1 : 0
-                    self.counters.earlyDemandBytes += pending.reduce(0, +)
-                    self.counters.earlyDemandHotBytes += pending[0]
-                    defer { self.inDemandSubmission = false }
-                    callback()
-                }
-            }
             // A batch that outlives its bound fails the request (`ExpertReadStall`); its slots stay `reading` until its
             // jobs have ended, then are freed off this thread.
             let batchBytes = work.reduce(0) { $0 + ($1.part < 0 ? bank.record : bank.bytes[$1.part]) }
@@ -1686,7 +1647,7 @@ package final class FamilyExperts: @unchecked Sendable {
                 try Self.perform(
                     work.count, on: reads, source: { work[$0].part == -1 ? .internalSSD : .externalSSD },
                     bytes: { work[$0].part < 0 ? bank.record : bank.bytes[work[$0].part] }, spin: spin,
-                    submitted: afterSubmission, meanwhile: { if first { runReady() } }, hedging: hedges?.hedging,
+                    meanwhile: { if first { runReady() } }, hedging: hedges?.hedging,
                     stall: ExpertReadStall.bound(bytes: batchBytes, bytesPerSecond: min(bandwidth.hot, bandwidth.gguf)),
                     stalled: {
                         hedges?.joinAll()
@@ -1988,7 +1949,6 @@ package final class FamilyExperts: @unchecked Sendable {
         var first = [UInt64.max, .max], last: [UInt64] = [0, 0]
         var recordFirst: [UInt64], recordLast: [UInt64], fromHot: [Bool]
         var queueSeconds = [0.0, 0.0], jobs = [0, 0]
-        var pendingBytes = [0, 0]
         let lock = NSLock()
         init(records: Int) {
             recordFirst = Array(repeating: .max, count: records)
@@ -2389,9 +2349,7 @@ package final class FamilyExperts: @unchecked Sendable {
         guard let bank = banks[layer], let p = poolOf[layer], let files = try? bank.tensors.map({ try weights.file($0.file) }) else {
             return
         }
-        // The enclosing fetch still owns awaited predictions and their error handling. Landing one here could
-        // discard its failed-read result before fetch joins it. Leave all of them to that owner.
-        if !inDemandSubmission { settle(keeping: nil) }
+        settle(keeping: nil)
         releasePins(keeping: 1)
         let e = weights.geometry.experts
         let hot = self.hot
@@ -2453,11 +2411,8 @@ package final class FamilyExperts: @unchecked Sendable {
                     continue
                 }
             }
-            // Early dispatch reuses owned storage only: no new slab or relief callback while demand readers own
-            // their targets. Current-wave stamps, busy guesses, and retained prediction records stay protected.
             var request: FamilyEviction.Request? = FamilyEviction.Request(
                 pool: p, start: lastStart, usable: usable(p), limit: limits[p], prompt: prompt, guess: true, bound: bound,
-                eligible: inDemandSubmission ? pools[p].first..<(pools[p].first + allocatedSlots(layer: layer)) : usable(p),
                 grows: ledger?.optionalGrowthAllowed != false)
             prompt = nil  // the request owns it while a victim is taken
             locked { swap(&policy.request, &request) }

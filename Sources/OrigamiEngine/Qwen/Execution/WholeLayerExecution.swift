@@ -253,7 +253,6 @@ package final class WholeLayerExecution {
         workspace s: WholeExecutionWorkspace,
         joinSelection: ((MTLCommandBuffer) throws -> MTLCommandBuffer)? = nil,
         gdnChain: GDNChain? = nil,
-        afterAttention: ((inout MTLCommandBuffer) throws -> Void)? = nil,
         activeRows: Int? = nil
     ) throws -> Pending {
         let rows = s.layout.rows
@@ -406,7 +405,6 @@ package final class WholeLayerExecution {
             try injection.encodeTile(
                 command, rows: rows, output: attentionOutput, residual: s[.residual], gates: s[.hcAInjection],
                 result: s[.afterAttention], exceptions: s[.attentionInjectionFlags])
-            try afterAttention?(&command)
             if fusedHCRow(s) {
                 try encodeHC(
                     command, weights: w.moeHC, input: s[.afterAttentionBF16], inputFP32: s[.afterAttention],

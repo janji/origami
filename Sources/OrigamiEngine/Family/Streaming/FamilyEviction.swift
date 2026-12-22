@@ -42,7 +42,7 @@ package final class FamilyEviction: ExpertSlotPolicy, ExpertSlotObserver {
         var prompt: Passed?
         /// A guess: its `Passed` bound, the slots it may take, and whether it may add a slab (not while the ledger
         /// refuses optional growth).
-        var guess = false, bound = 0, eligible: Range<Int> = 0..<0, grows = true
+        var guess = false, bound = 0, grows = true
         var stage = Stage.first
         var failure: Failure?, denied: Error?
     }
@@ -209,13 +209,13 @@ package final class FamilyEviction: ExpertSlotPolicy, ExpertSlotObserver {
             return nil
         }
         if r.guess {
-            var victim = nextPromptVictim(before: r.bound) ?? storageVictim(r.eligible, start: r.start)
+            var victim = nextPromptVictim(before: r.bound) ?? storageVictim(r.usable, start: r.start)
             guard victim >= 0 else { return nil }
             // Speculation never waits for busy slots. Without a new slab (memory pressure, a full ledger) the guess takes
             // a slot that already has one, by the same rules, so a smaller cache still reads ahead.
             if !allocated(victim, pool: p, core), !r.grows || (try? allocate(p, victim)) == nil {
                 repeat { victim = nextPromptVictim(before: r.bound) ?? -1 } while victim >= 0 && !allocated(victim, pool: p, core)
-                if victim < 0 { victim = storageVictim(r.eligible.clamped(to: allocatedSlots()), start: r.start) }
+                if victim < 0 { victim = storageVictim(r.usable.clamped(to: allocatedSlots()), start: r.start) }
                 guard victim >= 0 else { return nil }
             }
             return take(victim)

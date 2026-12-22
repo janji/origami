@@ -7,7 +7,6 @@ import Metal
 /// the routed ones in a latent width, read on demand (`FamilyExperts`). Follows llama.cpp's nemochonk graph (MIT). A
 /// prompt runs layer by layer over all its tokens, as `GLMModel` does; decode is the same code with one row.
 package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Sendable {
-    override package var attentionGroupLayers: [Int] { layers.indices.filter { layers[$0].attention != nil } }
     /// Read weights, the 3 × 3 mix (row o: the weights of each old stream in new stream o) and write weights.
     struct HC {
         let read, mix, write: [Float]
@@ -250,15 +249,11 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
     /// Clears the conversation (the per-position buffers are allocated once, for `stateCapacity` positions).
     package func reset() throws {
         resetPosition()
-        for l in 0..<g.layers where g.mixers[l] == .recurrent {
-            if gdpState[l] == nil {
-                gdpState[l] = try zeros(gdpStateCount)
-                convState[l] = try zeros(convStateCount)
-            } else {
-                memset(gdpState[l]!.contents(), 0, gdpState[l]!.length)
-                memset(convState[l]!.contents(), 0, convState[l]!.length)
-            }
+        for l in 0..<g.layers where g.mixers[l] == .recurrent && gdpState[l] == nil {
+            gdpState[l] = try zeros(gdpStateCount)
+            convState[l] = try zeros(convStateCount)
         }
+        for buffer in [gdpState, convState].flatMap(\.values) { memset(buffer.contents(), 0, buffer.length) }
         if keys.isEmpty { try allocatePositionState(stateCapacity) }
     }
     override package func positionStateBytes(at capacity: Int) -> UInt64 {
@@ -310,8 +305,8 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
 
     /// Speculative verification: runs `tokens` (2 to 8) after the conversation and returns every row's logits, each with
     /// the bits `forward([token])` one at a time gives it (the same kernels a row, decode's grouped experts per row, every
-    /// row's head; `NemoChonkVerify` checks it). Exact routing only. The state advances by all rows; `keepVerified` then
-    /// keeps the first rows the caller accepts.
+    /// row's head; `NemoChonkVerify` checks it). Exact routing only. The position advances by all rows, the recurrent state
+    /// only in `keepVerified`, which must follow with the rows the caller accepts: a block that throws leaves it as it was.
     package func verify(_ tokens: [Int]) throws -> [[Float]] {
         guard (2...8).contains(tokens.count), tokens.allSatisfy({ (0..<embed.outputs).contains($0) }) else {
             throw EngineError("A verify block takes 2 to 8 text tokens", code: "verify_unsupported")
@@ -335,7 +330,6 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
         let all = verifiedRows
         guard all > 0, (1...all).contains(rows) else { throw EngineError("Nothing verified to keep \(rows) rows of") }
         verifiedRows = 0
-        guard rows < all else { return }
         let gdp = try work("verify-gdp", 0).contents()
         let conv = try work("verify-conv", 0).contents()
         stateLock.lock()
@@ -391,8 +385,8 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
         let routed = try work("moe-in", n * h)
         let mixed = try work("mix-out", n * h)
         for (l, layer) in layers.enumerated() {
-            if n > 1 { layerProgress?(Double(l) / Double(layers.count)) }
-            guard n == 1 || shouldContinue() else {
+            if n > 1, !verifiesRows { layerProgress?(Double(l) / Double(layers.count)) }
+            guard n == 1 || verifiesRows || shouldContinue() else {
                 try flush(wait: true)
                 throw EngineError("Cancelled", code: "cancelled")
             }
@@ -766,10 +760,6 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
                     ints: [Int32(heads), Int32(headDim), Int32(indexTop), 0, 0, Int32(width), Int32(headDim), Int32.max], floats: [0],
                     grid: MTLSize(width: ((eights ? headDim / 4 : headDim) + 63) / 64, height: m, depth: depth),
                     group: MTLSize(width: 64, height: 1, depth: 1))
-                // A row that sees no more than `indexTop` positions selects them all.
-                try addAttention(
-                    scores: s, sel: picked, layer: l, heads: heads, selected: indexTop, rows: m, firstPosition: start + t,
-                    minPosition: indexTop, picks: true, group: attentionGroupLayers.firstIndex(of: l))
             }
             batch += n
         }

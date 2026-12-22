@@ -462,7 +462,6 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
     /// output, while the decode rings need one row less. So rows further back need only the layers up to that source,
     /// which keeps its own window and compressed rows for them (`feed`).
     package static func promptTail(layers: Int, lastSource: Int, window: Int) -> Int { 1 + (layers - 1 - lastSource) * (window - 1) }
-    override package var attentionGroupLayers: [Int] { Array(Set(indexSource.filter { $0 >= 0 })).sorted() }
     package var promptTail: Int? { Self.promptTail(layers: layers.count, lastSource: kvSource.last ?? -1, window: window) }
 
     /// Runs `tokens` after the conversation so far and returns the logits after the last one.
@@ -505,7 +504,7 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
             verifiedRows = tokens.count
             return rows
         } catch {
-            _ = try? flush(wait: true)
+            // The pass has ended its command and waited for the GPU (`forwardPass`).
             for (buffer, data) in groups {
                 data.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             }
@@ -762,7 +761,6 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
             }
             if kvOnly { break }
             swap(&x, &y)
-            if n == 1, routing.delayedExperts != nil { try injectDelayedExperts(at: l, streams: x, combine: comb) }
             // FFN half: its mixes give the next attention's pre-mix (prevPre); it collapses with attnPre.
             step = "layer \(l) feed-forward rows \(position)+\(n)"
             // `ffnIn` and `mixed` hold rows from `ffnLo`, so `moe` sees the rows and slices a call of them alone has.
@@ -819,8 +817,7 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
                 probability: { v in (v > 20 ? v : log1p(exp(v))).squareRoot() }, normalize: normTopK, scale: routedScale,
                 sum: { $0 + 1e-20 }, limit: swiglu,
                 next: next, keepRows: m > 1 && !returnsAllLogits && l == layers.count - 1 ? m - 1..<m : nil,
-                imageRows: imageRows.map { (layer.imageRouterBias ?? layer.routerBias, Array($0[ffnLo...])) },
-                delayedPost: post, mayDefer: n == 1 && !sourcesOnly && l + 1 < layers.count && layers[l + 1].engram == nil)
+                imageRows: imageRows.map { (layer.imageRouterBias ?? layer.routerBias, Array($0[ffnLo...])) })
             let (grid, group) = grid2(h, m)
             try kernels.dispatch(
                 encoder, "hc_expand",
@@ -959,13 +956,6 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
                 ints: [Int32(heads), Int32(d), Int32(selected), 0, 0, Int32(heads * d), Int32(d), Int32(ring)], floats: [0],
                 grid: MTLSize(width: ((eights ? d / 4 : d) + 63) / 64, height: m, depth: depth),
                 group: MTLSize(width: 64, height: 1, depth: 1))
-            if compressed {
-                // Compressed rows only (the window ring is attended by construction), offset by the ring.
-                try addAttention(
-                    scores: s, sel: picked, layer: l, heads: heads, selected: selected, rows: m, firstPosition: start + t,
-                    firstSlot: window, subtract: ring, ratio: layer.ratio, picks: layer.indexer != nil,
-                    group: attentionGroupLayers.firstIndex(of: indexSource[l]))
-            }
         }
         try ropeTail(Ref(o), layer: layer, dim: d, vectors: heads, rows: rows, first: start, inverse: true)
         // Grouped low-rank output: each group of heads through its own rows of wo_a, then wo_b.

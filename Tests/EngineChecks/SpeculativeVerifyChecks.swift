@@ -153,7 +153,8 @@ func nemochonkVerifyMatchesDecode() throws {
 
 /// `verify` against one-row decode after `prompt`: blocks of 2 to 8 of `tokens`, each row's logits byte for byte; then
 /// 5 verified and 2 kept, a decode step, 3 verified and all kept, 4 verified and 1 kept, a decode step (`rollback`'s
-/// tokens), against decode of only the kept tokens.
+/// tokens), against decode of only the kept tokens; then a block that fails at each of its GPU waits in turn, which must
+/// leave the conversation as it was.
 func verifyProblems(_ model: FamilyVerifying, prompt: [Int], tokens: [Int], rollback r: [Int]) throws -> [String] {
     func same(_ a: [Float], _ b: [Float]) -> Bool { a.withUnsafeBytes { x in b.withUnsafeBytes { y in x.elementsEqual(y) } } }
     func decoded(_ steps: [Int]) throws -> [[Float]] {
@@ -184,6 +185,21 @@ func verifyProblems(_ model: FamilyVerifying, prompt: [Int], tokens: [Int], roll
     got.append(try model.forward([r[5]]))
     for row in kept.indices where !same(got[row], expected[row]) { problems.append("after rollbacks, row \(row)") }
     if model.position != prompt.count + kept.count { problems.append("after rollbacks, position \(model.position)") }
+    for wait in 0... {
+        try model.reset()
+        _ = try model.forward(prompt)
+        model.interruptWait = wait
+        guard (try? model.verify(Array(tokens.prefix(5)))) == nil else {
+            model.interruptWait = nil
+            if wait == 0 { problems.append("the faked GPU failure did not stop the block") }
+            break
+        }
+        let left = model.position
+        let next = try kept.prefix(2).map { try model.forward([$0]) }
+        if left != prompt.count || !same(next[0], expected[0]) || !same(next[1], expected[1]) {
+            problems.append("a block that failed at wait \(wait) changed the conversation")
+        }
+    }
     return problems
 }
 
@@ -370,61 +386,4 @@ func nemochonkDrafterMatchesReference() throws {
     }
     FileHandle.standardError.write(Data("drafter vs reference: lowest row cosine \(worst)\n".utf8))
     guard worst >= 0.9999 else { throw EngineError("The drafter's block differs from the reference: lowest row cosine \(worst)") }
-}
-
-/// `origami_attention` with speculative decode on the tiny DeepSeek: oracle drafts (every 3rd wrong, up to 4 a round)
-/// give plain decode's tokens and its sums (generated mass, picks, groups, per-token rows, the counted pairs and rows)
-/// to 1e-5 relative: only the kept verify rows count.
-func deepseekAttentionWithSpeculation() throws {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-ds-attention-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: folder) }
-    let model = try tinyDeepSeek(in: folder)
-    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let prompt = (0..<22).map { 3 + $0 * 7 % 29 }
-    func reply(_ drafts: FamilyDrafts?) throws -> (tokens: [Int], sums: FamilyAttentionSums) {
-        try model.reset()
-        let sums = try FamilyAttentionSums(
-            device: device, capacity: 128, map: (0..<128).map { Int32($0 % 3) }, width: 3, tokens: 64,
-            groupLayers: model.attentionGroupLayers)
-        model.attentionSums = sums
-        defer { model.attentionSums = nil }
-        var logits = try model.forward(prompt)
-        sums.generating = true
-        let speculation = drafts.map { FamilySpeculation(model: model, drafts: $0, maximum: 4, stops: [2]) }
-        if speculation != nil { try sums.enableStaging(rows: 5) }
-        try speculation?.begin()
-        var sampler = ReferenceSampler(seed: 7)
-        var greedy = SamplingParameters()
-        greedy.temperature = 0
-        var out: [Int] = []
-        var history = prompt
-        while out.count < 30 {
-            let t = try sampler.next(logits: logits, parameters: greedy, generated: [:])
-            out.append(t)
-            if out.count == 30 { break }
-            logits = try speculation?.read(t, history: history, produced: out.count, remaining: 30 - out.count) ?? model.forward([t])
-            history.append(t)
-        }
-        try speculation?.settle()
-        sums.commitOnCPU()
-        return (out + [model.position], sums)
-    }
-    let plain = try reply(nil)
-    let before = model.speculationCounts
-    let drafted = try reply(OracleDrafts(Array(plain.tokens.dropLast()), start: prompt.count, wrong: 3, vocabulary: model.vocabulary))
-    let after = model.speculationCounts
-    var problems: [String] = []
-    if drafted.tokens != plain.tokens { problems.append("tokens differ") }
-    if after.accepted == before.accepted || after.drafted == after.accepted { problems.append("no accepted and rejected drafts") }
-    let (a, b) = (plain.sums, drafted.sums)
-    if a.row != b.row || a.pairs.gen != b.pairs.gen { problems.append("rows \(a.row)/\(b.row), pairs \(a.pairs.gen)/\(b.pairs.gen)") }
-    let sections = [("mass", 1), ("picks", 3)] + a.groupLayers.indices.map { ("group \($0)", 4 + $0) }
-    for (name, index) in sections + [("token rows", -1)] {
-        let x = index < 0 ? a.tokenMass : a.section(index)
-        let y = index < 0 ? b.tokenMass : b.section(index)
-        let worst = zip(x, y).map { abs($0 - $1) / max(1e-6, max(abs($0), abs($1))) }.max() ?? 0
-        if worst > 1e-5 || !x.contains(where: { $0 != 0 }) { problems.append("\(name): relative difference \(worst)") }
-    }
-    guard problems.isEmpty else { throw EngineError("origami_attention with speculation: " + problems.joined(separator: "; ")) }
 }

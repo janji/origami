@@ -138,7 +138,7 @@ package enum PagedCheckpointFormat {
     // Validate binary geometry before constructing any per-segment Strings.
     private static func checkTimeline(_ bytes: Data, tokens: Int) throws {
         guard bytes.count % segmentBytes == 0, bytes.count / segmentBytes <= tokens else {
-            throw EngineError("Paged checkpoint timeline record count differs")
+            throw damaged("Paged checkpoint timeline record count differs")
         }
         var end = 0
         for offset in stride(from: 0, to: bytes.count, by: segmentBytes) {
@@ -150,11 +150,11 @@ package enum PagedCheckpointFormat {
             guard start == end, (1...256).contains(count), count <= tokens - end, (count...256).contains(rows),
                 (1...256).contains(tile), phase <= 1, phase == 0 || count == 1, bytes[offset + 11] == 0
             else {
-                throw EngineError("Paged checkpoint timeline has invalid fields or gaps")
+                throw damaged("Paged checkpoint timeline has invalid fields or gaps")
             }
             end += count
         }
-        guard end == tokens else { throw EngineError("Paged checkpoint timeline does not reach frontier") }
+        guard end == tokens else { throw damaged("Paged checkpoint timeline does not reach frontier") }
     }
     package static func decodeTimeline(_ data: Data) throws -> [CheckpointSegment] {
         guard data.count % segmentBytes == 0, data.count / segmentBytes <= ModelContract.maximumContext else {
@@ -203,12 +203,14 @@ package enum PagedCheckpointFormat {
         output.append(roots)
         return (output, digest.map { String(format: "%02x", $0) }.joined())
     }
+    /// A saved image proven unusable, now and later: the code lets the prompt cache drop it (`PromptCache.forget(_:after:)`).
+    package static func damaged(_ what: String) -> EngineError { EngineError(what, code: "prompt_cache_mismatch") }
     package static func load(_ file: ExactFile, capacity: Int, maximumBytes: UInt64) throws -> Manifest {
         guard file.identity.size >= UInt64(manifestBytes(capacity: capacity)), file.identity.size <= maximumBytes else {
-            throw EngineError("Paged checkpoint file length exceeds bounds")
+            throw damaged("Paged checkpoint file length exceeds bounds")
         }
         let prefix = try file.read(offset: 0, length: 64)
-        guard prefix.prefix(8) == magic else { throw EngineError("Unsupported paged checkpoint magic") }
+        guard prefix.prefix(8) == magic else { throw damaged("Unsupported paged checkpoint magic") }
         let jsonLength = integer(prefix, at: 8, UInt64.self)
         let records = integer(prefix, at: 16, UInt64.self)
         let roots = integer(prefix, at: 24, UInt64.self)
@@ -217,7 +219,7 @@ package enum PagedCheckpointFormat {
         guard jsonLength > 0, jsonLength <= maximumJSON, records <= UInt64(capacity), roots <= UInt64(maxRoots),
             64 + jsonLength + records * UInt64(segmentBytes) + roots * 32 <= manifestBytes(capacity: capacity),
             file.identity.size == maxLayout.bytes
-        else { throw EngineError("Paged checkpoint manifest bounds differ") }
+        else { throw damaged("Paged checkpoint manifest bounds differ") }
         let json = try file.read(offset: 64, length: Int(jsonLength))
         let timeline = try file.read(offset: Int64(64 + jsonLength), length: Int(records) * segmentBytes)
         let rootData = try file.read(offset: Int64(64 + jsonLength + records * UInt64(segmentBytes)), length: Int(roots) * 32)
@@ -227,16 +229,16 @@ package enum PagedCheckpointFormat {
         hash.update(data: timeline)
         hash.update(data: rootData)
         let digest = Data(hash.finalize())
-        guard digest == prefix.suffix(32) else { throw EngineError("Paged checkpoint manifest checksum mismatch") }
+        guard digest == prefix.suffix(32) else { throw damaged("Paged checkpoint manifest checksum mismatch") }
         let header = try JSONDecoder().decode(Header.self, from: json)
         try header.identity.validate()
         try header.frontier.validate()
         guard header.version == 2, header.byteOrder == "little", header.capacity == capacity else {
-            throw EngineError("Paged checkpoint version/capacity differs")
+            throw damaged("Paged checkpoint version/capacity differs")
         }
         let expected = try layout(capacity: capacity, tokens: header.frontier.consumedTokenCount, hasLogits: header.hasLogits)
         guard header.sections == expected.sections, header.sections.reduce(0, { $0 + $1.pages }) == Int(roots) else {
-            throw EngineError("Paged checkpoint tensor slots, lengths or roots differ")
+            throw damaged("Paged checkpoint tensor slots, lengths or roots differ")
         }
         try checkTimeline(timeline, tokens: header.frontier.consumedTokenCount)
         try file.validateIdentity()

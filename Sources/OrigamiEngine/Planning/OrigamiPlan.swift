@@ -374,7 +374,7 @@ public struct OrigamiPlan: Sendable {
                 : (String(format: ", about %.1f at %dK", decode, k), String(format: ", a %dK one about %.0f", k, max(1, minutes)))
             return String(
                 format: "Above %dK on this Mac the context's key/value cache is kept in a file on disk, not in memory. "
-                    + "Measured on an M2 Pro 32 GB: replies at 1.8 tokens/s at 256K and 1.5–2.6 after 30K (5.6–6.3 in memory)%@; "
+                    + "Reference figures from one M2 Pro with 32 GB, not this Mac: replies at 1.8 tokens/s at 256K and 1.5–2.6 after 30K (5.6–6.3 in memory)%@; "
                     + "a full 256K prompt took 67 minutes to read%@; it needs about %.0f GB free on the data folder's drive%@, "
                     + "and each reply's save is up to %.1f GB (6.8 GB at 259K tokens, 40–115 s).",
                 inMemory / 1024, scaled.0, scaled.1, Double(diskNeeded) / 1e9,

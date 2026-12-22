@@ -16,48 +16,6 @@ private func gdnInputEqual(_ actual: [Float], _ expected: [Float], _ label: Stri
     }
 }
 
-func gdnBufferRegionConfiguration() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-gdn-region-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func load(_ values: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": values]).write(to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    let valid: [String: Any] = ["gdn_buffer_region": true, "pinned_rms": true, "gdn_resident_state": true]
-    try gdnInputRequire(try !load([:]).gdnBufferRegion && load(valid).gdnBufferRegion, "GDN region is not opt-in")
-    for (key, value) in [
-        ("pinned_rms", false as Any), ("gdn_resident_state", false as Any),
-        ("gdn_buffer_region", 1 as Any), ("gdn_buffer_region", "true" as Any),
-    ] {
-        var invalid = valid
-        invalid[key] = value
-        try gdnInputReject { _ = try load(invalid) }
-    }
-}
-
-func gdnInputCompositionConfiguration() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-gdn-inputs-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func load(_ values: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": values]).write(to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    let valid: [String: Any] = [
-        "gdn_input_composition": true, "pinned_dense": true,
-        "resident_tensor_bytes": 30_000_000, "dense_resident_bytes": 2_000_000,
-    ]
-    try gdnInputRequire(try !load([:]).gdnInputComposition && load(valid).gdnInputComposition, "GDN quartet default or flag differs")
-    for (key, value) in [
-        ("pinned_dense", false as Any),
-        ("resident_tensor_bytes", 0 as Any), ("dense_resident_bytes", 0 as Any),
-        ("gdn_input_composition", 1 as Any), ("gdn_input_composition", "true" as Any),
-    ] {
-        var invalid = valid
-        invalid[key] = value
-        try gdnInputReject { _ = try load(invalid) }
-    }
-}
-
 func gdnInputCompositionActualRowsAndJoinedOwnership() throws {
     let ledger = try MemoryLedger(ceiling: 220_000_000, transientMargin: 1)
     let fixture = try ledger.reserve(bytes: 128 * 1024 * 1024, category: "gdn_input_test_fixture")
@@ -156,30 +114,4 @@ func gdnInputCompositionActualRowsAndJoinedOwnership() throws {
     }
     try ledger.release(fixture)
     try gdnInputRequire(ledger.snapshot().reserved == 0, "GDN quartet destruction retained reservations")
-}
-
-func gdnDeviceBlockConfiguration() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-gdn-block-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func load(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-            to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    let valid: [String: Any] = [
-        "gdn_device_block": true, "gdn_input_composition": true, "gdn_buffer_region": true,
-        "pinned_dense": true, "pinned_rms": true, "pinned_unary": true, "pinned_reductions": true,
-        "fused_gdn_preparation": true, "gdn_resident_state": true, "resident_tensor_bytes": 40_000_000, "dense_resident_bytes": 2_000_000,
-    ]
-    try gdnInputRequire(try !load([:]).gdnDeviceBlock && load(valid).gdnDeviceBlock, "GDN block must be explicit")
-    for key in ["gdn_input_composition", "gdn_buffer_region", "fused_gdn_preparation", "pinned_unary", "pinned_reductions"] {
-        var bad = valid
-        bad[key] = false
-        try gdnInputReject { _ = try load(bad) }
-    }
-    for value: Any in [1, "true"] {
-        var bad = valid
-        bad["gdn_device_block"] = value
-        try gdnInputReject { _ = try load(bad) }
-    }
 }

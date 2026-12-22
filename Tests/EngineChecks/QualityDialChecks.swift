@@ -90,6 +90,11 @@ private func qualityDialLevelsAndKnobs() throws {
             && QualityDial.level("FAST") == nil && QualityDial.level("custom") == nil, "Level lookup differs")
     try require(QualityDial.levels.dropFirst().allSatisfy { !$0.dial.isExact }, "A non-exact level is exact")
     try require(QualityDial.levels.allSatisfy { $0.dial.name == $0.name }, "A level's dial does not name it")
+    // Saved conversations and prompts are matched on these (timeline epochs).
+    try require(
+        Dictionary(uniqueKeysWithValues: QualityDial.levels.map { ($0.name, $0.dial.signature) }) == [
+            "exact": "", "dynamic": "t0.1m-c0.9", "fast": "t0.1m", "fastest": "t0.1m-skip", "dynamic-fastest": "t0.1m-skip-c0.9",
+        ], "A level's signature changed")
     let custom = QualityDial(expertsPerToken: 6, tailSkip: 0.05, tailSkipMissesOnly: true, lateMiss: .substitute)
     try require(
         custom.name == "custom" && custom.signature == "k6-t0.05m-substitute" && custom.dropsExperts
@@ -118,17 +123,14 @@ private func qualityDialLevelsAndKnobs() throws {
     try require(decoded == custom, "Dial JSON round trip differs")
 }
 
-/// A level a model runs with other knobs keeps an experimental delayed policy, and custom knobs run as set.
+/// A model that does not offer fastest runs fast in its place, and custom knobs run as set.
 private func qualityDialOfferedPerModel() throws {
     let custom = QualityDial(expertsPerToken: 6, lateMiss: .skip)
-    var delayed = QualityDial.level("fastest")!
-    delayed.delayedExperts = try DelayedExpertPolicy().validated()
-    var expected = QualityDial.level("fast")!
-    expected.delayedExperts = delayed.delayedExperts
+    let fastest = QualityDial.level("fastest")!
     try require(
-        custom.offered(by: .glm) == custom && delayed.offered(by: .glm) == expected && delayed.offered(by: .qwen) == delayed
-            && custom.name(.deepseek) == "custom" && delayed.name(.glm) == "fast",
-        "Custom knobs or a delayed policy changed")
+        custom.offered(by: .glm) == custom && fastest.offered(by: .glm) == QualityDial.level("fast")! && fastest.offered(by: .qwen) == fastest
+            && custom.name(.deepseek) == "custom" && fastest.name(.glm) == "fast",
+        "Custom knobs or a model's own level changed")
     try require(
         QualityDial.offeredByModel
             == "exact or a quicker level the model offers (Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast; NemoChonk: dynamic, fast, fastest)",
@@ -314,6 +316,10 @@ private func qualityDialRequestSurfaces() throws {
     let teacher = try parse(["origami_teacher_tokens": [1, 2, 3], "origami_return_tokens": true])
     try require(
         teacher.teacherTokens == [1, 2, 3] && teacher.returnTokens && parse([:]).teacherTokens == nil, "Teacher tokens were not parsed")
+    // A field this version does not know, as 3.5.2's `origami_attention` is now, is ignored whatever it holds.
+    try require(
+        !refuses { _ = try parse(["origami_attention": true]) } && !refuses { _ = try parse(["origami_attention": "yes"]) },
+        "The removed origami_attention refused a request")
     for bad in [[] as [Any], [1, -2], [1, true], ["1"], [1.5]] as [Any] {
         try require(refuses { try parse(["origami_teacher_tokens": bad]) }, "Teacher tokens \(bad) were accepted")
     }

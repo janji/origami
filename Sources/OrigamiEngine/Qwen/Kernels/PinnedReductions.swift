@@ -298,30 +298,6 @@ public final class PinnedReductions {
         }
     }
 
-    /// Identical width10 row-one softmax dispatch for a caller-owned decode
-    /// region. No input conversion or altered reduction/unary policy occurs.
-    /// The caller joins and validates finite nonnegative weights before use.
-    package func encodeRouterSoftmax10(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer) throws {
-        guard input.device.registryID == device.registryID, output.device.registryID == device.registryID,
-            input.length >= ModelLayout.shape.expertsPerToken * 4, output.length >= ModelLayout.shape.expertsPerToken * 4,
-            input !== output,
-            command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
-            softmaxPipeline.maxTotalThreadsPerThreadgroup >= 32
-        else {
-            throw EngineError("Invalid encoded router softmax geometry")
-        }
-        let encoder = try computeEncoder(command)
-        encoder.setComputePipelineState(softmaxPipeline)
-        encoder.setBuffer(input, offset: 0, index: 0)
-        encoder.setBuffer(output, offset: 0, index: 1)
-        let shape: [UInt32] = [UInt32(ModelLayout.shape.expertsPerToken), 0]
-        shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 2) }
-        encoder.dispatchThreadgroups(
-            MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
-        encoder.endEncoding()
-    }
-
     /// Same per-row width10 reduction as softmax(rows:width:), with the
     /// original32-thread group and no host activation boundary.
     package func encodeRouterRows(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer, rows: Int) throws {

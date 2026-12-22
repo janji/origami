@@ -329,8 +329,6 @@ full list is section 7 of the [3.3.9 roadmap](https://github.com/janji/origami/b
 
 - Testing on other Macs: 16 and 24 GB under real load, M1, M5, 64 GB or more.
 - Mixing exact and low-bit experts in one reply, and speculative decoding, where they pay.
-- Testing the same-drive hot copy (`ORIGAMI_FAMILY_SAME_DRIVE_HOT_COPY`) on a Mac whose models and copy share one
-  drive ([switches.md](switches.md)).
 - Smaller speed-ups that still need measuring: kernel fusions, GPU keep-alive power use.
 
 Also planned: a signed binary and a Homebrew tap, and built-in TLS

@@ -95,8 +95,6 @@ public struct ModelGeometry: Codable, Sendable, Equatable {
     public var expertGated: Bool { family != .nemochonk }
     /// A routed expert's matrices in record order (`blk.L.ffn_<part>_exps.weight`).
     public var expertParts: [String] { expertGated ? ["gate", "up", "down"] : ["up", "down"] }
-    /// Weights in one routed expert.
-    public var expertParameters: Int { (expertGated ? 3 : 2) * expertInput * expertWidth }
     public func int(_ key: String) -> Int? { values[key].map { Int($0) } }
 
     /// A missing or out-of-range value in a checkpoint of a known family: it cannot be planned or run.

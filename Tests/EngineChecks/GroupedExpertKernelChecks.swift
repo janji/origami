@@ -42,15 +42,12 @@ func groupedExpertTiledConfigurationRequiresItsExecutionPath() throws {
     }
     try groupedTiledRequire(try !load([:]).groupedExpertTiled, "Grouped tiled kernel must default off")
     let valid: [String: Any] = [
-        "expert_mode": "slabPackedPreferred", "fused_experts": true, "simd_matrix": true,
-        "grouped_expert_prefill": true, "grouped_expert_tiled": true,
+        "expert_mode": "slabPackedPreferred", "simd_matrix": true, "grouped_expert_tiled": true,
     ]
     try groupedTiledRequire(try load(valid).groupedExpertTiled, "Grouped tiled option was lost")
-    for key in ["fused_experts", "simd_matrix", "grouped_expert_prefill"] {
-        var invalid = valid
-        invalid[key] = false
-        try groupedTiledReject { _ = try load(invalid) }
-    }
+    var without = valid
+    without["simd_matrix"] = false
+    try groupedTiledReject { _ = try load(without) }
     for value in [1, "true"] as [Any] {
         var invalid = valid
         invalid["grouped_expert_tiled"] = value

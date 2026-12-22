@@ -5,7 +5,9 @@ func httpRequestLifecycleChecks() throws {
     func require(_ condition: Bool, _ message: String) throws {
         if !condition { throw EngineError("Request lifecycle: " + message) }
     }
-    let metrics = HTTPRequestMetrics(scope: "fixture")
+    final class Rows: @unchecked Sendable { var rows: [[String: Any]] = [] }  // appended by the one writer, read after flush
+    let written = Rows()
+    let metrics = HTTPRequestMetrics(scope: "fixture", record: { written.rows.append($0) })
     let row = metrics.begin(requestID: "same-request-123")
     row.mark("queue_start")
     row.mark("queue_end")
@@ -21,17 +23,13 @@ func httpRequestLifecycleChecks() throws {
     }
     guard group.wait(timeout: .now() + 5) == .success else { throw EngineError("Lifecycle finish race did not join") }
     let snapshot = metrics.snapshot
-    let recent = snapshot["recent"] as? [[String: Any]] ?? []
+    try require(metrics.flush(timeout: 5), "the row was not written")
+    let recent = written.rows
     try require(
         snapshot["arrivals"] as? UInt64 == 1 && snapshot["finished"] as? UInt64 == 1 && recent.count == 1, "finish is not exactly once")
     try require(recent[0]["outcome"] as? String == "cancelled" && recent[0]["completion_tokens"] as? Int == 7, "partial failure lost")
     try require(recent[0]["queue_seconds"] as? Double != nil && recent[0]["service_seconds"] as? Double != nil, "stage intervals missing")
     try require(recent[0]["request_id"] as? String == "same-request-123", "correlation changed")
-    for _ in 0..<60 {
-        let next = metrics.begin()
-        metrics.finish(next, outcome: "ingress_rejected")
-    }
-    try require((metrics.snapshot["recent"] as? [[String: Any]])?.count == 50, "history is not bounded")
     let invalid = HTTPRequestLifecycle(scope: "fixture", requestID: "bad\r\nheader")
     try require(!invalid.id.contains("\r") && !invalid.id.contains("\n"), "unsafe correlation accepted")
     let control = GenerationControl()
@@ -121,16 +119,11 @@ private func httpRequestMetricsPersistenceChecks() throws {
     try require(
         lines.count == 3 && lines[0].contains("request overflow") && lines[0].contains("queue is full")
             && lines[1].contains("request oversize") && lines[1].contains("over the 2048-byte limit")
-            && lines[2].contains("request invalid") && lines[2].contains("not valid JSON"), "drops were not logged: \(lines)")
+            && lines[2].contains("request invalid") && lines[2].contains("not valid JSON in [\"fixture\"]"),
+        "drops were not logged: \(lines)")
     try require(blocked["sink_calls_returned"] as? UInt64 == 0 && !metrics.flush(timeout: 0), "blocked sink falsely reported completion")
-    try require(
-        metrics.snapshot["finished"] as? UInt64 == 6 && (metrics.snapshot["recent"] as? [[String: Any]])?.count == 6,
-        "persistence drops lost live request observations")
+    try require(metrics.snapshot["finished"] as? UInt64 == 6, "persistence drops lost live request observations")
     try require(JSONSerialization.isValidJSONObject(metrics.snapshot), "invalid producer field poisoned live status JSON")
-    let invalidRow = (metrics.snapshot["recent"] as? [[String: Any]])?.last
-    try require(
-        invalidRow?["fixture"] is NSNull && invalidRow?["invalid_metric_fields"] as? [String] == ["fixture"],
-        "invalid metric was not explicitly marked missing")
     sink.release.signal()
     try require(metrics.flush(timeout: 5), "accepted records did not drain")
     try require(sink.recorded == ["first", "second", "third"], "accepted FIFO records changed or dropped rows were sent")
@@ -140,9 +133,10 @@ private func httpRequestMetricsPersistenceChecks() throws {
             && drained["queued_json_bytes"] as? Int == 0 && drained["active_json_bytes"] as? Int == 0, "drain diagnostics did not settle")
     finish(metrics, "later")
     try require(metrics.flush(timeout: 5) && sink.recorded.last == "later", "writer did not resume after an empty burst")
-    // A poll that succeeded, or was answered 503 only because the server is stopped, is seen live but not written; one
+    // A poll that succeeded, or was answered 503 only because the server is stopped, is counted but not written; one
     // refused for another reason is written.
     finish(metrics, "poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 200])
+    finish(metrics, "dashboard", fields: ["method": "GET", "path": "/v1/dashboard", "http_status": 200])
     finish(metrics, "health", fields: ["method": "GET", "path": "/health", "http_status": 200])
     finish(metrics, "refused-poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 503])
     finish(metrics, "stopped-poll", fields: ["method": "GET", "path": "/v1/status", "http_status": 503, "error_code": "stopped"])
@@ -151,9 +145,8 @@ private func httpRequestMetricsPersistenceChecks() throws {
     finish(
         metrics, "stopped-reply", fields: ["method": "POST", "path": "/v1/chat/completions", "http_status": 503, "error_code": "stopped"])
     try require(
-        metrics.flush(timeout: 5) && sink.recorded.suffix(4) == ["later", "refused-poll", "busy-poll", "stopped-reply"]
-            && (metrics.snapshot["recent"] as? [[String: Any]])?.contains { $0["request_id"] as? String == "stopped-health" } == true,
-        "a successful or stopped poll was written, another refused one or a refused request was not, or the live list lost one: \(sink.recorded)"
+        metrics.flush(timeout: 5) && sink.recorded.suffix(4) == ["later", "refused-poll", "busy-poll", "stopped-reply"],
+        "a successful or stopped poll was written, or another refused one or a refused request was not: \(sink.recorded)"
     )
 
     // Byte capacity is independent of record count: one ~3KB row fits, a second does not, with ten count slots.

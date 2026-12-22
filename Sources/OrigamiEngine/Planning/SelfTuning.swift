@@ -1,8 +1,8 @@
 import Foundation
 
 /// `origami_tune`: execution switches a request from this Mac's own tools (benchmarks, `origami tune`'s requests, which
-/// send it empty) may set for itself alone. Only these keys, only with `origami_mode: exact` except explicit
-/// delayed-expert experiments; the front refuses the field from other devices.
+/// send it empty) may set for itself alone. Only these keys, only with `origami_mode: exact` (but
+/// `qwen_prefill_scope`); the front refuses the field from other devices.
 public struct TuneOverrides: Sendable, Equatable {
     /// Qwen: the GPU keep-alive spin for this reply.
     public var gpuKeepAlive: Bool?
@@ -13,20 +13,14 @@ public struct TuneOverrides: Sendable, Equatable {
     /// GLM and DeepSeek: a prompt call shorter than `readAheadRows` reads the next layer's picked experts ahead (3.3.5;
     /// test windows compare it off, then this key goes).
     public var familyShortReadAhead: Bool?
-    /// Start a selected delayed expert's read during the immediate batch. Has no effect without delayedExperts.
-    public var familyEarlyDelayedReads: Bool?
     /// Prompt grouping within already reserved memory; compute tiles and family slices keep their existing size.
     public var qwenPrefillScope: Int?
     public var familyPrefillSlices: Int?
     /// Local diagnostic only: target verifier cost without loading a drafter.
     public var qwenPairProbe: Bool?
-    /// Approximate-only replacement for eligible skipped contributions.
-    public var delayedExperts: DelayedExpertPolicy?
-    public var delayedExpertsOff = false
     public init(
         gpuKeepAlive: Bool? = nil, familyPrefetch: Bool? = nil, familyPrefetchDepth: Int? = nil, familySpin: Bool? = nil,
-        qwenPrefillScope: Int? = nil, familyPrefillSlices: Int? = nil,
-        familyEarlyDelayedReads: Bool? = nil, familyShortReadAhead: Bool? = nil
+        qwenPrefillScope: Int? = nil, familyPrefillSlices: Int? = nil, familyShortReadAhead: Bool? = nil
     ) {
         self.gpuKeepAlive = gpuKeepAlive
         self.familyPrefetch = familyPrefetch
@@ -34,16 +28,18 @@ public struct TuneOverrides: Sendable, Equatable {
         self.familySpin = familySpin
         self.qwenPrefillScope = qwenPrefillScope
         self.familyPrefillSlices = familyPrefillSlices
-        self.familyEarlyDelayedReads = familyEarlyDelayedReads
         self.familyShortReadAhead = familyShortReadAhead
     }
     public static let keys = [
         "gpu_keepalive", "family_prefetch", "family_prefetch_depth", "family_spin",
-        "family_early_delayed_reads", "qwen_prefill_scope", "family_prefill_slices",
-        "qwen_pair_probe", "delayed_experts", "family_short_read_ahead",
+        "qwen_prefill_scope", "family_prefill_slices",
+        "qwen_pair_probe", "family_short_read_ahead",
     ]
-    /// Switches the H3 screen retired: accepted with any value and ignored, so a request that still names one keeps working.
-    public static let retiredKeys = ["family_arriving_first", "family_engram_overlap", "expert_admission", "qwen_arriving_first"]
+    /// Removed switches: accepted with any value and ignored, so a request that still names one keeps working.
+    public static let retiredKeys = [
+        "family_arriving_first", "family_engram_overlap", "expert_admission", "qwen_arriving_first",
+        "delayed_experts", "family_early_delayed_reads",
+    ]
     /// Whether a request body sets `origami_tune` (the front refuses it from other devices). Parsed as the server will parse
     /// it: a JSON escape spells the key without its bytes (`origami\u005ftune`).
     public static func requested(in body: Data) -> Bool {
@@ -68,48 +64,7 @@ public struct TuneOverrides: Sendable, Equatable {
         familyPrefetch = try flag("family_prefetch")
         familySpin = try flag("family_spin")
         familyShortReadAhead = try flag("family_short_read_ahead")
-        familyEarlyDelayedReads = try flag("family_early_delayed_reads")
         qwenPairProbe = try flag("qwen_pair_probe")
-        if let value = object["delayed_experts"] {
-            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
-                if number.boolValue { delayedExperts = try DelayedExpertPolicy().validated() } else { delayedExpertsOff = true }
-            } else if let fields = value as? [String: Any] {
-                let keys: Set<String> = ["version", "max_mass", "max_expert_mass", "max_experts", "max_layers_late", "early_demand"]
-                guard Set(fields.keys).isSubset(of: keys) else { throw ServingFailure("Unknown delayed expert policy field") }
-                func number(_ name: String, _ fallback: Double) throws -> Double {
-                    guard let value = fields[name] else { return fallback }
-                    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else {
-                        throw ServingFailure("delayed_experts.\(name) must be a finite number")
-                    }
-                    return n.doubleValue
-                }
-                let version = try number("version", 1)
-                // Version 2's defaults: no mass cap, four pending, two layers late (`DelayedExpertPolicy.version2`).
-                let defaults = version == 2 ? DelayedExpertPolicy.version2() : DelayedExpertPolicy()
-                let count = try number("max_experts", Double(defaults.maximumExperts))
-                let late = try number("max_layers_late", Double(defaults.maximumLayersLate))
-                guard let version = Int(exactly: version), let count = Int(exactly: count), let late = Int(exactly: late) else {
-                    throw ServingFailure("Delayed expert version, count and layers must be integers")
-                }
-                var earlyDemand = false
-                if let value = fields["early_demand"] {
-                    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
-                        throw ServingFailure("delayed_experts.early_demand must be true or false")
-                    }
-                    earlyDemand = flag.boolValue
-                }
-                do {
-                    delayedExperts = try DelayedExpertPolicy(
-                        version: version,
-                        maximumMass: number("max_mass", defaults.maximumMass),
-                        maximumExpertMass: number("max_expert_mass", defaults.maximumExpertMass),
-                        maximumExperts: count, maximumLayersLate: late, earlyDemand: earlyDemand
-                    ).validated()
-                } catch { throw ServingFailure(String(describing: error)) }
-            } else {
-                throw ServingFailure("origami_tune.delayed_experts must be boolean or a bounded policy object")
-            }
-        }
         if let value = object["family_prefetch_depth"] {
             if value as? String == "all" {
                 familyPrefetchDepth = -1
@@ -140,20 +95,9 @@ public struct TuneOverrides: Sendable, Equatable {
         if let familyPrefetchDepth { object["family_prefetch_depth"] = familyPrefetchDepth < 0 ? "all" as Any : familyPrefetchDepth }
         if let familySpin { object["family_spin"] = familySpin }
         if let familyShortReadAhead { object["family_short_read_ahead"] = familyShortReadAhead }
-        if let familyEarlyDelayedReads { object["family_early_delayed_reads"] = familyEarlyDelayedReads }
         if let qwenPrefillScope { object["qwen_prefill_scope"] = qwenPrefillScope }
         if let familyPrefillSlices { object["family_prefill_slices"] = familyPrefillSlices }
         if let qwenPairProbe { object["qwen_pair_probe"] = qwenPairProbe }
-        if delayedExpertsOff {
-            object["delayed_experts"] = false
-        } else if let policy = delayedExperts {
-            object["delayed_experts"] =
-                [
-                    "version": policy.version, "max_mass": policy.maximumMass,
-                    "max_expert_mass": policy.maximumExpertMass, "max_experts": policy.maximumExperts,
-                    "max_layers_late": policy.maximumLayersLate, "early_demand": policy.earlyDemand,
-                ] as [String: Any]
-        }
         return object
     }
 }

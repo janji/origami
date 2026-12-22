@@ -17,6 +17,7 @@ func modelRefreshChecks() -> [(String, () throws -> Void)] {
         ("model_refresh_replaced_file_not_rebound", modelRefreshReplacedFileNotRebound),
         ("model_refresh_variant_rebinds", modelRefreshVariantRebinds),
         ("local_identity_survives_hard_link", localIdentitySurvivesHardLink),
+        ("local_identity_survives_device_number", localIdentitySurvivesDeviceNumber),
         ("local_identity_stamps_set_from_many_threads", localIdentityStampsSetFromManyThreads),
     ]
 }
@@ -60,6 +61,35 @@ private func localIdentitySurvivesHardLink() throws {
     guard utimensat(AT_FDCWD, file.path, &times, 0) == 0, LocalModelIdentity.file(file) != grown else {
         throw EngineError("a file with another modification time kept its identity")
     }
+}
+
+/// A drive that comes back under another device number (macOS numbers them as they attach) keeps its files' identities,
+/// the ones builds before this computed while it had the first number.
+private func localIdentitySurvivesDeviceNumber() throws {
+    let root = try temporary("device-number")
+    defer {
+        LocalModelIdentity.stamps = nil
+        try? FileManager.default.removeItem(at: root)
+    }
+    let file = root.appendingPathComponent("model.safetensors")
+    let stamps = root.appendingPathComponent("file-stamps.json")
+    try Data(repeating: 7, count: 4096).write(to: file)
+    LocalModelIdentity.stamps = stamps
+    let now = LocalModelIdentity.file(file)
+    func records() throws -> [String: [String]] { try JSONDecoder().decode([String: [String]].self, from: Data(contentsOf: stamps)) }
+    // The record of the same file first seen under another number, as every build since 3.3.5 wrote it.
+    var seen = try records()
+    guard var record = seen[file.path], record.count == 9 else { throw EngineError("no record of the file: \(seen)") }
+    record[0] = String((Int(record[0]) ?? 0) + 1)
+    seen[file.path] = record
+    try JSONEncoder().encode(seen).write(to: stamps)
+    let fields = ["local-file-incarnation-v1", file.path] + record[0..<5] + record[7...] + record[5..<7]
+    let first = Data(fields.map { "\($0.utf8.count):\($0)" }.joined().utf8)
+    guard LocalModelIdentity.file(file) == first, first != now, try records() == seen else {
+        throw EngineError("another device number changed the file's identity")
+    }
+    try Data(repeating: 7, count: 4097).write(to: file)
+    guard LocalModelIdentity.file(file) != first else { throw EngineError("another file under the same path kept the identity") }
 }
 
 /// Every settings read sets `LocalModelIdentity.stamps`, and a server reads its settings on several threads at once:
@@ -333,8 +363,9 @@ private func modelRefreshQwenRebinds() throws {
         "saves moved by an unverified re-bind")
 }
 
-/// Interrupted after file 1 of 3, then between the rewrite and the re-bind: each rerun finishes, no file done is
-/// rewritten again, and the hot copy is found under the final identity.
+/// Interrupted after file 1 of 3 and within file 2, then between the rewrite and the re-bind, the drive connected again each
+/// time (another device number): each rerun finishes, no file done is rewritten again, and the hot copy is found under the
+/// final identity.
 private func modelRefreshResumes() throws {
     let root = try temporary("resume")
     defer { try? FileManager.default.removeItem(at: root) }
@@ -355,6 +386,24 @@ private func modelRefreshResumes() throws {
     } catch is Stop {}
     try refreshRequire(ModelRefresh.unfinished(data: where_.data) == folder.path, "no journal after an interruption")
     try refreshRequire(FileManager.default.fileExists(atPath: store.path), "re-bound before every file was done")
+    /// The journal as it reads once macOS gave the drive another device number; `started`: a file it stopped in.
+    func reconnected(started: Int? = nil) throws {
+        let url = where_.data.appendingPathComponent("refresh.json")
+        guard var journal = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+            var entries = journal["files"] as? [[String: Any]]
+        else { throw EngineError("model refresh: the journal is not as expected") }
+        for index in entries.indices {
+            for key in ["original", "after"] {
+                guard var stamp = entries[index][key] as? [String: Any], let device = stamp["device"] as? Int else { continue }
+                stamp["device"] = device + 1
+                entries[index][key] = stamp
+            }
+            if index == started { entries[index]["started"] = true }
+        }
+        journal["files"] = entries
+        try JSONSerialization.data(withJSONObject: journal).write(to: url)
+    }
+    try reconnected(started: 1)
     hooks = ModelRefresh.Hooks()
     hooks.beforeRebind = { throw Stop() }
     var second: [String] = []
@@ -364,6 +413,7 @@ private func modelRefreshResumes() throws {
         throw EngineError("model refresh: the interruption did not stop it")
     } catch is Stop {}
     try refreshRequire(second == files.dropFirst().map { $0.resolvingSymlinksInPath().path }, "file 1 was rewritten again: \(second)")
+    try reconnected()
     let third = try ModelRefresh.run(model: folder, family: false, files: files, identity: identity, places: where_)
     try refreshRequire(third.rewritten.isEmpty, "the last rerun rewrote files")
     let new = try identity()

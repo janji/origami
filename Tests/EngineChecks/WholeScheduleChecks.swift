@@ -16,6 +16,13 @@ func wholeScheduleResidencyBuiltAtPhaseChange() throws {
     try WholeExecutionSelfChecks.residencyBuiltAtPhaseChange(store: PackStore(model: ModelSource(fixture: root, spans: [:])))
 }
 
+func wholeScheduleLostGPUEndsJoinAll() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-whole-lost-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try WholeExecutionSelfChecks.lostGPUEndsJoinAll(store: PackStore(model: ModelSource(fixture: root, spans: [:])))
+}
+
 func wholeScheduleConfigurationIsBoundedAndDefaultOff() throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("whole-schedule-config-" + UUID().uuidString + ".json")
     defer { try? FileManager.default.removeItem(at: url) }
@@ -29,6 +36,16 @@ func wholeScheduleConfigurationIsBoundedAndDefaultOff() throws {
     var retired = minimal
     retired["execution"] = ["decode_arriving_first": true]
     _ = try load(retired)
+    // Off for something the engine always does (a debug override may still say so): starts, and says it is ignored.
+    for key in ["batched_rope", "moe_device_prefill"] {
+        for (value, warnings) in [(true, 0), (false, 1)] {
+            var heard: [String] = []
+            _ = try RuntimeConfiguration.load(object: ["execution": [key: value]]) { heard.append($0) }
+            guard heard.count == warnings, heard.allSatisfy({ $0.contains(key) }) else {
+                throw EngineError("Always-on switch \(key) set to \(value) warned \(heard)")
+            }
+        }
+    }
     for context in [8192, 32768] {
         let source = CheckFixtures.file("config/exact-per-layer-\(context).json")
         var object = try JSONSerialization.jsonObject(with: Data(contentsOf: source)) as! [String: Any]
@@ -39,8 +56,7 @@ func wholeScheduleConfigurationIsBoundedAndDefaultOff() throws {
         guard valid.wholeExecutionSchedule else { throw EngineError("Whole schedule flag was lost") }
         for (key, value) in [
             ("whole_execution_schedule", 1 as Any), ("whole_execution_schedule", "true" as Any),
-            ("resident_small_tensors", false), ("fused_hc_prefill", false),
-            ("qsa_decode_reuse", false), ("moe_device_prefill", false), ("pinned_indexer", false),
+            ("dense_resident_bytes", 0), ("expert_window", 8), ("expert_command_batch", 1),
         ] {
             var candidate = object
             var changed = execution

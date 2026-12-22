@@ -183,11 +183,13 @@ extension FamilySetup {
         let folder = hotFolder(settings, key: key)
         let identity = LocalModelIdentity.familyRepresentation(source: key)
         let copy = OrigamiEngine.HotCopy.open(folder: folder, identity: identity, source: sizes)
-        let held = copy.map { "\($0.keys.count) experts (\(Commands.gigabytes(UInt64($0.bytes)))) in \(folder.path)" }
+        let held = copy.map { "\($0.keys.count) experts (\(Commands.gigabytes($0.heldBytes))) in \(folder.path)" }
         let routed = bytes.values.reduce(UInt64(0)) { $0 + UInt64($1 * geometry.experts) }
-        // Memory as serving's ledger allows it (memory_limit, else 70% of this Mac's memory), less the other weights.
+        // Memory as serving's ledger allows it (memory_limit, else OrigamiPlan's automatic memory), less the other weights.
         let physical = host?.physicalMemory ?? ProcessInfo.processInfo.physicalMemory
-        let ceiling = min(settings.memoryLimit ?? physical / 10 * 7, host.map(OrigamiPlan.memoryCeiling(host:)) ?? .max)
+        let ceiling = min(
+            settings.memoryLimit ?? host.map(OrigamiPlan.automaticMemory(host:)) ?? .max,
+            host.map(OrigamiPlan.memoryCeiling(host:)) ?? physical)
         let dense = UInt64(gguf.tensors.values.filter { !$0.name.contains("_exps.") }.reduce(Int64(0)) { $0 + $1.length })
         // Every routed expert fits in expert memory (`expert_memory`, else what the limit leaves past the other weights): as
         // serving decides it, no automatic copy. Serving also counts its working buffers and conversation state, a few
@@ -231,7 +233,7 @@ extension FamilySetup {
             let folder = hotFolder(one, key: key)
             let reachable = Stores.volume(one.hotCopyDir ?? folder).mounted
             let copy = reachable ? OrigamiEngine.HotCopy.open(folder: folder, identity: identity, source: sizes) : nil
-            let held = copy.map { "\($0.keys.count) experts (\(Commands.gigabytes(UInt64($0.bytes)))) in \(folder.path)" }
+            let held = copy.map { "\($0.keys.count) experts (\(Commands.gigabytes($0.heldBytes))) in \(folder.path)" }
             let size = ", cap " + (one.hotCopy.map(Settings.hotCopyName) ?? "auto")
             switch places[index]({ $0.standardizedFileURL == folder.standardizedFileURL ? UInt64(copy?.bytes ?? 0) : 0 }) {
             case .folder:
@@ -253,7 +255,7 @@ extension FamilySetup {
             Row(
                 ok: dense < ceiling, label: "memory",
                 text: dense < ceiling
-                    ? "up to \(Commands.gigabytes(ceiling)) (\(settings.memoryLimit == nil ? "70% of this Mac's memory" : "memory_limit")), "
+                    ? "up to \(Commands.gigabytes(ceiling)) (\(settings.memoryLimit == nil ? "automatic" : "memory_limit")), "
                         + "\(Commands.gigabytes(dense)) of it for the weights other than the routed experts, the rest for the context "
                         + "and cached experts; \(Commands.gigabytes(floor)) always left for other apps"
                     : "the weights other than the routed experts take \(Commands.gigabytes(dense)), more than the "

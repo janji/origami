@@ -208,14 +208,10 @@ public final class PrefixReuseController: @unchecked Sendable {
                     expectedConsumedIDs: Array(requestIDs.prefix(n)), pageArena: conversation.arena)
             } catch {
                 if Self.isMemoryError(error) || error is IOOperationCancelled { throw error }
-                // A damaged or stale entry fails a check (an error without a code) and is dropped so it is not tried
-                // again; a full arena, a quota or a drive that cannot be read leaves the entry for a later request.
-                guard (error as? EngineError)?.code == nil else {
-                    record(.diskUnavailable, detail: String(describing: error))
-                    continue
-                }
-                promptCache.forget(slot)
-                record(.diskVerificationFailed, detail: String(describing: error))
+                // A damaged or stale entry is dropped so it is not tried again; a full arena, a quota or a drive that
+                // cannot be read leaves the entry for a later request.
+                record(
+                    promptCache.forget(slot, after: error) ? .diskVerificationFailed : .diskUnavailable, detail: String(describing: error))
                 continue
             }
             _ = try image.restore(

@@ -26,7 +26,9 @@ package final class HotCopy: @unchecked Sendable {
     /// Record key (layer * experts + expert) to its offset in the file, and the keys in file order (empty slots left out).
     package var offsets: [Int: Int64] { checking.withLock { slotOf.mapValues { slotOffsets[$0] } } }
     package var keys: [Int] { checking.withLock { slotKeys.filter { $0 >= 0 } } }
+    /// The payload's size, empty slots included; `heldBytes` is what its records take.
     package let bytes: Int64
+    package var heldBytes: UInt64 { slots.reduce(0) { $1.key >= 0 ? $0 + $1.bytes : $0 } }
     /// Intended final capacity survives an interrupted bounded migration in automatic sizing.
     package let targetBytes: UInt64
     package let folder: URL

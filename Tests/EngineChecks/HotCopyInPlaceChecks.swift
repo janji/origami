@@ -530,6 +530,8 @@ private func hotCopyInPlaceGiveBackOwnsSlots() throws {
     try inPlaceRequire(freed.count == 1 && freed[0] == (2, 2), "freed \(freed)")
     try inPlaceRequire(
         !copy.holds(2) && inPlaceServes(copy, 2, source) == nil && copy.keys == [0, 1, 3, 4, 5], "key 2 still mapped: \(copy.keys)")
+    try inPlaceRequire(
+        copy.heldBytes == UInt64(copy.bytes) - copy.slots[2].bytes, "held \(copy.heldBytes) of \(copy.bytes) with slot 2 empty")
     try inPlaceRequire(try inPlaceIndexKeys(folder) == [0, 1, -1, 3, 4, 5] && copy.emptyHeld.isEmpty, "slot 2 not empty and freed on disk")
     try source.check(copy, "after the give-back")
     try source.check(HotCopy.open(folder: folder, identity: "fixture", source: source)!, "reopened after the give-back")

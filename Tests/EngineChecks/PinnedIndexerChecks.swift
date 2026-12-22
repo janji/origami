@@ -5,21 +5,6 @@ private func indexerRequire(_ condition: @autoclosure () throws -> Bool, _ messa
     guard try condition() else { throw EngineError(message) }
 }
 func pinnedIndexerConfigurationAndBounds() throws {
-    try indexerRequire(!RuntimeConfiguration().pinnedIndexer, "Pinned indexer must default off")
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-indexer-config-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func config(_ value: Any) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: [
-            "schema": "origami-config-v1", "profile": "exact", "execution": ["pinned_indexer": value],
-        ]).write(to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    try indexerRequire(try config(true).pinnedIndexer, "Pinned indexer flag was not loaded")
-    for value in [1, "true"] as [Any] {
-        var rejected = false
-        do { _ = try config(value) } catch is EngineError { rejected = true }
-        try indexerRequire(rejected, "Nonboolean pinned indexer flag accepted")
-    }
     for (rows, blocks, tile) in [(256, 512, 256), (256, 8192, 256), (256, 32768, 64), (256, 65536, 32), (33, 65536, 32), (1, 65536, 1)] {
         try indexerRequire(try PinnedIndexer.tileRows(rows: rows, blocks: blocks) == tile, "Pinned indexer dot scratch bound changed")
     }

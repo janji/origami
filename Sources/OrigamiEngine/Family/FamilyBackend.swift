@@ -117,7 +117,6 @@ extension FamilyRunner {
             "working_admitted_bytes": workingBytes, "working_allocated_bytes": workingAllocatedBytes,
             "working_retained_bytes": workingRetainedBytes,
             "scratch_compaction_enabled": scratchCompactionEnabled, "scratch_compaction_saved_bytes": scratchCompactionSavedBytes,
-            "family_grouped_decode": Self.groupsDecodeExperts, "family_grouped_gate_up": Self.groupsGateUp,
             "expert_prefetch_recall": c.predicted > 0 ? Double(c.predictedRight) / Double(c.predicted) : 0,
             "expert_prefetch_issued_by_rank": c.guessIssued, "expert_prefetch_used_by_rank": c.guessUsed, "gpu_seconds": t.gpu,
             "gpu_wait_seconds": t.gpuWait, "expert_wait_seconds": t.reads, "gpu_longest_buffer_seconds": t.longest,
@@ -143,18 +142,15 @@ extension FamilyRunner {
     package func tune(_ overrides: TuneOverrides?) throws -> (() throws -> Void)? {
         guard let overrides,
             overrides.familyPrefetch != nil || overrides.familyPrefetchDepth != nil || overrides.familySpin != nil
-                || overrides.familyPrefillSlices != nil
-                || overrides.familyEarlyDelayedReads != nil || overrides.familyShortReadAhead != nil
+                || overrides.familyPrefillSlices != nil || overrides.familyShortReadAhead != nil
         else { return nil }
         let saved = (
             guessesNext, experts.guessDepth, FamilyExperts.spins, prefillSlices
         )
-        let savedEarlyDelayedReads = earlyDelayedReads
         let savedShortReadAhead = readsShortPromptsAhead
         if let value = overrides.familyPrefetch { guessesNext = value }
         if let depth = overrides.familyPrefetchDepth { experts.guessDepth = depth < 0 ? nil : depth }
         if let value = overrides.familySpin { FamilyExperts.spins = value }
-        if let value = overrides.familyEarlyDelayedReads { earlyDelayedReads = value }
         if let value = overrides.familyShortReadAhead { readsShortPromptsAhead = value }
         if let value = overrides.familyPrefillSlices { prefillSlices = value }
         return { [self] in
@@ -162,7 +158,6 @@ extension FamilyRunner {
             experts.guessDepth = saved.1
             FamilyExperts.spins = saved.2
             prefillSlices = saved.3
-            earlyDelayedReads = savedEarlyDelayedReads
             readsShortPromptsAhead = savedShortReadAhead
         }
     }
@@ -372,7 +367,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         if let ledger = (model as? FamilyRunner)?.ledger { tokenizer.admitPromptEncodingCache(ledger: ledger) }
     }
 
-    /// Never samples mutable cache metadata on a status thread, including during a delayed expert fetch.
+    /// Never samples mutable cache metadata on a status thread, including during an expert fetch.
     /// Readers take only the publication lock; inference adds no per-token or per-expert synchronization.
     package var telemetrySnapshot: FamilyServingStatusSnapshot { telemetryLock.withLock { publishedStatus } }
     /// Status's read counters while a request runs (ROADMAP R14): taken on the request's own thread between steps, where
@@ -413,10 +408,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         }
         do { _ = try request.quality.validated(routedExperts: model.routedExperts) } catch {
             throw ServingFailure(String(describing: error))
-        }
-        // NemoChonk's experts add into latent rows; the delayed contribution is built for hidden-width stream rows.
-        if request.quality.delayedExperts != nil, model is NemoChonkModel {
-            throw ServingFailure("delayed_experts is not supported by NemoChonk")
         }
         if let teacher = request.teacherTokens, teacher.contains(where: { !(0..<model.vocabulary).contains($0) }) {
             throw ServingFailure("origami_teacher_tokens holds an ID outside the vocabulary")
@@ -768,8 +759,8 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
 
     /// The longest saved prefix of `prompt` written back into the model: its tokens, for a whole prompt its logits, and
     /// whether its rows are exact. Only a save of `quality`'s level or an exact one is used (as live continuation); one of
-    /// another level is passed over and kept. A saved state that fails its checks is removed and the next one tried. A
-    /// restore once begun finishes (a read of the state's bytes) and a cancel takes effect after it, so the cancelled
+    /// another level is passed over and kept. A saved state that fails its checks is removed, one that cannot be read now
+    /// is kept, and the next one is tried. A restore once begun finishes (a read of the state's bytes) and a cancel takes effect after it, so the cancelled
     /// request keeps the restored state as its conversation (`keep`) instead of a half-written one that must be reset.
     private func restore(_ prompt: [Int], quality: QualityDial, cancellation: GenerationControl) throws -> (
         tokens: Int, logits: [Float]?, exact: Bool
@@ -797,8 +788,8 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     try? model.reset()
                     try cancellation.check()
                 }
-                log?("prompt cache: a saved state was not used (\(error)); it is removed")
-                cache.forget(candidate.slot)
+                let removed = cache.forget(candidate.slot, after: error)
+                log?("prompt cache: a saved state was not used (\(error)); it is \(removed ? "removed" : "kept")")
                 try? model.reset()
             }
         }
@@ -1051,8 +1042,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 (model as? FamilyRunner)?.activityChanged = nil
                 cancellation.report { $0.activity = nil }
             }
-            try (model as? FamilyRunner)?.prepareDelayedExpertStorage(for: request.quality)
-            defer { (model as? FamilyRunner)?.releaseDelayedExpertStorage() }
             // Continue the conversation when this prompt extends it from rows of this level (or exact ones); else start
             // from the longest saved prompt it begins with, or over.
             var reused = 0
@@ -1152,16 +1141,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     && !cache.contains(prompt.prefix(offset).map(Int64.init)[...])
                 { marks[offset] = "system" }
             }
-            // `origami_attention`: the sums exist for this request alone.
-            let attentionSpans = request.attention ? AttentionTelemetry.spans(request, tokenizer: tokenizer, prompt: prompt) : nil
-            if let spans = attentionSpans, let runner = model as? FamilyRunner {
-                // shortcut: peaks over the first 16,384 generated tokens only, keep the per-token rows bounded.
-                runner.attentionSums = try FamilyAttentionSums(
-                    device: runner.kernels.device, capacity: prompt.count + request.maximumTokens,
-                    map: AttentionTelemetry.positionMap(messages: spans.messages, tools: spans.tools, positions: prompt.count),
-                    width: spans.messages.count + 1, tokens: min(request.maximumTokens, 16_384), groupLayers: runner.attentionGroupLayers)
-            }
-            defer { (model as? FamilyRunner)?.attentionSums = nil }
             (model as? FamilyRunner)?.planPrompt(rows: prompt.count - reused)
             if prompt.count - reused > 1 { try (model as? FamilyRunner)?.beginPrefill() }
             cache?.noteRead(prompt.count - reused)
@@ -1329,11 +1308,8 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             var toolSamplingFrom: Int?
             let savesToolAnchor = cache != nil && request.quality.isExact
             (model as? FamilyRunner)?.beginDecode()
-            (model as? FamilyRunner)?.attentionSums?.generating = true
-            // Speculative decode (exact replies): the same tokens as plain decode (`FamilySpeculation`). With
-            // `origami_attention` its verify rows are staged and only the kept ones counted.
+            // Speculative decode (exact replies): the same tokens as plain decode (`FamilySpeculation`).
             let speculation = request.quality.isExact ? owner.speculation() : nil
-            if let speculation, let sums = (model as? FamilyRunner)?.attentionSums { try sums.enableStaging(rows: speculation.maximum + 1) }
             let speculatedBefore = (model as? FamilyRunner)?.speculationCounts
             try speculation?.begin()
             let decodeStart = Date()
@@ -1379,12 +1355,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     }
                     visible = decoded
                     return (delta, toolCalls.observe(token: token, delta: delta))
-                }
-                // A thinking-only scope decodes exact from the end of thinking, as from a tool call's opener.
-                if exactFrom == nil, !request.quality.isExact,
-                    request.quality.leavesScope(after: token, thinking: thinking, thinkEnd: tokenizer.thinkEnd)
-                {
-                    exactFrom = output.count
                 }
                 if openedTool {
                     if let inCalls = request.toolCallSampling {
@@ -1465,16 +1435,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 promptTokens: prompt.count, completionTokens: output.count, cachedTokens: reused,
                 finishReason: finish, quality: request.quality)
             if request.returnTokens { statistics.outputTokens = output }
-            if let spans = attentionSpans, let runner = model as? FamilyRunner, let sums = runner.attentionSums {
-                sums.commitOnCPU()
-                statistics.attention = AttentionTelemetry.reduce(
-                    family: runner.weights.geometry.family.rawValue, layers: sums.layers.count, generated: output.count,
-                    generatedPairs: sums.pairs.gen, generatedRows: sums.row, prefilled: prompt.count - reused,
-                    prefilledPairs: sums.pairs.pre,
-                    promptCount: prompt.count, messages: spans.messages, tools: spans.tools, preMass: sums.section(0),
-                    genMass: sums.section(1), prePicks: sums.section(2), genPicks: sums.section(3), tokenMass: sums.tokenMass,
-                    groups: sums.groupLayers.enumerated().map { ($1, sums.section(4 + $0)) }, exact: true)
-            }
             statistics.teacher = teacher
             statistics.exactFrom = exactFrom
             statistics.toolSamplingFrom = toolSamplingFrom
@@ -1543,19 +1503,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     statistics.phaseCounters["decode." + key] = value - (promptActivity[key] ?? 0)
                 }
                 for (key, value) in runner.experts.splitPlannerNotes { statistics.phaseCounters["decode." + key] = value }
-            }
-            if let runner = model as? FamilyRunner {
-                let delayed = runner.delayedExpertCounters
-                if delayed.deferredExperts > 0 || delayed.capacityRefusals > 0 {
-                    statistics.phaseCounters.merge([
-                        "decode.delayed_experts": Double(delayed.deferredExperts), "decode.delayed_mass": delayed.deferredMass,
-                        "decode.delayed_deadline_joins": Double(delayed.deadlineJoins),
-                        "decode.delayed_capacity_refusals": Double(delayed.capacityRefusals),
-                        "decode.delayed_applied_contributions": Double(delayed.appliedContributions),
-                        "decode.delayed_early_read_submissions": Double(delayed.earlyReadSubmissions),
-                        "decode.delayed_early_submissions_with_demand": Double(delayed.earlySubmissionsWithDemand),
-                    ]) { $1 }
-                }
             }
             statistics.phaseCounters.merge(hostTiming.counters) { $1 }
             if let before = speculatedBefore, let now = (model as? FamilyRunner)?.speculationCounts, speculation != nil {

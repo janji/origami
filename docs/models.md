@@ -17,8 +17,9 @@ Every file linked on this page is published under its publisher's license; the R
 A model's identity is its files on this Mac: their path, size and dates, and its tokenizer and chat template files.
 Moving, renaming or rewriting the files, or editing `chat_template.jinja` or `tokenizer*.json`, makes it a new model to
 Origami, whose usage counts, hot copy, tuning and saved prompts start over. A hard link made to a file or removed, or a
-change of its permissions, keeps the identity: Origami keeps the change time it first saw while the file's size and
-modification and creation times stay (`file-stamps.json` in the data folder).
+change of its permissions, keeps the identity, and so does a drive macOS numbers anew when it is attached again: Origami
+keeps the change time and drive number it first saw while the file's size and modification and creation times stay
+(`file-stamps.json` in the data folder).
 `origami inspect --family <file, folder or owner/repo>` does the same for GLM and DeepSeek from the file headers
 alone: whether the checkpoint runs, converts or is refused, and why.
 
@@ -492,11 +493,6 @@ Each knob is also a setting of its own, applied on top of the level:
 Two request fields compare a level with exact:
 
 - `"origami_return_tokens": true` puts the reply's token IDs in `usage.origami_tokens`.
-- `"origami_attention": true` puts in `usage.origami_attention` how much attention the reply (`gen_mass`, `gen_peak`,
-  `gen_selected`) and the prompt tokens read for it (`pre_mass`, `pre_selected`) gave each message of the prompt, the
-  tool declarations and the reply itself, from the model's own softmax weights over the positions its attention
-  layers selected (`by_source`: per indexer layer). Positions every query attends anyway (a fixed window, rows that
-  still select everything) are not counted. Replies are unchanged; the field costs a little time only when set.
 - `"origami_teacher_tokens": [ids…]` forces the reply along those tokens (for example exact's reply). At each
   position the decode scores its own greedy pick against the given token, then continues from the given one.
   `usage.origami_teacher` reports `positions`, `agreed` and `first_difference`; top-1 agreement is

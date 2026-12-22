@@ -439,9 +439,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         progress?.cancel()
         listener?.cancel()
         for client in connections { client.close() }
-        turn.lock()
-        turn.broadcast()
-        turn.unlock()
+        wakeWaiting()
     }
     /// Never call from backend prepare/run, or a network callback. One deadline covers worker
     /// unwind, ingress finalization and the metrics sink. False means one of these is still pending; its owners
@@ -525,8 +523,10 @@ public final class LocalHTTPServer: @unchecked Sendable {
             }
             if let data, !data.isEmpty {
                 do {
+                    let admitted = client.decoder.announced != nil
                     let request = try client.decoder.append(data)
-                    if let announced = client.decoder.announced, let method = client.decoder.announcedMethod {
+                    // Once, with the chunk that completes the headers, before the rest of the body is read.
+                    if !admitted, let announced = client.decoder.announced, let method = client.decoder.announcedMethod {
                         try self.requireKey(target: announced.target, headers: announced.headers)
                         let control =
                             HTTPIngressPolicy.isControl(method: method, target: announced.target) && client.decoder.announcedBodyBytes == 0
@@ -558,7 +558,6 @@ public final class LocalHTTPServer: @unchecked Sendable {
                         if !complete { self.watchDisconnect(client) }
                         return
                     }
-                    if let (target, headers) = client.decoder.announced { try self.requireKey(target: target, headers: headers) }
                     try self.admitLargeBody(client)
                 } catch {
                     client.dispatched = true
@@ -626,6 +625,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         lock.lock()
         clients.removeValue(forKey: client.id)
         lock.unlock()
+        wakeWaiting()
     }
     /// A disconnected worker may still hold the decoded request body. Retire its reservation only after unwind.
     private func releaseBody(_ client: Client) {
@@ -747,6 +747,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             lock.lock()
             waiting[client.id] = nil
             lock.unlock()
+            wakeWaiting()
         }
         turn.lock()
         defer { turn.unlock() }
@@ -785,7 +786,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             guard now < deadline else {
                 throw ServingFailure("Timed out waiting for the previous request to finish", status: 503, type: "server_busy")
             }
-            _ = turn.wait(until: min(deadline, Date(timeIntervalSinceNow: 0.25)))
+            _ = turn.wait(until: min(deadline, nextLog))
         }
     }
     private func release(_ client: Client) {
@@ -795,6 +796,10 @@ public final class LocalHTTPServer: @unchecked Sendable {
             activeSince = nil
         }
         lock.unlock()
+        wakeWaiting()
+    }
+    /// After any change `acquire` waits for (the slot freed, a request gone, a stop). Never called with `turn` or `lock` held.
+    private func wakeWaiting() {
         turn.lock()
         turn.broadcast()
         turn.unlock()
@@ -928,7 +933,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
 
     /// Records a finished (or failed) request in the ring buffer.
     private func finishRequest(
-        _ client: Client, _ stats: GenerationStatistics?, error: String? = nil, record: [String: Any] = [:], units: [String: String] = [:]
+        _ client: Client, _ stats: GenerationStatistics?, error: String? = nil, record: [String: Any] = [:]
     ) {
         // A cancel while the prompt is read is logged as the failure it raises; one while answering says how far it got.
         if error == "cancelled", case let progress = client.control.progress, progress.phase == "decode" {
@@ -986,9 +991,6 @@ public final class LocalHTTPServer: @unchecked Sendable {
         configuration.log?(Self.summary(row))
         client.lifecycle.mark("service_end")
         client.lifecycle.fields(row.merging(record) { $1 })
-        if configuration.recordRequestTextUnits, !units.isEmpty {
-            configuration.recordRequest?(["event": "request_text_units", "request_id": client.lifecycle.id], units)
-        }
     }
     /// Queue numbers for /health.
     private var queueWire: [String: Any] {
@@ -1262,6 +1264,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
             // waits, so keepalives reach the client; a later refusal arrives as an SSE error event.
             let arrival = backend.status()
             if request.stream && !arrival.ready { try startStream(arrival) }
+            var units: [String: String] = [:]
+            // Written after the slot is released (defers run last first): the next request does not wait for the disk.
+            defer {
+                if !units.isEmpty {
+                    configuration.recordRequest?(["event": "request_text_units", "request_id": client.lifecycle.id], units)
+                }
+            }
             try acquire(
                 client, person: !request.agentTurn, onWait: request.stream && !streamingStarted ? { try startStream(arrival) } : nil)
             defer { release(client) }
@@ -1276,14 +1285,13 @@ public final class LocalHTTPServer: @unchecked Sendable {
             var delivered = false
             var interrupted = false
             var record: [String: Any] = [:]
-            var units: [String: String] = [:]
             if configuration.recordRequest != nil { (record, units) = requestRecord(http, format: format, request: request) }
             // Keep generation statistics even if final socket delivery fails.
             defer {
                 finishRequest(
                     client, produced,
                     error: !delivered ? (client.control.isCancelled ? "cancelled" : interrupted ? "gpu_interrupted" : "error") : nil,
-                    record: record, units: units)
+                    record: record)
             }
             let prepared = try backend.prepare(request, cancellation: client.control)
             try client.control.check()

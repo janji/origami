@@ -289,6 +289,38 @@ package enum WholeExecutionSelfChecks {
         try Check.require(ledger.snapshot().reserved == 0, "Whole schedule command/pin fixture leaked owners")
     }
 
+    /// The GPU lost under two commands in flight: `joinAll` returns `gpu_lost` instead of waiting again and again.
+    package static func lostGPUEndsJoinAll(store: PackStore) throws {
+        let ledger = try MemoryLedger(ceiling: 900_000_000, transientMargin: 1_000_000)
+        nonisolated(unsafe) let schedule = try makeSchedule(store: store, ledger: ledger)
+        let saved = (GPUWait.floor, GPUWait.settle)
+        defer {
+            (GPUWait.floor, GPUWait.settle) = saved
+            GPUWait.inject([])
+            GPUWait.recover()
+        }
+        try schedule.beginScope(decode: true)
+        for label in ["lost", "after-lost"] {
+            try schedule.submit(schedule.command(label), shouldContinue: { true })
+        }
+        (GPUWait.floor, GPUWait.settle) = (0.1, 1)
+        GPUWait.inject([nil])
+        nonisolated(unsafe) var code: String?  // written before `done` is signalled
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            do { try schedule.joinAll() } catch { code = (error as? EngineError)?.code }
+            done.signal()
+        }
+        let returned = done.wait(timeout: .now() + 5) == .success
+        if !returned {
+            // The GPU answers again, so the endless join ends and the check fails instead of hanging.
+            GPUWait.recover()
+            done.wait()
+        }
+        schedule.endScope()
+        try Check.require(returned && code == "gpu_lost", "A lost GPU did not end joinAll")
+    }
+
     package static func constantOwnership(store: PackStore, names: [String], expected: [[UInt32]]) throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("Metal unavailable") }
         let ledger = try MemoryLedger(ceiling: 16_000_000, transientMargin: 1)

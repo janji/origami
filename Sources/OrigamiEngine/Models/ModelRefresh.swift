@@ -41,10 +41,12 @@ package enum ModelRefresh {
             changed = [Int64(info.st_ctimespec.tv_sec), Int64(info.st_ctimespec.tv_nsec)]
             born = [Int64(info.st_birthtimespec.tv_sec), Int64(info.st_birthtimespec.tv_nsec)]
         }
-        /// The same file object: what a rewrite of its own bytes keeps (it changes the modification and change times).
-        func sameFile(_ other: Stamp) -> Bool {
-            device == other.device && inode == other.inode && size == other.size && born == other.born
-        }
+        /// The same file object: what a rewrite of its own bytes keeps (it changes the modification and change times). No
+        /// comparison here takes the device number, which macOS gives anew when a drive is connected again or the Mac restarts
+        /// (`LocalModelIdentity` keeps the one first seen); inode, size and birth time still tell another file.
+        func sameFile(_ other: Stamp) -> Bool { inode == other.inode && size == other.size && born == other.born }
+        /// Nothing changed since, the change time included.
+        static func == (a: Stamp, b: Stamp) -> Bool { a.sameFile(b) && a.modified == b.modified && a.changed == b.changed }
     }
     struct Entry: Codable {
         let path: String

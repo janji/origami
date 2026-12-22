@@ -69,7 +69,7 @@ func expertCommandBatchConfigurationBounds() throws {
     }
     try batchRequire(try load([:]).expertCommandBatch == 1, "Default configuration changed expert submission grouping")
     let valid: [String: Any] = [
-        "expert_mode": "slabPackedPreferred", "fused_experts": true,
+        "expert_mode": "slabPackedPreferred",
         "expert_cache_slots": 4, "expert_slots_per_slab": 2, "expert_window": 2, "io_queue_depth": 2, "expert_command_batch": 8,
     ]
     try batchRequire(try load(valid).expertCommandBatch == 8, "Command grouping was incorrectly clamped to record-window size")
@@ -78,9 +78,6 @@ func expertCommandBatchConfigurationBounds() throws {
         changed["expert_command_batch"] = invalid
         try batchReject { _ = try load(changed) }
     }
-    var unfused = valid
-    unfused["fused_experts"] = false
-    try batchReject("invalid_configuration") { _ = try load(unfused) }
     var legacy = valid
     legacy["expert_mode"] = "legacyOriginal"
     try batchReject { _ = try load(legacy) }

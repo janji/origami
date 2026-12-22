@@ -32,13 +32,13 @@ import Foundation
             try require(changed["startup_settings_sha256"] == empty["startup_settings_sha256"], "environment mixed into settings scope")
         }
         try require(ObservationProvenance.executionEnvironmentKeys.contains("ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS"), "O12 flag missing")
-        let prefetchOff = try tags([:], ["ORIGAMI_FAMILY_PREFETCH": "0"])
-        let prefetchOn = try tags([:], ["ORIGAMI_FAMILY_PREFETCH": "1"])
+        let traceOff = try tags([:], ["ORIGAMI_FAMILY_ROUTE_TRACE": "0"])
+        let traceOn = try tags([:], ["ORIGAMI_FAMILY_ROUTE_TRACE": "1"])
         try require(
-            prefetchOff["experimental_configuration_sha256"] != prefetchOn["experimental_configuration_sha256"],
-            "prefetch on/off provenance collision")
+            traceOff["experimental_configuration_sha256"] != traceOn["experimental_configuration_sha256"],
+            "route trace on/off provenance collision")
         try require(
-            try tags([:], ["ORIGAMI_FAMILY_SPIN": "unset"])["experimental_configuration_sha256"]
+            try tags([:], ["ORIGAMI_FAMILY_ROUTE_TRACE": "unset"])["experimental_configuration_sha256"]
                 != empty["experimental_configuration_sha256"], "absence confused with literal unset")
         let secretA = try tags(
             ["api_key": "fixture-a", "lan_key": "fixture-b"], ["ORIGAMI_API_KEY": "fixture-c", "HF_TOKEN": "fixture-d"])

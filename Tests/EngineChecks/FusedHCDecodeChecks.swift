@@ -74,39 +74,6 @@ private final class HCDecodeFixture {
     }
 }
 
-func fusedHCDecodeConfiguration() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-hc-decode-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func load(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-            to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    let valid: [String: Any] = [
-        "fused_hc_decode": true, "pinned_reductions": true, "pinned_dense": true,
-        "pinned_unary": true, "resident_tensor_bytes": 10_000_000, "dense_resident_bytes": 1_000_000,
-    ]
-    let defaults = try load([:])
-    let enabled = try load(valid)
-    try hcDecodeRequire(!defaults.fusedHCDecode && enabled.fusedHCDecode, "HC decode default or explicit flag differs")
-    for key in ["pinned_reductions", "pinned_dense", "pinned_unary"] {
-        var invalid = valid
-        invalid[key] = false
-        try hcDecodeReject { _ = try load(invalid) }
-    }
-    for key in ["resident_tensor_bytes", "dense_resident_bytes"] {
-        var invalid = valid
-        invalid[key] = 0
-        try hcDecodeReject { _ = try load(invalid) }
-    }
-    var invalid = valid
-    for value in [1, "true"] as [Any] {
-        invalid = valid
-        invalid["fused_hc_decode"] = value
-        try hcDecodeReject { _ = try load(invalid) }
-    }
-}
-
 func fusedHCDecodeExhaustiveHandoffs() throws {
     let ledger = try MemoryLedger(ceiling: 30_000_000, transientMargin: 1)
     try autoreleasepool {
@@ -461,32 +428,4 @@ func fusedHCPrefillAdmissionCancellationAndRetirement() throws {
     }
     try ledger.release(hostBound)
     try hcDecodeRequire(ledger.snapshot().reserved == 0, "HC prefill cancellation retained resource owners")
-}
-
-func fusedHCPrefillConfiguration() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-hc-prefill-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func load(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-            to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    let valid: [String: Any] = [
-        "fused_hc_prefill": true, "pinned_unary": true, "pinned_dense": true, "pinned_reductions": true,
-        "resident_tensor_bytes": 10_000_000, "dense_resident_bytes": 1_000_000,
-    ]
-    let defaults = try load([:])
-    let enabled = try load(valid)
-    try hcDecodeRequire(
-        !defaults.fusedHCPrefill && enabled.fusedHCPrefill && !enabled.fusedHCDecode, "HC prefill is not an independent opt-in")
-    for (key, value) in [("pinned_unary", false), ("pinned_dense", false), ("pinned_reductions", false)] {
-        var invalid = valid
-        invalid[key] = value
-        try hcDecodeReject { _ = try load(invalid) }
-    }
-    for value in [1, "true"] as [Any] {
-        var invalid = valid
-        invalid["fused_hc_prefill"] = value
-        try hcDecodeReject { _ = try load(invalid) }
-    }
 }

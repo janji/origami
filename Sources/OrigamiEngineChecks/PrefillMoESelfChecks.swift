@@ -20,34 +20,6 @@ package enum PrefillMoESelfChecks {
                 (expert, (0..<tokens).map { ($0, (expert + $0) % 10) })
             })
     }
-    package static func configuration() throws {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("origami-device-moe-" + UUID().uuidString + ".json")
-        defer { try? FileManager.default.removeItem(at: path) }
-        func load(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-            try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-                to: path)
-            return try RuntimeConfiguration.load(path)
-        }
-        try demand(try !load([:]).moeDevicePrefill, "Device MoE must default off")
-        let valid: [String: Any] = [
-            "expert_mode": "slabPackedPreferred", "fused_experts": true,
-            "grouped_expert_prefill": true, "pinned_reductions": true, "expert_command_batch": 8, "moe_device_prefill": true,
-        ]
-        try demand(try load(valid).moeDevicePrefill, "Device MoE option was ignored")
-        for key in ["fused_experts", "grouped_expert_prefill", "pinned_reductions"] {
-            var bad = valid
-            bad[key] = false
-            try rejects { _ = try load(bad) }
-        }
-        for value in [1, "true"] as [Any] {
-            var bad = valid
-            bad["moe_device_prefill"] = value
-            try rejects { _ = try load(bad) }
-        }
-        var bad = valid
-        bad["expert_command_batch"] = 1
-        try rejects { _ = try load(bad) }
-    }
     private static func engine(_ ledger: MemoryLedger) throws -> ExpertExecution {
         guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("Device MoE fixture has no Metal") }
         let config = ExpertExecutionConfiguration(

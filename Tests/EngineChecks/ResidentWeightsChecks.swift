@@ -137,22 +137,3 @@ func smallTensorResidencyPreservesBitsChargesAndMutation() throws {
     }
     guard ledger.snapshot().reserved == 0 else { throw EngineError("Small tensor ownership leaked after teardown") }
 }
-
-func smallTensorResidencyConfigurationIsBoundedAndBoolean() throws {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("origami-small-config-" + UUID().uuidString + ".json")
-    defer { try? FileManager.default.removeItem(at: url) }
-    func load(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-            to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    guard try !load([:]).residentSmallTensors,
-        try load(["resident_small_tensors": true, "resident_tensor_bytes": 1]).residentSmallTensors
-    else { throw EngineError("Small tensor residency defaults differ") }
-    let invalid: [[String: Any]] = [["resident_small_tensors": true], ["resident_small_tensors": 1], ["resident_small_tensors": "true"]]
-    for execution in invalid {
-        var rejected = false
-        do { _ = try load(execution) } catch { rejected = true }
-        guard rejected else { throw EngineError("Small tensor residency accepted invalid configuration") }
-    }
-}

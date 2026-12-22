@@ -7,7 +7,6 @@ import Metal
 /// so each layer's experts are read once per prompt, the last layer's only for the last row (the head's); decode is the
 /// same code with one row.
 package final class GLMModel: FamilyRunner, @unchecked Sendable {
-    override package var attentionGroupLayers: [Int] { layers.indices.filter { layers[$0].dsa?.indexer != nil } }
     struct HC {
         let fn: FamilyWeights.Matrix
         let scale, base: MTLBuffer
@@ -247,15 +246,11 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
     /// Clears the conversation (the per-position buffers are allocated once, for `stateCapacity` positions).
     package func reset() throws {
         resetPosition()
-        for l in 0..<g.layers where g.mixers[l] == .recurrent {
-            if kdaState[l] == nil {
-                kdaState[l] = try zeros(kdaHeads * kdaDim * kdaDim)
-                convState[l] = try zeros(3 * 3 * kdaHeads * kdaDim)
-            } else {
-                memset(kdaState[l]!.contents(), 0, kdaState[l]!.length)
-                memset(convState[l]!.contents(), 0, convState[l]!.length)
-            }
+        for l in 0..<g.layers where g.mixers[l] == .recurrent && kdaState[l] == nil {
+            kdaState[l] = try zeros(kdaHeads * kdaDim * kdaDim)
+            convState[l] = try zeros(3 * 3 * kdaHeads * kdaDim)
         }
+        for buffer in [kdaState, convState].flatMap(\.values) { memset(buffer.contents(), 0, buffer.length) }
         if latent.isEmpty { try allocatePositionState(stateCapacity) }
     }
     /// The per-position buffers for `capacity` positions (`regrown`; allocated once by `reset`).
@@ -353,7 +348,6 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                 try commitIfLong()
             }
             swap(&x, &y)
-            if n == 1, routing.delayedExperts != nil { try injectDelayedExperts(at: l, streams: x, combine: try work("mix-comb", 16)) }
             // Feed-forward half: the mixes per chunk, the experts over all rows (each expert read once).
             step = "layer \(l) feed-forward rows \(position)+\(n)"
             let ffnIn = try work("ffn-in", n * h)
@@ -403,8 +397,7 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                     layer: l, router: layer.router!, bias: layer.routerBias, shared: layer.shared!, input: ffnIn, output: mixed, rows: n,
                     probability: { 1 / (1 + exp(-$0)) }, normalize: normTopK, scale: routedScale, sum: { max($0, 6.103515625e-5) },
                     limit: swiglu,
-                    next: next, keepRows: n > 1 && after == nil ? n - 1..<n : nil,
-                    delayedPost: post, mayDefer: n == 1 && after != nil)
+                    next: next, keepRows: n > 1 && after == nil ? n - 1..<n : nil)
             }
             let (grid, group) = grid2(h, n)
             try kernels.dispatch(
@@ -574,13 +567,6 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
                     floats: [0],
                     grid: MTLSize(width: ((eights ? kvRank / 4 : kvRank) + 63) / 64, height: m, depth: depth),
                     group: MTLSize(width: 64, height: 1, depth: 1))
-                if d.indexer != nil {
-                    // Rows that still select every pool, and the tail past the last whole pool, are attended by construction.
-                    try addAttention(
-                        scores: s, sel: picked, layer: l, heads: heads, selected: selected, rows: m, firstPosition: start + t,
-                        minPosition: (indexTop / pool + 1) * pool - 1, tailPool: pool, picks: true, pickEvery: pool,
-                        group: attentionGroupLayers.firstIndex(of: l))
-                }
             }
             batch += n
         }

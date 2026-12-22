@@ -19,11 +19,10 @@ func groupedBM32Configuration() throws {
     let defaults = try load([:])
     try grouped32Require(!defaults.groupedExpertBM32 && defaults.groupedExpertBM32MinRows == 128, "Grouped BM32 default changed")
     let flags: [String: Any] = [
-        "expert_mode": "slabPackedPreferred", "fused_experts": true, "simd_matrix": true,
-        "grouped_expert_prefill": true, "grouped_expert_tiled": true, "grouped_expert_bm32": true,
+        "expert_mode": "slabPackedPreferred", "simd_matrix": true, "grouped_expert_tiled": true, "grouped_expert_bm32": true,
     ]
     try grouped32Require(try load(flags).groupedExpertBM32, "Grouped BM32 selection ignored")
-    for key in ["fused_experts", "simd_matrix", "grouped_expert_prefill", "grouped_expert_tiled"] {
+    for key in ["simd_matrix", "grouped_expert_tiled"] {
         var input = flags
         input[key] = false
         try grouped32Reject { _ = try load(input) }

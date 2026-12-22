@@ -114,8 +114,25 @@ func familyPrefillBench(_ arguments: [String]) throws {
             // `decode,gap=17,keepalive`: a 17 ms pause before each layer's experts (as a read leaves; `spin`: spun through), under
             // the request keep-alive (`keepalive-short` its short poll); counted from NemoChonk's early demand (`late`: off).
             let options = profiling.split(separator: ",").map(String.init)
-            runner.benchReadGap = (options.first { $0.hasPrefix("gap=") }.flatMap { Double($0.dropFirst(4)) } ?? 0) / 1000
-            runner.benchGapSpins = options.contains("spin")
+            let gap = (options.first { $0.hasPrefix("gap=") }.flatMap { Double($0.dropFirst(4)) } ?? 0) / 1000
+            let spun = options.contains("spin")
+            if gap > 0 {
+                runner.benchBeforeExperts = { began in
+                    // Woken by another thread as a read's completion is (a timed sleep can overshoot many times over
+                    // here), or spun through as `FamilyExperts.spins` spins for an awaited read.
+                    let until = began + gap
+                    if spun {
+                        while DispatchTime.now() < until {}
+                    } else {
+                        let done = DispatchSemaphore(value: 0)
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            while DispatchTime.now() < until {}
+                            done.signal()
+                        }
+                        done.wait()
+                    }
+                }
+            }
             if options.contains("late") { FamilyRunner.demandsEarly = false }
             let policy = options.compactMap {
                 ["keepalive": RequestGPUKeepAlive.Policy.original, "keepalive-short": .shortRegisterAttention][$0]
@@ -131,7 +148,7 @@ func familyPrefillBench(_ arguments: [String]) throws {
                 }
             }
             print(
-                "decode: gap \(runner.benchReadGap * 1000) ms a layer\(runner.benchGapSpins ? " (spun)" : ""), keep-alive \(policy.map(\.rawValue) ?? "off")"
+                "decode: gap \(gap * 1000) ms a layer\(spun ? " (spun)" : ""), keep-alive \(policy.map(\.rawValue) ?? "off")"
             )
             try familyDecodeBench(
                 model: model, runner: runner, device: device, tokens: 32, byLayer: options[0] == "decode-layer",

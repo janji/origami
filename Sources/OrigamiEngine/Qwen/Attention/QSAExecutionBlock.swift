@@ -287,7 +287,6 @@ package final class QSAExecutionBlock {
         let pagedRead = try paged?.stage(
             command, state: state,
             newKeys: s[.qsaKeyBF16], newValues: s[.qsaValueBF16], rows: rows, selected: fileSelection)
-        PinnedAttention.telemetry?.call = (owner.layer, state.offset)
         do {
             do {
                 if let pagedRead {

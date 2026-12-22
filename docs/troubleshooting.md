@@ -62,7 +62,7 @@ for that request alone.
 | An expert copy may be damaged | `origami verify`. A record that fails its checksum while serving is no longer read from that copy. GLM and DeepSeek check each hot-copy record on its first read and read a bad one from the model file instead; `/v1/status` counts them as `rejected_records`. The log has one line per rejected record and one when it is repaired. |
 | Apps get a 503 with `"code": "stopped"` | Origami was stopped with `origami stop` or the dashboard. Run `origami start` or press **Start**. |
 | A 503 "Request buffers are busy; retry in a moment" | Several large requests (images, long conversations) arrived at once. Retry; up to 64 requests can wait in the queue, but memory for request bodies is sized for 4 large ones (2 at 256K). An upload too slow to finish in time also gets it when another request needs its buffer. |
-| A 408 "HTTP headers deadline exceeded", "HTTP request deadline exceeded" or "HTTP request body arrived too slowly" | The request did not arrive in time: headers within 10 s, the whole request within 30 s, a body at 16 KB per 5 s at least. On a slow network, send smaller bodies (images) or put a proxy that buffers uploads in front ([integration.md](integration.md#tls)). |
+| A 408 "HTTP headers deadline exceeded", "HTTP request deadline exceeded" or "HTTP request body arrived too slowly" | The request did not arrive in time: headers within 10 s, the whole request within 30 s plus a second per 128 KB received, a body at 16 KB per 5 s at least. On a slow network, send smaller bodies (images) or put a proxy that buffers uploads in front ([integration.md](integration.md#tls)). |
 | A 429 "Too many wrong keys from this address" | That device (or proxied client) sent 10 wrong keys within a minute. Fix its key and wait for the minute to end; programs on this Mac are never locked out. |
 | A 503 "Too many connections" for one device only | It has 8 connections whose request has not fully arrived (all other devices together: 32). Something on it is opening connections without sending; close it. |
 | A streamed reply stops and the request shows as cancelled | The client took no byte of the reply for 30 s (a suspended app, a stuck network), so Origami dropped it, as if it had disconnected; the conversation is kept. |
@@ -93,7 +93,8 @@ origami refresh       # --model <name> for another model; --yes skips the questi
 
 `origami refresh` reads each part of every weight file and writes the same bytes back to the same place, flushes them,
 reads the file again and compares the two SHA-256 digests; the file's dates are kept. It takes about as long as reading
-the model three times (the doctor line gives a lower bound). It is safe to stop at any moment: every write repeats the
+the model three times at the drive's own speed, and often several times that, because drives write slower than they
+read (the doctor line gives the lower bound; the command shows the time left). It is safe to stop at any moment: every write repeats the
 bytes just read, and running it again continues where it stopped (`refresh.json` in the data folder remembers which
 files are done; a server does not start that model until the refresh is finished). If a file reads back different
 bytes, it stops and names the file, and nothing else changes: the file's bytes may no longer be the model's, so check

@@ -1,8 +1,9 @@
 import Foundation
 
 /// A family model whose decode can read a block of drafted tokens at once (NemoChonk, DeepSeek): `verify` returns every
-/// row's logits with the bits one-row `forward` gives it and advances the state by all rows; `keepVerified` then keeps
-/// the first rows. Taps are a drafter's reads of the streams (none where the model has no drafter that reads them).
+/// row's logits with the bits one-row `forward` gives it, and `keepVerified`, which must follow, keeps the first rows. A
+/// `verify` that throws leaves the conversation as it was. Taps are a drafter's reads of the streams (none where the
+/// model has no drafter that reads them).
 package protocol FamilyVerifying: FamilyRunner {
     func reset() throws
     func forward(_ tokens: [Int]) throws -> [Float]
@@ -140,7 +141,6 @@ package final class FamilySpeculation {
         guard let p = pending else { return }
         pending = nil
         try model.keepVerified(p.kept)
-        model.keptAttention(verified: p.rows.count, kept: p.kept)
         let width = p.taps.count / p.rows.count
         if width > 0 { try drafts.read(position: p.start, rows: p.kept, taps: Array(p.taps.prefix(p.kept * width))) }
         accepted = 0.8 * accepted + 0.2 * Double(p.kept - 1)

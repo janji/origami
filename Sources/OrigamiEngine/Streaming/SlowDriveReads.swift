@@ -140,18 +140,24 @@ package final class SlowDriveReads: @unchecked Sendable {
     }
 
     /// What the status and `origami doctor` say for a `slow_reads` report that is high (nil otherwise): the share, and
-    /// what `origami refresh` does and about how long it takes for `modelBytes` (it reads each file twice and writes it
-    /// once; the drive's healthy read rate stands in for its write rate, so the time is a lower bound).
+    /// what `origami refresh` does and costs for `modelBytes`.
     /// `experts`: a low-bit variant's experts file and its drive, which `origami refresh` of the variant rewrites too.
     package static func advice(_ report: [String: Any], modelBytes: UInt64, experts: String? = nil) -> String? {
         guard report["high"] as? Bool == true, (report["bytes"] as? Double ?? 0) >= settledBytes else { return nil }
         let share = max(report["share"] as? Double ?? 0, report["hour_share"] as? Double ?? 0)
         let rate = report["healthy_bytes_per_second"] as? Double ?? 0
-        let minutes = rate > 0 ? Int((3 * Double(modelBytes) / rate / 60).rounded(.up)) : nil
         return (experts.map { "The drives of the model and of its low-bit experts file (\($0))" } ?? "The model's drive")
             + " read its files below a third of its own speed for \(Int((100 * share).rounded()))% of its reading time. "
             + "Rewriting them in place usually cures this: stop the server and run `origami refresh`"
-            + (minutes.map { " (at least \($0) min for \(OrigamiPlan.gigabytes(modelBytes)))" } ?? "") + "."
+            + cost(bytes: Double(modelBytes), rate: rate) + "."
+    }
+
+    /// " (at least 25 min for 54.8 GB, …)": what `origami refresh` rewrites and how long it takes at the drive's healthy
+    /// read `rate`; it reads each file twice and writes it once, and drives write slower, so the time is a lower bound.
+    package static func cost(bytes: Double, rate: Double) -> String {
+        guard bytes > 0, rate > 0 else { return "" }
+        return " (at least \(Int((3 * bytes / rate / 60).rounded(.up))) min for \(OrigamiPlan.gigabytes(UInt64(bytes))), often several"
+            + " times that; add `--model <name>` if it is not your default model)"
     }
 }
 

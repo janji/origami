@@ -31,6 +31,9 @@ enum Stores {
         var problems: [String] = []
     }
 
+    private static let purgeableLock = NSLock()
+    nonisolated(unsafe) private static var purgeableSpace: [String: (at: Date, bytes: UInt64)] = [:]  // under purgeableLock
+
     static func volume(_ url: URL) -> Volume {
         // Walk up to an existing ancestor: a store folder may not exist yet.
         var probe = url
@@ -44,7 +47,17 @@ enum Stores {
         let wholeDisk = name.hasPrefix("disk") ? "disk" + name.dropFirst(4).prefix { $0.isNumber } : name
         // A store on an unplugged drive points into /Volumes, which then resolves to the boot volume.
         let mounted = !url.path.hasPrefix("/Volumes/") || mount.hasPrefix("/Volumes/")
-        let free = max(PromptCache.freeDiskBytes(at: probe), UInt64(info.f_bavail) * UInt64(info.f_bsize))
+        let plain = UInt64(info.f_bavail) * UInt64(info.f_bsize)
+        // What macOS could purge takes milliseconds to ask for, and one status report asks some 30 times: kept 10 s per drive.
+        let purgeable = purgeableLock.withLock { purgeableSpace[mount].flatMap { Date().timeIntervalSince($0.at) < 10 ? $0.bytes : nil } }
+        let free =
+            plain
+            + (purgeable
+                ?? { () -> UInt64 in
+                    let bytes = max(PromptCache.freeDiskBytes(at: probe), plain) - plain
+                    purgeableLock.withLock { purgeableSpace[mount] = (Date(), bytes) }
+                    return bytes
+                }())
         let isInternal = mount == "/" || mount == "/System/Volumes/Data"
         return Volume(
             name: isInternal ? "internal drive" : (mount as NSString).lastPathComponent, disk: wholeDisk,
@@ -61,13 +74,10 @@ enum Stores {
     /// attempt runs on its own thread and is abandoned after the timeout. Opening it is also what makes macOS ask.
     static func answers(_ url: URL, within seconds: Double = 10) -> Bool {
         guard url.path.hasPrefix("/Volumes/") else { return true }
-        let done = DispatchSemaphore(value: 0)
-        Thread.detachNewThread {
+        return Folders.timed(seconds, on: url.path, patient: true) { () -> Void in
             let fd = open(url.path, O_RDONLY)
             if fd >= 0 { close(fd) }
-            done.signal()
-        }
-        return done.wait(timeout: .now() + seconds) == .success
+        } != nil
     }
 
     /// Where a model's file or folder stands, as the dashboard's model menu shows it: `checking` and `slow` are a check
@@ -98,14 +108,7 @@ enum Stores {
     /// `probe` on its own thread, abandoned after `seconds` as `slow` (a drive waking, or macOS waiting on a permission
     /// prompt nobody may see), so a caller is never held longer.
     static func check(_ path: String, within seconds: Double) -> Availability {
-        final class Result: @unchecked Sendable { var state = Availability.slow }
-        let result = Result()
-        let done = DispatchSemaphore(value: 0)
-        Thread.detachNewThread {
-            result.state = probe(path)
-            done.signal()
-        }
-        return done.wait(timeout: .now() + seconds) == .success ? result.state : .slow
+        Folders.timed(seconds, on: path, patient: true) { probe(path) } ?? .slow
     }
 
     /// The drive a path is on, by name: "internal drive", or the volume's name under /Volumes.
@@ -119,18 +122,11 @@ enum Stores {
             guard store.path.hasPrefix("/Volumes/") else { return scan(store, model: model, settings: settings) }
             // Without permission to read removable volumes, file access waits on a prompt nobody may see (a server
             // started by launchd): give up after 10 s, as the engine does, so `serve` still starts listening.
-            final class Result: @unchecked Sendable { var found: Found? }
-            let result = Result()
-            let done = DispatchSemaphore(value: 0)
-            Thread.detachNewThread {
-                result.found = scan(store, model: model, settings: settings)
-                done.signal()
-            }
-            if done.wait(timeout: .now() + 10) == .success, let found = result.found { return found }
-            return Found(
-                store: store, folder: store,
-                volume: Volume(name: driveName(store.path), disk: "?", free: 0, total: 0, mounted: false, uuid: nil),
-                problems: [noAnswer])
+            return Folders.timed(10, on: store.path, patient: true) { scan(store, model: model, settings: settings) }
+                ?? Found(
+                    store: store, folder: store,
+                    volume: Volume(name: driveName(store.path), disk: "?", free: 0, total: 0, mounted: false, uuid: nil),
+                    problems: [noAnswer])
         }
     }
 
@@ -271,7 +267,7 @@ enum Stores {
             let copy = OrigamiEngine.HotCopy.open(
                 folder: item.folder.appendingPathComponent("hot", isDirectory: true), identity: hotCopyIdentity(model))
         else { return nil }
-        return "hot copy \(copy.keys.count) experts (\(OrigamiPlan.gigabytes(UInt64(copy.bytes))))"
+        return "hot copy \(copy.keys.count) experts (\(OrigamiPlan.gigabytes(copy.heldBytes)))"
     }
     /// The model a Qwen hot copy holds records of: its fingerprint and expert layout.
     static func hotCopyIdentity(_ model: ModelSource) -> String { PackStore.hotCopyIdentity(model) }
@@ -398,20 +394,6 @@ enum Calibrations {
         DriveSpeeds.ensure(
             settings.driveSpeedsFile, drives: drives(model: model, found: found), recordBytes: PackStore.expertBytes, force: force,
             log: log)
-    }
-    /// Measures the configured model's drives, Qwen's or a family GGUF's (`origami tune`; serving applies them at its next
-    /// start, as it does a tuning result).
-    static func measureConfigured(_ settings: Settings, force: Bool, log: (String) -> Void) {
-        if let url = FamilySetup.gguf(settings) {
-            guard let gguf = try? ExpertVariant.source(url, settings: settings), let geometry = try? ModelGeometry(gguf: gguf) else {
-                return
-            }
-            let hot = HotCopy.placeSettings(settings).map { FamilySetup.hotFolder($0, key: FamilySupport.key(gguf)) }
-            FamilySetup.measureDrives(
-                gguf, geometry: geometry, hot: hot[0], more: Array(hot.dropFirst()), settings: settings, force: force, log: log)
-        } else if let model = try? Commands.model(settings) {
-            measure(settings: settings, model: model, found: Stores.scan(model: model, settings: settings), force: force, log: log)
-        }
     }
     static func speed(_ settings: Settings, _ url: URL) -> DriveSpeed? {
         DriveSpeeds.key(url).flatMap { DriveSpeeds.read(settings.driveSpeedsFile)[$0] }

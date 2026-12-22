@@ -159,7 +159,7 @@ Swift packages below).
 
 Splash 1.7.3-m1.1 (Apache-2.0, licence text below): the register-operand split-K layout of `PinnedDenseLinear.swift`'s
 `origami_dense_splitk_reg*` follows `runtime/metal/kernels/shared/gguf_float.metal`, and `GDNExactKernels.swift`'s
-staged recurrences (`gdn_staged_rows8`, `gdn_staged_scan`) port `runtime/metal/kernels/prefill/gdn.metal`.
+staged recurrence (`gdn_staged_scan`) ports `runtime/metal/kernels/prefill/gdn.metal`.
 
 ## Model files in the check fixtures
 
@@ -178,10 +178,9 @@ release ([Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Nex
 
 ## Ported kernel structure
 
-The `quantized_mma_one_barrier` and `quantized_mma_interleaved` twins in `QuantizedMMABF16Kernel.swift` port the
-prefill tile structure of Splash 1.7.3-m1.1 (`runtime/metal/kernels/common/gguf_mma_tile.h`: clamped tail rows,
-double-buffered weight stage with one barrier per step, register activations with the K interleave inside each
-32-input group), Apache-2.0.
+The `quantized_mma_one_barrier` twin in `QuantizedMMABF16Kernel.swift` ports the prefill tile structure of Splash
+1.7.3-m1.1 (`runtime/metal/kernels/common/gguf_mma_tile.h`: clamped tail rows, double-buffered weight stage with one
+barrier per step), Apache-2.0.
 
 ## Model weights Origami serves
 

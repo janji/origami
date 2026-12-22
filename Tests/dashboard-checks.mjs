@@ -27,13 +27,13 @@ async function fetch(path, options = {}) {
   if (key && typeof routes[key] === "function") return routes[key](path, options);
   return key ? answer(...[].concat(routes[key])) : answer({ error: { message: "not here" } }, 404);
 }
-let confirmAnswer = false, confirmed = [];
+let confirmAnswer = false, confirmed = [], delays = [];
 const context = vm.createContext({
   document: { getElementById: element, documentElement: {}, querySelectorAll: () => [], addEventListener: noop, hidden: false, body: {}, activeElement: null },
   MutationObserver: class { observe() {} },
   window: { addEventListener: noop, devicePixelRatio: 2, innerWidth: 375 }, location: { hash: "", pathname: "/dashboard", hostname: "127.0.0.1", origin: "http://127.0.0.1", reloads: 0, reload() { this.reloads += 1; } },
   history: { replaceState: noop }, sessionStorage: { getItem: () => null, setItem: noop }, localStorage: { items: {}, getItem(k) { return this.items[k] ?? null; }, setItem(k, v) { this.items[k] = String(v); } }, matchMedia: () => ({ matches: false, addEventListener: noop }),
-  getComputedStyle: () => ({ getPropertyValue: () => "0, 0, 0" }), requestAnimationFrame: noop, cancelAnimationFrame: noop, setTimeout: () => 0, clearTimeout: noop,
+  getComputedStyle: () => ({ getPropertyValue: () => "0, 0, 0" }), requestAnimationFrame: noop, cancelAnimationFrame: noop, setTimeout: (f, delay) => { delays.push(delay); return 0; }, clearTimeout: noop,
   setInterval: () => 0, clearInterval: noop, performance: { now: () => 0 }, URLSearchParams, CSS: { escape: (s) => s }, fetch,
   AbortSignal: { timeout: (milliseconds) => ({ milliseconds }) },
 });
@@ -988,7 +988,7 @@ const health = element("health").innerHTML;
 run("showNow(" + JSON.stringify(nowStatus) + ")");
 run('live({ status: "loading", model: "first", loading: { seconds: 42, line: "reading the dense weights" } })');
 check(/Loading the model · 42 s · reading the dense weights/.test(element("live-text").textContent), "loading shows its seconds and the model's last line in the header");
-check(/<b>42%<\/b> of its reading far below its own speed/.test(health) && /data-copy-text="origami refresh"/.test(health) && /run `origami refresh`/.test(health), "a slow drive says so, with the cure");
+check(/<b>42%<\/b> of its reading far below its own speed/.test(health) && /data-copy-text="origami refresh --model glm-5.3-flash"/.test(health) && /run `origami refresh`/.test(health), "a slow drive says so, with the cure");
 check(/Hot copy<\/span><div><b>Building<\/b>/.test(health) && /width:25\.0%/.test(health) && /about 5 min left/.test(health), "a hot copy being built shows its progress");
 // A healthy drive counted toward its next refresh: the amount read and the sentence; near the last slowdown's amount, a
 // warning with the command. A hot copy's drive slowing down says to rebuild it.
@@ -998,12 +998,12 @@ Object.assign(copyRow, { state: "ready", progress: null, since_rewrite: { bytes:
 run("showNow(" + JSON.stringify(counted) + ")");
 let counting = element("health").innerHTML;
 check(/data-m="ok"[^>]*><\/i><span class="label">Drive<\/span><div><b>[^<]*<\/b> · reads at its own speed · 4\.2 TB read/.test(counting) && /slow 1% of the reading time/.test(counting)
-  && !/data-copy-text="origami refresh"/.test(counting), "a healthy drive shows what was read since its files were rewritten, quietly");
+  && !/data-copy-text="origami refresh/.test(counting), "a healthy drive shows what was read since its files were rewritten, quietly");
 check(/data-m="warn"[^>]*><\/i><span class="label">Hot copy/.test(counting) && /origami refresh --copy/.test(counting), "a hot copy read slowly says to refresh it");
 drive.since_rewrite = { bytes: 5.1e12, due: true, high: false, text: "5.1 TB read since 2026-11-15; slow 1% of the reading time. Last time the slowdown began after about 6.0 TB. A slowdown is likely soon: stop the server and run `origami refresh`." };
 run("showNow(" + JSON.stringify(counted) + ")");
 counting = element("health").innerHTML;
-check(/data-m="warn"[^>]*><\/i><span class="label">Drive/.test(counting) && /likely soon/.test(counting) && /data-copy-text="origami refresh"/.test(counting), "near the last slowdown's amount, the Drive line warns ahead with the command");
+check(/data-m="warn"[^>]*><\/i><span class="label">Drive/.test(counting) && /likely soon/.test(counting) && /data-copy-text="origami refresh --model glm-5.3-flash"/.test(counting), "near the last slowdown's amount, the Drive line warns ahead with the command for the served model");
 run("showNow(" + JSON.stringify(nowStatus) + ")");
 check(/data-b="differs"[^>]*><b>Low-bit experts<\/b> · replies differ from exact/.test(element("badges").innerHTML) && !/Exact/.test(element("badges").innerHTML),
   "a low-bit variant says its replies differ from exact, beside the model's name");
@@ -1448,6 +1448,44 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   const bar = run('abar([["#", "a", 3, "writing", "3.0 s"], ["/", "b", 1, "reading the prompt", "1.0 s"], [".", "d", 0, "waiting", "0.0 s"]], "Last request")');
   check(/aria-label="Last request: writing 3\.0 s, reading the prompt 1\.0 s"/.test(bar) && /data-k="a" style="flex-grow:750"/.test(bar) && /data-k="b" style="flex-grow:250"/.test(bar) && !/data-k="d"/.test(bar)
     && /<i data-k="b"><\/i>reading the prompt <b>1\.0 s<\/b>/.test(bar), "a bar's parts are as wide as their amounts, an empty part is left out, and the bar says itself in words");
+}
+
+// 3.5.3: an idle page asks every 5 s, a working one every 2 s; the storage scan runs for Library alone, and again only
+// after a change or a failed one.
+{
+  const scans = () => sent.filter((r) => r.path === "v1/storage").length;
+  const poll = async () => { delays.length = 0; await run("refresh()"); await settle(); return delays.at(-1); };
+  const before = routes["v1/dashboard"], storage = routes["v1/storage"];
+  const idle = { status: "ready", version: "3.5.3", model: { name: "GLM-5.3-Flash", fingerprint: "glm" }, requests: { recent: [] }, settings: {} };
+  routes["v1/jobs"] = { job: null }; routes["v1/dashboard"] = idle;
+  run('reloading = false; applying = null; job = null; offline = false; chooseWorkspace("run")'); await poll();
+  check(await poll() === 5000, "with nothing running the page asks again after 5 s");
+  routes["v1/dashboard"] = { ...idle, requests: { recent: [], current: { phase: "decode", seconds: 3, completion_tokens: 9 } } };
+  check(await poll() === 2000, "during a reply it asks every 2 s");
+  routes["v1/dashboard"] = { ...idle, queue: { queued: 1 } };
+  check(await poll() === 2000, "and with a request waiting");
+  routes["v1/dashboard"] = [{ status: "loading", version: "3.5.3", model: "glm-5.3-flash" }, 503];
+  check(await poll() === 2000, "and while a model loads");
+  routes["v1/dashboard"] = idle; await poll();
+  delays.length = 0; run('reloadStarted("check")');
+  check(delays.at(-1) === 1000, "a reload is asked for at once, not at the idle pace"); run("reloading = false");
+  run("storageAt = 0"); let count = scans(); await poll(); await poll();
+  check(scans() === count, "no storage scan while Library is not open");
+  routes["v1/storage"] = { running: "glm-5.3-flash", drives: [] };
+  run('chooseWorkspace("library")'); await settle();
+  check(scans() === count + 1, "opening Library scans once");
+  run("storageAt -= 3600e3"); await poll(); await poll();
+  check(scans() === count + 1, "and no timer scans again");
+  run("storageAt = 0"); await poll(); await poll();
+  check(scans() === count + 2, "a change does, once");
+  let finish; routes["v1/storage"] = () => new Promise((done) => { finish = () => done(answer({ running: "glm-5.3-flash", drives: [] })); });
+  run("storageAt = 0"); await poll(); run("loadStorage()"); routes["v1/storage"] = { running: "glm-5.3-flash", drives: [] };
+  finish(); await settle(); await poll(); await poll();
+  check(scans() === count + 4, "a change during a scan is read by one more scan");
+  routes["v1/storage"] = [{ error: { message: "no" } }, 500]; run("storageAt = 0"); await poll(); count = scans();
+  await poll(); run("storageAt -= 21e3"); await poll();
+  check(scans() === count + 1, "a failed scan is tried again after 20 s");
+  routes["v1/storage"] = storage; routes["v1/dashboard"] = before; run('chooseWorkspace("run")');
 }
 
 process.exit(failures ? 1 : 0);

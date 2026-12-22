@@ -29,9 +29,8 @@ func expertScratchConfiguration() throws {
         return try RuntimeConfiguration.load(file)
     }
     try scratchRequire(try !load([:]).expertScratchReuse, "Expert scratch must default off")
-    let valid: [String: Any] = ["expert_mode": "slabPackedPreferred", "fused_experts": true, "expert_scratch_reuse": true]
+    let valid: [String: Any] = ["expert_mode": "slabPackedPreferred", "expert_scratch_reuse": true]
     try scratchRequire(try load(valid).expertScratchReuse, "Expert scratch flag lost")
-    try scratchReject { _ = try load(["expert_scratch_reuse": true]) }
     for value in [1, "true"] as [Any] {
         var input = valid
         input["expert_scratch_reuse"] = value

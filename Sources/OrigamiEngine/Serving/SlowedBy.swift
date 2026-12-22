@@ -42,6 +42,7 @@ public enum SlowedBy {
     public static var reads: [String] { rules.flatMap(\.reads) }
 
     private static let source = "experts_from.sources[]."
+    private static let refreshReads = [source + "bytes", source + "experts_file.bytes?", source + "slow_reads.healthy_bytes_per_second"]
     private static let advice = "memory_learned.limit_advice."
     private static let waits = ["requests.recent[].stage_seconds.generation", "requests.recent[].phase_counters"]
     static let rules: [(id: String, reads: [String], test: @Sendable ([String: Any]) -> Found?)] = [
@@ -77,11 +78,12 @@ public enum SlowedBy {
                 source + "role", source + "detail", source + "slow_reads.high", source + "slow_reads.share",
                 source + "slow_reads.hour_share",
                 source + "since_rewrite.high", source + "since_rewrite.share",
-            ], modelDriveSlow
+            ] + refreshReads, modelDriveSlow
         ),
         (
             "model_drive_due",
-            [source + "since_rewrite.due", source + "since_rewrite.bytes", source + "since_rewrite.last_slow_after_bytes"], modelDriveDue
+            [source + "since_rewrite.due", source + "since_rewrite.bytes", source + "since_rewrite.last_slow_after_bytes"] + refreshReads,
+            modelDriveDue
         ),
         ("drive_not_allowed", [source + "state", source + "drive"], driveNotAllowed),
         ("copy_drive_gone", [source + "state", source + "drive"], copyDriveGone),
@@ -278,26 +280,24 @@ public enum SlowedBy {
         } else {
             return nil
         }
-        let minutes = (row["detail"] as? String).flatMap { detail in
-            detail.range(of: #"at least \d+ min"#, options: .regularExpression).map { " (" + detail[$0] + ")" }
-        }
         return (
             "The model's drive reads slowly: \(Int((100 * share).rounded()))% of its reading time is far below its own speed",
-            "Stop Origami and run `origami refresh`: it rewrites the model's files in place, which usually cures this\(minutes ?? "").", nil
+            "Stop Origami and run `origami refresh`: it rewrites the model's files in place, which usually cures this\(refreshCost(row)).",
+            nil
         )
     }
 
     /// The model's drive near or past where it slowed down last time (`since_rewrite.due`, as the Health row warns): a
     /// share of its reading is slow already, and more will be.
     static func modelDriveDue(_ s: [String: Any]) -> Found? {
-        guard let since = sources(s).first(where: { $0["role"] as? String == "all" })?["since_rewrite"] as? [String: Any],
+        guard let row = sources(s).first(where: { $0["role"] as? String == "all" }), let since = row["since_rewrite"] as? [String: Any],
             since["due"] as? Bool == true, let bytes = number(since["bytes"])
         else { return nil }
         let last = number(since["last_slow_after_bytes"]).map { "; last time it slowed down after \(amount($0))" } ?? ""
         return (
             "The model's drive is due for a refresh: \(Int((100 * (number(since["share"]) ?? 0)).rounded()))% of its reading was slow"
                 + " in the \(amount(bytes)) read since its files were rewritten\(last)",
-            "When Origami can stop for a while, run `origami refresh`: it rewrites the model's files in place.", nil
+            "When Origami can stop for a while, run `origami refresh`: it rewrites the model's files in place\(refreshCost(row)).", nil
         )
     }
 
@@ -465,6 +465,14 @@ public enum SlowedBy {
     static func number(_ value: Any?) -> Double? { (value as? NSNumber)?.doubleValue }
     static func amount(_ bytes: Double) -> String { DriveReadHistory.amount(bytes) }
     static func size(_ bytes: Double) -> String { OrigamiPlan.gigabytes(UInt64(max(0, bytes))) }
+
+    /// What `origami refresh` rewrites for the model row and how long that takes (a low-bit variant's experts file too).
+    static func refreshCost(_ row: [String: Any]) -> String {
+        SlowDriveReads.cost(
+            bytes: (number(row["bytes"]) ?? 0) + (number((row["experts_file"] as? [String: Any])?["bytes"]) ?? 0),
+            rate: number((row["slow_reads"] as? [String: Any])?["healthy_bytes_per_second"]) ?? 0)
+    }
+
     static func sources(_ s: [String: Any]) -> [[String: Any]] {
         (s["experts_from"] as? [String: Any])?["sources"] as? [[String: Any]] ?? []
     }

@@ -87,17 +87,6 @@ package struct RequestPhaseCounters {
                 }
             }
         }
-        let delayed = executor.delayedExpertCounters
-        if delayed.deferredExperts > 0 || delayed.capacityRefusals > 0 {
-            values.merge([
-                "delayed_experts": Double(delayed.deferredExperts), "delayed_mass": delayed.deferredMass,
-                "delayed_deadline_joins": Double(delayed.deadlineJoins), "delayed_capacity_refusals": Double(delayed.capacityRefusals),
-                "delayed_applied_contributions": Double(delayed.appliedContributions),
-                "delayed_landed_joins": Double(delayed.landedJoins), "delayed_layers_late": Double(delayed.layersLate),
-                "delayed_deadline_wait_seconds": delayed.deadlineWaitSeconds, "delayed_inject_seconds": delayed.injectSeconds,
-                "delayed_max_pending": Double(delayed.mostPending),
-            ]) { $1 }
-        }
         self.values = values
         profile = KernelProfile.shared?.snapshot() ?? [:]
     }

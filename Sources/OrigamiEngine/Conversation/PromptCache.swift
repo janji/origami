@@ -21,7 +21,7 @@ public final class PromptCache {
         package var name: String? = nil
         package var pinned: Bool? = nil
         /// `Index.read` when the entry was last saved or used.
-        var mark: Int? = nil
+        package var mark: Int? = nil
         /// Digest of the images among the tokens (`PromptCache.digest`); nil for text.
         var images: String? = nil
         package init(
@@ -43,11 +43,11 @@ public final class PromptCache {
         }
     }
     /// `index.json`: entries of this epoch only (another epoch's index is discarded at start).
-    struct Index: Codable {
+    package struct Index: Codable {
         var epoch: String
-        var entries: [String: Entry]
+        package var entries: [String: Entry]
         /// Prompt tokens requests had to read since this cache began.
-        var read: Int? = nil
+        package var read: Int? = nil
     }
     /// The folder in use: the epoch's own, or this build's after the epoch's folder refused its canary (`settle`).
     public private(set) var root: URL
@@ -367,9 +367,18 @@ public final class PromptCache {
         let root = self.root
         let epoch = self.epoch
         let indexURL = root.appendingPathComponent("index.json")
-        let indexData = shared ? nil : try? Data(contentsOf: indexURL)
+        var indexData: Data?
+        if !shared {
+            do { indexData = try Data(contentsOf: indexURL) } catch CocoaError.fileReadNoSuchFile {} catch {
+                // An index that is there but cannot be read now (a drive error) must not pass for an empty one: its slots
+                // would be removed below.
+                savesOff =
+                    "the saved prompts' index in \(root.path) could not be read (\(error.localizedDescription)); they are left as they are"
+                return
+            }
+        }
         let saved = indexData.flatMap { try? JSONDecoder().decode(Index.self, from: $0) }
-        index = Index(epoch: epoch, entries: saved?.epoch == epoch ? saved!.entries : [:])
+        index = saved?.epoch == epoch ? Self.oneCounter(saved!) : Index(epoch: epoch, entries: [:])
         systemBlocks =
             (try? Data(contentsOf: root.appendingPathComponent("system-blocks.json"))).flatMap {
                 try? JSONDecoder().decode([[Int]].self, from: $0)
@@ -424,6 +433,24 @@ public final class PromptCache {
         budgetEntry = DiskBudget.shared.add(
             "prompt cache", folder: { root },
             bytes: { [weak self] in self.map { cache in entries.reduce(UInt64(0)) { $0 + cache.diskBytes($1) } } ?? 0 })
+    }
+    /// Builds before 3.5.3 started `read` again at 0 at every start and kept the entries' marks, so an entry marked before
+    /// the start looked fresher than any later one and only the conversation in use was evicted. An index with such marks
+    /// gets one continuous counter again: in order of use, each run of marks follows the one before it.
+    package static func oneCounter(_ saved: Index) -> Index {
+        var index = saved
+        let read = saved.read ?? 0
+        guard saved.entries.values.contains(where: { ($0.mark ?? 0) > read }) else { return saved }
+        var offset = 0
+        var last = 0
+        for (key, entry) in saved.entries.sorted(by: { $0.value.used < $1.value.used }) {
+            let mark = entry.mark ?? 0
+            if mark + offset < last { offset = last }
+            last = mark + offset
+            index.entries[key]?.mark = last
+        }
+        index.read = read + (read + offset < last ? last : offset)
+        return index
     }
     deinit { if let budgetEntry { DiskBudget.shared.remove(budgetEntry) } }
     /// This cache's entry in the drive's account (`DiskBudget`).
@@ -524,10 +551,24 @@ public final class PromptCache {
             return fd < 0 && errno == EWOULDBLOCK
         }
     }
+    /// Forgets the entry in `slot` after reading it failed with `error`, when that proves it can never serve a request:
+    /// damaged, another build's, or its files gone. A read that failed (a drive error, a drive that is not connected, no
+    /// memory) proves nothing: the entry stays for a later request. Both engines' rule; true when forgotten.
+    package func forget(_ slot: Int, after error: Error) -> Bool {
+        let code = (error as? CocoaError)?.code
+        let gone = code == .fileReadNoSuchFile || code == .fileNoSuchFile
+        guard gone || error is DecodingError || (error as? EngineError)?.code == "prompt_cache_mismatch", folderExists(slot) else {
+            return false
+        }
+        forget(slot)
+        return true
+    }
+    /// False when the slot's drive is not connected: a file missing there says nothing about the entry.
+    private func folderExists(_ slot: Int) -> Bool { FileManager.default.fileExists(atPath: slots[slot].directory.path) }
     package func forget(_ slot: Int) {
         lock.lock()
+        evictLocked(slot)
         index.entries.removeValue(forKey: String(slot))
-        for n in attempts.indices where attempts[n].slot == slot && attempts[n].fate == .saved { attempts[n].fate = .evicted }
         lock.unlock()
         Self.removeSaved(slots[slot])
         saveIndex()
@@ -629,7 +670,7 @@ public final class PromptCache {
             settle(attempt, slot: slot, error)
             // A failure during the two-rename commit may have removed the publication marker. Such an entry must
             // not keep claiming a hit; failures before commit leave the prior header and index untouched.
-            if !FileManager.default.fileExists(atPath: FamilyStateFile.headerURL(slots[slot].directory).path) {
+            if folderExists(slot), !FileManager.default.fileExists(atPath: FamilyStateFile.headerURL(slots[slot].directory).path) {
                 lock.lock()
                 index.entries.removeValue(forKey: String(slot))
                 lock.unlock()
@@ -703,8 +744,8 @@ public final class PromptCache {
         }
         // The entry is hidden while its slot is rewritten; the old image stays on disk until the staged one publishes,
         // so a failed or cancelled save keeps the state it would have replaced (and a same-slot save clones its pages).
-        let previous = index.entries.removeValue(forKey: String(slot))
         let attempt = attemptLocked(ids, slot: slot)
+        let previous = index.entries.removeValue(forKey: String(slot))
         lock.unlock()
         func headIdentity() -> [Int] {
             var info = stat()
@@ -1057,10 +1098,18 @@ public final class PromptCache {
     /// The last saves tried (their tokens, slot and fate), the previous request's prompt, and the restore counters.
     private var attempts: [(ids: [Int32], slot: Int, fate: SaveFate)] = []
     private var previousPrompt: [Int32] = []
+    /// The last text entries evicted since load: one saved before the load, or more than 8 saves ago, is not in `attempts`.
+    private var evicted: [(tokens: Int, prefix: String)] = []
+    /// The entry in `slot` goes (under `lock`).
+    private func evictLocked(_ slot: Int) {
+        for n in attempts.indices where attempts[n].slot == slot && attempts[n].fate == .saved { attempts[n].fate = .evicted }
+        guard let entry = index.entries[String(slot)], entry.images == nil else { return }
+        evicted = evicted.suffix(15) + [(entry.tokens, entry.prefix)]
+    }
     private var restoreReasons: [String: Int] = [:], restoreLostTokens = 0, lastRestore: [String: Any]?
     /// A save into `slot` starts: an entry it replaces is evicted. Its index in `attempts` (under `lock`).
     private func attemptLocked(_ ids: ArraySlice<Int64>, slot: Int) -> [Int32] {
-        for n in attempts.indices where attempts[n].slot == slot && attempts[n].fate == .saved { attempts[n].fate = .evicted }
+        evictLocked(slot)
         let tokens = ids.map { Int32(truncatingIfNeeded: $0) }
         attempts.append((tokens, slot, .pending))
         if attempts.count > 8 { attempts.removeFirst(attempts.count - 8) }
@@ -1130,14 +1179,22 @@ public final class PromptCache {
                 wanted = upTo
                 reason = shared < tokens.count ? "prefix_differs_at=\(shared)" : "entry_not_used"
             }
+            func whole(_ tokens: Int, _ prefix: String) -> Bool {
+                tokens > wanted && tokens <= ids.count && Self.prefixHash(ids.prefix(tokens).map(Int64.init)[...]) == prefix
+            }
+            // One saved again since is not gone.
+            for entry in evicted
+            where whole(entry.tokens, entry.prefix) && !index.entries.values.contains(where: { $0.prefix == entry.prefix }) {
+                wanted = entry.tokens
+                reason = SaveFate.evicted.rawValue
+            }
             let previous = common(previousPrompt)
             if previous > wanted {
                 wanted = previous
                 reason = "no_entry"
             }
             // A save in a folder this build cannot read (another build's arithmetic, or one from before upgrades kept them).
-            for entry in unreadable where entry.tokens > wanted && entry.tokens <= ids.count {
-                guard Self.prefixHash(ids.prefix(entry.tokens).map(Int64.init)[...]) == entry.prefix else { continue }
+            for entry in unreadable where whole(entry.tokens, entry.prefix) {
                 wanted = entry.tokens
                 reason = PromptCanary.savedByOtherBuild
                 words = entry.why

@@ -78,11 +78,12 @@ enum Commands {
         if let added = flags["store"] {
             // Merged into the stores this config file lists (a --store flag alone would replace them), and tried first
             // in this run: the dashboard's conversion passes the folder the user chose.
-            var stored = try Settings.load(flags: flags.filter { $0.key != "store" }).stores
+            settings.stores = try Settings.load(flags: flags.filter { $0.key != "store" }).stores
             let first = added.map(Settings.expand)
-            for path in first where !stored.contains(where: { $0.path == path }) { stored.append(.init(path: path)) }
-            settings.stores = stored
-            try settings.saveStores()
+            try settings.changeStores { stores in
+                for path in first where !stores.contains(where: { $0.path == path }) { stores.append(.init(path: path)) }
+            }
+            let stored = settings.stores
             settings.stores = stored.filter { first.contains($0.path) } + stored.filter { !first.contains($0.path) }
         }
         if let gguf = FamilySetup.gguf(settings) {
@@ -339,7 +340,8 @@ enum Commands {
                     ["stores", "models_dirs"].contains(key)
                     ? ((try? JSONDecoder().decode([String].self, from: Data(text.utf8)))
                         ?? text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-                    : ["context_dir", "hot_copy_dir", "request_log", "speculation"].contains(key) && !["auto", "off"].contains(text) ? [text] : []
+                    : ["context_dir", "hot_copy_dir", "request_log", "speculation"].contains(key) && !["auto", "off"].contains(text)
+                        ? [text] : []
                 if let relative = folders.first(where: { !$0.hasPrefix("/") && !$0.hasPrefix("~") }) {
                     throw ServingFailure("\(key) needs full paths, such as /Volumes/Fast/origami (not \(relative))")
                 }
@@ -350,7 +352,7 @@ enum Commands {
             // Checked against the model these settings run (the one in this save, else the configured one).
             var target = settings
             if let model = stored["model"] { target.model = model as? String }
-            if !HotCopy.sameDriveExperiment, let dir = stored["hot_copy_dir"].flatMap({ $0 }) as? String,
+            if let dir = stored["hot_copy_dir"].flatMap({ $0 }) as? String,
                 let gguf = FamilySetup.gguf(target),
                 Stores.volume(gguf).disk == Stores.volume(URL(fileURLWithPath: dir)).disk
             {
@@ -412,7 +414,7 @@ enum Commands {
                 + (urls.count > 1 ? " (or " + urls.dropFirst().joined(separator: ", ") + ")" : ""))
         print(
             fresh.remoteKey == nil
-                ? "They need no key (lan_key off): anything on the network can use Origami."
+                ? "They need no key (lan_key off): anything on the network can use Origami, change its settings, stop it and start jobs."
                 : "They need the key after #key= (\(fresh.apiKey != nil ? "api_key" : "lan_key")); programs on this Mac need \(fresh.apiKey != nil ? "it too (api_key)" : "none")."
                     + " The key travels in clear over plain HTTP: for TLS, see docs/integration.md#tls."
         )
@@ -432,11 +434,22 @@ enum Commands {
         for key in keys { changes.removeValue(forKey: key) }
     }
 
+    /// Stops this process as SIGTERM does (its own stop where it has one, else at once) when the process that started it
+    /// is gone, however that ended.
+    static func stopWithParent() {
+        let parent = getppid()
+        Thread.detachNewThread {
+            while getppid() == parent { sleep(1) }
+            kill(getpid(), SIGTERM)
+        }
+    }
+
     /// `serve`: the front that lists every model and runs the one asked for (`ModelFront`); with `single`
     /// (`--single-model`, what the front starts for each model) this one model in this process.
     static func serve(flags: [String: [String]], single: Bool) async throws {
         let settings = try Settings.load(flags: flags)
         guard single else { return try await ModelFront.serve(settings: settings, flags: flags) }
+        stopWithParent()  // also while the model loads: a killed front never leaves its memory held
         // A GPU that stopped answering (`GPUWait`): its buffers may still be written, so this process ends once the
         // failed request has had its reply; the front starts the model again for the next request.
         GPUWait.log = { FileHandle.standardError.write(Data("\(ISO8601DateFormatter().string(from: Date())) origami: \($0)\n".utf8)) }
@@ -456,8 +469,6 @@ enum Commands {
                     + " If it cannot finish (a file it cannot write), delete \(ModelRefresh.journalURL(data: settings.dataDir).path) to give it up:"
                     + " the files keep their bytes; copies made for the files already rewritten are rebuilt")
         }
-        // Started by a front that has gone (killed): stop rather than hold the model's memory.
-        let parent = getppid()
         // A GLM or DeepSeek GGUF, given as a path or a registered name, runs on its family engine.
         if let spec = settings.model {
             let path =
@@ -472,7 +483,7 @@ enum Commands {
             if let path, Models.isGGUF(path), let family = ModelFamily.detect(gguf: try GGUFSource(URL(fileURLWithPath: path)).metadata),
                 family != .qwen
             {
-                return try await serveFamily(settings: settings, flags: flags, gguf: URL(fileURLWithPath: path), parent: parent)
+                return try await serveFamily(settings: settings, flags: flags, gguf: URL(fileURLWithPath: path))
             }
         }
         let model = try model(settings)
@@ -698,10 +709,6 @@ enum Commands {
             signal(SIGTERM, previousTERM)
         }
         while !server.isStopped {
-            if getppid() != parent {
-                log("the process that started this server is gone; stopping")
-                server.stop()
-            }
             // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`), else at the stop.
             if let backend = deferred.backend, let cache = backend.promptCache {
                 cache.canaryWhenIdle(idle: backend.hotCopyIdle, blocked: source.keeper?.keepers.contains { $0.building } == true) {
@@ -728,20 +735,18 @@ enum Commands {
     /// come from the GGUF.
     /// The epoch of a family model's saved prompts (`PromptCache`): the engine's arithmetic digest (`PromptCanary.epoch`;
     /// `arithmetic`, for an earlier one),
-    /// the hot copy's identity (the GGUF's key and the expert representation), a resident pack's, the GGUF's tensor table,
-    /// the context and the decode path (`ORIGAMI_FAMILY_GROUPED_DECODE=0`: no check shows the two give the same bits end
-    /// to end, so states never cross it).
+    /// the hot copy's identity (the GGUF's key and the expert representation), a resident pack's, the GGUF's tensor table
+    /// and the context.
     static func familyEpoch(
         _ gguf: GGUFSource, identity: String, context: Int, halfState: Bool, arithmetic: String = ArithmeticDigest.family.value
     ) throws -> String {
         let table = gguf.tensors.values.sorted { $0.name < $1.name }.map { "\($0.name):\($0.type):\($0.file):\($0.offset):\($0.length)" }
             .joined(separator: ",")
-        let path = FamilyRunner.groupsDecodeExperts ? "" : "|ungrouped-decode"
         // Half and f32 per-position states never share a folder (their saves differ in size and bits).
-        return PromptCanary.epoch(identity + table + "\(context)" + path + (halfState ? "|state-f16" : ""), arithmetic: arithmetic)
+        return PromptCanary.epoch(identity + table + "\(context)" + (halfState ? "|state-f16" : ""), arithmetic: arithmetic)
     }
 
-    static func serveFamily(settings: Settings, flags: [String: [String]], gguf url: URL, parent: pid_t) async throws {
+    static func serveFamily(settings: Settings, flags: [String: [String]], gguf url: URL) async throws {
         let initialSwapouts = swapoutBytes()
         let events = EventLog()
         let log: @Sendable (String) -> Void = { line in
@@ -780,17 +785,18 @@ enum Commands {
         // else in files on the context drive (with room for it and 10 GB more), which macOS pages like any file.
         let contextFolder = settings.promptCacheRoot.appendingPathComponent("family-context", isDirectory: true)
         let onDisk: (UInt64) -> Bool = { [setting = settings.contextOnDisk] in setting ?? FamilyStatus.contextOnDisk($0) }
-        // The memory governor's ledger: memory_limit, else 70% of the Mac's memory, with OrigamiPlan's floor left free.
+        // The memory governor's ledger: memory_limit, else OrigamiPlan's automatic memory, with its floor left free.
         let physical = ProcessInfo.processInfo.physicalMemory
-        let hostCeiling = OrigamiPlan.memoryCeiling(host: try OrigamiHost.current())
+        let host = try OrigamiHost.current()
+        let automatic = OrigamiPlan.automaticMemory(host: host)
         // A measured memory limit (`origami tune --memory`, keyed as `Tuning.State` keys it): shown, and without memory_limit
         // served with unless stale.
         let history = Tuning.memoryHistory(settings)
         let tuningModel = FamilySupport.key(gguf)
         nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: Tuning.key(model: tuningModel, context: context))
-        let (memoryLimit, memoryStart) = Tuning.memoryStart(settings, advice: measuredMemory, automatic: physical / 10 * 7)
-        log(Tuning.memoryLine(settings, advice: measuredMemory, automatic: physical / 10 * 7))
-        let ceiling = min(memoryLimit ?? physical / 10 * 7, hostCeiling)
+        let (memoryLimit, memoryStart) = Tuning.memoryStart(settings, advice: measuredMemory, automatic: automatic)
+        log(Tuning.memoryLine(settings, advice: measuredMemory, automatic: automatic))
+        let ceiling = min(memoryLimit ?? automatic, OrigamiPlan.memoryCeiling(host: host))
         let floor = physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
         let ledger = try MemoryLedger(
             ceiling: ceiling, transientMargin: 1, availableFloor: floor,
@@ -865,7 +871,7 @@ enum Commands {
         if !start.isEmpty, let runner = model as? FamilyRunner {
             runner.experts.attach(copies: start)
             for copy in start {
-                log("hot copy: \(copy.keys.count) expert records (\(OrigamiPlan.gigabytes(UInt64(copy.bytes)))) from \(copy.folder.path)")
+                log("hot copy: \(copy.keys.count) expert records (\(OrigamiPlan.gigabytes(copy.heldBytes))) from \(copy.folder.path)")
             }
         }
         let backend = FamilyServingBackend(
@@ -902,10 +908,6 @@ enum Commands {
         backend.keepAliveSetting = settings.gpuKeepAlive
         backend.keepAlive =
             backend.keepAliveSetting != false ? try RequestGPUKeepAlive(ledger: ledger) : try? RequestGPUKeepAlive(ledger: ledger)
-        if let runner = model as? FamilyRunner, let text = ProcessInfo.processInfo.environment["ORIGAMI_FAMILY_PREFILL_SLICES"] {
-            guard let value = Int(text), (1...4).contains(value) else { throw CLIError("ORIGAMI_FAMILY_PREFILL_SLICES must be 1 to 4") }
-            runner.prefillSlices = value
-        }
         // Automatic mode only: the budget this Mac's memory use taught (`MemoryHistory`); the pool starts there. A limit
         // (memory_limit or measured) always starts at itself.
         let learnsMemory = memoryLimit == nil
@@ -1031,7 +1033,7 @@ enum Commands {
             report["memory_learned"] = history.summary(
                 cap: ceiling, minimum: leastBytes, applied: learnsMemory, advice: measuredMemory ?? governor?.limitAdvice
             ).merging([
-                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: physical / 10 * 7),
+                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: automatic),
                 "auto_measure": Tuning.autoMeasureLine(settings) ?? NSNull(),
             ]) { $1 }
             report["memory_pressure_cuts"] = governor?.pressureCuts ?? 0
@@ -1126,10 +1128,6 @@ enum Commands {
             signal(SIGTERM, previousTERM)
         }
         while !server.isStopped {
-            if getppid() != parent {
-                log("the process that started this server is gone; stopping")
-                server.stop()
-            }
             // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`), else at the stop.
             cache.canaryWhenIdle(idle: backend.idle, blocked: keeper?.keepers.contains { $0.building } == true) {
                 try backend.canary(yielding: true)
@@ -1342,7 +1340,8 @@ enum Commands {
         let live = DashboardState.status(port: UInt16(clamping: settings.port), key: settings.apiKey)
         let running = (live["tuning"] as? [String: Any])?["key"] as? String
         let measured = Tuning.memoryAdvice(settings, key: running)
-        let line = Tuning.memoryLine(settings, advice: measured, automatic: ProcessInfo.processInfo.physicalMemory / 10 * 7)
+        let host = try? OrigamiHost.current()
+        let line = Tuning.memoryLine(settings, advice: measured, automatic: host.map(OrigamiPlan.automaticMemory(host:)))
         // The loaded model's own line when a server answers (it may not be the configured model).
         let auto = (live["memory_learned"] as? [String: Any])?["auto_measure"] as? String ?? Tuning.autoMeasureLine(settings)
         let learned = history.summary(
@@ -1362,7 +1361,6 @@ enum Commands {
         }
         if live["slowed_by"] != nil { report["slowed_by"] = slowed }
         if let advice = (learned["limit_advice"] as? [String: Any])?["text"] as? String { lines.append("Memory    " + advice) }
-        let host = try? OrigamiHost.current()
         if let host {
             lines.append("Mac       \(host.gpuName), \(ram(host.physicalMemory)) memory")
             lines += host.notes.map { "          \($0)" }
@@ -1483,7 +1481,7 @@ enum Commands {
             let copy = OrigamiEngine.HotCopy.open(folder: folder, identity: Stores.hotCopyIdentity(model))
             lines.append(
                 "Hot copy  "
-                    + (copy.map { "\($0.keys.count) experts (\(gigabytes(UInt64($0.bytes)))) in \(folder.path)" }
+                    + (copy.map { "\($0.keys.count) experts (\(gigabytes($0.heldBytes))) in \(folder.path)" }
                         ?? "not built yet: the server builds it in \(folder.path) after the first reply"))
             report["hot_copy"] = ["path": folder.path, "records": copy?.keys.count ?? 0, "bytes": copy?.bytes ?? 0]
             // The usage curve from the saved routing counts, ranked as the server's keeper ranks them.
@@ -2151,9 +2149,10 @@ enum Commands {
             do { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) } catch {
                 throw CLIError("Cannot use \(path): \(error)")
             }
-            settings.stores.removeAll { $0.path == path }
-            settings.stores.append(.init(path: path, size: size))
-            try settings.saveStores()
+            try settings.changeStores { stores in
+                stores.removeAll { $0.path == path }
+                stores.append(.init(path: path, size: size))
+            }
             print("Added store \(path)\(size.map { " (up to \(gigabytes($0)))" } ?? "")")
             if let model = try? model(settings) {
                 try prepareStores(
@@ -2177,8 +2176,7 @@ enum Commands {
                 }
                 for folder in payloads { try FileManager.default.removeItem(at: folder) }
             }
-            settings.stores.removeAll { $0.path == path }
-            try settings.saveStores()
+            try settings.changeStores { $0.removeAll { $0.path == path } }
             print("Removed store \(path)")
         case "list", nil:
             // Conversions stopped part way, which can be large: with their size and what to do.
@@ -2379,9 +2377,8 @@ enum Commands {
                     Thread.sleep(forTimeInterval: 0.5)
                 }
             }
-            try data.write(to: plist, options: .atomic)
             // It may hold a key from the shell: readable by this user only, and shown as "(set)".
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plist.path)
+            try StateFile.replacePrivate(plist, with: data)
             let secrets = Settings.secretKeys.map { "ORIGAMI_" + $0.uppercased() }.filter { environment[$0] != nil }
             var shown = contents
             if !secrets.isEmpty { shown["EnvironmentVariables"] = environment.merging(secrets.map { ($0, "(set)") }) { $1 } }
@@ -2579,7 +2576,7 @@ enum Commands {
             let text = arguments[2...].joined(separator: " ")
             let value = try Settings.storedValue(key, text, current: settings)
             // The configured model's widths, when it can be read now; any width is kept for one that cannot.
-            if key == "hot_copy_dir", !HotCopy.sameDriveExperiment, let dir = value as? String, let gguf = FamilySetup.gguf(settings),
+            if key == "hot_copy_dir", let dir = value as? String, let gguf = FamilySetup.gguf(settings),
                 Stores.volume(gguf).disk == Stores.volume(URL(fileURLWithPath: dir)).disk
             {
                 FileHandle.standardError.write(
@@ -2783,6 +2780,33 @@ enum Commands {
 
     // MARK: uninstall
 
+    /// The real paths `uninstall` must leave: each registered model and the default one (not a variant's folder of links),
+    /// and every weight file in `targets` with its folder, registered or not.
+    private static func modelPlaces(_ settings: Settings, entries: [[String: Any]], in targets: [URL]) -> Set<String> {
+        let variants = ExpertVariant.folder(settings)
+        let named = entries.compactMap { $0["path"] as? String } + [settings.model.map(Settings.expand)].compactMap { $0 }
+        var places = Set(named.filter { $0.hasPrefix("/") && !ExpertVariant.owns($0, settings: settings) }.compactMap(Folders.real))
+        // Folders holding more than one model: a weight file directly in one is kept alone.
+        let shared = Set([settings.dataDir, settings.homeStore, settings.promptCacheRoot, variants].compactMap { Folders.real($0.path) })
+        for target in targets {
+            // The target too: it may be a weight file itself.
+            let inside = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+            for file in [target] + inside
+            where ["gguf", "safetensors"].contains(file.pathExtension.lowercased()) {
+                // A link's file too (a Hugging Face cache keeps the bytes beside its folder of links).
+                let folder = file.deletingLastPathComponent()
+                let links =
+                    ExpertVariant.owns(folder.path, settings: settings)
+                    ? [] : [Folders.real(folder.path).map { $0 + "/" + file.lastPathComponent }]
+                for path in (links + [Folders.real(file.path)]).compactMap({ $0 }) {
+                    let parent = (path as NSString).deletingLastPathComponent
+                    places.insert(shared.contains(parent) ? path : parent)
+                }
+            }
+        }
+        return places
+    }
+
     static func uninstall(flags: [String: [String]], yes: Bool) throws {
         let settings = try Settings.load(flags: flags)
         let manager = FileManager.default
@@ -2830,11 +2854,29 @@ enum Commands {
             }
         }
         targets += keyed(settings.dataDir.appendingPathComponent("family"), "^[0-9a-f]{16}$")
+        // Model files are never deleted, wherever they are: a target that holds some goes without them.
+        let models = modelPlaces(settings, entries: entries, in: targets)
+        var kept: [String] = []
+        func sparing(_ target: URL) -> [URL] {
+            guard (try? manager.destinationOfSymbolicLink(atPath: target.path)) == nil, let path = Folders.real(target.path),
+                models.contains(where: { $0 == path || $0.hasPrefix(path + "/") })
+            else { return [target] }
+            guard !models.contains(path) else {
+                if !kept.contains(target.path) { kept.append(target.path) }
+                return []
+            }
+            return ((try? manager.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)) ?? []).flatMap(sparing)
+        }
+        targets = targets.flatMap(sparing)
         // A hot_copy_dir (or home store) that is also a store lists its folders twice: a second delete would fail.
         var seen = Set<String>()
         targets = targets.filter { manager.fileExists(atPath: $0.path) && seen.insert($0.standardizedFileURL.path).inserted }
         // One inside another goes with it.
         targets = targets.filter { target in !seen.contains { target.standardizedFileURL.path.hasPrefix($0 + "/") } }
+        if !kept.isEmpty {
+            print("These hold model files and are kept (delete them by hand if you no longer want them):")
+            for path in kept { print("  \(path)") }
+        }
         guard !targets.isEmpty else {
             print("Nothing to remove.")
             return

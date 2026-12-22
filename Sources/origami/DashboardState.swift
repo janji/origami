@@ -32,7 +32,10 @@ enum DashboardState {
         default: break
         }
         if reloadRequired { return "Reload to apply saved settings first" }
-        if status == "busy" || queue["busy"] as? Bool == true || (queue["queued"] as? Int ?? 0) > 0 || state["pending"] != nil {
+        // An earlier report (`report_age_seconds`): the model is too busy to say.
+        if status == "busy" || queue["busy"] as? Bool == true || (queue["queued"] as? Int ?? 0) > 0 || state["pending"] != nil
+            || state["report_age_seconds"] != nil
+        {
             return "A request is running: this starts when the model is idle"
         }
         return status == "ready" ? "" : "The model is not ready"

@@ -288,6 +288,9 @@ final class StatusSource: @unchecked Sendable {
         return plan.map { Int($0.configuration.experts.cacheBytes / UInt64(record)) }
     }
 
+    /// Where the speeds shown with a choice come from: one Mac's, whatever Mac shows them.
+    static let referenceBasis = "reference figure from one M2 Pro with 32 GB, not measured on this Mac"
+
     /// Each choice's effect: M2 Pro 32 GB measurements (the README's figures); "estimate" rows are scaled from them.
     static func impacts(
         held: Int, context: OrigamiPlan.ContextPlan, expertsHeld: Int = 0, automaticHeld: Int? = nil,
@@ -298,7 +301,7 @@ final class StatusSource: @unchecked Sendable {
                 "choice": "4-bit experts (the model's own)",
                 "decode": "7.1 tok/s at 8K, 6.3 at 32K; \(held.grouped) experts in memory here",
                 "prompt": "7.7K tokens in 70 s (first token)", "quality": "the model's own replies",
-                "basis": "measured on an M2 Pro with 32 GB",
+                "basis": referenceBasis,
             ]
         ]
         if context.paged, context.served > ConversationGeometry.minimumFileContext {
@@ -307,7 +310,7 @@ final class StatusSource: @unchecked Sendable {
                 "choice": "\(context.served / 1024)K context, kept in a file on disk",
                 "decode": "not measured past 256K (1.8 tok/s at 256K)",
                 "prompt": "not measured past 256K (67 minutes for a full 256K prompt)",
-                "quality": "unchanged", "basis": "measured on an M2 Pro with 32 GB at 30K and 256K",
+                "quality": "unchanged", "basis": referenceBasis,
             ])
         } else if context.paged {
             let c = Double(context.served)
@@ -316,7 +319,7 @@ final class StatusSource: @unchecked Sendable {
                 "decode": String(format: "about %.1f tok/s (2.6 after 30K, 1.8 at 256K)", 2.6 - 0.8 * max(0, c - 30_000) / 229_200),
                 "prompt": String(
                     format: "about %.0f minutes for a full prompt (67 for 256K)", 259_200.0 / 25 * log(80 / (80 - 25 * c / 259_200)) / 60),
-                "quality": "unchanged", "basis": "measured on an M2 Pro with 32 GB at 30K and 256K; this size estimated",
+                "quality": "unchanged", "basis": referenceBasis + "; estimated from 30K and 256K",
             ])
         } else {
             // In memory: 8K and 32K from the 2.0 runs; 64K, 128K and 256K from 46K-, 101K- and 157K-token conversations.
@@ -332,7 +335,7 @@ final class StatusSource: @unchecked Sendable {
                                 ? "4.5 tok/s at 101K (5.2 at 46K)"
                                 : "4.3 tok/s at 157K (4.5 at 101K)",
                 "prompt": context.tier <= 32768 ? "about 110 tokens/s" : "about 100 tokens/s (157K tokens in 27 minutes)",
-                "quality": "unchanged", "basis": "measured on an M2 Pro with 32 GB",
+                "quality": "unchanged", "basis": referenceBasis,
             ])
         }
         if let automaticHeld, automaticHeld > 0, expertsHeld != automaticHeld {
@@ -370,7 +373,7 @@ final class StatusSource: @unchecked Sendable {
                 "decode": hotCopy.experts > hotCopy.now
                     ? "first reads of more experts come from the faster drive" : "more first reads from the slower drive",
                 "prompt": hotCopy.experts > hotCopy.now ? "slightly faster on long prompts" : "slightly slower on long prompts",
-                "quality": "unchanged", "basis": "estimate; on an M2 Pro with 32 GB one drive was about as fast as two",
+                "quality": "unchanged", "basis": "estimate; on the reference Mac (M2 Pro, 32 GB) one drive was about as fast as two",
             ])
         }
         return rows
@@ -395,15 +398,15 @@ final class StatusSource: @unchecked Sendable {
     }
     /// Each level Qwen offers, its measured effect on an M2 Pro with 32 GB (dynamic's speed is not measured here).
     static let qualityCost: [String: (decode: String, quality: String, basis: String)] = [
-        "exact": ("the model's own speed", "the model's own replies (bitwise)", "measured on an M2 Pro with 32 GB"),
+        "exact": ("the model's own speed", "the model's own replies (bitwise)", referenceBasis),
         "dynamic": (
             "between exact and fast", "takes shortcuts only where the model is sure of the next word; replies can differ",
             "not measured"
         ),
-        "fast": ("about 1.7× decode", "94.8% of next tokens as exact; ballpark answers right", "measured on an M2 Pro with 32 GB"),
+        "fast": ("about 1.7× decode", "94.8% of next tokens as exact; ballpark answers right", referenceBasis),
         "fastest": (
             "about 2.1× decode", "90% of next tokens as exact; slips on strict instructions (3 of 4 ballpark answers right)",
-            "measured on an M2 Pro with 32 GB"
+            referenceBasis
         ),
     ]
 

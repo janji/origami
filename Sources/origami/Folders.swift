@@ -29,10 +29,17 @@ enum Folders {
     /// `body` on its own thread, abandoned after `seconds`: a removable drive macOS has not allowed makes any file call
     /// wait on a prompt (which that call is also what shows). While a call on a drive under /Volumes (`on`) is still
     /// stuck, the next ones give up at once: one stuck drive costs one wait, not one per folder on it, and stuck threads
-    /// do not pile up. Once that call returns (access allowed, the drive back), the drive is waited for again.
-    static func timed<T>(_ seconds: Double, on path: String? = nil, _ body: @escaping @Sendable () -> T) -> T? {
+    /// do not pile up. Once that call returns (access allowed, the drive back), the drive is waited for again. `patient`:
+    /// a call on a stuck drive waits out its own time for that first, on the caller's thread (a drive may be waking).
+    static func timed<T>(
+        _ seconds: Double, on path: String? = nil, patient: Bool = false, _ body: @escaping @Sendable () -> T
+    ) -> T? {
         let drive = path.flatMap { $0.hasPrefix("/Volumes/") ? Stores.driveName($0) : nil }
-        if let drive, lock.withLock({ stuck.contains(drive) }) { return nil }
+        let deadline = DispatchTime.now() + seconds
+        while let drive, lock.withLock({ stuck.contains(drive) }) {
+            guard patient, DispatchTime.now() < deadline else { return nil }
+            usleep(100_000)
+        }
         let box = TimedBox<T>()
         let done = DispatchSemaphore(value: 0)
         Thread.detachNewThread {
@@ -44,7 +51,7 @@ enum Folders {
             }
             done.signal()
         }
-        if done.wait(timeout: .now() + seconds) == .success { return box.value }
+        if done.wait(timeout: deadline) == .success { return box.value }
         return lock.withLock { () -> T? in
             if !box.finished, let drive { stuck.insert(drive) }
             return box.finished ? box.value : nil

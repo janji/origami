@@ -23,33 +23,13 @@ func upgradePolicyChecks() -> [(String, () throws -> Void)] {
                         return false
                     } catch { return true }
                 }
-                let enabled = try parse(["origami_mode": "fast", "origami_tune": ["delayed_experts": true]])
-                try require(
-                    enabled.quality.name == "fast" && enabled.quality.delayedExperts != nil,
-                    "Delayed policy lost the mode alias")
-                for early in [false, true] {
-                    let scheduled = try parse([
-                        "origami_mode": "fast",
-                        "origami_tune": [
-                            "delayed_experts": true, "family_early_delayed_reads": early,
-                        ],
-                    ])
-                    try require(
-                        scheduled.tune?.familyEarlyDelayedReads == early && scheduled.quality == enabled.quality,
-                        "Earlier delayed reads were rejected or changed the declared delayed policy")
-                }
-                try require(
-                    refuses([
-                        "origami_mode": "fast",
-                        "origami_tune": [
-                            "delayed_experts": true, "family_early_delayed_reads": 1,
-                        ],
-                    ]), "Numeric early-read flag was accepted")
                 let baseline = QualityDial.level("fast")!
-                try require(
-                    FastLateMissSkip.timelineEpoch("x", quality: enabled.quality)
-                        != FastLateMissSkip.timelineEpoch("x", quality: baseline), "Delayed policy reused the baseline timeline")
-                try require(refuses(["origami_tune": ["delayed_experts": true]]), "Exact deferral was accepted")
+                // The delayed-expert experiment and its scope are gone; a request that still sends them runs its level.
+                let removed = try parse([
+                    "origami_mode": "fast", "origami_thinking_only": true,
+                    "origami_tune": ["delayed_experts": ["version": 2], "family_early_delayed_reads": 1],
+                ])
+                try require(removed.tune == TuneOverrides() && removed.quality == baseline, "Removed experiment fields were not ignored")
                 try require(
                     refuses(["origami_mode": "fast", "origami_tune": ["family_spin": true]]),
                     "Unqualified approximate timing combination was accepted")
@@ -57,14 +37,6 @@ func upgradePolicyChecks() -> [(String, () throws -> Void)] {
                 try require(
                     isolated.tune?.qwenPrefillScope == 256 && isolated.quality == baseline,
                     "Exact prefill isolation changed approximate decode arithmetic")
-                let invalidPolicies: [Any] = [0, "yes", ["max_mass": 0.2], ["max_experts": 2], ["version": true], ["unknown": 1]]
-                for bad in invalidPolicies {
-                    try require(
-                        refuses(["origami_mode": "fast", "origami_tune": ["delayed_experts": bad]]),
-                        "Malformed delayed policy accepted")
-                }
-                let disabled = try parse(["origami_mode": "fast", "origami_tune": ["delayed_experts": false]])
-                try require(disabled.quality == baseline, "Disabled delayed policy altered the mode")
                 // Retired: accepted with any value and ignored, in any mode.
                 for (mode, value) in [("fast", "margin" as Any), ("exact", "invalid")] {
                     let request = try parse(["origami_mode": mode, "origami_tune": ["expert_admission": value]])

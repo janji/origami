@@ -90,7 +90,8 @@ final class Box: @unchecked Sendable {
             ("explicit memory_limit", with { $0.limitSet = true }, idle, false),
             ("current measurement", with { $0.measurement = measured }, idle, false),
             ("stale measurement", with { $0.measurement = ["suggested_bytes": NSNumber(value: 24_000_000_000), "stale": "another context size"] }, idle, true),
-            ("measurement that kept no limit", with { $0.measurement = ["suggested_bytes": NSNull(), "stale": NSNull()] }, idle, true),
+            ("measurement that kept no limit", with { $0.measurement = ["suggested_bytes": NSNull(), "stale": NSNull()] }, idle, false),
+            ("stale measurement that kept no limit", with { $0.measurement = ["suggested_bytes": NSNull(), "stale": "over 90 days old"] }, idle, true),
             ("another job runs", with { $0.jobRunning = true }, idle, false),
             ("on battery", with { $0.power = "the Mac is on battery" }, idle, false),
             ("a request came recently", go, idle - 1, false),
@@ -121,7 +122,7 @@ final class Box: @unchecked Sendable {
         try require(AutoMeasure.idle >= 1 && AutoMeasure.backOff == 86_400, "constants")
         try require(AutoMeasure.line(state: "done", reason: "24.0 GB was fastest", measured: 24_000_000_000) == "memory: measured automatically while idle: 24.0 GB", "line: measured")
         try require(AutoMeasure.line(state: "interrupted", reason: "A request from an app arrived", measured: nil) == "memory: automatic measurement stopped: a request from an app arrived; will try again tomorrow", "line: stopped")
-        try require(AutoMeasure.line(state: "done", reason: "No limit kept", measured: nil) == "memory: automatic measurement found no limit this Mac kept; will try again tomorrow", "line: none kept")
+        try require(AutoMeasure.line(state: "done", reason: "No limit kept", measured: nil) == "memory: automatic measurement found no limit this Mac kept", "line: none kept")
         try require(AutoMeasure.line(state: "failed", reason: "The model did not load.", measured: nil) == "memory: automatic measurement did not finish (the model did not load); will try again tomorrow", "line: failed")
     }
 

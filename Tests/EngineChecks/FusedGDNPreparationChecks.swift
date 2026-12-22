@@ -17,14 +17,10 @@ func fusedGDNConfigurationAndAdmission() throws {
             to: url)
         return try RuntimeConfiguration.load(url)
     }
-    let defaults = try load([:])
-    let enabled = try load(["pinned_reductions": true, "fused_gdn_preparation": true, "fused_gdn_min_rows": 17])
     try gdnPrepRequire(
-        !defaults.fusedGDNPreparation && defaults.fusedGDNMinRows == 8 && enabled.fusedGDNPreparation && enabled.fusedGDNMinRows == 17,
+        try load([:]).fusedGDNMinRows == 8 && load(["fused_gdn_min_rows": 17]).fusedGDNMinRows == 17,
         "GDN configuration defaults differ")
-    try gdnPrepReject { _ = try load(["fused_gdn_preparation": true]) }
     for value in [0, 257, 1.5, true, "8"] as [Any] { try gdnPrepReject { _ = try load(["fused_gdn_min_rows": value]) } }
-    for value in [1, "true"] as [Any] { try gdnPrepReject { _ = try load(["fused_gdn_preparation": value]) } }
     let ledger = try MemoryLedger(ceiling: 900_000, transientMargin: 1)
     try autoreleasepool {
         let reductions = try PinnedReductions(ledger: ledger)

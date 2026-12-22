@@ -199,7 +199,6 @@ package final class MTPHead {
         values.removeAll()
         positions.removeAll()
     }
-    package var cachedSlots: Int { positions.count }
 
     // MARK: arithmetic (float, row-major)
     private func mv(_ l: Linear, _ x: UnsafePointer<Float>) -> [Float] {

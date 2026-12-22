@@ -1,7 +1,7 @@
 import Foundation
 import OrigamiEngine
 
-// `quantized_mma_bf16`, `grouped_expert_mma_min_rows` and `gdn_exact_kernels` are default-off,
+// `quantized_mma_bf16`, `grouped_expert_mma_min_rows` and `gdn_exact_kernels` are default-off, the first two
 // refuse their missing prerequisites, and the grouped bfloat-MMA path is bit-identical to the prefetch
 // BM32 path with every selection counted.
 
@@ -27,16 +27,12 @@ func quantizedMMAConfiguration() throws {
         "quantized_mma_bf16": true,
     ]
     try exactKernelRequire(try exactKernelLoad(dense).quantizedMMABF16, "bfloat-MMA selection ignored")
-    try exactKernelRequire(!defaults.quantizedMMAOneBarrier && !defaults.quantizedMMAInterleaved, "MMA variant defaults changed")
-    for key in ["quantized_mma_one_barrier", "quantized_mma_interleaved"] {
-        var input = dense
-        input[key] = true
-        let loaded = try exactKernelLoad(input)
-        try exactKernelRequire(
-            key == "quantized_mma_one_barrier" ? loaded.quantizedMMAOneBarrier : loaded.quantizedMMAInterleaved, "\(key) ignored")
-        input["quantized_mma_bf16"] = false
-        try exactKernelReject { _ = try exactKernelLoad(input) }
-    }
+    try exactKernelRequire(!defaults.quantizedMMAOneBarrier, "MMA variant defaults changed")
+    var variant = dense
+    variant["quantized_mma_one_barrier"] = true
+    try exactKernelRequire(try exactKernelLoad(variant).quantizedMMAOneBarrier, "quantized_mma_one_barrier ignored")
+    variant["quantized_mma_bf16"] = false
+    try exactKernelReject { _ = try exactKernelLoad(variant) }
     for key in ["quantized_tiled_prefetch", "quantized_tiled_bm32"] {
         var input = dense
         input[key] = false
@@ -49,8 +45,8 @@ func quantizedMMAConfiguration() throws {
     }
     var grouped = dense
     for (key, value) in [
-        "expert_mode": "slabPackedPreferred", "fused_experts": true, "grouped_expert_prefill": true, "grouped_expert_tiled": true,
-        "grouped_expert_bm32": true, "grouped_expert_bm32_min_rows": 32, "grouped_expert_mma_min_rows": 192,
+        "expert_mode": "slabPackedPreferred", "grouped_expert_tiled": true, "grouped_expert_bm32": true,
+        "grouped_expert_bm32_min_rows": 32, "grouped_expert_mma_min_rows": 192,
     ] as [String: Any] {
         grouped[key] = value
     }
@@ -86,15 +82,8 @@ func quantizedMMAConfiguration() throws {
 func gdnExactKernelsConfiguration() throws {
     let defaults = try exactKernelLoad([:])
     try exactKernelRequire(!defaults.gdnExactKernels, "gdn_exact_kernels default changed")
-    let flags: [String: Any] = ["pinned_reductions": true, "fused_gdn_preparation": true, "gdn_exact_kernels": true]
-    try exactKernelRequire(try exactKernelLoad(flags).gdnExactKernels, "gdn_exact_kernels selection ignored")
-    try exactKernelReject { _ = try exactKernelLoad(["gdn_exact_kernels": true]) }
-    try exactKernelReject { _ = try exactKernelLoad(["pinned_reductions": true, "gdn_exact_kernels": true]) }
-    for value in [1, "true"] as [Any] {
-        var input = flags
-        input["gdn_exact_kernels"] = value
-        try exactKernelReject { _ = try exactKernelLoad(input) }
-    }
+    try exactKernelRequire(try exactKernelLoad(["gdn_exact_kernels": true]).gdnExactKernels, "gdn_exact_kernels selection ignored")
+    for value in [1, "true"] as [Any] { try exactKernelReject { _ = try exactKernelLoad(["gdn_exact_kernels": value]) } }
     let ledger = try MemoryLedger(ceiling: 64_000_000, transientMargin: 1)
     try autoreleasepool {
         let reductions = try PinnedReductions(ledger: ledger)

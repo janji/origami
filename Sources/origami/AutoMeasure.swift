@@ -26,10 +26,10 @@ final class AutoMeasure: @unchecked Sendable {
         var lastTry: Date?
     }
 
-    /// No current measurement: none, a stale one, or one that kept no limit.
+    /// No current measurement: none, or a stale one. One that kept no limit is a result too, until it goes stale.
     static func needed(_ measurement: [String: Any]?) -> Bool {
         guard let measurement else { return true }
-        return measurement["stale"] is String || (measurement["suggested_bytes"] as? NSNumber) == nil
+        return measurement["stale"] is String
     }
 
     /// Why not to measure now, or nil to start. An explicit limit or the setting off always blocks it.
@@ -66,14 +66,13 @@ final class AutoMeasure: @unchecked Sendable {
         if state == "done", let measured {
             return "memory: measured automatically while idle: " + String(format: "%.1f GB", Double(measured) / 1e9)
         }
+        if state == "done" { return "memory: automatic measurement found no limit this Mac kept" }
         let why = (reason ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " .\n"))
         let said = why.isEmpty ? "" : why.prefix(1).lowercased() + why.dropFirst()
         let what =
-            state == "done"
-            ? "found no limit this Mac kept"
-            : state == "interrupted" || state == "cancelled"
-                ? "stopped" + (said.isEmpty ? (state == "cancelled" ? ": cancelled" : "") : ": " + said)
-                : "did not finish" + (said.isEmpty ? "" : " (" + said + ")")
+            state == "interrupted" || state == "cancelled"
+            ? "stopped" + (said.isEmpty ? (state == "cancelled" ? ": cancelled" : "") : ": " + said)
+            : "did not finish" + (said.isEmpty ? "" : " (" + said + ")")
         return "memory: automatic measurement \(what); will try again tomorrow"
     }
     static let startedLine = "memory: measuring automatically while idle; a request stops it"

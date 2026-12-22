@@ -16,11 +16,11 @@ private enum WholeScopeAssociation { nonisolated(unsafe) static var key: UInt8 =
 /// The device frontiers of one whole-prefill scope of R <= 8192 tokens: the residual stream [R][4][hidden] FP32 (four
 /// hyper-connection branches per token), the MoE input [R][hidden], injection gates [R][4], routing weights [R][top-k],
 /// shared-expert output [R][hidden] and gate [R], and the routed output [R][hidden]. They share one escrow carved from
-/// the per-scope allowance max(0, R - 256) * 240,000 bytes that the per-layer path also uses (the fixed 2 GB phase
-/// reserve is untouched); its owner lives as long as any buffer, including an adopted MoE input. `layout` is nil
-/// when the scope does not fit that allowance (below 1,515 tokens with a ragged tail, 1,536 in C256 multiples) and
-/// the caller then takes the per-layer path. Execution may explicitly admit a small scope's shortfall separately;
-/// scheduling never uses that extra allowance to merge tiles or change checkpoint arithmetic. Copies only.
+/// the per-scope allowance max(0, R - 256) * 240,000 bytes (the fixed 2 GB phase reserve is untouched); its owner
+/// lives as long as any buffer, including an adopted MoE input. `layout` is nil when the scope does not fit that
+/// allowance (below 1,515 tokens with a ragged tail, 1,536 in C256 multiples). Execution admits a small scope's
+/// shortfall separately (`admitSmallScope`); scheduling never uses that extra allowance to merge tiles or change
+/// checkpoint arithmetic. Copies only.
 package final class WholePrefillScope {
     /// Scope buffers in allocation order; `Layout.sizes` holds each one's bytes.
     package enum Slot: Int, CaseIterable { case residual, input, injection, routingWeights, shared, sharedGate, routed }

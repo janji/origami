@@ -55,7 +55,6 @@ public enum PLEHash {
 /// the output to the residual. Rows are read from the store through a FIFO cache of packed 100-byte rows
 /// (immutable model data, shared across requests).
 public final class ReferencePLE {
-    public var capture: ((String, [Float]) -> Void)?
     private let weights: ReferenceWeights
     private let reductions: PinnedReductions?
     private let multipliers, sizes, offsets: [Int64]
@@ -112,9 +111,6 @@ public final class ReferencePLE {
         try PLEHash.rows(history: history, newCount: newCount, multipliers: multipliers, sizes: sizes, offsets: offsets)
     }
 
-    /// Host trace/diagnostic captures keep the reference path.
-    var hasCapture: Bool { capture != nil }
-
     private func groupNorm(_ x: [Float], name: String) throws -> [Float] {
         let values = try weights.tensor(name)
         return try reductions?.groupedRMS(x: x, weights: values, groupSize: dims.hidden)
@@ -149,19 +145,11 @@ public final class ReferencePLE {
         embedding.reserveCapacity(newCount * dims.hidden)
         for position in ids { for index in position { embedding.append(contentsOf: try row(index, batch: batch)) } }
         try batch?.finishConsumption()
-        capture?(base + ".embedding", embedding)
         let keyRaw = try weights.linear(embedding, name: base + ".key_proj")
-        capture?(base + ".key_raw", keyRaw)
         let key = try groupNorm(keyRaw, name: base + ".norm_key.weight")
         let value = try weights.linear(embedding, name: base + ".value_proj")
         let query = try groupNorm(hidden, name: base + ".norm_query.weight")
-        capture?(base + ".key", key)
-        capture?(base + ".value", value)
-        capture?(base + ".query", query)
         let pinnedDots = try reductions?.pleDot(key: key, query: query)
-        var dots = capture == nil ? nil : [Float](repeating: 0, count: newCount * 4)
-        var scaledDots = dots
-        var gates = dots
         var gated = [Float](repeating: 0, count: hidden.count)
         for token in 0..<newCount {
             for branch in 0..<4 {
@@ -179,35 +167,23 @@ public final class ReferencePLE {
                 let magnitude = max(abs(scaled), LayerArithmetic.round(1e-6))
                 let gate = weights.kernels.arithmetic.sigmoid(
                     LayerArithmetic.round(sqrtf(magnitude)) * (scaled < 0 ? -1 : (scaled > 0 ? 1 : 0)))
-                dots?[token * 4 + branch] = reduced
-                scaledDots?[token * 4 + branch] = scaled
-                gates?[token * 4 + branch] = gate
                 for column in 0..<dims.hidden { gated[start + column] = LayerArithmetic.round(gate * value[token * dims.hidden + column]) }
             }
         }
         let normalized = try groupNorm(gated, name: base + ".norm_conv.weight")
-        if let dots { capture?(base + ".dot", dots) }
-        if let scaledDots { capture?(base + ".scaled", scaledDots) }
-        if let gates { capture?(base + ".gate", gates) }
-        capture?(base + ".gated", gated)
-        capture?(base + ".normalized", normalized)
         let convolutionWeights = try weights.tensor(base + ".conv1d.weight")
         guard convolutionWeights.count == width * 4 else { throw EngineError("Invalid PLE convolution weights") }
         let full = state.convolution.map(BF16.decode) + normalized
         var output = gated
-        var convRaw = capture == nil ? nil : [Float](repeating: 0, count: hidden.count)
         for token in 0..<newCount {
             for column in 0..<width {
                 var sum: Float = 0
                 for tap in 0..<4 { sum = sum.addingProduct(full[(token + tap * 3) * width + column], convolutionWeights[column * 4 + tap]) }
-                convRaw?[token * width + column] = LayerArithmetic.round(sum)
                 output[token * width + column] = LayerArithmetic.round(
                     gated[token * width + column] + weights.kernels.arithmetic.silu(LayerArithmetic.round(sum)))
             }
         }
         state.convolution = full.suffix(9 * width).map(BF16.encode)
-        if let convRaw { capture?(base + ".conv_raw", convRaw) }
-        capture?(base + ".output", output)
         return output
     }
 }

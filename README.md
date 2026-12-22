@@ -18,7 +18,7 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.5.2.2 ([what changed](CHANGELOG.md)).
+The current release is 3.5.3 ([what changed](CHANGELOG.md)).
 
 ![The dashboard's Now tab: the paper crane drawn in characters, the model, its writing speed with a bar for each of the last replies, where the last request's time went, where experts were read from, memory, health and the requests](docs/images/dashboard-now.png)
 
@@ -47,9 +47,6 @@ server's status as recorded on 2 December 2026. More pictures
   the first read of a long prompt is slow.
 - **Three APIs, one server.** OpenAI (chat completions and Responses), Anthropic and Ollama, with streaming, tool
   calls, JSON mode with a schema, images (Qwen, DeepSeek, NemoChonk) and thinking controls.
-- **Attention reports.** A request with `"origami_attention": true` gets back, in its usage, how much of the model's
-  attention each message of the prompt received, from the model's own attention weights; replies are unchanged
-  ([models.md](docs/models.md#measuring-a-level-yourself)).
 - **A dashboard in the browser.** Live speed and why a request was slow, memory, drives, models and files, the
   settings as dials that show what this Mac's memory makes of each move, every other setting explained in its
   Advanced view, and presets to switch between sets of settings.

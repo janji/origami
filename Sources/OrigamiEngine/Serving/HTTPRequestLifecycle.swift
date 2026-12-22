@@ -63,8 +63,8 @@ public final class HTTPRequestLifecycle: @unchecked Sendable {
     }
 }
 
-/// Bounded live diagnostics with an optional metrics-only persistence sink. A single writer drains a bounded FIFO;
-/// request/network threads never call the sink. Dropped persistence records remain counted in live diagnostics.
+/// Live counters with an optional metrics-only persistence sink. A single writer drains a bounded FIFO; request/network
+/// threads never call the sink. Dropped persistence records remain counted in live diagnostics.
 public final class HTTPRequestMetrics: @unchecked Sendable {
     /// Default queue bytes plus one active row's conservative Foundation inflation/serialization overlap and bookkeeping.
     /// Charge this only when a persistence sink is configured. This bounds the handoff, not the sink's own storage.
@@ -75,7 +75,7 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
     private let writerKey = DispatchSpecificKey<UInt8>()
     private let maximumPendingRecords, maximumPendingBytes, maximumRecordBytes: Int
     private var arrivals: UInt64 = 0, completed: UInt64 = 0
-    private var outcomes: [String: UInt64] = [:], recent: [[String: Any]] = []
+    private var outcomes: [String: UInt64] = [:]
     // Every field below is protected by lock. Data, rather than Foundation object graphs, makes the queued byte bound explicit.
     private var pending: [Data] = [], pendingBytes = 0, activeBytes = 0, peakPendingBytes = 0
     private var writerScheduled = false
@@ -114,30 +114,21 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
         guard let row = lifecycle.finish(outcome: outcome) else { return }
         // Encoding is bounded by the request's existing metadata limits and performs no filesystem access. The
         // writer reconstructs the callback's JSON object off the network queue, one row at a time.
-        // Foundation can raise an Objective-C exception for NaN instead of a catchable Swift error. Validate
-        // first, and keep an explicitly incomplete but JSON-safe live observation if a producer supplied one.
+        // Foundation can raise an Objective-C exception for NaN instead of a catchable Swift error: validate first.
         let valid = JSONSerialization.isValidJSONObject(row)
         let encoded: Data? = record == nil || !valid ? nil : (try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]))
-        var live = row
-        if !valid {
-            let invalid = row.keys.filter { !JSONSerialization.isValidJSONObject([$0: row[$0]!]) }.sorted()
-            for key in invalid { live[key] = NSNull() }
-            live["invalid_metric_fields"] = invalid
-        }
         lock.lock()
         completed &+= 1
         let name = row["outcome"] as? String ?? outcome
         outcomes[name, default: 0] &+= 1
-        recent.append(live)
-        if recent.count > 50 { recent.removeFirst(recent.count - 50) }
         var schedule = false
         var dropped: String?
-        // A poll that succeeded (the dashboard's `/v1/status`, a monitor's `/health`, every few seconds) is seen live but
-        // not written: they were 98% of the lines. So is one answered 503 only because the server is stopped (about 40,000
+        // A poll that succeeded (the dashboard's `/v1/dashboard`, a monitor's `/health`, every few seconds) is counted
+        // but not written: they were 98% of the lines. So is one answered 503 only because the server is stopped (about 40,000
         // a day while no model is loaded). Any other failed or refused one is written.
         let status = row["http_status"] as? Int ?? 0
         let poll =
-            row["method"] as? String == "GET" && ["/v1/status", "/health"].contains(row["path"] as? String ?? "")
+            row["method"] as? String == "GET" && ["/v1/dashboard", "/v1/status", "/health"].contains(row["path"] as? String ?? "")
             && ((200..<300).contains(status) || status == 503 && row["error_code"] as? String == "stopped")
         if record != nil, !poll {
             if let encoded {
@@ -159,7 +150,8 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
                 }
             } else {
                 droppedInvalid &+= 1
-                dropped = valid ? "it could not be encoded" : "not valid JSON in \(live["invalid_metric_fields"] ?? [])"
+                let invalid = row.keys.filter { !JSONSerialization.isValidJSONObject([$0: row[$0]!]) }.sorted()
+                dropped = valid ? "it could not be encoded" : "not valid JSON in \(invalid)"
             }
         }
         lock.unlock()
@@ -215,7 +207,7 @@ public final class HTTPRequestMetrics: @unchecked Sendable {
         defer { lock.unlock() }
         return [
             "scope": scope, "unit": "http_connections", "arrivals": arrivals, "finished": completed,
-            "in_flight": arrivals - completed, "outcomes": outcomes, "recent": recent,
+            "in_flight": arrivals - completed, "outcomes": outcomes,
             // Legacy flag describes configuration only; persistence diagnostics do not claim a verified disk write.
             "durable": record != nil,
             "persistence": [

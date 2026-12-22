@@ -696,7 +696,7 @@ for i, name in enumerate(tensors): s(name); u32(3); [u64(d) for d in (256, 256, 
 out.extend(bytes((32 - len(out) % 32) % 32)); open(sys.argv[1], "wb").write(bytes(out) + bytes(size * len(tensors)))
 PY
     check 0 "expert_bits is no longer an option" curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d "{\"model\":\"$tmp/fam.gguf\",\"expert_bits\":\"3\"}"
-    check 0 "a hot copy on the model's own drive is disabled by default" curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d "{\"model\":\"$tmp/fam.gguf\",\"hot_copy_dir\":\"$tmp/hcx\"}"
+    check 0 "no hot copy is kept on the model's own drive" curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d "{\"model\":\"$tmp/fam.gguf\",\"hot_copy_dir\":\"$tmp/hcx\"}"
     echo "{\"models\": [{\"name\": \"fam\", \"family\": \"glm\", \"path\": \"$tmp/fam.gguf\"}]}" > "$tmp/data/models.json"
     check 0 '"saved":["expert_bits","model"]' curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d '{"model":"fam","expert_bits":""}'
     model_setting() { # one model's setting and the independent global default, compared as JSON values
@@ -762,7 +762,7 @@ PY
     check 0 "ok    model: glm, GLM-5.3-Flash (GGUF" env ORIGAMI_MODEL=glm "$bin" doctor
     # The fixture's experts all fit in expert memory: doctor says no copy is needed, as serving does; with less, it says why none is built.
     check 0 "ok    hot copy: This Mac keeps every expert in memory" env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY=auto "$bin" doctor
-    check 0 "hot copy: A copy on the model's own drive is disabled by default." env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY=auto ORIGAMI_EXPERT_MEMORY=0.1MB "$bin" doctor
+    check 0 "hot copy: No copy is kept on the model's own drive." env ORIGAMI_MODEL=glm ORIGAMI_HOT_COPY=auto ORIGAMI_EXPERT_MEMORY=0.1MB "$bin" doctor
     check 0 "ok    memory: up to " env ORIGAMI_MODEL=glm "$bin" doctor
     check 0 "ok    drive speed: " env ORIGAMI_MODEL=glm "$bin" doctor
     env ORIGAMI_MODEL=glm "$bin" doctor 2>&1 | grep -q "is a GGUF" && { echo "FAIL  doctor sends a family GGUF to conversion"; failures=$((failures + 1)); }
@@ -1251,6 +1251,7 @@ check 0 '"qr":"data:image\/png;base64,' curl -s -m 5 127.0.0.1:$port_d/v1/lan
 check 0 "also listening on the network" cat "$tmp/serve-lan.log"
 check 0 "which travels in clear over plain HTTP" cat "$tmp/serve-lan.log"
 check 1 "warn  network: listen lan sends the key in clear" "$bin" doctor  # 1: the model is missing here
+check 1 "warn  network: any device on this network can use Origami, change its settings, stop it and start jobs (lan_key off)" env ORIGAMI_LAN_KEY=off "$bin" doctor
 check 1 "trusted_proxy is loopback" "$bin" config set trusted_proxy yes
 # From loopback under this Mac's network name (a proxy for the network, or that name rebound to 127.0.0.1): another device's.
 check 0 " 401" curl -s -m 5 -o /dev/null -w ' %{http_code}' -H "Host: $lhn.local:$port_d" 127.0.0.1:$port_d/v1/models
@@ -1570,6 +1571,26 @@ out=$("$bin" uninstall < /dev/null 2>&1)
 case "$out" in *"$tmp/hm/family-0123456789abcdef/hot"*"$tmp/fm/x-0123456789ab"*|*"$tmp/fm/x-0123456789ab"*"$tmp/hm/family-0123456789abcdef/hot"*)
     echo "ok    uninstall lists a model's own copy place and a former folder" ;;
 *) echo "FAIL  uninstall missed a copy place or former folder: $out"; failures=$((failures + 1)) ;; esac
+# In Origami's own data folder (here a home folder of its own, which CFFIXED_USER_HOME gives Foundation) uninstall takes
+# everything but models: a registered one, an unregistered one and one in a Hugging Face cache stay with their folders.
+uh="$(cd "$tmp" && pwd -P)/uninstall-home"; ud="$uh/Library/Application Support/Origami"
+mkdir -p "$ud/mine/reg" "$ud/loose/sub" "$ud/store/reg2" "$ud/hub/blobs" "$ud/hub/snapshots/a" "$ud/prompt-cache/x" "$ud/family/0123456789abcdef"
+for f in mine/reg/config.json mine/notes.txt loose/sub/w.safetensors loose/sub/config.json loose/x.txt store/one.gguf store/pack.bin \
+    hub/blobs/abc prompt-cache/x/index.json top.gguf family/0123456789abcdef/counts.json; do echo x > "$ud/$f"; done
+ln -s ../../blobs/abc "$ud/hub/snapshots/a/model.safetensors"
+printf '{"models":[{"name":"reg","path":"%s"},{"name":"reg2","path":"%s"}]}' "$ud/mine/reg" "$ud/store/reg2" > "$ud/models.json"
+own() { env -u ORIGAMI_CONFIG -u ORIGAMI_DATA_DIR CFFIXED_USER_HOME="$uh" "$bin" "$@"; }
+check 1 "Nothing was deleted (not confirmed)" own uninstall < /dev/null
+case "$out" in *"hold model files and are kept"*"$ud/mine/reg"*"This deletes"*) echo "ok    uninstall names the models it keeps" ;; *) fail "uninstall did not name the models it keeps: $out" ;; esac
+# Confirmed only when every path it names is in that home folder: a Foundation that ignores the variable means the real one.
+if echo "$out" | sed 's#^  /private/#  /#' | grep "^  /" | grep -vqF "  ${uh#/private}/"; then fail "uninstall names a path outside its test home: $out"
+else
+    check 0 "Left in place: the origami binary" own uninstall --yes
+    for kept in mine/reg/config.json loose/sub/w.safetensors loose/sub/config.json store/one.gguf store/reg2 hub/blobs/abc hub/snapshots/a/model.safetensors top.gguf; do
+        [ -e "$ud/$kept" ] || fail "uninstall deleted the model file $kept"
+    done
+    for gone in mine/notes.txt loose/x.txt store/pack.bin prompt-cache family models.json; do [ -e "$ud/$gone" ] && fail "uninstall left $gone"; done
+fi
 # uninstall also removes ~/Library/Logs/Origami, which no variable redirects: skip it where that folder holds real logs.
 logs="$(eval echo ~"$(id -un)")/Library/Logs/Origami"
 if [ -e "$logs" ]; then echo "skip  uninstall --yes ($logs exists; not deleting real logs)"
@@ -1586,6 +1607,53 @@ for gone in "$tmp/context/0123456789ab-8192" "$tmp/data/store/m-0123456789ab" "$
     [ -e "$gone" ] && { echo "FAIL  uninstall left $gone"; failures=$((failures + 1)); }
 done
 fi
+# A config file that is a link stays one, and stores added at once by several processes are all kept.
+mkdir -p "$tmp/dot" "$tmp/linked"; echo '{}' > "$tmp/dot/real.json"; ln -s "$tmp/dot/real.json" "$tmp/linked/config.json"
+linked() { ORIGAMI_CONFIG="$tmp/linked/config.json" ORIGAMI_DATA_DIR="$tmp/linked" "$bin" "$@"; }
+check 0 "" linked config set api_key 0123456789abcdef0123
+[ -L "$tmp/linked/config.json" ] && grep -q 0123456789abcdef0123 "$tmp/dot/real.json" && [ "$(stat -f %Lp "$tmp/dot/real.json")" = 600 ] \
+    && echo "ok    a linked config file is written through its link, 0600" || fail "a linked config file was replaced or left readable"
+adds=; for i in 1 2 3 4 5 6 7 8; do linked store add "$tmp/linked/s$i" --no-pack > /dev/null 2>&1 & adds="$adds $!"; done; wait $adds
+n=$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["stores"]))' "$tmp/dot/real.json")
+[ "$n" = 8 ] && echo "ok    eight stores added at once are all kept" || fail "eight stores added at once left $n"
+# The model process and a dashboard job stop when the server that started them is killed, also while they read a file
+# (a GGUF header of many empty strings, a sparse file, stands in for a model still loading; no weights).
+python3 - "$tmp/loading.gguf" <<'PY'
+import struct, sys
+n = 1 << 22
+with open(sys.argv[1], "wb") as f:
+    f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 64))
+    for _ in range(64):
+        f.write(struct.pack("<Q", 1) + b"x" + struct.pack("<IIQ", 9, 8, n)); f.seek(8 * n, 1)
+    f.truncate()
+PY
+orphan() { # orphan <name> <command...>
+    what=$1; shift
+    sh -c '"$@" > /dev/null 2>&1 & echo $! > "$0"; wait' "$tmp/orphan.pid" "$@" & starter=$!
+    sleep 2; child=$(cat "$tmp/orphan.pid")
+    kill -0 "$child" 2>/dev/null || fail "$what ended before its starter did"
+    kill -9 $starter; wait $starter 2>/dev/null
+    for _ in $(seq 25); do kill -0 "$child" 2>/dev/null || break; sleep 0.2; done
+    if kill -0 "$child" 2>/dev/null; then kill -9 "$child"; fail "$what outlives the process that started it"
+    else echo "ok    $what stops when the process that started it is killed"; fi
+}
+orphan "a loading model process" "$bin" serve --single-model --model "$tmp/loading.gguf" --port $port_h
+orphan "a dashboard job" env ORIGAMI_JOB=1 "$bin" inspect "$tmp/loading.gguf"
+# A file that does not open on a drive costs one stuck thread, however often it is asked for (the boot drive's link in
+# /Volumes stands in for a removable drive).
+mkfifo "$tmp/slow-load.gguf"
+boot=$(find /Volumes -maxdepth 1 -type l 2>/dev/null | head -1)
+if [ -n "$boot" ] && [ -p "$boot$(cd "$tmp" && pwd -P)/slow-load.gguf" ]; then
+    "$bin" serve --port $port_h --model "$tmp/no-model" > /dev/null 2>&1 & front=$!
+    for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_h/health 2>/dev/null | grep -q '"failed"' && break; sleep 0.5; done
+    ask_slow() { curl -s -m 20 -G 127.0.0.1:$port_h/v1/models/check --data-urlencode "source=$boot$(cd "$tmp" && pwd -P)/slow-load.gguf"; }
+    check 0 "has not let Origami read" ask_slow
+    before=$(ps -M $front | wc -l)
+    for _ in 1 2 3; do ask_slow > /dev/null; done
+    after=$(ps -M $front | wc -l)
+    [ "$after" -le $((before + 1)) ] && echo "ok    a drive that does not answer holds one thread" || fail "a drive that does not answer took $((after - before)) more threads for 3 checks"
+    kill $front; wait $front 2>/dev/null
+else echo "skip  the stuck-drive check (no link to the boot drive in /Volumes)"; fi
 # An unwritable data folder: one plain line naming the folder and the fix, not Foundation's own error text.
 mkdir -p "$tmp/locked" && chmod 555 "$tmp/locked"
 check 1 "Origami cannot write to $tmp/locked: give yourself write access" env ORIGAMI_CONFIG="$tmp/locked/config.json" ORIGAMI_DATA_DIR="$tmp/locked" "$bin" config set context 32k

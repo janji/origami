@@ -22,9 +22,9 @@ package final class WholeExecutionWorkspace {
     /// Every intermediate of one layer (HC, GDN, QSA, router, shared expert, experts, mix) and its exception flags.
     package enum Slot: Int, CaseIterable {
         case residual, residualBF16, afterAttention, afterAttentionBF16, result, mixedAttentionBF16, mixedMoEBF16
-        case hcANorm, hcANormBF16, hcADown, hcAActivation, hcAUp, hcAMixed, hcAFlags, hcARawInjection, hcAInjection, hcACapture
+        case hcANorm, hcANormBF16, hcADown, hcAActivation, hcAUp, hcAMixed, hcAFlags, hcARawInjection, hcAInjection
         case hcADownPartial, hcAUpPartial, hcAInjectionPartial
-        case hcMNorm, hcMNormBF16, hcMDown, hcMActivation, hcMUp, hcMMixed, hcMFlags, hcMRawInjection, hcMInjection, hcMCapture
+        case hcMNorm, hcMNormBF16, hcMDown, hcMActivation, hcMUp, hcMMixed, hcMFlags, hcMRawInjection, hcMInjection
         case hcMDownPartial, hcMUpPartial, hcMInjectionPartial
         case gdnMixed, gdnZ, gdnB, gdnA, gdnHistory, gdnPrepared, gdnBeta, gdnDecay, gdnPrepareFlags, gdnMask
         case gdnNormed, gdnGated, gdnGateFlags, gdnNarrowed, gdnOutput, gdnConvolved, gdnColdInitial, gdnNext
@@ -38,7 +38,7 @@ package final class WholeExecutionWorkspace {
         case qsaQPartial, qsaKPartial, qsaVPartial, qsaIndexPartial, qsaOutputPartial
         case routerLogits, routerPairs, routerSelected, routerWeights, routerFlags, routerPartial
         case sharedGate, sharedUp, sharedProduct, sharedOutput, sharedRawGate, sharedSigmoid, sharedFlags
-        case sharedGatePartial, sharedUpPartial, sharedDownPartial, sharedRawGatePartial
+        case sharedGatePartial, sharedUpPartial, sharedDownPartial
         case expertGate, expertUp, expertProduct, expertDown, expertDescriptors, expertRanks, expertMissingDescriptors, expertMissingRanks,
             routed, combined
         case attentionInjectionFlags, combinationFlags, finalInjectionFlags
@@ -81,7 +81,7 @@ package final class WholeExecutionWorkspace {
     private let buffers: [MTLBuffer?]
 
     /// The attention HC finishes all projection consumers before the MoE HC starts in encodeAttentionRouter.
-    /// Its mixed value/injection, exception bitmap and capture must remain independently inspectable, so only
+    /// Its mixed value/injection and exception bitmap must remain independently inspectable, so only
     /// internal norm/down/up scratch (including split-K partials) can be overwritten by the second HC.
     /// These are ordinary tracked MTLBuffers on one ordered queue, not untracked heap aliases.
     package static let compactPairs: [(Slot, Slot)] = [
@@ -144,7 +144,7 @@ package final class WholeExecutionWorkspace {
         let hcSizes = [
             rows * wide * 4, rows * wide * 2, rows * s.lowRank * 4, rows * s.lowRank * 2,
             rows * wide * 4, rows * hidden * 4, rows * hidden / 32 * 4, rows * s.streams * 4, rows * s.streams * 4,
-            capture ? rows * wide * 4 : 0, h.down, h.up, h.injection,
+            h.down, h.up, h.injection,
         ]
         var sizes = [
             rows * wide * 4, rows * wide * 2, rows * wide * 4, rows * wide * 2,
@@ -178,7 +178,7 @@ package final class WholeExecutionWorkspace {
         sizes += [rows * s.experts * 4, rows * s.experts * 8, rows * topK * 4, rows * topK * 4, 4, try densePartial(hidden, s.experts)]
         sizes += [rows * s.sharedWidth * 4, rows * s.sharedWidth * 4, rows * s.sharedWidth * 2, rows * hidden * 4, rows * 4, rows * 4, 4]
         sizes += try [
-            partial(hidden, s.sharedWidth), partial(hidden, s.sharedWidth), partial(s.sharedWidth, hidden), densePartial(hidden, 1),
+            partial(hidden, s.sharedWidth), partial(hidden, s.sharedWidth), partial(s.sharedWidth, hidden),
         ]
         let expert = s.expertWidth
         sizes +=
@@ -238,7 +238,7 @@ package final class WholeExecutionWorkspace {
         .init(
             norm: buffers[start]!, normBF16: buffers[start + 1]!, down: buffers[start + 2]!, activation: buffers[start + 3]!,
             rawUp: buffers[start + 4]!, mixed: buffers[start + 5]!, exceptions: buffers[start + 6]!,
-            rawInjection: buffers[start + 7]!, injection: buffers[start + 8]!, capturedUp: buffers[start + 9])
+            rawInjection: buffers[start + 7]!, injection: buffers[start + 8]!, capturedUp: nil)
     }
     func gdn(weights: WholeLayerWeights.GDN) -> GDNDeviceBlock.RowBuffers {
         .init(

@@ -145,7 +145,7 @@ public final class ReferenceWeights {
                 arithmetic: kernels.arithmetic, ledger: ledger, groupedTiled: groupedExpertTiled, groupedBM32: groupedExpertBM32,
                 groupedBM32MinRows: groupedExpertBM32MinRows, scratchReuse: expertScratchReuse,
                 groupedPrefetch: groupedExpertBM32 && kernels.quantizedTiledPrefetch, groupedMMAMinRows: groupedExpertMMAMinRows,
-                groupedMMAOneBarrier: kernels.quantizedMMAOneBarrier, groupedMMAInterleaved: kernels.quantizedMMAInterleaved) : nil
+                groupedMMAOneBarrier: kernels.quantizedMMAOneBarrier) : nil
         denseKernels = pinnedDense ? try PinnedDenseLinear(ledger: ledger, splitKRegisters: kernels.denseSplitKRegisters) : nil
         gdnInputs =
             gdnInputComposition
@@ -815,75 +815,6 @@ public final class ReferenceWeights {
         return ids.flatMap { rows[$0]! }
     }
 
-    public func expert(_ x: [Float], layer: Int, expert: Int, groupedExpert: Bool = false) throws -> [Float] {
-        // The reference path reads the original record; the cached and scheduled
-        // expert paths are checked against it.
-        let hidden = ModelLayout.shape.hidden
-        guard !x.isEmpty, x.count % hidden == 0, x.count / hidden <= 256 else { throw EngineError("Invalid expert activation tile") }
-        guard ModelLayout.experts == AffineFormat(bits: 4, group: ModelLayout.group), ModelLayout.ggufExperts == nil else {
-            throw EngineError("The reference expert path reads only the checkpoint's affine 4-bit records")
-        }
-        return try autoreleasepool {
-            var record = Data(count: PackStore.expertBytes)
-            try record.withUnsafeMutableBytes { try store.readExpert(layer: layer, expert: expert, into: $0, source: .original) }
-            func projection(_ input: [Float], _ kind: ExpertProjection) throws -> [Float] {
-                let width = kind.width
-                let metadata = kind.biasOffset - kind.scaleOffset
-                let words = Self.array(record.subdata(in: kind.weightOffset..<kind.scaleOffset), UInt32.self)
-                let scales = Self.array(record.subdata(in: kind.scaleOffset..<kind.biasOffset), UInt16.self)
-                let biases = Self.array(record.subdata(in: kind.biasOffset..<(kind.biasOffset + metadata)), UInt16.self)
-                if groupedExpert {
-                    // The caller chooses the grouped schedule for the whole batch, as
-                    // the baseline does, even when an expert bucket or the final tile has only one row.
-                    return try kernels.qlinearPinnedBF16(
-                        x: input, width: width, words: words, scales: scales,
-                        biases: biases, simdMatrix: simdMatrix, groupedExpert: true
-                    ).output
-                }
-                // Pinned cached MoE is one gathered QMV per token/expert.
-                // Grouping the records for I/O must not silently choose QMM.
-                var projected: [Float] = []
-                for start in stride(from: 0, to: input.count, by: width) {
-                    projected.append(
-                        contentsOf: try kernels.qlinearPinnedBF16(
-                            x: Array(input[start..<(start + width)]),
-                            width: width, words: words, scales: scales, biases: biases
-                        ).output)
-                }
-                return projected
-            }
-            let gate = try projection(x, .gate)
-            let up = try projection(x, .up)
-            let product = zip(gate, up).map { LayerArithmetic.round(kernels.arithmetic.silu($0) * $1) }
-            return try projection(product, .down)
-        }
-    }
-
-    /// Same per-token QMV arithmetic as the original path, with an already
-    /// verified record pinned by ExpertDemandWindow through GPU completion.
-    public func expert(
-        _ x: [Float], buffer: ExpertBuffer, groupedExpert: Bool = false,
-        shouldContinue: () -> Bool = { true }
-    ) throws -> [Float] {
-        if let fusedExpertExecution {
-            return try fusedExpertExecution.evaluate(
-                x, buffer: buffer, groupedExpert: groupedExpert,
-                simdMatrix: simdMatrix, shouldContinue: shouldContinue)
-        }
-        return try ExpertExecution.evaluate(x, buffer: buffer, kernels: kernels, groupedExpert: groupedExpert, simdMatrix: simdMatrix)
-    }
-
-    /// The enclosing demand batch owns all record pins until this synchronous
-    /// call has joined its command, including every cancellation/error path.
-    public func expertBatch(
-        _ jobs: [FusedExpertExecution.Job], shouldContinue: () -> Bool = { true },
-        consumeOutput: (Int, [Float]) throws -> Void
-    ) throws {
-        guard let fusedExpertExecution else {
-            throw EngineError("Expert command batches require fused expert execution", code: "invalid_configuration")
-        }
-        try fusedExpertExecution.evaluateBatch(jobs, shouldContinue: shouldContinue, consumeOutput: consumeOutput)
-    }
     public func expertDeviceBatch(
         _ jobs: [FusedExpertExecution.DeviceJob], workspace: PrefillMoEWorkspace,
         shouldContinue: () -> Bool = { true }

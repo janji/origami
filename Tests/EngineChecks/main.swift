@@ -254,7 +254,7 @@ func metalReferenceExactIdentities() throws {
     let words = [UInt32](repeating: 0x7654_3210, count: 2 * 2_560 / 8)
     let scales = [UInt16](repeating: BF16.encode(0.25), count: 2 * 2_560 / 64)
     let biases = [UInt16](repeating: BF16.encode(-0.5), count: scales.count)
-    expect(try kernels.qmatvec(x: x, words: words, scales: scales, biases: biases) == [960, 960])
+    expect(try kernels.qlinearPinnedBF16(x: x, width: 2_560, words: words, scales: scales, biases: biases).output == [960, 960])
     expect(try kernels.rmsnorm(x: x, weights: x) == x)
     expect(try kernels.rmsnorm(x: x, weights: x, groupSize: 128) == x)
     let ropeInput = (0..<256).map { Float($0 - 128) / 16 }
@@ -268,7 +268,7 @@ func metalReferenceExactIdentities() throws {
     expect(try kernels.topIndices(scores: fullDomain, count: 512) == (0..<512).map { UInt32(16 + 17 * $0) })
     expectThrows { try kernels.rope(x: ropeInput, width: 256, position: 1_048_576) }
     expectThrows { try kernels.topIndices(scores: scores, count: 9) }
-    expectThrows { try kernels.qmatvec(x: [1], words: [0], scales: [0], biases: [0]) }
+    expectThrows { try kernels.qlinearPinnedBF16(x: [1], width: 1, words: [0], scales: [0], biases: [0]) }
 }
 
 func gdnContinuationMasksAndFP32State() throws {
@@ -406,8 +406,6 @@ let tests: [(String, () throws -> Void)] =
         ("gdn_preparation_geometry_admission", gdnPreparationRejectsInvalidAndUnadmittedWork),
         ("pinned_ple_dot_bf16_boundaries", pinnedPLEDotPreservesBF16ProductLocalAndSIMDBoundaries),
         ("pinned_ple_dot_geometry_admission", pinnedPLEDotRejectsInvalidOrUnadmittedWork),
-        ("batched_rope_position_head_bits", batchedRoPEPreservesScalarPositionsAndHeads),
-        ("batched_rope_geometry_default", batchedRoPERejectsGeometryAndDefaultsOff),
         ("pinned_attention_dispatch_boundaries", pinnedAttentionDispatchBoundaries),
         ("pinned_attention_batch_plan", pinnedAttentionBatchPlanBounds),
         ("compact_prefill_reuse_layout", CompactPrefillReuseSelfChecks.layout),
@@ -440,8 +438,6 @@ let tests: [(String, () throws -> Void)] =
         ("qsa_pooled_index_paged_scores", QSAPooledPageTableSelfChecks.pagedScoresMatchCopy),
         ("qsa_indexer_tiled_dots_bytes", QSAIndexerTwinSelfChecks.tiledDots),
         ("qsa_selection_radix_top_bytes", QSAIndexerTwinSelfChecks.radixSelection),
-        ("attention_telemetry_sums_spans_side_kernel", attentionTelemetryCheck),
-        ("attention_telemetry_with_speculation", deepseekAttentionWithSpeculation),
         ("qsa_selection_fused_mask_bytes", QSAIndexerTwinSelfChecks.fusedMask),
         ("pinned_rope_rounding_cache_retirement", pinnedRoPERoundingCacheAndRetirement),
         ("pinned_attention_batch_parity_retirement", pinnedAttentionBatchParityAndRetirement),
@@ -465,9 +461,6 @@ let tests: [(String, () throws -> Void)] =
         ("fused_gdn_config_admission", fusedGDNConfigurationAndAdmission),
         ("fused_gdn_values_exceptions_cancel", fusedGDNFixedValuesExceptionsAndCancellation),
         ("fused_gdn_layer_state", fusedGDNLayerParityThresholdAndTransactionalState),
-        ("fused_hc_decode_configuration", fusedHCDecodeConfiguration),
-        ("gdn_input_composition_configuration", gdnInputCompositionConfiguration),
-        ("gdn_device_block_configuration", gdnDeviceBlockConfiguration),
         ("gdn_device_block_composition_ownership", { _ = try GDNDeviceBlockSelfChecks.composed() }),
         ("device_ple_exact_against_reference_arithmetic", DevicePLESelfChecks.exactness),
         ("host_stage_prefetch_exact_rows_and_bounded_dense", HostStagePrefetchSelfChecks.exactness),
@@ -490,7 +483,6 @@ let tests: [(String, () throws -> Void)] =
         ("hc_exact_fusion_split_reduce_bit_identical_counted_fallbacks", HCExactFusionSelfChecks.splitReduceExactness),
         ("hc_exact_fusion_fused_entry_bit_identical_tile", HCExactFusionSelfChecks.fusedEntryExactness),
         ("dense_splitk_registers_bit_identical", PromptKernelPortSelfChecks.denseSplitKRegisters),
-        ("gdn_staged_inputs_bit_identical", PromptKernelPortSelfChecks.gdnStagedInputs),
         ("gdn_staged_scan_bounded_2048_tokens", PromptKernelPortSelfChecks.gdnStagedScan),
         ("hc_decode_fusion_configuration", hcDecodeFusionConfiguration),
         ("hc_decode_fusion_row_bit_identical_entry_epilogue_injection", HCDecodeFusionSelfChecks.exactness),
@@ -498,8 +490,6 @@ let tests: [(String, () throws -> Void)] =
         ("decode_frontier_shared_activation_exceptions", DecodeFrontierSelfChecks.exceptions),
         ("whole_schedule_qsa_buffer_interfaces", WholeExecutionSelfChecks.bufferInterfaces),
         ("decode_frontier_routing_shared_gate", DecodeFrontierSelfChecks.routing),
-        ("gdn_buffer_region_configuration", gdnBufferRegionConfiguration),
-        ("gathered_expert_configuration_startup", gatheredExpertConfigurationAndStartup),
         ("gathered_expert_failed_joins_admission", gatheredExpertFailureAndAdmissionPinOwnership),
         ("gathered_shared_failure_joins_producers", gatheredSharedFailureBeforeConsumeJoinsProducers),
         ("decode_publication_checkpoint_ownership", DecodeEarlyDemandSelfChecks.publicationOwnership),
@@ -540,7 +530,6 @@ let tests: [(String, () throws -> Void)] =
         ("gdn_buffer_region_layer_transaction", GDNBufferRegionSelfChecks.bufferRegionLayerParityAndPublication),
         ("gdn_buffer_region_checkpoint_lifetime", GDNBufferRegionSelfChecks.bufferRegionCheckpointOwnership),
         ("gdn_input_composition_actual_rows_joined_ownership", gdnInputCompositionActualRowsAndJoinedOwnership),
-        ("fused_hc_prefill_configuration", fusedHCPrefillConfiguration),
         ("fused_hc_prefill_actual_rows_parity", fusedHCPrefillActualRowSchedulesAndParity),
         ("fused_hc_prefill_admission_cancellation_retirement", fusedHCPrefillAdmissionCancellationAndRetirement),
         ("fused_hc_decode_exhaustive_handoffs", fusedHCDecodeExhaustiveHandoffs),
@@ -570,6 +559,7 @@ let tests: [(String, () throws -> Void)] =
         ("family_adaptive_expert_pools", familyAdaptiveExpertPools),
         ("whole_schedule_joined_command_ownership", wholeScheduleCommandsJoinBeforeRetirement),
         ("whole_schedule_residency_built_at_phase_change", wholeScheduleResidencyBuiltAtPhaseChange),
+        ("whole_schedule_lost_gpu_ends_join_all", wholeScheduleLostGPUEndsJoinAll),
         ("whole_token_plan_reader_admission", WholeTokenPlanSelfChecks.readerAdmission),
         ("whole_token_plan_construction_boundaries", WholeTokenPlanSelfChecks.constructionBoundaries),
         ("whole_token_plan_convolution_tail_bytes", WholeTokenPlanSelfChecks.convolutionTailBytes),
@@ -585,7 +575,6 @@ let tests: [(String, () throws -> Void)] =
         ("quantized_bm32_configuration", quantizedBM32Configuration),
         ("quantized_bm32_boundary_parity", quantizedBM32BoundaryParity),
         ("quantized_tiled_configuration", quantizedTiledConfigurationIsDefaultOffAndRequiresSIMD),
-        ("device_moe_configuration", PrefillMoESelfChecks.configuration),
         ("device_moe_transfer_bits", PrefillMoESelfChecks.transferBitsAndCanonicalReduction),
         ("device_moe_contributions_pass_on", PrefillMoESelfChecks.contributionsPassToNextLayer),
         ("device_moe_expert_parity", PrefillMoESelfChecks.expertParityAcrossTiles),
@@ -615,6 +604,7 @@ let tests: [(String, () throws -> Void)] =
         ("decode_residency_joined_retirement", decodeResidencyJoinedLoanRetirement),
         ("decode_residency_arena_loan", decodeResidencyArenaLoan),
         ("expert_phase_lazy_growth_hot_shrink", expertPhaseLazyGrowthColdShrinkAndResourceCharge),
+        ("private_file_replaced_through_link", privateFileReplacedThroughLink),
         ("expert_phase_busy_atomicity", expertPhaseBusyChangesAreAtomic),
         ("expert_phase_admission_failure", expertPhaseAdmissionFailureIsNotEvictionFallback),
         ("expert_phase_execution_lifecycle", expertPhaseExecutionLifecycleAndBusyBoundary),
@@ -698,7 +688,6 @@ let tests: [(String, () throws -> Void)] =
         ("pinned_unary_tables_domain_lifetime", pinnedUnaryTablesPreserveDomainAndOwnership),
         ("resident_weight_integration", referenceWeightsResidencyPreservesFallbackAndRejectsMutation),
         ("small_tensor_resident_bits_lifetime", smallTensorResidencyPreservesBitsChargesAndMutation),
-        ("small_tensor_resident_config", smallTensorResidencyConfigurationIsBoundedAndBoolean),
         ("resident_bytes_lru_group_admission", residentTensorsPreserveBytesAndBoundLRUGroupAdmission),
         ("resident_escaped_buffer_accounting", residentTensorRawBufferEscapeRetainsPhysicalBudget),
         ("resident_cache_wiring", residentCacheWiringFollowsEntriesAndKeepsBytes),
@@ -900,7 +889,6 @@ let tests: [(String, () throws -> Void)] =
         ("demand_read_lane_progress", demandReadLaneProgress),
         ("demand_read_lane_mixed_sources", demandReadLaneMixedSources),
         ("family_arrival_errors_join_recover", familyArrivalErrorsJoinAndRecover),
-        ("family_early_delayed_read_ownership", familyEarlyDelayedReadOwnership),
         ("family_bounded_pooling", familyBoundedPooling),
         ("family_pool_checkpoints", familyPoolCheckpoints),
         ("deepseek_block_logits", deepSeekBlockLogits),
@@ -1039,6 +1027,8 @@ let tests: [(String, () throws -> Void)] =
         ("group32_resident_guards_accept_checkpoint_shapes", group32ResidentGuardsAcceptCheckpointShapes),
         ("conversation_unrelated_prompt_releases_protection", PersistentConversationSelfChecks.unrelatedPromptReleasesProtection),
         ("prompt_cache_restore_keeps_entry_on_quota", PrefixReuseSelfChecks.restoreKeepsEntryOnQuota),
+        ("prompt_cache_read_counter_over_restart", PrefixReuseSelfChecks.readCounterOverRestart),
+        ("prompt_cache_read_error_keeps_state", PrefixReuseSelfChecks.readErrorKeepsState),
         ("prompt_cache_conversation_keeps_previous_end", PrefixReuseSelfChecks.conversationKeepsPreviousEnd),
         ("prompt_cache_exact_request_skips_fast_image", PrefixReuseSelfChecks.exactRequestSkipsFastImage),
         ("prompt_cache_disk_rules", PrefixReuseSelfChecks.promptCacheDiskRules),
@@ -1137,7 +1127,7 @@ let tests: [(String, () throws -> Void)] =
         ("family_status_boundary_snapshots", familyStatusBoundarySnapshots),
         ("family_scratch_compaction_parity", familyScratchCompactionParity),
         ("qwen_scratch_compaction", qwenScratchCompaction),
-    ] + qualityDialChecks() + modelSchedulerChecks() + teacherQualityChecks() + upgradePolicyChecks() + delayedExpertChecks()
+    ] + qualityDialChecks() + modelSchedulerChecks() + teacherQualityChecks() + upgradePolicyChecks()
     + httpIngressPolicyChecks() + familyShrinkChecks() + hotCopyRefreshChecks() + hotCopyShareChecks() + hotCopyInPlaceChecks()
     + httpMetricsShutdownChecks()
     + familyPrefetchObservationChecks() + syntheticModelChecks() + deepSeekVisionChecks() + familyExpertVariantChecks()

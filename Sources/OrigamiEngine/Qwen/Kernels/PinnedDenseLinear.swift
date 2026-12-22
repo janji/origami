@@ -185,14 +185,6 @@ public final class PinnedDenseLinear {
         return result
     }
 
-    /// The scalar dot and multi-row shared gate share linear()'s dispatch.
-    package func encodeSharedGateRow(
-        _ command: MTLCommandBuffer, input: MTLBuffer, weights: MTLBuffer,
-        output: MTLBuffer
-    ) throws {
-        try encodeSharedGateRows(command, input: input, weights: weights, output: output, rows: 1)
-    }
-
     /// Scalar dot at one row, otherwise output-width-one GEMV including its
     /// 160/161-row switch. Only the enclosing command/buffer owner changes.
     package func encodeSharedGateRows(

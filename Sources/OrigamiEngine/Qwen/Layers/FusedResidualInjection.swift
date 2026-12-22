@@ -21,8 +21,7 @@ private enum ResidualInjectionAssociation { nonisolated(unsafe) static var key: 
 /// BF16(output * gate[s])) for s = 0...3, gates from the HC entry's injection. BITWISE against
 /// `reference` (the host loop); a flagged tile (nonfinite or possibly-flushed operands) is recomputed
 /// by `reference` in full. Float-backed transfers avoid host conversion passes. Large read scopes are
-/// striped into 256-row commands to bound transient RAM. `encodeSharedCombine` reuses the same kernel
-/// for the MoE output: BF16(routed + BF16(shared * gate)).
+/// striped into 256-row commands to bound transient RAM.
 public final class FusedResidualInjection {
     public let minimumRows: Int
     private let device: MTLDevice
@@ -87,58 +86,6 @@ public final class FusedResidualInjection {
             MTLSize(width: Int(count), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
         e.endEncoding()
-    }
-
-    /// Explicit row-one frontier geometry, independently characterized before
-    /// selection. This does not change usesGPU() or the ordinary dispatch floor.
-    /// The caller zeroes its private flag, joins, and replays the original layer
-    /// on any exception; downstream outputs must remain unpublished until then.
-    func encodeDecode(
-        _ command: MTLCommandBuffer, output: MTLBuffer, residual: MTLBuffer,
-        gates: MTLBuffer, result: MTLBuffer, exceptions: MTLBuffer
-    ) throws {
-        let buffers = [output, residual, gates, result, exceptions]
-        let sizes = [dims.hidden * 4, dims.wide * 4, 4 * 4, dims.wide * 4, 4]
-        guard zip(buffers, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
-            Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
-            command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
-            let encoder = command.makeComputeCommandEncoder()
-        else { throw EngineError("Invalid decode residual injection buffers") }
-        encoder.setComputePipelineState(pipeline)
-        for (index, buffer) in [output, residual, gates, result].enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
-        var count = UInt32(dims.wide)
-        encoder.setBytes(&count, length: 4, index: 4)
-        encoder.setBuffer(exceptions, offset: 0, index: 5)
-        encoder.dispatchThreads(
-            MTLSize(width: dims.wide, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        encoder.endEncoding()
-    }
-
-    /// The same shader at its first 2560 elements has one branch and one gate:
-    /// BF16(routed + BF16(shared * gate)). The routed producer must already
-    /// publish BF16-valued FP32, as encodeWeightedExpertReduce10 does. This is
-    /// the separately frozen shared/routed boundary, not a new reduction tree.
-    func encodeSharedCombine(
-        _ command: MTLCommandBuffer, routedBF16: MTLBuffer, shared: MTLBuffer,
-        gate: MTLBuffer, result: MTLBuffer, exceptions: MTLBuffer
-    ) throws {
-        let buffers = [shared, routedBF16, gate, result, exceptions]
-        let sizes = [dims.hidden * 4, dims.hidden * 4, 4, dims.hidden * 4, 4]
-        guard zip(buffers, sizes).allSatisfy({ $0.0.device.registryID == device.registryID && $0.0.length >= $0.1 }),
-            Set(buffers.map { ObjectIdentifier($0) }).count == buffers.count,
-            command.commandQueue.device.registryID == device.registryID, command.status == .notEnqueued,
-            let encoder = command.makeComputeCommandEncoder()
-        else { throw EngineError("Invalid shared/routed combination buffers") }
-        encoder.setComputePipelineState(pipeline)
-        for (index, buffer) in [shared, routedBF16, gate, result].enumerated() { encoder.setBuffer(buffer, offset: 0, index: index) }
-        var count = UInt32(dims.hidden)
-        encoder.setBytes(&count, length: 4, index: 4)
-        encoder.setBuffer(exceptions, offset: 0, index: 5)
-        encoder.dispatchThreads(
-            MTLSize(width: dims.hidden, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: min(256, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        encoder.endEncoding()
     }
 
     public func evaluate(

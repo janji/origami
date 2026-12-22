@@ -8,7 +8,7 @@ public struct QuantizedSchedule: Codable, Equatable, Sendable {
     public let vectorLimit, splitK, partitionSize, valuesPerLane, laneCount: Int
 
     public init(rows: Int, width: Int, outputs: Int, groupSize: Int = ModelLayout.group, groupedExpert: Bool = false) throws {
-        guard rows > 0, rows <= 4096, width > 0, width <= 10_240, outputs > 0, outputs <= 248_320,
+        guard rows > 0, rows <= 4096, width > 0, width <= 10_240, outputs > 0, outputs <= ModelLayout.shape.vocab,
             [32, 64].contains(groupSize), width % groupSize == 0
         else {
             throw EngineError("Unsupported pinned BF16 affine4 geometry")

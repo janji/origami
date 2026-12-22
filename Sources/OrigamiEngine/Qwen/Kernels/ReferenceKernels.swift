@@ -33,9 +33,9 @@ public final class ReferenceKernels {
     public let quantizedMMABF16: Bool
     public private(set) var quantizedMMAProjections: UInt64 = 0
     public private(set) var quantizedMMAFallbacks: UInt64 = 0
-    /// `quantized_mma_one_barrier` (bitwise) and `quantized_mma_interleaved` (K order inside each K32 group changes):
-    /// the kernel's twins under the same name (`QuantizedMMABF16Kernel.source(oneBarrier:interleaved:)`).
-    public let quantizedMMAOneBarrier: Bool, quantizedMMAInterleaved: Bool
+    /// `quantized_mma_one_barrier` (bitwise): the kernel's twin under the same name
+    /// (`QuantizedMMABF16Kernel.source(oneBarrier:)`).
+    public let quantizedMMAOneBarrier: Bool
     /// `gdn_exact_kernels`: the encoded recurrence uses the eight-row register-tiled kernel when the
     /// q/k bindings are 16-byte aligned; otherwise the reference kernel runs and the fallback is counted.
     public let gdnExactKernels: Bool
@@ -49,9 +49,8 @@ public final class ReferenceKernels {
     public let hcExactFusion: Bool
     /// `dense_splitk_registers`: the pinned dense split-K runs in one register-operand dispatch (same bits).
     public let denseSplitKRegisters: Bool
-    /// `gdn_staged_inputs` / `gdn_staged_scan`: prompt-path recurrences over staged inputs (`GDNExactKernels.stagedSource`);
-    /// the first keeps `gdn_exact_rows8`'s bits, the second (Splash's scan, contracted updates) changes them.
-    public let gdnStagedInputs: Bool
+    /// `gdn_staged_scan`: prompt-path recurrence over staged inputs (Splash's scan, contracted updates;
+    /// `GDNExactKernels.stagedSource`); not `gdn_exact_rows8`'s bits.
     public let gdnStagedScan: Bool
     public private(set) var serialSplitReduces: UInt64 = 0
     public private(set) var serialSplitReduceFallbacks: UInt64 = 0
@@ -63,8 +62,8 @@ public final class ReferenceKernels {
         pinnedUnary: Bool = false, ledger: MemoryLedger? = nil, pinnedRMS: Bool = false, quantizedTiled: Bool = false,
         quantizedTiledBM32: Bool = false, quantizedBM32MinRows: Int = 32,
         quantizedTiledPrefetch: Bool = false, quantizedMMABF16: Bool = false, gdnExactKernels: Bool = false,
-        hcExactFusion: Bool = false, quantizedMMAOneBarrier: Bool = false, quantizedMMAInterleaved: Bool = false,
-        denseSplitKRegisters: Bool = false, gdnStagedInputs: Bool = false, gdnStagedScan: Bool = false
+        hcExactFusion: Bool = false, quantizedMMAOneBarrier: Bool = false,
+        denseSplitKRegisters: Bool = false, gdnStagedScan: Bool = false
     ) throws {
         guard (1...256).contains(quantizedBM32MinRows), !quantizedTiledBM32 || quantizedTiled else {
             throw EngineError("BM32 requires quantized_tiled and minimum rows in 1...256", code: "invalid_configuration")
@@ -75,9 +74,8 @@ public final class ReferenceKernels {
         guard !quantizedMMABF16 || quantizedTiledPrefetch else {
             throw EngineError("quantized_mma_bf16 requires quantized_tiled_prefetch", code: "invalid_configuration")
         }
-        guard quantizedMMABF16 || !(quantizedMMAOneBarrier || quantizedMMAInterleaved) else {
-            throw EngineError(
-                "quantized_mma_one_barrier and quantized_mma_interleaved require quantized_mma_bf16", code: "invalid_configuration")
+        guard quantizedMMABF16 || !quantizedMMAOneBarrier else {
+            throw EngineError("quantized_mma_one_barrier requires quantized_mma_bf16", code: "invalid_configuration")
         }
         if pinnedUnary && ledger == nil { throw EngineError("Pinned unary tables require a memory ledger") }
         try self.init(
@@ -87,13 +85,12 @@ public final class ReferenceKernels {
                 + (quantizedTiledPrefetch ? QuantizedTiled32PrefetchKernel.source : "")
                 + (gdnExactKernels ? GDNExactKernels.recurrenceSource : "")
                 + (hcExactFusion ? "\n" + HCExactFusionKernels.splitReduceSource : "")
-                + (gdnStagedInputs || gdnStagedScan ? "\n" + GDNExactKernels.stagedSource : ""),
+                + (gdnStagedScan ? "\n" + GDNExactKernels.stagedSource : ""),
             pinnedRMS: pinnedRMS, quantizedTiled: quantizedTiled, quantizedTiledBM32: quantizedTiledBM32,
             quantizedBM32MinRows: quantizedBM32MinRows,
             quantizedTiledPrefetch: quantizedTiledPrefetch, quantizedMMABF16: quantizedMMABF16, gdnExactKernels: gdnExactKernels,
             hcExactFusion: hcExactFusion, quantizedMMAOneBarrier: quantizedMMAOneBarrier,
-            quantizedMMAInterleaved: quantizedMMAInterleaved,
-            denseSplitKRegisters: denseSplitKRegisters, gdnStagedInputs: gdnStagedInputs, gdnStagedScan: gdnStagedScan)
+            denseSplitKRegisters: denseSplitKRegisters, gdnStagedScan: gdnStagedScan)
         if pinnedUnary { arithmetic = try LayerUnaryArithmetic.pinned(ledger: ledger!) }
     }
 
@@ -105,8 +102,8 @@ public final class ReferenceKernels {
         fastMath: Bool, fastFunctions: Bool, source: String, pinnedRMS: Bool = false, quantizedTiled: Bool = false,
         quantizedTiledBM32: Bool = false, quantizedBM32MinRows: Int = 32,
         quantizedTiledPrefetch: Bool = false, quantizedMMABF16: Bool = false, gdnExactKernels: Bool = false,
-        hcExactFusion: Bool = false, quantizedMMAOneBarrier: Bool = false, quantizedMMAInterleaved: Bool = false,
-        denseSplitKRegisters: Bool = false, gdnStagedInputs: Bool = false, gdnStagedScan: Bool = false
+        hcExactFusion: Bool = false, quantizedMMAOneBarrier: Bool = false,
+        denseSplitKRegisters: Bool = false, gdnStagedScan: Bool = false
     ) throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
             throw EngineError("Metal reference runtime unavailable")
@@ -123,9 +120,7 @@ public final class ReferenceKernels {
         self.gdnExactKernels = gdnExactKernels
         self.hcExactFusion = hcExactFusion
         self.quantizedMMAOneBarrier = quantizedMMAOneBarrier
-        self.quantizedMMAInterleaved = quantizedMMAInterleaved
         self.denseSplitKRegisters = denseSplitKRegisters
-        self.gdnStagedInputs = gdnStagedInputs
         self.gdnStagedScan = gdnStagedScan
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1
@@ -134,8 +129,7 @@ public final class ReferenceKernels {
         library = try device.makeLibrary(source: ModelLayout.metalDefines + source, options: options)
         if quantizedMMABF16 {
             pipelines[QuantizedMMABF16Kernel.name] = try QuantizedTensorOpsKernel.pipeline(
-                device: device, defines: ModelLayout.metalDefines, options: options, oneBarrier: quantizedMMAOneBarrier,
-                interleaved: quantizedMMAInterleaved)
+                device: device, defines: ModelLayout.metalDefines, options: options, oneBarrier: quantizedMMAOneBarrier)
         }
     }
 
@@ -224,26 +218,6 @@ public final class ReferenceKernels {
 
     func floats(_ buffer: MTLBuffer, count: Int) -> [Float] {
         Array(UnsafeBufferPointer(start: buffer.contents().assumingMemoryBound(to: Float.self), count: count))
-    }
-
-    public func qmatvec(
-        x: [Float], words: [UInt32], scales: [UInt16], biases: [UInt16], groupSize: Int = ModelLayout.group,
-        dequantizedWeightBF16: Bool = false
-    ) throws -> [Float] {
-        guard [32, 64].contains(groupSize), !x.isEmpty, x.count % groupSize == 0,
-            words.count % (x.count / 8) == 0
-        else { throw EngineError("Invalid affine matvec geometry") }
-        let rows = words.count / (x.count / 8)
-        guard rows > 0, scales.count == rows * (x.count / groupSize), biases.count == scales.count else {
-            throw EngineError("Affine scale/bias geometry mismatch")
-        }
-        let output = try run(
-            name: "qmatvec_reference",
-            inputs: [
-                buffer(x), buffer(words), buffer(scales), buffer(biases),
-                buffer([UInt32(x.count), UInt32(groupSize), dequantizedWeightBF16 ? 1 : 0]),
-            ], count: rows, threads: rows)
-        return floats(output, count: rows)
     }
 
     /// Reproduces pinned QMM/QMV rounding boundaries and shape dispatch.
@@ -718,38 +692,6 @@ public final class ReferenceKernels {
         return floats(output, count: x.count)
     }
 
-    /// Independent chronological rows, with the exact scalar path's host
-    /// trigonometric table and BF16 arithmetic. Only dispatch/addressing change.
-    public func ropeBatch(x: [Float], width: Int, heads: Int, positions: [Int], dimensions: Int = 64) throws -> [Float] {
-        let shape = ModelLayout.shape
-        guard [128, 256].contains(width), [1, shape.kvHeads, shape.indexerHeads, shape.heads].contains(heads),
-            (1...256).contains(positions.count), dimensions == 64,
-            x.count == positions.count * heads * width,
-            positions.allSatisfy({ (0..<ModelContract.maximumContext).contains($0) })
-        else {
-            throw EngineError("Invalid batched RoPE geometry or position")
-        }
-        var cosines: [Float] = []
-        var sines: [Float] = []
-        cosines.reserveCapacity(positions.count * dimensions / 2)
-        sines.reserveCapacity(positions.count * dimensions / 2)
-        for position in positions {
-            for index in 0..<(dimensions / 2) {
-                let inv = powf(10_000_000, -Float(index * 2) / Float(dimensions))
-                let angle = Float(position) * inv
-                cosines.append(BF16.decode(BF16.encode(cosf(angle))))
-                sines.append(BF16.decode(BF16.encode(sinf(angle))))
-            }
-        }
-        let output = try run(
-            name: "rope_batched",
-            inputs: [
-                buffer(x), buffer(cosines), buffer(sines),
-                buffer([UInt32(width), UInt32(dimensions), UInt32(heads)]),
-            ], count: x.count, threads: x.count)
-        return floats(output, count: x.count)
-    }
-
     public func topIndices(scores: [Float], count: Int) throws -> [UInt32] {
         guard !scores.isEmpty, scores.count <= PinnedIndexer.maximumBlocks, count >= 1, count <= min(scores.count, 512) else {
             throw EngineError("Invalid selection domain")
@@ -818,13 +760,10 @@ public final class ReferenceKernels {
         // The eight-row kernel loads q, k and state as float4: its bindings must be 16-byte aligned.
         let exact = gdnExactKernels && initialOffset % 16 == 0 && qkvOffsets.allSatisfy { $0 % 16 == 0 }
         if gdnExactKernels { if exact { gdnExactRecurrenceTiles += 1 } else { gdnExactRecurrenceFallbacks += 1 } }
-        // Prompt tiles only: the staged kernels load v and state as float4 too and need 128-thread threadgroups.
-        let stagedName =
-            !prompt || initialOffset % 16 != 0 || !qkvOffsets.allSatisfy({ $0 % 16 == 0 })
-            ? nil
-            : gdnStagedScan && contractUpdates
-                ? GDNExactKernels.stagedScanName : gdnStagedInputs ? GDNExactKernels.stagedRowsName : nil
-        let stagedPipeline = try stagedName.map { try projectionPipeline(named: $0) }
+        // Prompt tiles only: the staged scan loads v and state as float4 too and needs 128-thread threadgroups.
+        let stagedPipeline =
+            prompt && gdnStagedScan && contractUpdates && initialOffset % 16 == 0 && qkvOffsets.allSatisfy { $0 % 16 == 0 }
+            ? try projectionPipeline(named: GDNExactKernels.stagedScanName) : nil
         let staged = stagedPipeline.map { $0.threadExecutionWidth == 32 && $0.maxTotalThreadsPerThreadgroup >= 128 } ?? false
         let pipeline =
             staged ? stagedPipeline! : try projectionPipeline(named: exact ? GDNExactKernels.recurrenceName : "gdn_reference")
@@ -840,12 +779,10 @@ public final class ReferenceKernels {
         shape.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 7) }
         encoder.setBuffer(output, offset: 0, index: 8)
         // One SIMD group per value row (reference) or per eight value rows of one head (exact kernel); 128 threads per
-        // 32 value rows (staged rows8) or 16 (staged scan).
+        // 16 value rows (staged scan).
         if staged {
             encoder.dispatchThreadgroups(
-                MTLSize(
-                    width: stagedName == GDNExactKernels.stagedScanName
-                        ? ModelLayout.shape.gdnValueHeads * 8 : ModelLayout.shape.gdnValueHeads * 4, height: 1, depth: 1),
+                MTLSize(width: ModelLayout.shape.gdnValueHeads * 8, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         } else {
             encoder.dispatchThreads(
@@ -1041,23 +978,6 @@ public final class ReferenceKernels {
 
     private static let source =
         preamble + unarySource + #"""
-            // qmatvec_reference: one thread per output row; a plain FP32 K-order dot of x with the dequantized affine 4-bit
-            // row (shape[2] = 1 rounds each weight to BF16 first), output rounded to BF16. Check-only; no pinned schedule.
-            kernel void qmatvec_reference(device const float *x [[buffer(0)]],
-                device const uint *words [[buffer(1)]], device const ushort *scales [[buffer(2)]],
-                device const ushort *biases [[buffer(3)]], constant uint *shape [[buffer(4)]],
-                device float *out [[buffer(5)]], uint row [[thread_position_in_grid]]) {
-                uint width = shape[0], group = shape[1];
-                float total = 0.0f;
-                for (uint i = 0; i < width; ++i) {
-                    uint index = row * (width / group) + i / group;
-                    uint nibble = (words[row * (width / 8) + i / 8] >> ((i % 8) * 4)) & 15;
-                    float w = float(nibble) * from_bf16(scales[index]) + from_bf16(biases[index]);
-                    if (shape[2]) w = round_bf16(w); // Explicit QMM tile-rounding variant.
-                    total = total + x[i] * w;
-                }
-                out[row] = round_bf16(total);
-            }
             // qmm_pinned_reference: the pinned QMM split-K schedule (QuantizedSchedule), scalar. One SIMD group per
             // (row, output); x is BF16 [rows][width]. Lane j takes partitions j, j + lanes, ...: each partition is an FP32
             // K-order dot with BF16-rounded dequantized weights, rounded to BF16 and added to the lane total with BF16
@@ -1230,17 +1150,6 @@ public final class ReferenceKernels {
                 uint d = i % shape[0], halfDim = shape[1] / 2;
                 if (d >= shape[1]) { out[i] = x[i]; return; }
                 uint freq = d % halfDim;
-                float other = d < halfDim ? -x[i+halfDim] : x[i-halfDim];
-                out[i] = round_bf16(round_bf16(x[i] * c[freq]) + round_bf16(other * s[freq]));
-            }
-            // rope_batched: rope_reference over tokens of shape[2] heads each; tables are [token][half]. Same arithmetic.
-            kernel void rope_batched(device const float *x [[buffer(0)]], device const float *c [[buffer(1)]],
-                device const float *s [[buffer(2)]], constant uint *shape [[buffer(3)]],
-                device float *out [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-                uint d = i % shape[0], halfDim = shape[1] / 2;
-                if (d >= shape[1]) { out[i] = x[i]; return; }
-                uint token = i / (shape[0] * shape[2]);
-                uint freq = token * halfDim + d % halfDim;
                 float other = d < halfDim ? -x[i+halfDim] : x[i-halfDim];
                 out[i] = round_bf16(round_bf16(x[i] * c[freq]) + round_bf16(other * s[freq]));
             }

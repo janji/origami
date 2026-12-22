@@ -14,15 +14,15 @@ private final class FrontierScalarAllocation {
 private enum FrontierScalarAssociation { nonisolated(unsafe) static var key: UInt8 = 0 }
 
 /// Row-one (decode) scalar kernels of the whole schedule: FP32-to-BF16 narrowing, the shared
-/// expert's sigmoid gate and SiLU-times-up product through pinned 65,536-entry BF16 tables, and
-/// the router's top-k logit gather. Each is the host expression evaluated per element (no
+/// expert's SiLU-times-up product through a pinned 65,536-entry BF16 table, and the router's
+/// top-k logit gather. Each is the host expression evaluated per element (no
 /// reduction), so results are BITWISE equal to it; exceptional operands raise an exception word
 /// and the caller replays on the host. No command is committed here; the caller owns flags,
 /// buffers and joined original-path replay. WholeExecutionSchedule's scalars patch `source`
 /// textually (WholeExecutionScalars), so its kernel text is a seam.
 package final class DecodeFrontierScalars {
     private let device: MTLDevice
-    private let narrow, sigmoid, gather, product: MTLComputePipelineState
+    private let narrow, gather, product: MTLComputePipelineState
     private let sigmoidTable, siluTable: MTLBuffer
 
     // Shared immutable owner: the whole-schedule QSA gate uses this same BF16
@@ -45,7 +45,6 @@ package final class DecodeFrontierScalars {
             return try device.makeComputePipelineState(function: function)
         }
         narrow = try pipeline("hc_decode_narrow")
-        sigmoid = try pipeline("hc_decode_lookup_float")
         gather = try pipeline("frontier_router_gather")
         product = try pipeline("frontier_shared_product")
         let bytes = 65536 * 2
@@ -89,18 +88,6 @@ package final class DecodeFrontierScalars {
         e.dispatchThreads(
             MTLSize(width: Int(count), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: min(256, narrow.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        e.endEncoding()
-    }
-
-    func encodeSharedSigmoid(_ command: MTLCommandBuffer, input: MTLBuffer, output: MTLBuffer) throws {
-        let e = try encoder(command, buffers: [input, output, sigmoidTable], sizes: [4, 4, 65536 * 2])
-        e.setComputePipelineState(sigmoid)
-        e.setBuffer(input, offset: 0, index: 0)
-        e.setBuffer(output, offset: 0, index: 1)
-        var count: UInt32 = 1
-        e.setBytes(&count, length: 4, index: 2)
-        e.setBuffer(sigmoidTable, offset: 0, index: 3)
-        e.dispatchThreads(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
         e.endEncoding()
     }
 

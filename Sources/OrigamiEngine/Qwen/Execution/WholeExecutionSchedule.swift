@@ -343,9 +343,10 @@ public final class WholeExecutionSchedule {
         let signaledAt = armed.first { $0.command === command }?.signaledAt
         armed.removeAll { $0.command === command }
         let begin = DispatchTime.now().uptimeNanoseconds
+        // Out of the list before the wait: once the GPU is lost every wait throws, and `joinAll` would never end.
+        inFlight.remove(at: index)
         try command.waitBounded()
         let wall = Double(DispatchTime.now().uptimeNanoseconds - begin) / 1e9
-        inFlight.remove(at: index)
         record { c in
             c.joined += 1
             c.explicitJoinSeconds += wall

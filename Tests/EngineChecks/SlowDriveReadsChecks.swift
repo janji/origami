@@ -119,6 +119,9 @@ private func slowDriveReadsShare() throws {
     try slowRequire(
         worn.bytes >= SlowDriveReads.settledBytes && worn.high
             && SlowDriveReads.advice(worn.report, modelBytes: 1 << 30)?.contains("origami refresh") == true, "no advice: \(worn)")
+    try slowRequire(
+        SlowDriveReads.cost(bytes: 250e9, rate: 2.5e9).hasPrefix(" (at least 5 min for 250.0 GB, often several times that")
+            && SlowDriveReads.cost(bytes: 250e9, rate: 0).isEmpty, "a refresh's time and bytes")
     // Overlapping single reads: two at a time, healthy then a tenth as fast.
     let reads = SlowDriveReads { now }
     for step in 0..<4000 {

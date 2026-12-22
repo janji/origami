@@ -153,7 +153,10 @@ package enum FamilyStateFile {
             expectedBytes = sum
         }
         var file = stat()
-        guard fstat(handle.fileDescriptor, &file) == 0, file.st_size >= 0, UInt64(file.st_size) == expectedBytes else {
+        guard fstat(handle.fileDescriptor, &file) == 0 else {
+            throw EngineError("Cannot read a saved state's size: errno=\(errno)", code: "storage_unavailable")
+        }
+        guard file.st_size >= 0, UInt64(file.st_size) == expectedBytes else {
             throw EngineError("A saved state's payload size does not match its header", code: "prompt_cache_mismatch")
         }
         guard fcntl(handle.fileDescriptor, F_NOCACHE, 1) == 0 else {
@@ -166,9 +169,8 @@ package enum FamilyStateFile {
                 try checkCancellation()
                 let amount = Darwin.read(handle.fileDescriptor, base.advanced(by: done), min(chunk, count - done))
                 if amount < 0 && errno == EINTR { continue }
-                guard amount > 0 else {
-                    throw EngineError("Saved-state read failed or truncated: errno=\(errno)", code: "prompt_cache_mismatch")
-                }
+                guard amount >= 0 else { throw EngineError("Saved-state read failed: errno=\(errno)", code: "storage_unavailable") }
+                guard amount > 0 else { throw EngineError("A saved state is truncated", code: "prompt_cache_mismatch") }
                 hash.update(bufferPointer: UnsafeRawBufferPointer(start: base.advanced(by: done), count: amount))
                 done += amount
             }

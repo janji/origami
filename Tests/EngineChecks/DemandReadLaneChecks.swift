@@ -31,11 +31,9 @@ func demandReadLaneProgress() throws {
     for spin: Double? in [nil, 0.001] {
         let state = State(10)
         let sources = Array(repeating: false, count: 7) + Array(repeating: true, count: 3)
-        var submitted = 0
         var meanwhile = 0
         try FamilyExperts.perform(
             sources.count, on: held, source: { sources[$0] ? .internalSSD : .externalSSD }, spin: spin,
-            submitted: { submitted += 1 },
             meanwhile: {
                 meanwhile += 1
                 for _ in 0..<2 {
@@ -54,7 +52,7 @@ func demandReadLaneProgress() throws {
             state.leave(source)
         }
         try require(
-            !state.failed.load(ordering: .acquiring) && submitted == 1 && meanwhile == 1,
+            !state.failed.load(ordering: .acquiring) && meanwhile == 1,
             "blocked main reads starved hot reads or callback count changed")
         try require(
             state.visits.allSatisfy { $0 == 1 } && state.finished == [7, 3] && state.active == [0, 0],

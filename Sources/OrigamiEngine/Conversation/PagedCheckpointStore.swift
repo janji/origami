@@ -34,10 +34,11 @@ package final class CheckpointDiskHint {
 extension PersistentCheckpointStore {
     private func pagedFile() throws -> ExactFile {
         var info = stat()
-        guard checkpointURL.withUnsafeFileSystemRepresentation({ lstat($0!, &info) }) == 0,
-            (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+        let status = checkpointURL.withUnsafeFileSystemRepresentation { lstat($0!, &info) }
+        guard status == 0 || errno == ENOENT else { throw EngineError("Paged checkpoint stat failed: errno=\(errno)") }
+        guard status == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
             info.st_nlink == 1
-        else { throw EngineError("Paged checkpoint is missing or has unsafe ownership/type") }
+        else { throw PagedCheckpointFormat.damaged("Paged checkpoint is missing or has unsafe ownership/type") }
         let file = try ExactFile(url: checkpointURL)
         guard file.identity.device == UInt64(info.st_dev), file.identity.inode == info.st_ino else {
             throw EngineError("Paged checkpoint changed while opening")
@@ -65,7 +66,7 @@ extension PersistentCheckpointStore {
             throw EngineError("Could not read the saved state in \(directory.path): \(error)", code: "kv_io_failure")
         }
         guard PagedCheckpointFormat.root(UnsafeRawBufferPointer(target)) == manifest.root(section: section, page: index) else {
-            throw EngineError("Paged checkpoint payload checksum mismatch: \(spec.name) page\(index)")
+            throw PagedCheckpointFormat.damaged("Paged checkpoint payload checksum mismatch: \(spec.name) page\(index)")
         }
     }
     /// The saved image's token IDs alone, each page checked against its digest, its tensors left unread (the
@@ -329,7 +330,7 @@ extension PersistentCheckpointStore {
             guard header.identity == expectedIdentity, end == expectedConsumedIDs.count,
                 try manifest.timeline == PagedCheckpointFormat.timeline(expectedSegments)
             else {
-                throw EngineError("Paged checkpoint artifact, timeline or consumed frontier mismatch")
+                throw PagedCheckpointFormat.damaged("Paged checkpoint artifact, timeline or consumed frontier mismatch")
             }
             let metadata = UInt64(expectedSegments.count * 1024 + 65536)
             let referenceBound = pageArena == nil ? 0 : QSAPagedStorage.maximumReferenceBytes(tokens: capacity)
@@ -379,7 +380,7 @@ extension PersistentCheckpointStore {
                 return result
             }
             let ids = try array(Int64(0))
-            guard ids == expectedConsumedIDs else { throw EngineError("Paged checkpoint token identity mismatch") }
+            guard ids == expectedConsumedIDs else { throw PagedCheckpointFormat.damaged("Paged checkpoint token identity mismatch") }
             let history = try array(Int64(0))
             let ple = try array(UInt16(0))
             var gdn: [Int: GDNState] = [:]

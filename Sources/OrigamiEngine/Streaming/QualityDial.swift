@@ -39,35 +39,16 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// at least this in the distribution it was sampled from (the model's own confidence, as a proxy for how hard the
     /// next token is); other steps decode exact. nil: every decode step uses the knobs.
     public var confidentAbove: Double?
-    /// Experimental same-token delayed contributions. Nil preserves every existing mode and timeline.
-    public var delayedExperts: DelayedExpertPolicy?
-    /// The other knobs apply only inside the reply's think block: from the step after `</think>` (or from the first
-    /// step of a reply that opens none) the reply decodes exact, as after a tool call's opener (`leavesScope`).
-    public var thinkingOnly: Bool
 
     public init(
         expertsPerToken: Int? = nil, tailSkip: Double? = nil, tailSkipMissesOnly: Bool = false, lateMiss: LateMiss = .wait,
-        confidentAbove: Double? = nil, delayedExperts: DelayedExpertPolicy? = nil, thinkingOnly: Bool = false
+        confidentAbove: Double? = nil
     ) {
         self.expertsPerToken = expertsPerToken
         self.tailSkip = tailSkip
         self.tailSkipMissesOnly = tailSkipMissesOnly
         self.lateMiss = lateMiss
         self.confidentAbove = confidentAbove
-        self.delayedExperts = delayedExperts
-        self.thinkingOnly = thinkingOnly
-    }
-    /// Dials written before `thinkingOnly` existed read as before.
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(
-            expertsPerToken: try c.decodeIfPresent(Int.self, forKey: .expertsPerToken),
-            tailSkip: try c.decodeIfPresent(Double.self, forKey: .tailSkip),
-            tailSkipMissesOnly: try c.decode(Bool.self, forKey: .tailSkipMissesOnly),
-            lateMiss: try c.decode(LateMiss.self, forKey: .lateMiss),
-            confidentAbove: try c.decodeIfPresent(Double.self, forKey: .confidentAbove),
-            delayedExperts: try c.decodeIfPresent(DelayedExpertPolicy.self, forKey: .delayedExperts),
-            thinkingOnly: try c.decodeIfPresent(Bool.self, forKey: .thinkingOnly) ?? false)
     }
 
     public static let exact = QualityDial()
@@ -97,7 +78,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
         // GLM: fast saved 34–42% with every task right; fastest rambled and wrote reasoning after </think>.
         case .glm, .deepseek: ["exact", "dynamic", "fast"]
         // NemoChonk: Qwen's ladder, opt-in until its window measures it (reads are about 30% of Nano's token, so the
-        // window decides which levels stay; the delayed-experts knob is refused, `FamilyServingBackend.admit`).
+        // window decides which levels stay).
         case .nemochonk: ["exact", "dynamic", "fast", "fastest"]
         }
     }
@@ -130,10 +111,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// exact and custom knobs are unchanged.
     public func offered(by family: ModelFamily) -> QualityDial {
         guard let target = Self.runs(family)[name] else { return self }
-        var dial = Self.level(target)!
-        dial.delayedExperts = delayedExperts
-        dial.thinkingOnly = thinkingOnly
-        return dial
+        return Self.level(target)!
     }
     /// The level's name on `family`'s ladder, as users see it (usage, headers, status, logs): DeepSeek's run of the
     /// fastest knobs is its `fast`. "custom" for knobs set alone.
@@ -144,31 +122,22 @@ public struct QualityDial: Codable, Sendable, Equatable {
 
     public var isExact: Bool { self == .exact }
     /// The dial drops routed experts before any read starts (experts per token or tail skip).
-    public var dropsExperts: Bool { delayedExperts == nil && (expertsPerToken != nil || tailSkip != nil) }
+    public var dropsExperts: Bool { expertsPerToken != nil || tailSkip != nil }
     /// The knob set's name, as settings files store it, or "custom" for knobs set alone (`name(_:)` is the user's).
-    public var name: String {
-        var base = self
-        base.delayedExperts = nil
-        base.thinkingOnly = false
-        return Self.levels.first { $0.dial == base }?.name ?? "custom"
-    }
+    public var name: String { Self.levels.first { $0.dial == self }?.name ?? "custom" }
     /// The knobs as `origami config` and /v1/status show them.
     public var knobs: [String: String] {
-        var values = [
+        [
             "experts_per_token": expertsPerToken.map(String.init) ?? "all", "tail_skip": tailSkip.map { "\($0)" } ?? "off",
             "tail_skip_misses_only": "\(tailSkipMissesOnly)", "late_miss": lateMiss.rawValue,
             "confident_above": confidentAbove.map { "\($0)" } ?? "off",
         ]
-        if let delayedExperts { values["delayed_experts"] = delayedExperts.signature }
-        if thinkingOnly { values["thinking_only"] = "true" }
-        return values
     }
     /// A short stable label of the knobs, for timeline epochs and logs ("k5-t0.05m-skip").
     public var signature: String {
         [
             expertsPerToken.map { "k\($0)" }, tailSkip.map { "t\($0)" + (tailSkipMissesOnly ? "m" : "") },
-            lateMiss == .wait ? nil : lateMiss.rawValue, confidentAbove.map { "c\($0)" }, delayedExperts?.signature,
-            thinkingOnly ? "think" : nil,
+            lateMiss == .wait ? nil : lateMiss.rawValue, confidentAbove.map { "c\($0)" },
         ].compactMap { $0 }.joined(separator: "-")
     }
 
@@ -191,11 +160,6 @@ public struct QualityDial: Codable, Sendable, Equatable {
         let tail = text.suffix(64)
         return TokenizerStack.toolCallMarkers.contains { tail.contains($0) }
     }
-    /// Thinking-only scope: the step after `token` decodes exact because the reply left its think block, `token` being
-    /// `</think>` (`thinkEnd`), or never had one (`thinking` false: true from the first token on).
-    public func leavesScope(after token: Int, thinking: Bool, thinkEnd: Int?) -> Bool {
-        thinkingOnly && (!thinking || thinkEnd == nil || token == thinkEnd)
-    }
     /// The largest probability of softmax(logits) (0 when there is no finite logit).
     public static func topProbability(_ logits: [Float]) -> Double {
         guard let top = logits.max(), top.isFinite else { return 0 }
@@ -217,30 +181,18 @@ public struct QualityDial: Codable, Sendable, Equatable {
             throw EngineError("confident above \(confidentAbove) is not a probability in (0, 1)", code: "invalid_configuration")
         }
         var dial = self
-        if let delayedExperts { dial.delayedExperts = try delayedExperts.validated() }
         if expertsPerToken == routedExperts { dial.expertsPerToken = nil }
         if tailSkip == nil { dial.tailSkipMissesOnly = false }
-        if dial.delayedExperts != nil {
-            var base = dial
-            base.delayedExperts = nil
-            base.confidentAbove = nil
-            base.thinkingOnly = false
-            guard !base.isExact else {
-                throw EngineError("Delayed contributions require an approximate quality mode", code: "invalid_configuration")
-            }
-        }
-        // A threshold or a scope over knobs that change nothing is exact too.
+        // A threshold over knobs that change nothing is exact too.
         var knobs = dial
         knobs.confidentAbove = nil
-        knobs.thinkingOnly = false
-        if knobs.isExact { (dial.confidentAbove, dial.thinkingOnly) = (nil, false) }
+        if knobs.isExact { dial.confidentAbove = nil }
         return dial
     }
 
     /// The routed ranks one token keeps, ascending, from its routed gates (rank order, any positive scale).
     /// `resident(rank)`: that rank's expert is in memory (asked only for a misses-only tail skip).
     public func keptRanks(_ weights: [Float], resident: (Int) -> Bool = { _ in false }) -> [Int] {
-        if delayedExperts != nil { return Array(weights.indices) }
         let mass = weights.reduce(Float(0), +)
         let order = weights.indices.sorted { weights[$0] > weights[$1] || (weights[$0] == weights[$1] && $0 < $1) }
         let top = Set(order.prefix(max(1, expertsPerToken ?? weights.count)))

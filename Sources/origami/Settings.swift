@@ -501,10 +501,8 @@ struct Settings {
         } else if let env = environment["ORIGAMI_STORES"] {
             settings.stores = env.split(separator: ",").map { Store(path: expand(String($0))) }
             sources["stores"] = "env"
-        } else if let list = file["stores"] as? [[String: Any]] {
-            settings.stores = list.compactMap { entry in
-                (entry["path"] as? String).map { Store(path: expand($0), size: (entry["size"] as? NSNumber)?.uint64Value) }
-            }
+        } else if file["stores"] is [[String: Any]] {
+            settings.stores = stores(in: file)
             sources["stores"] = "file"
         }
         if let text = value("memory_limit"), text != "auto" {
@@ -783,12 +781,21 @@ struct Settings {
     /// read-modify-write holds the file's lock (`StateFile.locked`): the dashboard's Apply and command-line writers
     /// in other processes never lose each other's keys.
     static func write(_ changes: [String: Any?], to url: URL) throws {
+        try update(url) { object in
+            for (key, value) in changes { object[key] = value }
+        }
+    }
+    private static func update(_ url: URL, _ change: (inout [String: Any]) -> Void) throws {
         try StateFile.locked(url) {
             var object = try readConfig(url)
-            for (key, value) in changes { object[key] = value }
-            try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .atomic)
+            change(&object)
             // It may hold the API key: readable by this user only.
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try StateFile.replacePrivate(url, with: JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
+        }
+    }
+    private static func stores(in file: [String: Any]) -> [Store] {
+        (file["stores"] as? [[String: Any]] ?? []).compactMap { entry in
+            (entry["path"] as? String).map { Store(path: expand($0), size: (entry["size"] as? NSNumber)?.uint64Value) }
         }
     }
     /// `paths` without the data folder's own store (always used) and without repeats.
@@ -796,17 +803,21 @@ struct Settings {
         var seen: Set<String> = [current.homeStore.standardizedFileURL.path]
         return paths.filter { seen.insert(URL(fileURLWithPath: $0).standardizedFileURL.path).inserted }
     }
-    func saveStores() throws {
-        var seen: Set<String> = [homeStore.standardizedFileURL.path]
-        try Self.write(
-            [
-                "stores": stores.filter { seen.insert(URL(fileURLWithPath: $0.path).standardizedFileURL.path).inserted }.map {
-                    store -> [String: Any] in
-                    var entry: [String: Any] = ["path": store.path]
-                    if let size = store.size { entry["size"] = size }
-                    return entry
-                }
-            ], to: configFile)
+    /// Applies `change` to these stores and to the list the config file holds by then, read under its lock: another
+    /// process's store is never dropped.
+    mutating func changeStores(_ change: (inout [Store]) -> Void) throws {
+        change(&stores)
+        try Self.update(configFile) { file in
+            var listed = Self.stores(in: file)
+            change(&listed)
+            var seen: Set<String> = [homeStore.standardizedFileURL.path]
+            file["stores"] = listed.filter { seen.insert(URL(fileURLWithPath: $0.path).standardizedFileURL.path).inserted }.map {
+                store -> [String: Any] in
+                var entry: [String: Any] = ["path": store.path]
+                if let size = store.size { entry["size"] = size }
+                return entry
+            }
+        }
     }
 
     /// A setting's value to store from text, as `origami config set` and the dashboard take it; nil resets it.

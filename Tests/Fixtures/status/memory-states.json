@@ -676,7 +676,7 @@
      "text": "No memory limit measured ran without cuts or swap on this Mac; nothing to suggest"
     },
     "in_force": "memory: automatic (not measured: run `origami tune --memory`)",
-    "auto_measure": "memory: automatic measurement found no limit this Mac kept; will try again tomorrow"
+    "auto_measure": "memory: automatic measurement found no limit this Mac kept"
    }
   },
   "saved_settings": {

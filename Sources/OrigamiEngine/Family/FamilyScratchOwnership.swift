@@ -2,11 +2,10 @@ import Foundation
 import Metal
 import ObjectiveC
 
-/// Exact lifetime compaction, with an explicit reference-layout override for release qualification.
-/// A workspace keeps its selected layout for its entire lifetime.
-/// Runtime qualification must compare fresh processes; toggling a live plan is deliberately unsupported.
+/// Exact lifetime compaction; checks compare it with the reference layout (every buffer its own memory).
+/// A workspace keeps its selected layout for its entire lifetime: toggling a live plan is deliberately unsupported.
 package enum ScratchLifetimeCompaction {
-    package static let enabledByDefault = ProcessInfo.processInfo.environment["ORIGAMI_SCRATCH_COMPACTION"] != "0"
+    package static let enabledByDefault = true
 
     /// These roles never overlap on a family runner's ordered GPU queue:
     ///
@@ -15,7 +14,7 @@ package enum ScratchLifetimeCompaction {
     /// * gathered expert input (consumed by gate/up) -> expert down output (consumed by scatter).
     ///
     /// Every layer completes the consumers before the next producer is encoded. Persistent streams, router
-    /// records, HC post/combine metadata and deferred-contribution owners are intentionally outside these groups.
+    /// records and HC post/combine metadata are intentionally outside these groups.
     /// Shared/routed gate buffers also stay separate: compaction changes storage only, never arithmetic order.
     package static func familyStorageName(_ role: String) -> String {
         switch role {

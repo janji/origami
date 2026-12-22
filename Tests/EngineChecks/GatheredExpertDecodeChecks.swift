@@ -58,45 +58,6 @@ private func gatheredRetired(_ engine: ExpertExecution, _ ledger: MemoryLedger) 
 }
 private func gatheredHash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
-func gatheredExpertConfigurationAndStartup() throws {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let url = directory.appendingPathComponent("config.json")
-    func load(_ execution: [String: Any]) throws -> RuntimeConfiguration {
-        try JSONSerialization.data(withJSONObject: ["schema": "origami-config-v1", "profile": "exact", "execution": execution]).write(
-            to: url)
-        return try RuntimeConfiguration.load(url)
-    }
-    try gatheredRequire(try !load([:]).gatheredExpertDecode, "Gathered decode default enabled")
-    let valid: [String: Any] = [
-        "gathered_expert_decode": true, "fused_experts": true, "pinned_reductions": true,
-        "expert_mode": "slabPackedPreferred", "expert_cache_slots": 16, "expert_slots_per_slab": 2, "expert_window": 10,
-        "io_queue_depth": 2,
-    ]
-    let configuration = try load(valid)
-    try gatheredRequire(!configuration.moeSharedReadOverlap, "Shared read overlap enabled by default")
-    var overlap = valid
-    overlap["moe_shared_read_overlap"] = true
-    try gatheredRequire(try load(overlap).moeSharedReadOverlap, "Shared read overlap ignored")
-    overlap["gathered_expert_decode"] = false
-    try gatheredReject { _ = try load(overlap) }
-    overlap = valid
-    overlap["moe_shared_read_overlap"] = 1
-    try gatheredReject { _ = try load(overlap) }
-    for key in ["fused_experts", "pinned_reductions"] {
-        var changed = valid
-        changed[key] = false
-        try gatheredReject { _ = try load(changed) }
-    }
-    var short = valid
-    short["expert_window"] = 8
-    try gatheredReject { _ = try load(short) }
-    var malformed = valid
-    malformed["gathered_expert_decode"] = 1
-    try gatheredReject { _ = try load(malformed) }
-}
-
 /// The gathered ten-expert decode equals the fused per-expert path bit for bit (QMV, tile8 and the
 /// weighted reduction), without frozen references; registered for the group-64 and group-32 layouts.
 func gatheredExpertMatchesFusedExperts() throws {
