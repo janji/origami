@@ -15,7 +15,7 @@ Everything stays on your Mac. The apps you already use connect to it as they wou
 
 ![The dashboard's Now tab: the model, its writing speed, where the last request's time went, memory, health and the requests](docs/images/dashboard-now.png)
 
-*The dashboard during an agent's working day (an earlier 3.3 release).*
+*The dashboard in Origami 3.6, showing an example coding session.*
 
 ## Will it run on my Mac?
 
@@ -72,9 +72,9 @@ devices on your network and more: [Connecting apps](docs/integration.md).
 
 | Model | Good to know | Download | Tokens a second, M2 Pro 32 GB |
 |---|---|---|---|
-| **Qwen3.8-Flash-Next** | The default and best tested. Text and images. | 105 GB | about 10; 13–14 with the smaller experts file (47 GB more) |
-| **Mistral 5 Nano** (NemoChonk 95B) | Text and images. | 55 GB | about 13 |
-| **DeepSeek-V4.1-Flash** | Text and images. | 224 GB | about 5 |
+| **Qwen3.8-Flash-Next** | The default and best tested. Text and images. | 105 GB | 9 to 10, with the smaller experts file (47 GB more) |
+| **Mistral 5 Nano** (NemoChonk 95B) | Text and images. | 55 GB | 7 to 12 |
+| **DeepSeek-V4.1-Flash** | Text and images. | 224 GB | about 4 |
 | **GLM-5.3-Flash** | Text only. | 120 GB | about 2 |
 
 `origami setup` offers Qwen, GLM and DeepSeek. Mistral 5 Nano, the much larger Mistral 5 Flash (422B) and other builds
@@ -85,18 +85,21 @@ the 2- and 3-bit builds that setup recommends.
 
 ## How fast is it?
 
-On an M2 Pro with 32 GB, Qwen with the smaller experts file (its replies differ slightly from the full model's):
+How long Qwen takes to start answering, on an M2 Pro with 32 GB (typical times from everyday use in December 2026, with the
+smaller experts file):
 
-| | Wait for the first word |
+| New text to read | Wait for the first word |
 |---|---|
-| A short question | about 3 s |
-| A 1,800-token prompt | 11 s |
-| A 6,700-token prompt | 37 s |
-| The same prompt again | under 1 s |
+| A short question or follow-up | about 3 s |
+| 1,500 tokens (2 pages) | 13 s |
+| 5,600 tokens (8 pages) | 37 s |
+| 14,400 tokens (20 pages) | 88 s |
 
-The first replies after a start are the slowest, and long conversations
-write more slowly. More memory helps most: on an M4 Max with 128 GB, Qwen writes about 30 tokens a second.
-[All measurements, and how it compares with other engines](docs/performance.md).
+Only new text counts: what it has read before in a conversation comes back in seconds. The first replies after a start are the
+slowest. More memory helps most: on an M4 Max with 128 GB, a user saw about 30 tokens a second.
+
+These numbers were recorded on different days and with different versions, so take them as a guide.
+[More measurements](docs/performance.md).
 
 ## What else it does
 
