@@ -1,4 +1,4 @@
-# Origami 3.1: a guide for new users
+# A guide for new users
 
 This page walks you through Origami from the first start. Each section is short and links to the page with the
 details.
@@ -21,8 +21,8 @@ details.
 
 ## What Origami is, and which Macs it suits
 
-Origami runs three very large language models on an Apple Silicon Mac that cannot hold them in memory:
-**Qwen3.8-Flash-Next**, **GLM-5.3-Flash** and **DeepSeek-V4.1-Flash**. In these "mixture-of-experts" models each
+Origami runs very large language models on an Apple Silicon Mac that cannot hold them in memory:
+**Qwen3.8-Flash-Next**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** and **NemoChonk** (Mistral 5 Nano and Flash). In these "mixture-of-experts" models each
 token uses only a few experts out of hundreds. Origami keeps the always-used part in memory and reads each token's
 experts from the SSD when they are needed.
 
@@ -33,16 +33,16 @@ links to.
 Which Macs:
 
 - Apple Silicon, macOS 15 or later. Origami has run on three Macs so far: an M2 Pro with 32 GB on macOS 26, an
-  M1 MacBook Air with 16 GB on macOS 27 and, at a user's, an M4 Max with 128 GB ([which others should work](../README.md#will-it-run-on-my-mac)).
+  M1 MacBook Air with 16 GB on macOS 27 and, at a user's, an M4 Max with 128 GB ([which others should work](performance.md#which-macs)).
 - 24 GB of memory or more, 32 GB recommended. `origami setup` checks the Mac first: under 16 GB it refuses, and
   under 24 GB it warns that only an 8K context fits.
 - A fast SSD with room for the model: about 110 GB for Qwen, 199.7 GB for GLM-5.3-Flash and 500.7 GB for
   DeepSeek-V4.1-Flash (their UD-Q4_K_XL files; [Get the files](models.md#get-the-files)). Plus room for the hot copy
   (about 18 GB for Qwen, 20–40 GB for GLM and DeepSeek to start) and saved prompts.
 
-Speed depends mostly on the SSD and on how much memory the Mac has. Qwen is the fastest of the three; GLM and
-DeepSeek are much larger and slow on a 32 GB Mac. Measured figures: the README's
-[What to expect](../README.md#what-to-expect).
+Speed depends mostly on the SSD and on how much memory the Mac has. Qwen and Mistral 5 Nano are the fastest; GLM and
+DeepSeek are much larger and slow on a 32 GB Mac. Measured figures:
+[What to expect](performance.md#what-to-expect).
 
 ## Install
 
@@ -267,8 +267,8 @@ changes replies is opt-in and labelled wherever the model is shown.
 - **Low-bit experts** (`origami model add <experts.gguf> --base <model>`) make a faster variant that reads its
   experts from a published 2- to 3-bit file. Its replies differ.
 
-Measured quality and speed: [models.md](models.md#quality-dial) and the README's
-[What to expect](../README.md#what-to-expect).
+Measured quality and speed: [models.md](models.md#quality-dial) and 
+[What to expect](performance.md#what-to-expect).
 
 ## Tuning
 

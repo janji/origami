@@ -221,7 +221,7 @@ A context that does not fit in memory is kept in a file on disk instead, and Ori
 longer than 256K is always kept in a file (on the 512K or 1M tier); its speed has not been measured.
 
 Longer contexts write more slowly, and a context kept in a file is much slower than one in memory; reading a full
-256K prompt takes over an hour. The README's [What to expect](../README.md#what-to-expect) gives the measured speeds
+256K prompt takes over an hour. The page [What to expect](performance.md#what-to-expect) gives the measured speeds
 at the default context.
 
 About the file:

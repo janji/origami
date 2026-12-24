@@ -1,6 +1,6 @@
 ---
 name: Problem or Mac report
-about: Something went wrong, or Origami ran on a Mac that is not in the README's table
+about: Something went wrong, or Origami ran on a Mac that is not in the table of tested Macs
 ---
 
 **What happened, and what did you expect?**

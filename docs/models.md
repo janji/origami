@@ -10,7 +10,7 @@ Origami runs three mixture-of-experts models. All measurements on this page come
 | DeepSeek-V4.1-Flash (1017 and 1214) | GGUF files as they are (Engram included); the build's vision projector for images | Newer. Text, and images with the projector beside the files. Slow on 32 GB. |
 
 Every file linked on this page is published under its publisher's license; the README lists them
-([Model licenses](../README.md#model-licenses)).
+([Model licenses](model-licenses.md)).
 
 `origami inspect <folder or file>` shows what a model folder or GGUF holds and what Origami would do with it.
 
@@ -91,7 +91,7 @@ IQ3_S one from 16% to 19%. How that shows in answers is not measured.
 
 `origami setup` offers, for each model, the builds below (`Sources/origami/VettedBuilds.swift`, the one list a release
 updates). Only builds Origami has loaded and scored are listed. Speeds are not: they depend on the Mac and its drive
-(the README's [What to expect](../README.md#what-to-expect) has measured ones). "Pinned" means setup checks each file
+([What to expect](performance.md#what-to-expect) has measured ones). "Pinned" means setup checks each file
 against the SHA-256 recorded when it was first downloaded; the others are checked against the Hub's own SHA-256.
 
 | Model | Build | Download | Score (Origami version) | Recommended |
@@ -213,7 +213,7 @@ origami serve --model flash-q2
   old hot copy and saved prompts (keyed by the files) are listed for removal.
 - Measured on one 32 GB Mac with the Q2_0 file and the experts on an external drive: 12 of 14 checkable tasks solved,
   the same as exact; 91% of exact's next tokens; about 12 tok/s on a first reply and 14 warm (exact: see the
-  README's [What to expect](../README.md#what-to-expect)). With the IQ3_XXS file: 94.9% of exact's next tokens,
+  page [What to expect](performance.md#what-to-expect)). With the IQ3_XXS file: 94.9% of exact's next tokens,
   10.9 tok/s.
 
 GLM-5.3-Flash and DeepSeek-V4.1-Flash take the same command: see
@@ -392,8 +392,8 @@ origami serve --model glm-q2
 ### Speed
 
 These models are much larger than Qwen, and on a 32 GB Mac most of every token's experts come from the drive, so
-the time goes to reading experts, not to the GPU. The measured figures are in the README's
-[What to expect](../README.md#what-to-expect). Other Macs and drives will differ; a drive that has slowed down on the
+the time goes to reading experts, not to the GPU. The measured figures are in the
+page [What to expect](performance.md#what-to-expect). Other Macs and drives will differ; a drive that has slowed down on the
 model's files makes them much slower ([The model drive got slow](troubleshooting.md#the-model-drive-got-slow)). In earlier short benchmarks with Origami 2.x, `fast` (then called `faster`) kept the answers (90% and 99% of exact's
 next tokens for GLM and DeepSeek) and `fastest` did not (62% and 83%, 1 of 4 answers right); neither model offers
 `fastest` now (see [Quality dial](#quality-dial)).

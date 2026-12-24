@@ -186,7 +186,7 @@ barrier per step), Apache-2.0.
 
 Origami ships no model weights beyond the fixture rows above. The weights it serves are downloaded by the user and
 distributed by their publishers under their own licences; the README lists each one
-([Model licenses](README.md#model-licenses)).
+([Model licenses](docs/model-licenses.md)).
 
 ## Swift packages linked into the `origami` binary
 
