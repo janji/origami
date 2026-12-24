@@ -13,6 +13,11 @@ the rest from the SSD as it is needed. A 105 GB model runs on a 32 GB Mac.
 
 Everything stays on your Mac. The apps you already use connect to it as they would to OpenAI, Anthropic or Ollama.
 
+**Made for older Macs.** Origami is developed on an M2 Pro Mac mini with 32 GB and tuned first for machines like it, where it
+arguably gives the best performance of any engine of its kind. In our [November 2026 comparison](docs/performance.md#next-to-other-engines-november-2026)
+on that Mac it read a long prompt about as fast as Splash, which wrote a little faster, and more than twice as fast as Strata
+and Slotstream.
+
 ![The dashboard's Now tab: the model, its writing speed, where the last request's time went, memory, health and the requests](docs/images/dashboard-now.png)
 
 *The dashboard in Origami 3.6, showing an example coding session.*
