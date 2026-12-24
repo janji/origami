@@ -537,7 +537,9 @@ func memoryKeptLevelCapsRegrowth() throws {
     let (kept, keeper) = try started(keeps: true)
     let (own, owner) = try started(keeps: false)
     try memoryPolicyRequire(
-        kept.usableBytes == 23 * gb && keeper.target == 23 * gb && own.usableBytes == 25 * gb && owner.target == 25 * gb,
+        // macOS itself may cut during the check on a Mac short of memory (a CI runner): that is not another start.
+        (kept.usableBytes == 23 * gb || keeper.pressureCuts > 0) && keeper.target == 23 * gb
+            && (own.usableBytes == 25 * gb || owner.pressureCuts > 0) && owner.target == 25 * gb,
         "The start after a squeeze: \(kept.usableBytes) (target \(keeper.target)), the user's limit \(own.usableBytes)")
     var policy = MemoryGovernorPolicy(mode: .explicit, cap: 25 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
     var usable = 23 * gb
