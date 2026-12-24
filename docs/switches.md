@@ -57,6 +57,11 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_VISION_REFERENCE` | With `ORIGAMI_MODEL`: a folder with a reference capture of the vision part, to compare against. |
 | `ORIGAMI_DEEPSEEK_MMPROJ` | DeepSeek's vision projector (`mmproj-…gguf`), for the check of its vision tower against the reference. |
 | `ORIGAMI_DEEPSEEK_VISION_REFERENCE` | With `ORIGAMI_DEEPSEEK_MMPROJ`: a folder written by `scripts/deepseek-vision-reference.py` (the reference's patches and output for one image). |
+| `ORIGAMI_PROMPT_READER` | The small model's GGUF (the `prompt_reader` setting's), for `prompt_reader_keeps_evidence`. |
+| `ORIGAMI_READER_CASES` | With `ORIGAMI_PROMPT_READER`: a JSON file of long texts, each with its question and the lines that must be kept. |
+| `ORIGAMI_READER_SHARE` | The share of each text that check keeps (default 0.3). |
+| `ORIGAMI_READER_OUT` | A file where that check writes each shortened text and its timings. |
+| `ORIGAMI_READER_TOKENS` | With `ORIGAMI_PROMPT_READER`: a JSON list of texts and token ids; that check then compares only the tokenizer, without the GPU. |
 | `ORIGAMI_IMAGE_LINK` | An image URL, to check fetching a real image link. |
 | `ORIGAMI_FAMILY_GGUF` | A family GGUF (GLM, DeepSeek or NemoChonk) for `family_reference_logits`. |
 | `ORIGAMI_BENCH_GGUF` | The real-width NemoChonk GGUF `--bench-family-prefill nemochonk` reads. |
