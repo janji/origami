@@ -87,6 +87,7 @@ unless `--yes` is given.
 | `sampling` | `recommended` | `recommended` (the model's own values) or `custom` (the five values below on top of them); kept per model |
 | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | the model's | custom sampling values |
 | `sampling_override` | `false` | use these values even when an app sends its own |
+| `prompt_reader` | `off` | a small Qwen3.5 GGUF (the 2B at Q4_K_M: 1.3 GB) that shortens the long texts of requests with `origami_shorten` before the model reads them, for every model (see [integration.md](integration.md#shorter-long-texts)); needs about 1.3 GB for a 16K-token text, borrowed from the expert cache while it reads (about 8 s on an M2 Pro) |
 | `speculation` | `off` | Qwen only: MTP speculative decoding, a safetensors file with the model's MTP head (see [models.md](models.md#mtp-speculation-opt-in)) |
 
 **Sampling.** A request that sends no `temperature`, `top_p`, `top_k`, `min_p` or `presence_penalty` gets the
@@ -235,7 +236,7 @@ About the file:
 ### Saved prompts
 
 Above 8K, Origami keeps three saved prompts and conversations on disk by default (`prompt_cache_entries` 3 to 8;
-8K always keeps eight), plus four system prompts. Each takes up to 1.0 GB at 32K, 3.5 GB at 128K and 6.8 GB at 256K
+8K always keeps eight), plus twelve system prompts. Each takes up to 1.0 GB at 32K, 3.5 GB at 128K and 6.8 GB at 256K
 for a full context (shorter prompts take less). So three take up to 2.9, 10.4 and 20.4 GB, and eight up to 7.8, 27.7
 and 54.3 GB. Saves always leave 10 GB of the drive free, dropping the oldest entries first. `origami doctor` shows
 the figure for your context.
@@ -348,6 +349,7 @@ In exact mode at temperature 0 a reply is deterministic. **BITWISE** means byte-
 | `state_precision f16` (Mistral 5 Nano and Flash) | **NUMERIC**: attention reads keys and values rounded to half |
 | `quality` other than `exact`, `experts_per_token` below 10, `tail_skip`, `late_miss` `skip` or `substitute`, `confident_above` with other knobs | **NUMERIC**: fewer or different experts per token; with `late_miss`, replies can also differ between runs |
 | `quality exact`, `experts_per_token all`, `tail_skip off`, `late_miss wait`, `confident_above` alone | **BITWISE** |
+| `prompt_reader` with a request's `origami_shorten` | the model reads a shorter text: replies differ, and what was left out is not known to it. A request without the field is unchanged |
 | `speculation` (MTP) | **NUMERIC**: the two-token step's arithmetic differs |
 | Prompt cache reuse (a saved prompt, a chat's next turn) | **NUMERIC**: the restored part was computed in other steps than a cold run, which can round differently. Replies agree until a near tie (in a test, 1 of 6 next turns was identical to a cold run and the first token matched in all 6) |
 | Tuned `qwen_prefill_scope` | **NUMERIC**: prompt groups can use different grouped arithmetic; saved prompts are kept apart |

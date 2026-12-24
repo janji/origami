@@ -93,6 +93,8 @@ struct Settings {
     var updateCheck = true
     /// Qwen: the GPU keep-alive spin while a reply is made, on (true), off (false), or as the plan decides (nil, `auto`).
     var gpuKeepAlive: Bool?
+    /// The small model that shortens long texts for requests with `origami_shorten`: a Qwen3.5 GGUF, or nil for off.
+    var promptReader: URL?
     /// Opt-in MTP speculation: the safetensors file with the model's `language_model.mtp.*` head, or nil for off.
     var mtpWeights: URL?
     /// Request records: a folder for one JSON line per request, or nil for none.
@@ -285,6 +287,10 @@ struct Settings {
             "keep the GPU busy with a tiny spin command while a reply is made, so its clock does not drop between Origami's short commands or while experts are read: true, false or auto (the default: on, except GLM and DeepSeek in Low Power Mode). Replies are the same either way; if replies are unusually slow on this Mac, try false (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max)"
         ),
         (
+            "prompt_reader",
+            "off, or a small Qwen3.5 GGUF (the 2B: 1.3 GB) that shortens the long texts of requests with `origami_shorten` before the model reads them: a sooner first word, but the model does not see what was left out (default off)"
+        ),
+        (
             "speculation",
             "MTP speculative decoding: off, or a safetensors file with the model's multi-token-prediction head (`language_model.mtp.*`, MLX 4-bit; ARC4NUM's MLX-Serve build ships it). A potential speed upgrade for Macs that hold every expert in memory (96 GB or more); Origami measures each reply and decodes plainly where it does not pay (default off)"
         ),
@@ -380,6 +386,7 @@ struct Settings {
         case "update_check": return "\(updateCheck)"
         case "gpu_keepalive": return gpuKeepAlive.map { "\($0)" } ?? "auto"
         case "speculation": return mtpWeights?.path ?? "off"
+        case "prompt_reader": return promptReader?.path ?? "off"
         case "request_log": return requestLog?.path ?? "(off)"
         case "request_texts": return "\(requestTexts)"
         case "api_key": return apiKey == nil ? "(off)" : "(set)"
@@ -558,6 +565,7 @@ struct Settings {
             guard let tokens = Int(text), tokens >= 1 else { throw CLIError("max_thinking_tokens \"\(text)\" is not a positive number") }
             settings.maxThinkingTokens = tokens
         }
+        if let text = value("prompt_reader") { settings.promptReader = isOff(text) ? nil : URL(fileURLWithPath: expand(text)) }
         if let text = value("speculation") { settings.mtpWeights = isOff(text) ? nil : URL(fileURLWithPath: expand(text)) }
         if let text = value("request_log") {
             settings.requestLog = isOff(text) ? nil : URL(fileURLWithPath: expand(text), isDirectory: true)
@@ -843,7 +851,7 @@ struct Settings {
             }
             return expand(text)
         // Off (the default) is stored as no value; anything else is a path.
-        case "speculation", "request_log": return isOff(text) ? nil : expand(text)
+        case "speculation", "prompt_reader", "request_log": return isOff(text) ? nil : expand(text)
         case "hot_copy_dir":
             guard !isOff(text) else { throw CLIError(hotCopyDirOff) }
             return text == "auto" ? nil : expand(text)

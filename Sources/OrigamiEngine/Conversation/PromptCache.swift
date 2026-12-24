@@ -149,7 +149,7 @@ public final class PromptCache {
     ///     folder opens at once when its canary lists this build, else stays closed until `settle`.
     ///   - arithmetic: that digest (its engine's `ArithmeticDigest`), which the folder's marker records.
     public init(
-        root: URL, epoch: String, entries: Int, systemEntries: Int = 4, entryBytes: UInt64, ledger: MemoryLedger,
+        root: URL, epoch: String, entries: Int, systemEntries: Int = PromptCache.systemSlots, entryBytes: UInt64, ledger: MemoryLedger,
         capacity: Int, minimumFreeBytes: UInt64 = 10_000_000_000, sameModel: ((URL) -> Bool?)? = nil, build: String? = nil,
         arithmetic: String = ArithmeticDigest.qwen.value
     ) throws {
@@ -690,6 +690,9 @@ public final class PromptCache {
         saveIndex()
     }
 
+    /// Slots for system prompts, beside the regular ones: one per agent of a harness that runs many, each of which can be
+    /// pinned. A slot takes disk only once it holds a prompt.
+    public static let systemSlots = 12
     /// Regular slots above 8K unless set (`prompt_cache_entries`), and the range a setting may choose: one reply saves
     /// up to three regular images (where its turn starts, its reply, then its prompt, so the prompt survives) beside
     /// the pins of two kept sessions, so three let `keep` still pin the prompt.

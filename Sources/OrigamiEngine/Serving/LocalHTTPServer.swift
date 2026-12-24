@@ -184,6 +184,11 @@ public struct LocalHTTPConfiguration: Sendable {
     /// Fields added to each finished request's record in `/v1/status` (whether the hot copy served reads), asked once as
     /// it finishes, with the seconds it ran (supplied by the CLI).
     public var requestTags: (@Sendable (_ seconds: TimeInterval) -> [String: Any])? = nil
+    /// `origami_shorten` with a `prompt_reader` set (supplied by the CLI): the request with its long texts shortened, and
+    /// what was done; the last argument is called before a text is read, which takes seconds.
+    public var shorten:
+        (@Sendable (ServingRequest, Double, GenerationControl, () throws -> Void) throws -> (ServingRequest, [String: Any]))? =
+            nil
     public init() {}
     public mutating func applyContextLimits(_ context: Int) {
         if context >= ConversationGeometry.minimumFileContext {
@@ -825,7 +830,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 "chat_template_kwargs.enable_thinking", "chat_template_kwargs.reasoning_effort", "max_thinking_tokens",
                 "thinking_budget_tokens", "thinking_budget", "thinking_token_budget", "reasoning.max_tokens", "thinking.budget_tokens",
                 "include_reasoning", "max_tokens", "max_completion_tokens", "max_output_tokens", "origami_mode", "prompt_cache_policy",
-                "status_messages", "return_progress", "stop", "seed", "tools", "tool_choice",
+                "status_messages", "return_progress", "origami_shorten", "stop", "seed", "tools", "tool_choice",
                 "temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "stream_options.include_usage",
                 "options.num_ctx",
             ],
@@ -1293,7 +1298,21 @@ public final class LocalHTTPServer: @unchecked Sendable {
                     error: !delivered ? (client.control.isCancelled ? "cancelled" : interrupted ? "gpu_interrupted" : "error") : nil,
                     record: record)
             }
-            let prepared = try backend.prepare(request, cancellation: client.control)
+            // The slot is this request's, so nothing else uses the model or its memory while the small reader runs.
+            var asRead = request
+            var shortened: [String: Any]?
+            if let share = request.shortenTo {
+                if let shorten = configuration.shorten {
+                    let (short, report) = try shorten(request, share, client.control) {
+                        if request.stream && !streamingStarted { try startStream(status) }
+                    }
+                    (asRead, shortened) = (short, report)
+                } else {
+                    shortened = ["skipped": "prompt_reader is not set"]
+                }
+                if !record.isEmpty { record["shortened"] = shortened }
+            }
+            let prepared = try backend.prepare(asRead, cancellation: client.control)
             try client.control.check()
             let stream = ServingStream(request: request, family: configuration.family, maximumBytes: configuration.maximumOutputBytes)
             if request.stream && !streamingStarted { try startStream(status) }
@@ -1327,6 +1346,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             produced = stats
             try client.control.check()
             var usage = try ServingWire.usage(stats, family: configuration.family)
+            if let shortened { usage["origami_shortened"] = shortened }
             var details: [String: Any] = ["reasoning_effort": request.reasoningEffort]
             if let tokens = stats.reasoningTokens { details["reasoning_tokens"] = tokens }
             if let closedBy = stats.reasoningClosedBy { details["reasoning_closed_by"] = closedBy }

@@ -45,6 +45,15 @@ package enum FamilySupport {
                     byteLevel,
                 ],
             ]
+        case "qwen35":  // the prompt reader's (`PromptReader`): Qwen3.5 counts combining marks as letters, digits one by one
+            return [
+                "type": "Sequence",
+                "pretokenizers": [
+                    split(
+                        "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+                    ), byteLevel,
+                ],
+            ]
         case "tekken-num3":
             // Mistral's tekken with numbers in right-aligned groups of three, as llama.cpp writes it: a letter's case is
             // ASCII's (any other letter counts as both cases), where Mistral's own regex reads Unicode's.

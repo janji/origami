@@ -25,6 +25,7 @@ enum Commands {
             "commands": settings.commands, "list_models": settings.listModels, "stopped": settings.stopped,
             "context_on_disk": value(settings.contextOnDisk), "status_messages": settings.statusMessages,
             "gpu_keepalive": value(settings.gpuKeepAlive), "speculation": value(settings.mtpWeights?.path),
+            "prompt_reader": value(settings.promptReader?.path),
             "request_log": value(settings.requestLog?.path), "listen_lan": settings.listenLAN, "lan_open": settings.lanOpen,
             "prompt_cache_entries": settings.promptCacheEntries,
             "sampling_custom": settings.samplingCustom, "sampling_values": settings.samplingValues,
@@ -340,7 +341,8 @@ enum Commands {
                     ["stores", "models_dirs"].contains(key)
                     ? ((try? JSONDecoder().decode([String].self, from: Data(text.utf8)))
                         ?? text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-                    : ["context_dir", "hot_copy_dir", "request_log", "speculation"].contains(key) && !["auto", "off"].contains(text)
+                    : ["context_dir", "hot_copy_dir", "request_log", "speculation", "prompt_reader"].contains(key)
+                        && !["auto", "off"].contains(text)
                         ? [text] : []
                 if let relative = folders.first(where: { !$0.hasPrefix("/") && !$0.hasPrefix("~") }) {
                     throw ServingFailure("\(key) needs full paths, such as /Volumes/Fast/origami (not \(relative))")
@@ -638,6 +640,9 @@ enum Commands {
             http.recordRequestTextUnits = settings.requestTexts
             log("request records in \(folder.path)")
         }
+        http.shorten = shortening(settings, log: log) {
+            source.loadedRuntime.map { loaded in .init(ledger: loaded.ledger, trim: { loaded.backend.trimToMemoryBudget() }) }
+        }
         let httpLedger = try MemoryLedger(ceiling: http.admittedBytes + 2, transientMargin: 1, availableFloor: 1)
         let server = try LocalHTTPServer(configuration: http, backend: deferred, ledger: httpLedger)
         do { try server.start() } catch {
@@ -744,6 +749,49 @@ enum Commands {
             .joined(separator: ",")
         // Half and f32 per-position states never share a folder (their saves differ in size and bits).
         return PromptCanary.epoch(identity + table + "\(context)" + (halfState ? "|state-f16" : ""), arithmetic: arithmetic)
+    }
+
+    /// `LocalHTTPConfiguration.shorten` for `prompt_reader`, or nil when it is off. Its tokenizer loads beside the model, so
+    /// the server's start does not wait for it (a request that needs it does); when the file cannot be the reader (logged
+    /// once), texts are read whole. `room`: the loaded engine's, asked for each request.
+    static func shortening(
+        _ settings: Settings, log: @escaping @Sendable (String) -> Void, room: @escaping @Sendable () -> PromptShortener.Room?
+    ) -> (@Sendable (ServingRequest, Double, GenerationControl, () throws -> Void) throws -> (ServingRequest, [String: Any]))? {
+        guard let reader = settings.promptReader else { return nil }
+        final class Made: @unchecked Sendable {
+            private let lock = NSLock()
+            private var result: Result<PromptShortener, Error>?
+            var value: Result<PromptShortener, Error>? {
+                get { lock.withLock { result } }
+                set { lock.withLock { result = newValue } }
+            }
+        }
+        let made = Made()
+        Task.detached {
+            do {
+                let shortener = try await PromptShortener.make(
+                    reader: reader, support: settings.dataDir.appendingPathComponent("support", isDirectory: true),
+                    file: settings.dataDir.appendingPathComponent("shortened.json"), log: log)
+                made.value = .success(shortener)
+                log("prompt reader: \(reader.lastPathComponent) shortens long texts for requests with origami_shorten")
+            } catch {
+                made.value = .failure(error)
+                log("prompt_reader is not used: \(error)")
+            }
+        }
+        return { request, share, control, willRead in
+            // The first request after a start: its tokenizer is a few seconds away, and reading the text whole takes longer.
+            while made.value == nil {
+                try control.check()
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            switch made.value {
+            case .success(let shortener)?:
+                return try shortener.serve(request, share: share, room: room(), control: control, willRead: willRead)
+            case .failure(let error)?: return (request, ["skipped": "prompt_reader is not used: \(error)"])
+            case nil: return (request, [:])  // not reached
+            }
+        }
     }
 
     static func serveFamily(settings: Settings, flags: [String: [String]], gguf url: URL) async throws {
@@ -1103,6 +1151,7 @@ enum Commands {
             http.recordRequestTextUnits = settings.requestTexts
             log("request records in \(folder.path)")
         }
+        http.shorten = shortening(settings, log: log) { .init(ledger: ledger, trim: { backend.trimExperts() }) }
         let httpLedger = try MemoryLedger(ceiling: http.admittedBytes + 2, transientMargin: 1, availableFloor: 1)
         let server = try LocalHTTPServer(configuration: http, backend: backend, ledger: httpLedger)
         do { try server.start() } catch {
@@ -2336,7 +2385,9 @@ enum Commands {
             let environment = ProcessInfo.processInfo.environment.filter { $0.key.hasPrefix("ORIGAMI_") }
             // Every setting option given is carried into the service's arguments, its folders made absolute the way
             // they read here (launchd starts the service in /).
-            let folders: Set = ["model", "data-dir", "context-dir", "hot-copy-dir", "request-log", "speculation", "models-dirs"]
+            let folders: Set = [
+                "model", "data-dir", "context-dir", "hot-copy-dir", "request-log", "speculation", "prompt-reader", "models-dirs",
+            ]
             // The launcher: the one copied before, else the one built beside this binary copied there; without either,
             // origami itself is the program (and an upgrade is asked about again).
             let launcher = home.appendingPathComponent("Library/Application Support/Origami Launcher/origami-launcher")

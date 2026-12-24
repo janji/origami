@@ -1292,6 +1292,10 @@ public struct ServingRequest: Sendable {
     /// `origami_time_limit` (seconds, from arrival): the engine ends the reply at the first token or prompt-slice
     /// boundary past it, with the tokens so far and finish reason `length`, and keeps the conversation. Nil: no limit.
     public var deadline: Date?
+    /// `origami_shorten`: the share of each long text's tokens the prompt keeps (`PromptShortener`), or nil: every text whole.
+    public var shortenTo: Double?
+    /// `origami_shorten: "tool_results"`: a user's messages stay whole too (an agent sends its compaction as one).
+    public var shortensToolsOnly = false
     /// `origami_tune`: execution switches for this request alone (`origami tune`; exact requests only).
     public var tune: TuneOverrides?
     /// `response_format` `json_object` or `json_schema` (Responses' `text.format`, Ollama's `format`): the answer is
@@ -1844,6 +1848,14 @@ public struct ServingRequest: Sendable {
             returnProgress: try boolean(body["return_progress"], default: false), tune: tuning)
         request.responseFormat = responseFormat
         if inCalls != sampling { request.toolCallSampling = inCalls }
+        // true, false, "tool_results", or the share to keep. NSNumber reads JSON's true as 1, which is out of the range.
+        if let flag = body["origami_shorten"] as? Bool, CFGetTypeID(body["origami_shorten"] as CFTypeRef) == CFBooleanGetTypeID() {
+            request.shortenTo = flag ? PromptShortener.defaultShare : nil
+        } else if body["origami_shorten"] as? String == "tool_results" {
+            (request.shortenTo, request.shortensToolsOnly) = (PromptShortener.defaultShare, true)
+        } else if body["origami_shorten"] != nil, !(body["origami_shorten"] is NSNull) {
+            request.shortenTo = try number("origami_shorten", default: PromptShortener.defaultShare, range: 0.05...0.9)
+        }
         if body["origami_time_limit"] != nil {
             request.deadline = Date(timeIntervalSinceNow: try number("origami_time_limit", default: 0, range: 0...604_800))
         }

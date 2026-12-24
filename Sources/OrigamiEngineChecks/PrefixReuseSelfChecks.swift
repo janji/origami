@@ -676,10 +676,11 @@ package enum PrefixReuseSelfChecks {
         // Fewer regular entries (`prompt_cache_entries` 5, then 3) move the system slots: entries no longer in their
         // pool's slots and slot folders past the last slot go.
         let resized = parent.appendingPathComponent("00112233445566ff", isDirectory: true)
-        let past = resized.appendingPathComponent("entry-8")
+        let last = 3 + PromptCache.systemSlots
+        let past = resized.appendingPathComponent("entry-\(last)")
         try FileManager.default.createDirectory(at: past, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let system = #"{"tokens":600,"prefix":"y","used":0,"kind":"system"}"#
-        try Data(#"{"epoch":"fixture","entries":{"0":\#(entry),"4":\#(entry),"5":\#(entry),"6":\#(system),"8":\#(system)}}"#.utf8)
+        try Data(#"{"epoch":"fixture","entries":{"0":\#(entry),"4":\#(entry),"5":\#(entry),"6":\#(system),"\#(last)":\#(system)}}"#.utf8)
             .write(to: resized.appendingPathComponent("index.json"))
         let smaller = try PromptCache(
             root: resized, epoch: "fixture", entries: 3,

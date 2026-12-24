@@ -3094,14 +3094,14 @@ next save or the next start.
                                                  arithmetic, canary, builds[], refused? (PromptCanary's)
       index.json                                 {epoch, entries{slot: Entry}, read}   flushed, renamed over
       system-blocks.json                         token IDs of the last 8 system blocks
-      entry-0 … entry-(R+3)/                     R regular slots + 4 system slots, 0700
+      entry-0 … entry-(R+11)/                    R regular slots + 12 system slots, 0700
         checkpoint.origami                       paged image, 0600
         .checkpoint.lock                         flock for this slot's writers and readers
       frontiers-<uuid>/                          this process's frontier files (unlinked)
       kv-<uuid>/                                 file-backed context: one unlinked .extents file
 ```
 
-`PromptCache` keeps R regular entries, 8 at 8K and `prompt_cache_entries` above (3 to 8, default 3), plus 4 slots for
+`PromptCache` keeps R regular entries, 8 at 8K and `prompt_cache_entries` above (3 to 8, default 3), plus 12 slots for
 system prompts, so one-off chats cannot evict a harness's system prompt. One reply saves up to three regular images
 beside the pins of two kept sessions; it saves where its turn starts, then its conversation, then its prompt, so with
 one free slot the prompt's image survives and `keep` can pin it. An image takes up to
@@ -3833,6 +3833,26 @@ and the SHA-256 of the system prompt and of the tool list. Each distinct system 
 under `units/<sha256>.txt` (0600), after the generation slot is released. Day files and units older than 30 days are
 deleted; at 200 MB of units new ones are not kept, which the serve log says once. No other prompt text is written; the
 server log gets failure causes and cache and keep lines, not prompts.
+
+### The small reader
+
+`origami_shorten` (`Reader/`) runs between the queue and the backend's `prepare` (`LocalHTTPConfiguration.shorten`), so every
+model gets it and no engine file knows of it. `PromptShortener` takes each tool result and text of a user's message with
+4,096 tokens or more, cuts it into runs of whole lines (32 tokens, 128 in code and logs), and keeps the runs with the best
+mean score until the share asked for is used; a user's last paragraph is kept whole and is the question. What was kept
+(UTF-8 ranges, never text) is stored under a hash of the text, the reader and the share in `<data_dir>/shortened.json`, 4,096
+texts at most, and used again on later turns, whatever they ask: a conversation's prompt must not change behind its saved
+state. `no_store` requests are remembered in memory only. A read that fails, or finds no memory, leaves the text whole.
+
+`PromptReader` runs a dense `qwen35` GGUF: recurrent layers on the family kernels (`kda_conv3`, `nc_gdp_scan` with one update
+a token), full rotary attention on its own (`reader_*`: 16 x 16 tiles, half keys and values). A token's score is the
+attention the prompt's last 32 rows (the question and the opened answer) pay it: smoothed over 13 tokens, the maximum over
+layers and heads, the mean over the rows. Only the first half of the layers runs, the last of them for its weights alone; the
+published method (arXiv 2603.02631) scores eight generated tokens over every layer and kept no more. Its weights, state and scratch (`PromptReader.bytes`) are borrowed from the expert cache with
+`NativeServingBackend.withImageRoom`, reserved as `prompt-reader`, and gone before the model reads. Outside the ledger the
+same reader made macOS signal pressure, and the budget it cut took 4 minutes to come back. A loan that ends some megabytes short is
+asked for again after the cache gave back 256 MB more. NUMERIC: nothing it computes
+enters a reply; the choice of text is the same for the same text, question and share.
 
 ---
 

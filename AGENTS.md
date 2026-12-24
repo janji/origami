@@ -17,6 +17,7 @@ Sources/OrigamiEngine/Memory/    the memory ledger, budget and governor
 Sources/OrigamiEngine/Streaming/ expert read and cache code shared by all models, the quality dial
 Sources/OrigamiEngine/Qwen/      the Qwen3.8-Flash-Next engine
 Sources/OrigamiEngine/Family/    the GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk engine
+Sources/OrigamiEngine/Reader/   the small model that shortens long texts (`origami_shorten`), for every model
 Sources/OrigamiEngine/{Conversation,Serving,Planning}/   saved prompts; HTTP, APIs, dashboard; the memory plan
 Sources/OrigamiEngine/SelfChecks/   the fixtures the engine's own self-checks share
 Sources/OrigamiEngineChecks/     checks that need engine internals; only engine-checks links them

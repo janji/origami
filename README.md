@@ -18,7 +18,7 @@ It is one native binary (Swift and Metal, no Python, no MLX) with a local server
 and Ollama APIs, and a dashboard in the browser.
 
 **New here?** Start with [the guide](docs/guide.md): install, first run, every feature in short, and what is planned.
-The current release is 3.5.3 ([what changed](CHANGELOG.md)).
+The current release is 3.6.0 ([what changed](CHANGELOG.md)).
 
 ![The dashboard's Now tab: the paper crane drawn in characters, the model, its writing speed with a bar for each of the last replies, where the last request's time went, where experts were read from, memory, health and the requests](docs/images/dashboard-now.png)
 
@@ -43,6 +43,9 @@ server's status as recorded on 2 December 2026. More pictures
   (NemoChonk, DeepSeek, Qwen) is opt-in too, and exact: the same tokens as plain decoding.
 - **A hot copy.** While it serves, Origami copies the experts it misses most to the fastest drive with room and
   keeps that copy following what you use.
+- **Shorter long texts, when a request asks.** A small second model picks the parts of a long tool result or document that
+  matter for the question, and the model you chose reads only those: on an M2 Pro a 16K-token prompt got its first word
+  after 34 s instead of 91 on Qwen. Not exact, off by default ([how](docs/integration.md#shorter-long-texts)).
 - **Saved prompts.** Follow-ups and repeated prompts reuse the model's saved state, also after a restart, so only
   the first read of a long prompt is slow.
 - **Three APIs, one server.** OpenAI (chat completions and Responses), Anthropic and Ollama, with streaming, tool

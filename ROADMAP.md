@@ -417,6 +417,47 @@ production is idle) and has a bit-for-bit twin check.
   5. Docs: AGENTS.md's goal, README's models and licenses, INTERNALS' family engine, the changelog. The release steps
      (W20: version, tag, formula) are the owner's.
 
+## Small reader (`origami_shorten`)
+
+On the owner's order of 2026-12-23/24 ("research and implement this on all models"). A 2B model picks the parts of a long
+text that matter for the question; the loaded model reads only those. Opt-in per request, not exact. Branch
+`prompt-reader`; tests, data and results in `~/small-reader-kit/` (REPORT.md).
+
+- **Measured first with an outside MLX reader (Qwen Coder, 16K, 30% kept):** first word 91.6 -> 50.0 s; on the 9 usable
+  cases 8 right, as with the whole prompt, BM25 6. Needed text kept in 46 of 48 fair cases, BM25 27.
+- **Why the reply was slower after it:** the reader ran outside the ledger, so macOS signalled pressure, the budget was cut
+  from 20 to 13.5-17 GB and took 4 minutes to return; the wait for late experts doubled (records of the 40 runs).
+- **Built:** the reader in the engine (`Reader/PromptReader.swift`), its memory lent by the expert cache through the ledger
+  and back before the prompt is read; one hook in the server for every model (`PromptShortener.swift`); what is kept is
+  frozen by the text's hash. No file of the arithmetic digests changed.
+- **Results, 2026-12-24 (16K, 30% kept, production's files, one Mac; medians):**
+
+  | Model | First word, whole | Shortened | | Right, whole | Shortened | BM25 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Qwen Coder, 21 GB | 90.7 s | 34.1 s | 2.6x | 39 of 48 | 38 | 29 |
+  | DeepSeek 1214, 24 GB | 158.7 s | 71.5 s | 2.2x | 9 of 12 | 8 | 7 |
+  | Nano, 21 GB, no hot copy | 72.4 s | 54.3 s | 1.35x | 22 of 24 | 21 | 13 |
+
+  - The reader: equal to a CPU reference (0.02%); 16K in 8.2 s, 32K in 18 s, about 1.3 GB lent; keeps the evidence of 47 of 48
+    fair cases at 16K and 35 of 36 at 8K and 32K.
+  - The last 32 prompt rows over the first 12 of 24 layers keep as much as eight look-ahead steps over all of them, for half
+    the work: that is what runs.
+  - No budget cut on Qwen in six windows; it writes at 9.9 tok/s after a shortened prompt and 9.8 after the whole one.
+  - Qwen as an agent, 12 tasks with a 16K tool result to the end: 10 right either way, 34 minutes whole, 17 shortened. Every
+    second turn restored its saved prompt.
+  - DeepSeek at 24 GB: 5 of 12 loans ended some megabytes short and the text was read whole; asked for again after the cache gave
+    back 256 MB more, 4 of 4 short loans succeeded (7 cases, whole and shortened in turn).
+  - Known weakness: a fact in two far places can lose its second half (the same case on all three models).
+  - Nano loads nearly every expert from the model drive for any prompt (about 35 s), which shortening cannot save.
+- **Owner, 2026-12-24:** the pass line stands (about 2 points lost on Qwen is acceptable); merge, release and deploy; no
+  server-wide default, the client asks for it (`"tool_results"`).
+- **As an agent that edits (Qwen, 6 bugs in a 16K-token file):** 6 fixed with shortened results, 4 with whole ones, no edit
+  missed and no shortened copy written back; 12 minutes against 18. The model read the file again, whole, in 4 of 6.
+- **Open:** GLM and Mistral 5 Flash not run on a real model; 8K and 32K prompts not timed on a big model.
+- **Closed:** self-speculative prefill (arXiv 2612.33266): every token stays in the cache and each model needs trained maps;
+  tested on dense models only. A cache refill after the prompt: B3 found about 12 extra misses a token for the first 100.
+- **The push to GitHub is the owner's.**
+
 ## 1. Where the time goes, and what the goals need
 
 **A written token today** (M2 Pro, 32 GB; other apps hold 8–10 GB, so Origami gets 17–24 GB).

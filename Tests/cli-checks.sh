@@ -1340,13 +1340,15 @@ check 1 "is not a size" "$bin" store add "$tmp/s4" --size -1GB
 check 1 "token count" "$bin" config set context 9007199254740993k
 check 1 "token count" "$bin" status --context -5k
 check 0 "context = 100000" "$bin" config set context 100000
-# Paths: standardized, and empty refused; speculation and request_log take off.
+# Paths: standardized, and empty refused; speculation, prompt_reader and request_log take off.
 check 0 "context_dir = $tmp/a/../context" "$bin" config set context_dir "$tmp/a/../context"
 check 0 "$tmp/context" "$bin" config get context_dir
 check 1 "needs a folder" "$bin" config set context_dir ""
 check 0 "speculation = $tmp/mtp.safetensors" "$bin" config set speculation "$tmp/mtp.safetensors"
 check 0 "$tmp/mtp.safetensors" "$bin" config get speculation
 check 0 "speculation = off" "$bin" config set speculation off
+check 0 "prompt_reader = $tmp/reader.gguf" "$bin" config set prompt_reader "$tmp/reader.gguf"
+check 0 "prompt_reader = off" "$bin" config set prompt_reader off
 check 0 "off" "$bin" config get speculation
 check 0 "request_log = off" "$bin" config set request_log off
 check 0 "(off)" "$bin" config get request_log

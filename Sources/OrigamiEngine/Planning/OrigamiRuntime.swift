@@ -70,6 +70,8 @@ public enum OrigamiRuntime {
         public let governor: MemoryGovernor
         public let plan: OrigamiPlan
         public let promptCache: PromptCache
+        /// What the engine's memory is reserved in, for the prompt reader's loan.
+        public let ledger: MemoryLedger
         /// The chat template's sha256 and startup probe (for /v1/status).
         public let template: [String: Any]
     }
@@ -144,7 +146,7 @@ public enum OrigamiRuntime {
         // One folder per epoch, shared by the builds whose canary matches (checked below, before any request).
         let promptCache = try PromptCache(
             root: root, epoch: written.epoch,
-            // Plus four system snapshots. No aggregate quota: PromptCache.makeRoom keeps 10 GB free on the drive.
+            // Plus the system snapshots (`PromptCache.systemSlots`). No aggregate quota: PromptCache.makeRoom keeps 10 GB free on the drive.
             entries: PromptCache.regularEntries(context: runtime.contextLimit, entries: promptCacheEntries),
             entryBytes: runtime.prefixDiskBytes, ledger: ledger, capacity: runtime.contextLimit,
             // A context kept in a file grows on the same drive: saves leave it room too.
@@ -224,7 +226,7 @@ public enum OrigamiRuntime {
             )
         }
         return Loaded(
-            backend: backend, governor: governor, plan: plan, promptCache: promptCache,
+            backend: backend, governor: governor, plan: plan, promptCache: promptCache, ledger: ledger,
             template: [
                 "sha256": templateSHA, "thinking_switch": probe?.thinkingSwitch ?? false,
                 "follow_up_extends": probe?.followUpExtends ?? false,

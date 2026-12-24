@@ -4,6 +4,27 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.6.0 (2026-12-24)
+
+Replies at temperature 0 are unchanged for every request that does not ask for the new field; saved prompts are kept.
+
+- **A sooner first word on long texts, when a request asks for it.** With the new `prompt_reader` setting (a small Qwen3.5
+  GGUF, the 2B: 1.3 GB) and `"origami_shorten": true` in a request, the small model picks the parts of a long tool result or
+  document that matter for the question, and the model you chose reads only those. On an M2 Pro with 32 GB, a 16K-token
+  prompt with 30% kept: Qwen 91 -> 34 s, DeepSeek 159 -> 72 s, Nano 72 -> 54 s. It is not exact: the model does not see the
+  rest. Right answers went from 39 to 38 of 48 on Qwen, 9 to 8 of 12 on DeepSeek and 22 to 21 of 24 on Nano; an answer that
+  needs two facts far apart is the weak spot. GLM and Mistral 5 Flash use the same code and have not been run with it.
+- Later turns send the same shortened text, so saved prompts still match. The model is told that a text was shortened, and
+  gets it whole when it reads it again. `"tool_results"` leaves a user's messages alone; `"origami_whole": true` protects a
+  message. See [docs/integration.md](docs/integration.md#shorter-long-texts).
+
+## 3.5.3.1 (2026-12-23)
+
+Replies at temperature 0 are unchanged; saved prompts are kept.
+
+- **Twelve saved system prompts instead of four**, beside the conversations, so a harness with many agents can keep (and
+  pin) each one's. A slot takes disk only once it holds a prompt.
+
 ## 3.5.3 (2026-12-22)
 
 Replies at temperature 0 are unchanged, but the arithmetic digests changed (files they cover were cleaned up): every

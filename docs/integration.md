@@ -200,6 +200,24 @@ produced, with the text so far and finish reason `length` (Anthropic `max_tokens
 from there as after `max_tokens`. A limit that passes while the prompt is still being read gets a 408
 `request_timeout`; the part already read is kept, so sending the request again continues from it.
 
+### Shorter long texts
+
+`"origami_shorten": true` (or the share to keep, `0.05` to `0.9`; `true` is `0.3`) lets a small model pick the parts of a
+long text that matter for the question, and the model you chose reads only those. The first word comes sooner; the price
+is that the model does not see the rest, so replies can miss something. It needs the `prompt_reader` setting.
+
+- **What is shortened:** tool results and texts in a user's message of 4,096 tokens or more. Never the system prompt, the
+  tools, the assistant's turns, shorter texts, or the last paragraph of a user's message (its question).
+- **For agents:** `"origami_shorten": "tool_results"` leaves the user's messages whole (compaction sends the conversation
+  as one), and a message with `"origami_whole": true` is never shortened (instruction files read with a tool).
+- **What the model sees instead:** a line that says the text was shortened and how to get all of it, then the kept parts, word for word and in order, with `[...]` (in code and logs
+  `// omitted`) where something was left out.
+- **Later turns** send the same shortened text, so saved prompts still match. Send the field with every request of the
+  conversation. A text that comes a second time in it (an agent reads the file again) is sent whole there, so the model
+  can get what was left out.
+- `usage.origami_shortened` gives `original_tokens`, `kept_tokens`, `reader_seconds`, `texts`, `remembered_texts`, and
+  `skipped` with the reason when a text was read whole (no `prompt_reader`, no memory, a text over 131,072 tokens).
+
 ## Chat commands
 
 Type a command as the whole message in any chat app or agent. Origami answers it without running the model, and

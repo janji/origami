@@ -3168,6 +3168,8 @@ enum DashboardScript {
               help: "Half keeps Mistral 5 Nano and Flash's attention keys and values in half precision: half the memory a token of context, so more experts stay cached on long chats. Replies differ slightly." },
             { key: "hot_copy_free", label: "Space a hot copy leaves free", kind: "size", def: "5% of the drive, 5 to 20 GB",
               help: "How much free space each hot copy leaves on its drive." },
+            { key: "prompt_reader", label: "Small model for long texts", kind: "path", def: "off",
+              help: "A Qwen3.5 GGUF (the 2B) that shortens long texts for requests that ask with origami_shorten: a sooner first word, but the model does not see what was left out. Empty: off." },
             { key: "speculation", label: "MTP speculation (Qwen)", kind: "path", def: "off",
               help: "Qwen only: a safetensors file with the model's MTP head turns on speculative decoding. Empty: off." },
           ]],

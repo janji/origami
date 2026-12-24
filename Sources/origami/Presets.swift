@@ -11,7 +11,7 @@ enum Presets {
     /// The Advanced view's settings a preset keeps.
     static let advanced = [
         "allow_fast", "commands", "list_models", "max_thinking_tokens", "status_messages", "start_on_request", "idle_unload_minutes",
-        "expert_memory", "gpu_keepalive", "context_on_disk", "state_precision", "hot_copy_free", "speculation", "request_log",
+        "expert_memory", "gpu_keepalive", "context_on_disk", "state_precision", "hot_copy_free", "speculation", "prompt_reader", "request_log",
         "request_texts", "update_check",
     ]
     static let keys =

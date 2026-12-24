@@ -234,7 +234,7 @@ After each reply Origami saves the processed prompt on disk, so the next message
 or a restart reads only what is new.
 
 - **What is kept:** above an 8K context, 3 saved conversations by default (`prompt_cache_entries`, 3 to 8; 8K keeps
-  8), plus 4 system prompts. Each takes up to 1 GB at 32K and 6.8 GB at 256K. Saves always leave 10 GB of the drive
+  8), plus 12 system prompts. Each takes up to 1 GB at 32K and 6.8 GB at 256K. Saves always leave 10 GB of the drive
   free, dropping the oldest first.
 - **Keeping one:** the header `X-Origami-Keep: <name>` pins a conversation; the chat command `origami save` pins a
   chat's system prompt.
