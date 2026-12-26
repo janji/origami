@@ -126,7 +126,7 @@ final class FamilyStatus: @unchecked Sendable {
         }
         if keeper != nil { sources += hot ?? hotSources(notes: notes) }
         let settings = lock.withLock { current }
-        StatusSource.sinceRewrite(&sources, data: settings.dataDir)
+        StatusSource.sinceRewrite(&sources, data: settings.dataDir, idle: settings.idleRefresh)
         return [
             "released": released,
             "split": ["reads": reads.reads, "memory": reads.memory, "hot_copy": reads.hot, "model_drive": reads.drive],

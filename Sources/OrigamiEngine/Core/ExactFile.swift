@@ -158,7 +158,8 @@ public final class ExactFile: @unchecked Sendable {
             used = newer
             code = stat(used, &raw)
         }
-        guard code == 0 && FileIdentity(raw) == used.identity else {
+        // The idle refresh rewrites a file's own bytes while it is open, which changes its change time.
+        guard code == 0 && (FileIdentity(raw) == used.identity || IdleRefresh.rewrote(used.descriptor, since: used.identity)) else {
             throw EngineError("File identity or mutation stamps changed, path=\(path)")
         }
     }

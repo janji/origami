@@ -27,13 +27,21 @@ package enum LocalModelIdentity {
     package static func file(_ input: URL) -> Data {
         let url = input.standardizedFileURL.resolvingSymlinksInPath()
         var info = stat()
-        guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            return fields(["unavailable-v1", unavailableEpoch, url.path])
+        var modified: [Int64] = []
+        // A slice of the idle refresh moves the modification time until it is put back (`IdleRefresh.modified`). Looked at
+        // again when the time moved between the stat and that lookup: the slice ended there.
+        for _ in 0..<3 {
+            guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                return fields(["unavailable-v1", unavailableEpoch, url.path])
+            }
+            let now = ModelRefresh.Stamp(info)
+            modified = IdleRefresh.modified(url.path, now)
+            if modified != now.modified || ModelRefresh.Stamp(url.path)?.modified == now.modified { break }
         }
         let device = String(info.st_dev)
         let held = [
-            String(info.st_ino), String(info.st_size), String(info.st_mtimespec.tv_sec),
-            String(info.st_mtimespec.tv_nsec), String(info.st_birthtimespec.tv_sec), String(info.st_birthtimespec.tv_nsec),
+            String(info.st_ino), String(info.st_size), String(modified[0]), String(modified[1]),
+            String(info.st_birthtimespec.tv_sec), String(info.st_birthtimespec.tv_nsec),
         ]
         let now = [String(info.st_ctimespec.tv_sec), String(info.st_ctimespec.tv_nsec)]
         let first = stamps.map { firstSeen(url.path, held: held, device: device, changed: now, in: $0) } ?? (device: device, changed: now)

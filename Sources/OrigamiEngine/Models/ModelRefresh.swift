@@ -8,8 +8,10 @@ import Foundation
 /// (every command and server) the identity normally stays, and nothing is moved: `rebind` runs only for a changed one.
 ///
 /// Safe to interrupt: every write repeats the bytes just read from that position, so the file holds the same bytes at
-/// every moment. Each file is read and written back (SHA-256 of what was read), flushed with `F_FULLFSYNC`, read again
-/// (SHA-256 again) and its modification time restored; the two digests must match. The journal
+/// every moment. Each piece read is compared with the file's `Reference` before it is written: a drive that returns wrong
+/// bytes without an error must not have them stored for good. Each file is read and written back (SHA-256 of what was
+/// read), flushed with `F_FULLFSYNC`, read again (SHA-256 again) and its modification time restored; the two digests must
+/// match. The weight files are locked meanwhile (`FileLocks`), so no server's idle refresh (`IdleRefresh`) works on them. The journal
 /// (`<data_dir>/refresh.json`) records the model, its old identity, each file's original stat and, once done, its
 /// digest and stat after; a rerun skips the files done and resumes. Only when every file is proven unchanged does the
 /// journal take the new identity, and only then does `rebind` run, in the same run or a later one that finds every
@@ -34,6 +36,14 @@ package enum ModelRefresh {
         init?(_ path: String) {
             var info = stat()
             guard stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+            self.init(info)
+        }
+        init?(descriptor: Int32) {
+            var info = stat()
+            guard fstat(descriptor, &info) == 0 else { return nil }
+            self.init(info)
+        }
+        init(_ info: stat) {
             device = Int64(info.st_dev)
             inode = UInt64(info.st_ino)
             size = Int64(info.st_size)
@@ -45,8 +55,10 @@ package enum ModelRefresh {
         /// comparison here takes the device number, which macOS gives anew when a drive is connected again or the Mac restarts
         /// (`LocalModelIdentity` keeps the one first seen); inode, size and birth time still tell another file.
         func sameFile(_ other: Stamp) -> Bool { inode == other.inode && size == other.size && born == other.born }
-        /// Nothing changed since, the change time included.
-        static func == (a: Stamp, b: Stamp) -> Bool { a.sameFile(b) && a.modified == b.modified && a.changed == b.changed }
+        /// The same file object, not written to since. Without the change time: a link or a permission changes it.
+        func unwritten(_ other: Stamp) -> Bool { sameFile(other) && modified == other.modified }
+        /// Nothing at all changed since, the change time included.
+        static func == (a: Stamp, b: Stamp) -> Bool { a.unwritten(b) && a.changed == b.changed }
     }
     struct Entry: Codable {
         let path: String
@@ -108,10 +120,10 @@ package enum ModelRefresh {
     /// Runs, or resumes, a refresh of the model at `model` (a Qwen folder, `family` false, or a GGUF) whose weight
     /// files are `files`; `identity` computes its fingerprint (Qwen) or key (GGUF) from the files as they are now.
     /// `epochs` gives a GGUF key's saved-prompt epochs (see `rebind`). `related`: the other models these files' identity
-    /// binds, re-bound too. `progress` gets the bytes swept and to sweep.
+    /// binds, re-bound too. `known`: SHA-256s of published files (`Reference`). `progress` gets the bytes swept and to sweep.
     package static func run(
         model: URL, family: Bool, files: [URL], identity: () throws -> String, places: Places, epochs: (String) -> [String] = { _ in [] },
-        related: [Related] = [], progress: (Int64, Int64) -> Void = { _, _ in }, hooks: Hooks = Hooks()
+        related: [Related] = [], known: Set<String> = [], progress: (Int64, Int64) -> Void = { _, _ in }, hooks: Hooks = Hooks()
     ) throws -> Outcome {
         /// Each related model's identity now; one that cannot be computed is left out (nothing of it is moved).
         func relatedIdentities() -> [String: String] {
@@ -119,8 +131,11 @@ package enum ModelRefresh {
         }
         let locks = try holdPromptLocks(places.prompts)
         defer { for fd in locks { Darwin.close(fd) } }
+        let weights = try FileLocks(files)
+        defer { weights.release() }
         let url = journalURL(data: places.data)
         var journal: Journal
+        var fresh = false
         if let data = try? Data(contentsOf: url) {
             guard let found = try? JSONDecoder().decode(Journal.self, from: data) else {
                 throw EngineError(
@@ -156,6 +171,23 @@ package enum ModelRefresh {
                 if !entries.contains(where: { $0.path == path }) { entries.append(Entry(path: path, original: stamp)) }
             }
             journal = Journal(model: model.path, family: family, old: old, files: entries, related: relatedIdentities())
+            fresh = true
+        }
+        // Every file's reference before the journal and the first write: a file that is not what its publisher lists stops
+        // here with nothing changed and the model still served. The first refresh of a file reads it once more for this.
+        let left = journal.new == nil ? journal.files.filter { $0.after == nil && $0.mismatch != true } : []
+        var references: [String: Reference] = [:]
+        for entry in left { references[entry.path] = Reference.load(entry.path, stamp: entry.original, data: places.data) }
+        let unread = left.filter { references[$0.path] == nil && Stamp($0.path)?.sameFile($0.original) == true }
+        let total = 2 * left.reduce(Int64(0)) { $0 + $1.original.size } + unread.reduce(Int64(0)) { $0 + $1.original.size }
+        var swept: Int64 = 0
+        for entry in unread {
+            let reader = try ReferenceReader(entry.path, width: 8)
+            while try reader.next() { progress(swept + reader.offset, total) }
+            references[entry.path] = try reader.finish(stamp: entry.original, data: places.data, known: known)
+            swept += entry.original.size
+        }
+        if fresh {
             try FileManager.default.createDirectory(at: places.data, withIntermediateDirectories: true)
             try save(journal, to: url)
         }
@@ -167,8 +199,6 @@ package enum ModelRefresh {
         }
         var rewritten: [String] = []
         if journal.new == nil {
-            let total = journal.files.filter { $0.after == nil }.reduce(Int64(0)) { $0 + 2 * $1.original.size }
-            var swept: Int64 = 0
             for index in journal.files.indices {
                 let entry = journal.files[index]
                 guard let now = Stamp(entry.path) else { try abandon("\(entry.path) is gone") }
@@ -190,9 +220,9 @@ package enum ModelRefresh {
                 let base = swept
                 let digest: String
                 do {
-                    digest = try rewrite(entry.path, modified: entry.original.modified, hook: hooks.write) { done in
-                        progress(base + done, total)
-                    }
+                    digest = try rewrite(
+                        entry.path, modified: entry.original.modified, reference: references[entry.path], hook: hooks.write
+                    ) { done in progress(base + done, total) }
                 } catch let error as EngineError where error.code == "refresh_read_back_mismatch" {
                     journal.files[index].mismatch = true
                     try save(journal, to: url)
@@ -237,9 +267,11 @@ package enum ModelRefresh {
     }
 
     /// Rewrites the file at `path` in place, 8 chunks of 16 MiB at a time, uncached; returns the SHA-256 of its bytes
-    /// once the written bytes read back the same, with its modification time put back to `modified`.
+    /// once the written bytes read back the same, with its modification time put back to `modified`. `reference`: what each
+    /// piece must hold to be written back; without one (a hot copy, which can be built again) what was read is written.
     static func rewrite(
-        _ path: String, modified: [Int64], hook: ((String, Int64, UnsafeMutableRawBufferPointer) -> Void)?, progress: (Int64) -> Void
+        _ path: String, modified: [Int64], reference: Reference? = nil, hook: ((String, Int64, UnsafeMutableRawBufferPointer) -> Void)?,
+        progress: (Int64) -> Void
     ) throws -> String {
         let chunk = 16 << 20
         let wide = 8
@@ -260,10 +292,17 @@ package enum ModelRefresh {
                 let offsets = Array(stride(from: base, to: min(base + Int64(chunk * wide), size), by: chunk))
                 let lengths = offsets.map { Int(min(Int64(chunk), size - $0)) }
                 let failed = Atomic()
+                let differs = Atomic()
                 DispatchQueue.concurrentPerform(iterations: offsets.count) { i in
-                    if !Self.full({ pread($0, $1, $2, $3) }, fd, shared[i], lengths[i], offsets[i]) { failed.set() }
+                    if !Self.full({ pread($0, $1, $2, $3) }, fd, shared[i], lengths[i], offsets[i]) { return failed.set() }
+                    guard write, let reference else { return }
+                    for start in stride(from: 0, to: lengths[i], by: Reference.sliceBytes) {
+                        let piece = shared[i][start..<min(start + Reference.sliceBytes, lengths[i])]
+                        if !reference.holds(UnsafeRawBufferPointer(rebasing: piece), at: offsets[i] + Int64(start)) { differs.set() }
+                    }
                 }
                 guard !failed.value else { throw EngineError("Reading \(path) failed: \(String(cString: strerror(errno)))") }
+                if differs.value, let reference { throw reference.mismatch }
                 for i in offsets.indices { hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: shared[i][..<lengths[i]])) }
                 if write {
                     if let hook {
@@ -279,14 +318,17 @@ package enum ModelRefresh {
                 base += Int64(lengths.reduce(0, +))
                 progress(done + base)
             }
-            return hash.finalize().map { String(format: "%02x", $0) }.joined()
+            return hex(hash.finalize())
         }
-        let before = try sweep(write: true, done: 0)
-        guard fsync(fd) == 0, fcntl(fd, F_FULLFSYNC) != -1 else { throw EngineError("Flushing \(path) failed") }
+        let before: String
+        do { before = try sweep(write: true, done: 0) } catch {
+            _ = restore(fd, modified)  // the pieces written before hold what they held
+            throw error
+        }
+        guard flush(fd) else { throw EngineError("Flushing \(path) failed") }
         let after = try sweep(write: false, done: size)
-        var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: Int(modified[0]), tv_nsec: Int(modified[1]))]
         // The read-back is judged first: a modification time that cannot be put back must not hide a mismatch from the journal.
-        let restored = utimensat(AT_FDCWD, path, &times, 0) == 0
+        let restored = restore(fd, modified)
         guard before == after else {
             throw EngineError(
                 "\(path) read back differently after it was written (SHA-256 \(before) before, \(after) after); stopped, nothing was re-bound. Every write repeated the bytes read from the same place, so the drive changed them: check it (Disk Utility's First Aid) and download that file again; a later `origami refresh` refuses until then",
@@ -295,7 +337,7 @@ package enum ModelRefresh {
         guard restored else { throw EngineError("Cannot restore the modification time of \(path)") }
         return before
     }
-    private static func full(
+    static func full(
         _ call: (Int32, UnsafeMutableRawPointer, Int, off_t) -> Int, _ fd: Int32, _ buffer: UnsafeMutableRawBufferPointer, _ length: Int,
         _ offset: Int64
     ) -> Bool {
@@ -308,11 +350,208 @@ package enum ModelRefresh {
         }
         return true
     }
+    static func read(_ fd: Int32, _ buffer: UnsafeMutableRawBufferPointer, at offset: Int64) -> Bool {
+        full({ pread($0, $1, $2, $3) }, fd, buffer, buffer.count, offset)
+    }
+    static func write(_ fd: Int32, _ buffer: UnsafeMutableRawBufferPointer, at offset: Int64) -> Bool {
+        full({ pwrite($0, UnsafeRawPointer($1), $2, $3) }, fd, buffer, buffer.count, offset)
+    }
+    /// To the drive's own storage, not only to its cache.
+    static func flush(_ fd: Int32) -> Bool { fsync(fd) == 0 && fcntl(fd, F_FULLFSYNC) != -1 }
+    /// Puts a file's modification time back.
+    static func restore(_ fd: Int32, _ modified: [Int64]) -> Bool {
+        var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: Int(modified[0]), tv_nsec: Int(modified[1]))]
+        return futimens(fd, &times) == 0
+    }
+    static func digest(_ bytes: UnsafeMutableRawBufferPointer) -> String { hex(SHA256.hash(data: UnsafeRawBufferPointer(bytes))) }
     private final class Atomic: @unchecked Sendable {
         private let lock = NSLock()
         private var flag = false
         func set() { lock.withLock { flag = true } }
         var value: Bool { lock.withLock { flag } }
+    }
+
+    /// What a weight file's bytes are known to be: its SHA-256 and one per `sliceBytes` piece, in
+    /// `<data_dir>/references/`, read once before the file's first rewrite and compared before every write since.
+    ///
+    /// Origami cannot know that a file already on disk is right. `publisher` names who lists the SHA-256 the whole file
+    /// matched when it was read (`publishedDigest`, or `known`); without it the reference says only what the file held on
+    /// `date`: later damage is found, damage from before is not. Say "matches what it was on <date>", never "verified".
+    package struct Reference: Codable, Sendable {
+        /// One piece is what an idle server rewrites at a time (`IdleRefresh`): small enough that a request waits for its
+        /// write only (8 ms at 1 GB/s, 84 ms at 100 MB/s), large enough that two flushes a piece do not dominate.
+        static let sliceBytes = 8 << 20
+        let path: String
+        let stamp: Stamp
+        let sha256: String
+        let slices: [String]
+        let publisher: String?
+        let date: Date
+
+        static func url(_ path: String, data: URL) -> URL {
+            data.appendingPathComponent("references/\(hex(SHA256.hash(data: Data(path.utf8))).prefix(16)).json")
+        }
+        /// The one kept for the file at `path`, when that is still the file it was made from (`stamp`).
+        static func load(_ path: String, stamp: Stamp, data: URL) -> Reference? {
+            guard let bytes = try? Data(contentsOf: url(path, data: data)),
+                let found = try? JSONDecoder().decode(Reference.self, from: bytes), found.path == path, found.stamp.unwritten(stamp),
+                found.slices.count == Int((stamp.size + Int64(sliceBytes) - 1) / Int64(sliceBytes))
+            else { return nil }
+            return found
+        }
+        func holds(_ bytes: UnsafeRawBufferPointer, at offset: Int64) -> Bool {
+            slices[Int(offset / Int64(Self.sliceBytes))] == ModelRefresh.hex(SHA256.hash(data: bytes))
+        }
+        /// "the SHA-256 its download record lists", or "what it was on 2026-12-22".
+        var basis: String {
+            publisher.map { "the SHA-256 \($0) lists" } ?? "what it was on \(date.formatted(.iso8601.year().month().day()))"
+        }
+        var mismatch: EngineError {
+            EngineError(
+                "A part of \(path) no longer matches \(basis), so it was not written back and the refresh stopped. The drive returned other"
+                    + " bytes than it stored: check it (Disk Utility's First Aid) and download that file again",
+                code: "refresh_reference_mismatch")
+        }
+    }
+
+    /// What each file's bytes were compared with, one line each.
+    package static func bases(_ files: [URL], data: URL) -> [String] {
+        files.compactMap { file in
+            let path = file.standardizedFileURL.resolvingSymlinksInPath().path
+            guard let stamp = Stamp(path), let reference = Reference.load(path, stamp: stamp, data: data) else { return nil }
+            return "\(file.lastPathComponent) matches \(reference.basis)"
+        }
+    }
+
+    /// Reads a file once for its `Reference`, `width` pieces at a time, so an idle server can stop between any two.
+    final class ReferenceReader {
+        let path: String
+        private let stamp: Stamp
+        private let fd: Int32
+        private let buffers: [UnsafeMutableRawBufferPointer]
+        private var hash = SHA256()
+        private var slices: [String] = []
+        private(set) var offset: Int64 = 0
+        init(_ path: String, width: Int) throws {
+            guard let stamp = Stamp(path) else { throw EngineError("\(path) is not a readable file") }
+            fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw EngineError("Cannot open \(path): \(String(cString: strerror(errno)))") }
+            _ = fcntl(fd, F_NOCACHE, 1)
+            self.path = path
+            self.stamp = stamp
+            buffers = (0..<width).map { _ in .allocate(byteCount: Reference.sliceBytes, alignment: 16384) }
+        }
+        deinit {
+            Darwin.close(fd)
+            for buffer in buffers { buffer.deallocate() }
+        }
+        /// Reads on; false once the whole file is read.
+        func next() throws -> Bool {
+            guard offset < stamp.size else { return false }
+            let piece = Int64(Reference.sliceBytes)
+            let offsets = Array(stride(from: offset, to: min(offset + piece * Int64(buffers.count), stamp.size), by: Int(piece)))
+            let lengths = offsets.map { Int(min(piece, stamp.size - $0)) }
+            nonisolated(unsafe) let shared = buffers
+            let failed = Atomic()
+            DispatchQueue.concurrentPerform(iterations: offsets.count) { [fd] i in
+                if !ModelRefresh.full({ pread($0, $1, $2, $3) }, fd, shared[i], lengths[i], offsets[i]) { failed.set() }
+            }
+            guard !failed.value else { throw EngineError("Reading \(path) failed: \(String(cString: strerror(errno)))") }
+            for i in offsets.indices {
+                let bytes = UnsafeRawBufferPointer(rebasing: buffers[i][..<lengths[i]])
+                hash.update(bufferPointer: bytes)
+                slices.append(ModelRefresh.hex(SHA256.hash(data: bytes)))
+            }
+            offset += Int64(lengths.reduce(0, +))
+            return true
+        }
+        /// The reference, saved: refused when the file is not what a record beside it lists, or was written to meanwhile
+        /// (`stamp`: what it must still be, but for a time a stopped rewrite left).
+        func finish(stamp original: Stamp, data: URL, known: Set<String>) throws -> Reference {
+            guard let now = Stamp(path), now.unwritten(stamp), now.sameFile(original) else {
+                throw EngineError("\(path) changed while it was read; nothing was written")
+            }
+            let digest = ModelRefresh.hex(hash.finalize())
+            var publisher = known.contains(digest) ? "Origami's list of builds" : nil
+            if let listed = ModelRefresh.publishedDigest(path, stamp: original) {
+                guard listed.sha256 == digest else {
+                    throw EngineError(
+                        "\(path) is not the file \(listed.source) lists (SHA-256 \(digest), listed \(listed.sha256)); nothing was written."
+                            + " Download that file again",
+                        code: "refresh_reference_mismatch")
+                }
+                publisher = listed.source
+            }
+            let reference = Reference(
+                path: path, stamp: original, sha256: digest, slices: slices, publisher: publisher, date: Date())
+            let url = Reference.url(path, data: data)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(reference).write(to: url, options: .atomic)
+            return reference
+        }
+    }
+
+    /// The SHA-256 a record left with the file at `path` lists for it: Origami's download record, or what Hugging Face's own
+    /// tool keeps (`<folder>/.cache/huggingface/download/<file>.metadata`: revision, SHA-256, time; or, in its cache, the
+    /// file's own name). Its metadata counts only for a file not written to since, as that tool takes it.
+    static func publishedDigest(_ path: String, stamp: Stamp) -> (sha256: String, source: String)? {
+        func digest(_ text: String) -> Bool { text.count == 64 && text.allSatisfy(\.isHexDigit) }
+        let file = URL(fileURLWithPath: path)
+        var folder = file.deletingLastPathComponent()
+        if let data = try? Data(contentsOf: folder.appendingPathComponent(".origami-download.json")),
+            let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let entry = (record["files"] as? [String: Any])?[file.lastPathComponent] as? [String: Any],
+            let listed = entry["sha256"] as? String, (entry["size"] as? NSNumber)?.int64Value == stamp.size
+        {
+            return (listed, "its download record")
+        }
+        if digest(file.lastPathComponent) { return (file.lastPathComponent, "Hugging Face's cache") }
+        // A file in a subfolder of the repo has its metadata under the download's top folder.
+        var name = file.lastPathComponent
+        for _ in 0..<3 {
+            let lines =
+                (try? String(contentsOf: folder.appendingPathComponent(".cache/huggingface/download/\(name).metadata"), encoding: .utf8))
+                .map { $0.split(separator: "\n").map(String.init) }
+            if let lines, lines.count >= 3, digest(lines[1]), let saved = Double(lines[2]), Double(stamp.modified[0]) <= saved + 1 {
+                return (lines[1], "Hugging Face's download record")
+            }
+            name = folder.lastPathComponent + "/" + name
+            folder.deleteLastPathComponent()
+        }
+        return nil
+    }
+    static func hex(_ digest: some Sequence<UInt8>) -> String { digest.map { String(format: "%02x", $0) }.joined() }
+
+    /// An advisory lock (`flock`) on weight files themselves, so it holds between data folders too: a refresh, a server's
+    /// idle refresh, a move, a deletion and a download over them never work on the same file at once.
+    package final class FileLocks {
+        private var held: [Int32] = []
+        /// Throws `files_busy` when another holds one. `needed`: also when one cannot be locked (a drive without locks, a
+        /// file that is gone), where a command a person runs goes on without.
+        package init(_ files: [URL], needed: Bool = false) throws {
+            for path in Set(files.map { $0.standardizedFileURL.resolvingSymlinksInPath().path }).sorted() {
+                let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                if fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                    held.append(fd)
+                    continue
+                }
+                let code = errno
+                if fd >= 0 { Darwin.close(fd) }
+                let busy = fd >= 0 && code == EWOULDBLOCK
+                guard busy || needed else { continue }
+                release()
+                throw busy
+                    ? EngineError(
+                        "\(path) is being rewritten or moved by another Origami (`origami refresh`, or a server's idle refresh); try again when it is done",
+                        code: "files_busy")
+                    : EngineError("Cannot lock \(path) (\(String(cString: strerror(code))))")
+            }
+        }
+        package func release() {
+            for fd in held { Darwin.close(fd) }
+            held = []
+        }
+        deinit { release() }
     }
 
     /// The prompt cache's own lock: the `.lock` (flock) a server holds on its epoch folder in `context_dir` (and, for

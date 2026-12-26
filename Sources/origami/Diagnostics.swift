@@ -352,8 +352,12 @@ enum Diagnostics {
         // Each drive's reading since its files were last written, from the servers' counts (`DriveReadLog`); only hot
         // copies carry a generation.
         for (path, history) in DriveReadLog.read(DriveReadLog.file(settings.dataDir)).sorted(by: { $0.key < $1.key }) {
-            let line = "drive reads of \(path): " + history.text(hot: history.generation != nil)
-            if history.high && history.settled {
+            let hot = history.generation != nil
+            let folder = URL(fileURLWithPath: path)
+            let line =
+                "drive reads of \(path): "
+                + (hot ? history.text(hot: true) : IdleRefresh.text(history, folder, data: settings.dataDir, on: settings.idleRefresh))
+            if history.high && history.settled || !hot && !IdleRefresh.healthy(folder, data: settings.dataDir, on: true) {
                 report(false, line)
             } else {
                 print((history.high || history.due ? "warn  " : "info  ") + line)

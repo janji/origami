@@ -153,12 +153,10 @@ Every number below comes from there.
      - guesses fired at demand submission: tried three times;
      - more lanes, chunking and coalescing;
      - a purgeable expert tier;
-     - a full drive refresh as a speed item. It stays maintenance: −6 to −9 ms for about an hour. Reopened 2026-12-22 in
-       another form: a few MiB rewritten at a time while nothing runs, so the drive never becomes slow (branch
-       `353-idle-refresh`, off by default). Not shipped: the drive test of 2026-12-22 was inconclusive. 35 minutes of hard
-       reads (7 TB from 16 GB) slowed neither file; then the whole drive fell from 3.3 GB/s to 105 MB/s, and the file
-       that was not rewritten came back as well. Another job copied large files on that drive the same hour, which may
-       be the cause. It reopens with a file that is slow while a fresh one beside it is not, on a drive nobody else uses;
+     - a full drive refresh as a speed item. It stays maintenance: −6 to −9 ms for about an hour. Shipped in 3.6.0.1 in
+       another form, on the owner's word: `idle_refresh` (off by default) rewrites 8 MiB at a time while nothing runs, once
+       the drive reads the files slowly. Whether a rewrite cures one file or wakes the whole drive is still open: the drive
+       test of 2026-12-22 was inconclusive (the file that was not rewritten came back as well);
    - **Family kernels:**
      - the values and indexer parts of F-kernels;
      - the single-row cleanups and the guess moved off the router wait (*contested*), unless W3 reopens them.

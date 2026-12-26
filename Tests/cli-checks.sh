@@ -354,6 +354,9 @@ check 0 "\"source\"" "$bin" config --json
 check 0 "memory_auto_measure = true" "$bin" config set memory_auto_measure true
 check 1 "is true or false" "$bin" config set memory_auto_measure sometimes
 check 0 "memory_auto_measure = false" "$bin" config set memory_auto_measure false
+check 0 "idle_refresh = true" "$bin" config set idle_refresh true
+check 1 "is true or false" "$bin" config set idle_refresh sometimes
+check 0 "idle_refresh = false" "$bin" config set idle_refresh false
 check 1 "idle_unload_minutes is a number of minutes up to 10080 (7 days)" "$bin" config set idle_unload_minutes 1e19
 # Writers in other processes never lose each other's changes (a lock around each read-modify-write): eight concurrent
 # `config set` on different keys keep all eight, 20 times; two concurrent `model add` keep both entries.

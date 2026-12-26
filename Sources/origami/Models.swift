@@ -123,6 +123,9 @@ enum Models {
                         "  This drive writes about %.0f MB/s, as over a USB 2 cable or hub: the download would take hours and the "
                         + "model would run very slowly. A USB 3 or Thunderbolt cable and port fix that.", rate / 1e6))
         }
+        // Not while a server or `origami refresh` rewrites the files a download would replace.
+        let lock = try ModelRefresh.FileLocks(wanted.map { destination.appendingPathComponent($0.name) })
+        defer { lock.release() }
         let progress = DownloadProgress(total: total)
         let recordURL = destination.appendingPathComponent(".origami-download.json")
         let record = try? Data(contentsOf: recordURL)

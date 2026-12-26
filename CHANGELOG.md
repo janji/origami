@@ -4,6 +4,24 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.6.0.1 (2026-12-26)
+
+Replies at temperature 0 are unchanged, but the arithmetic digests changed (files they cover were edited): every model's
+saved prompts are read again once.
+
+- **Mistral 5 Nano and Flash no longer slow down in the middle of a conversation.** Since 3.5.2 they start reading a
+  layer's experts early, and those reads picked their drive from estimates that only a prompt's reads updated. After a
+  turn with little new text, whole replies could read from the slower model drive instead of the hot copy: on an M2 Pro
+  with an external SSD, 14 tok/s became 4. The early reads now keep the estimates current themselves.
+- **New, off by default: `idle_refresh`.** The server rewrites the model's most-read files in place while it is idle, once
+  the drive got slow at reading them (or after 15 TB of reads), at most once a day. Each 8 MB is compared with a SHA-256
+  before it is written and read back after, and kept beside the file until then, so a crash or a power cut cannot lose it.
+  A request waits for one 8 MB write at most. It uses the drive's write life: about twice the files' size a pass. Turn it on
+  with `origami config set idle_refresh true`; it runs while a model is loaded. See
+  [docs/troubleshooting.md](docs/troubleshooting.md#rewriting-while-idle).
+- `origami refresh` compares each part with a checksum before it writes it back, and stops at one that differs. The first
+  refresh of a file reads it once more to make them.
+
 ## 3.6.0 (2026-12-24)
 
 Replies at temperature 0 are unchanged for every request that does not ask for the new field; saved prompts are kept.

@@ -18,6 +18,7 @@ struct Settings {
     var memoryLimit: UInt64?
     /// Without memory_limit: an idle server measures the fastest memory limit itself when none is current (`AutoMeasure`).
     var memoryAutoMeasure = false
+    var idleRefresh = false
     /// After `origami stop` (or an idle unload), a request starts the model instead of getting 503 `stopped`.
     var startOnRequest = false
     /// Unload the model after this many minutes without a request, as a stop does (nil: never).
@@ -193,6 +194,10 @@ struct Settings {
         (
             "memory_auto_measure",
             "without memory_limit: the server finds the fastest memory limit by itself (as `origami tune --memory` does) when none is measured for this model and context or it went stale, after half an hour without requests, on power, at most once a day; a request stops it: true or false (default false)"
+        ),
+        (
+            "idle_refresh",
+            "rewrite the model's most-read files in place, piece by piece while the server is idle, when the drive got slow at reading them or 15 TB were read from them, at most once a day; uses the drive's write life: true or false (default false)"
         ),
         (
             "start_on_request",
@@ -371,6 +376,7 @@ struct Settings {
         case "data_dir": return dataDir.path
         case "memory_limit": return memoryLimit.map(OrigamiPlan.gigabytes) ?? "(fitted to this Mac)"
         case "memory_auto_measure": return "\(memoryAutoMeasure)"
+        case "idle_refresh": return "\(idleRefresh)"
         case "start_on_request": return "\(startOnRequest)"
         case "idle_unload_minutes": return idleUnloadMinutes.map { Int(exactly: $0).map { "\($0)" } ?? "\($0)" } ?? "off"
         case "context": return context % 1024 == 0 ? "\(context / 1024)k" : "\(context)"
@@ -608,6 +614,10 @@ struct Settings {
         if let text = value("memory_auto_measure") {
             guard let flag = parseBool(text) else { throw CLIError("memory_auto_measure \"\(text)\" is not true or false") }
             settings.memoryAutoMeasure = flag
+        }
+        if let text = value("idle_refresh") {
+            guard let flag = parseBool(text) else { throw CLIError("idle_refresh \"\(text)\" is not true or false") }
+            settings.idleRefresh = flag
         }
         if let text = value("start_on_request") {
             guard let flag = parseBool(text) else { throw CLIError("start_on_request \"\(text)\" is not true or false") }

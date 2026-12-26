@@ -34,6 +34,8 @@ package final class SlowDriveReads: @unchecked Sendable {
     /// The last hour per minute.
     private var minutes: [(minute: Int, busy: Double, slow: Double)] = []
     private var running = 0, mark = 0.0, pendingSeconds = 0.0
+    /// Goes up when the files were rewritten under this counter (`restart`).
+    private var round = 0
 
     /// Sets the healthy rate's floor: the drive's saved measurement (`DriveSpeed.rate(depth: 1)`); 0 clears it (the
     /// measurement was dropped or is stale).
@@ -52,6 +54,16 @@ package final class SlowDriveReads: @unchecked Sendable {
 
     /// `clock`: seconds, monotonic (checks pass their own).
     package init(clock: @escaping () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }) { self.clock = clock }
+
+    /// The files were rewritten: what was read before, and how fast, says nothing about them now.
+    package func restart() {
+        lock.withLock {
+            (busy, slow, total, minutes, healthyFloor) = (0, 0, 0, [], 0)
+            window = (0, 0, 0)
+            healthy = (0, 0)
+            round += 1
+        }
+    }
 
     /// `bytes` read over `seconds` of busy time ending now.
     package func add(bytes: Double, seconds: Double) {
@@ -113,6 +125,8 @@ package final class SlowDriveReads: @unchecked Sendable {
         package let busySeconds, slowSeconds, hourBusySeconds, hourSlowSeconds, healthyBytesPerSecond: Double
         /// Bytes read since start.
         package var bytes = 0.0
+        /// The counter's round (`restart`): counts of another round are not this one's.
+        var round = 0
         package var share: Double { busySeconds > 0 ? slowSeconds / busySeconds : 0 }
         package var hourShare: Double { hourBusySeconds > 0 ? hourSlowSeconds / hourBusySeconds : 0 }
         /// Over the threshold, since start or in the last hour, with enough reading behind it.
@@ -135,7 +149,7 @@ package final class SlowDriveReads: @unchecked Sendable {
             let hour = minutes.filter { $0.minute > minute - 60 }
             return Snapshot(
                 busySeconds: busy, slowSeconds: slow, hourBusySeconds: hour.reduce(0) { $0 + $1.busy },
-                hourSlowSeconds: hour.reduce(0) { $0 + $1.slow }, healthyBytesPerSecond: healthy.rate, bytes: total)
+                hourSlowSeconds: hour.reduce(0) { $0 + $1.slow }, healthyBytesPerSecond: healthy.rate, bytes: total, round: round)
         }
     }
 
@@ -198,6 +212,13 @@ package struct DriveReadHistory: Codable, Equatable, Sendable {
     /// Within `ahead` of the bytes the last slowdown began after, and not slow yet.
     package var due: Bool { !high && earlier.last.map { bytes >= Self.ahead * $0 } == true }
 
+    /// Reading slowed down after a terabyte or more since the files were last written: what a rewrite cures. Less than that is
+    /// more likely something else on the drive (`SlowDriveReads.settledBytes`), and would have a drive that is slow for
+    /// another reason rewritten every day.
+    package var slowed: Bool {
+        bytes >= SlowDriveReads.settledBytes && (high || slowAfter.map { $0 >= SlowDriveReads.settledBytes } == true)
+    }
+
     /// The files were rewritten `at`: counting starts again; the bytes this round's slowdown began after are kept.
     package mutating func rewrite(at: Date, generation: String? = nil) {
         let kept = Array((earlier + [slowAfter].compactMap { $0 }).suffix(8))
@@ -210,7 +231,8 @@ package struct DriveReadHistory: Codable, Equatable, Sendable {
 
     /// One plain sentence for the status and `origami doctor`: what was read and how much of it slowly, then, from this
     /// drive's history, whether a rewrite is due. `hot`: a hot copy, cured by rebuilding it rather than a refresh.
-    package func text(hot: Bool = false) -> String {
+    /// `idle`: the idle refresh (`IdleRefresh`) takes care of these files.
+    package func text(hot: Bool = false, idle: Bool = false) -> String {
         let day = since.formatted(.iso8601.year().month().day())
         let start =
             !rewritten
@@ -221,7 +243,9 @@ package struct DriveReadHistory: Codable, Equatable, Sendable {
         let cure =
             hot
             ? "stop the server and run `origami refresh --copy`"
-            : "stop the server and run `origami refresh`"
+            : idle
+                ? "the idle refresh rewrites these files while Origami is idle, at most once a day"
+                : "stop the server and run `origami refresh`"
         if high && settled {
             text += " The drive reads these files slowly now: \(cure)."
         } else if high {
@@ -278,7 +302,9 @@ package final class DriveReadLog: @unchecked Sendable {
         let key = Self.key(folder)
         let snapshot = reads.snapshot()
         lock.withLock {
-            let before = last[key].flatMap { $0.counter == ObjectIdentifier(reads) ? $0.snapshot : nil }
+            let before = last[key].flatMap {
+                $0.counter == ObjectIdentifier(reads) && $0.snapshot.round == snapshot.round ? $0.snapshot : nil
+            }
             last[key] = (ObjectIdentifier(reads), snapshot)
             let bytes = snapshot.bytes - (before?.bytes ?? 0)
             guard bytes > 0 else { return }

@@ -312,6 +312,44 @@ func copyPlacesFollowSpeeds() throws {
     try require(batch(30)[0] < 15, "a slowed place still took \(batch(30)) after \(reads) reads")
 }
 
+/// Decode's early reads (`FamilyExperts.demand`) return to the hot copy after it was slow for a while: they learn each
+/// drive's speed and probe the one they left, so an estimate the last fetch left does not hold for a whole reply.
+func familyEarlyReadsReturnToCopy() throws {
+    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
+    let folder = try multiRoot("family-early-reads")
+    defer {
+        FamilyExperts.benchDriveRates = nil
+        try? FileManager.default.removeItem(at: folder)
+    }
+    let weights = try FamilyWeights(gguf: GGUFSource(try expertFixtureGGUF(in: folder)), device: device)
+    let experts = try FamilyExperts(weights: weights, budget: UInt64(3 * (212_992 + 114_688)))
+    experts.attach(try HotCopy.write(source: experts, keys: [8, 9, 10, 11], folder: folder.appendingPathComponent("hot"), identity: "e"))
+    var next = 0
+    /// One decode step of layer 2 on the next expert in turn: whether it was read, and from the copy.
+    func step(early: Bool) throws -> Bool? {
+        let (copy, model) = (experts.counters.copyBytes, experts.counters.modelBytes)
+        if early { experts.demand(layer: 2, experts: [next]) }
+        _ = try experts.fetch(layer: 2, experts: [next], decode: true)
+        next = (next + 1) % 4
+        return experts.counters.copyBytes > copy ? true : experts.counters.modelBytes > model ? false : nil
+    }
+    /// Steps until eight reads in a row came from the copy (or the model's drive), at most `limit`.
+    func settles(onCopy: Bool, early: Bool, limit: Int) throws -> Bool {
+        var row = 0
+        for _ in 0..<limit where row < 8 {
+            if let fromCopy = try step(early: early) { row = fromCopy == onCopy ? row + 1 : 0 }
+        }
+        return row == 8
+    }
+    FamilyExperts.benchDriveRates = (hot: 4e6, gguf: 1e9)
+    guard try settles(onCopy: false, early: false, limit: 100) else { throw EngineError("fetches stayed on a slow copy") }
+    FamilyExperts.benchDriveRates = (hot: 1e9, gguf: 2e7)
+    guard try settles(onCopy: true, early: true, limit: 1500) else {
+        throw EngineError("early reads never returned to the copy: \(experts.splitPlannerNotes)")
+    }
+    guard experts.counters.earlyDemandReads > 0 else { throw EngineError("no early read") }
+}
+
 func familyCopiesOnTwoDrives() throws {
     func require(_ condition: Bool, _ what: String) throws { if !condition { throw EngineError("Family copies on two drives: " + what) } }
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }

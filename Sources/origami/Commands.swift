@@ -488,7 +488,10 @@ enum Commands {
                 return try await serveFamily(settings: settings, flags: flags, gguf: URL(fileURLWithPath: path))
             }
         }
-        let model = try model(settings)
+        var opened = try model(settings)
+        // A slice of the idle refresh that a crash left half written, before anything reads the files.
+        if try IdleRefresh.recover(Refresh.weightFiles(opened)) { opened = try model(settings) }
+        let model = opened
         let host = try OrigamiHost.current()
         let events = EventLog()
         let log: @Sendable (String) -> Void = { line in
@@ -676,6 +679,18 @@ enum Commands {
                 }
                 deferred.ready(loaded.backend)
                 source.loaded(loaded)
+                // Not while a packed store is read instead of the model's files.
+                source.idleRefresh = IdleRefresh.start(
+                    enabled: settings.idleRefresh && storage.packFolder == nil, files: Refresh.expertFiles(model), folder: model.directory,
+                    data: settings.dataDir, known: Refresh.published,
+                    host: .init(
+                        idle: { [weak backend = loaded.backend, weak source] in
+                            backend?.hotCopyIdle == true && source?.keeper?.keepers.contains { $0.building } != true
+                        }, whileIdle: { [weak backend = loaded.backend] work in try backend?.withIdleHotCopy(work) ?? false },
+                        rewritten: { [weak backend = loaded.backend] in
+                            backend?.modelDriveReads.restart()
+                            Refresh.forgetSpeed(model.directory, settings: settings)
+                        }), event: log)
                 let memory = loaded.plan.memory
                 let served = min(settings.context, context)
                 log(
@@ -731,6 +746,7 @@ enum Commands {
         if let backend = loaded?.backend { backend.promptCache?.canaryAtStop { try backend.canary() } }
         loaded?.backend.flushRouting()
         source.keeper?.stop(waiting: 3)
+        source.idleRefresh?.stop(waiting: 3)
         withExtendedLifetime(loaded) {}
         if !joined { throw CLIError("Request cleanup or metrics persistence was still pending at shutdown") }
     }
@@ -807,6 +823,8 @@ enum Commands {
         }
         let started = Date()
         let gguf = try ExpertVariant.source(url, settings: settings)
+        // A slice of the idle refresh that a crash left half written, before anything reads the files.
+        try IdleRefresh.recover(gguf.files.map(gguf.url) + gguf.expertFiles.map(gguf.url))
         let geometry = try ModelGeometry(gguf: gguf)
         if let problem = ModelCompatibility.familyProblem(gguf, geometry) {
             throw CLIError("Origami cannot run \(url.lastPathComponent): \(problem)")
@@ -1021,6 +1039,16 @@ enum Commands {
         }
         // Counts kept from earlier runs: plan once now (the build waits for the warm-up and any request).
         keeper?.trigger()
+        let idleRefresh = IdleRefresh.start(
+            enabled: settings.idleRefresh, files: Refresh.expertFiles(gguf), folder: url.deletingLastPathComponent(),
+            data: settings.dataDir, known: Refresh.published,
+            host: .init(
+                idle: { [weak backend] in backend?.idle == true && keeper?.keepers.contains { $0.building } != true },
+                whileIdle: { [weak backend] work in try backend?.withIdleHotCopy(work) ?? false },
+                rewritten: { [weak runner = model as? FamilyRunner] in
+                    runner?.experts.modelDriveReads.restart()
+                    Refresh.forgetSpeed(url, settings: settings)
+                }), event: event)
         // Pressure or fresh swap temporarily lowers the chosen budget; automatic mode also follows free headroom.
         // After 20 quiet seconds it recovers, and the pool admits growth at the next safe layer boundary, even mid-reply.
         let governor = (model as? FamilyRunner).map { runner in
@@ -1185,6 +1213,7 @@ enum Commands {
         }
         log("stopping")
         keeper?.stop(waiting: 3)
+        idleRefresh?.stop(waiting: 3)
         if !server.stopAndJoin() { log("request cleanup or metrics persistence was still pending at shutdown") }
         cache.canaryAtStop { try backend.canary() }
         withExtendedLifetime((model, governor)) {}

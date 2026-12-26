@@ -12,6 +12,12 @@ final class StatusSource: @unchecked Sendable {
     /// Qwen's storage plan, fixed at start: where the experts are read from (`experts_from`).
     private let storage: OrigamiStorage
     private var hotCopyKeeper: HotCopyPlaces?
+    private var refresh: IdleRefresh?
+    /// The idle refresh, once the model has loaded (`idle_refresh`).
+    var idleRefresh: IdleRefresh? {
+        get { lock.withLock { refresh } }
+        set { lock.withLock { refresh = newValue } }
+    }
     /// Qwen's hot copy keeper, once the model has loaded (`HotCopy.qwenKeeper`).
     var keeper: HotCopyPlaces? {
         get { lock.withLock { hotCopyKeeper } }
@@ -462,15 +468,18 @@ final class StatusSource: @unchecked Sendable {
         for copy in keeper?.keepers.compactMap(\.current) ?? [] { log.record(copy.folder, reads: copy.reads, generation: copy.generation) }
     }
 
-    /// `since_rewrite` on the model and hot copy rows: their files' reading since last written (`DriveReadHistory`).
-    static func sinceRewrite(_ sources: inout [[String: Any]], data: URL) {
+    /// `since_rewrite` on the model and hot copy rows: their files' reading since last written (`DriveReadHistory`), and on
+    /// the model's what the idle refresh (`idle`: on) does about it.
+    static func sinceRewrite(_ sources: inout [[String: Any]], data: URL, idle: Bool) {
         let all = DriveReadLog.read(DriveReadLog.file(data))
         for index in sources.indices {
             let role = sources[index]["role"] as? String
             guard role == "all" || role == "hot", let path = sources[index]["path"] as? String,
                 let history = all[DriveReadLog.key(URL(fileURLWithPath: path))]
             else { continue }
-            sources[index]["since_rewrite"] = history.report(hot: role == "hot")
+            var report = history.report(hot: role == "hot")
+            if role == "all" { report["text"] = IdleRefresh.text(history, URL(fileURLWithPath: path), data: data, on: idle) }
+            sources[index]["since_rewrite"] = report
         }
     }
 
@@ -482,7 +491,7 @@ final class StatusSource: @unchecked Sendable {
         report["events"] = events.recent
         report["drive_speeds"] = Calibrations.report(settings)
         var sources = Self.sources(settings: settings, model: model, found: found, storage: storage, hot: hotRows())
-        Self.sinceRewrite(&sources, data: settings.dataDir)
+        Self.sinceRewrite(&sources, data: settings.dataDir, idle: settings.idleRefresh)
         var from: [String: Any] = [
             "released": model.ggufExperts?.typeSummary ?? (model.quantization.experts.fp4 ? "NVFP4" : "4-bit"),
             "split": ["reads": 0, "memory": 0, "hot_copy": NSNull(), "model_drive": 0], "sources": sources,

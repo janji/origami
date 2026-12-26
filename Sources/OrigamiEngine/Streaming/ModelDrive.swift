@@ -63,6 +63,19 @@ package final class ModelDrive: @unchecked Sendable {
             return list.lazy.compactMap(\.drive).first { $0.isAway }
         }
     }
+    /// The idle refresh left a part of a file it could not read back (`IdleRefresh`): every read of this process's model
+    /// files fails with `why` until it is restarted, and no reopen ends that.
+    static func condemn(_ why: String) {
+        for drive in registry.withLock({ $0.compactMap(\.drive) }) {
+            drive.lock.withLock {
+                drive.condemned = true
+                drive.refusal = why
+                if drive.awaySince == nil { drive.awaySince = DispatchTime.now().uptimeNanoseconds }
+                drive.away.store(true, ordering: .releasing)
+            }
+        }
+    }
+    private var condemned = false
     package var isAway: Bool { lock.withLock { awaySince != nil } }
     /// What a read fails with while the drive is away.
     package var awayError: EngineError? {
@@ -135,7 +148,7 @@ package final class ModelDrive: @unchecked Sendable {
     private func tryIfDue() {
         let due: Bool = lock.withLock {
             let now = DispatchTime.now().uptimeNanoseconds
-            guard awaySince != nil, !trying, Double(now - lastTry) / 1e9 >= Self.retrySeconds * 0.999 else { return false }
+            guard awaySince != nil, !condemned, !trying, Double(now - lastTry) / 1e9 >= Self.retrySeconds * 0.999 else { return false }
             trying = true
             lastTry = now
             return true
@@ -163,7 +176,8 @@ package final class ModelDrive: @unchecked Sendable {
         let (seconds, changed): (Double, Bool) = lock.withLock {
             defer { trying = false }
             let seconds = Double(DispatchTime.now().uptimeNanoseconds - (awaySince ?? 0)) / 1e9
-            guard back else {
+            guard back, !condemned else {
+                if condemned { return (seconds, false) }
                 let changed = refused != nil && refused != refusal
                 if let refused { refusal = refused }
                 return (seconds, changed)

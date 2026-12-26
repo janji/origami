@@ -92,9 +92,14 @@ origami refresh       # --model <name> for another model; --yes skips the questi
 ```
 
 `origami refresh` reads each part of every weight file and writes the same bytes back to the same place, flushes them,
-reads the file again and compares the two SHA-256 digests; the file's dates are kept. It takes about as long as reading
-the model three times at the drive's own speed, and often several times that, because drives write slower than they
-read (the doctor line gives the lower bound; the command shows the time left). It is safe to stop at any moment: every write repeats the
+reads the file again and compares the two SHA-256 digests; the file's dates are kept. Each part is first compared with a
+checksum, and nothing is written over a part that differs: the drive then returned other bytes than it stored. The first
+refresh of a file reads it once to make these checksums (`references/` in the data folder). Where the file's publisher
+lists its SHA-256 (Origami's or Hugging Face's download record, or Origami's list of builds), the whole file must match
+it; for any other file Origami can only say that it matches what it was on the day the checksums were made. It takes
+about as long as reading the model three times, four the first time, at the drive's own speed, and often several times
+that, because drives write slower than they read (the doctor line gives the lower bound; the command shows the time
+left). It is safe to stop at any moment: every write repeats the
 bytes just read, and running it again continues where it stopped (`refresh.json` in the data folder remembers which
 files are done; a server does not start that model until the refresh is finished). If a file reads back different
 bytes, it stops and names the file, and nothing else changes: the file's bytes may no longer be the model's, so check
@@ -125,6 +130,21 @@ above. Once a slowdown has been seen and the files refreshed, the line turns to 
 when 80% of that amount has been read again ("A slowdown is likely soon"), so you can refresh at a quiet moment
 before it hurts. `origami doctor` prints the same line for every set of files counted, `/v1/status` has it as the
 row's `since_rewrite`. `origami refresh` starts the count again.
+
+### Rewriting while idle
+
+`origami config set idle_refresh true` (off by default) lets the server do this by itself: once the drive reads the model's files
+slowly (with at least 1 TB read since they were last rewritten), or 15 TB were read, and at most once a day, it rewrites
+them 8 MB at a time while no request runs and the Mac is not busy (on battery, short of memory, hot, or with other programs reading the
+drive it waits). A request that comes in waits at most for the 8 MB being written. It goes on where it stopped, also after a
+restart. Only the files with the model's experts are rewritten, not the hot copy or DeepSeek's Engram files, which are
+hardly read. It writes about twice their size to the drive each time (each part is first kept in a file beside the model
+until it has read back the same, so a crash or power cut cannot lose it), which uses the drive's write life. The first time,
+it reads the files once for their checksums.
+
+The Drive line and `origami doctor` say when it last ran, or why it stopped. It stops by itself, and does not try again,
+when a part no longer matches its checksum, a read or write fails, the drive leaves or a file was replaced. Check the drive
+then (Disk Utility's First Aid); `origami refresh`, once it succeeds, starts it again.
 
 ### The hot copy's drive
 

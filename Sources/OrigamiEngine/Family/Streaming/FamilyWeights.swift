@@ -439,6 +439,8 @@ package final class FamilyExperts: @unchecked Sendable {
         var error: Error?
         /// Its layer's router result and its last part's end (uptime ns; 0: none), for `GuessDrive`'s times.
         var routerAt: UInt64 = 0, endedAt: UInt64 = 0
+        /// When its first part began (uptime ns; 0: not yet), and whether `demand` reads it: its drive's speed is learned.
+        var startedAt: UInt64 = 0, exact = false
         /// A wait for it outlived its bound (`ExpertReadStall`): later waits look without waiting (the owner's thread).
         var stalled = false
         let hedge: ExpertReadReplica?
@@ -1171,7 +1173,7 @@ package final class FamilyExperts: @unchecked Sendable {
         )
     }
 
-    /// `copyShare` on `reads` with this cache's drive estimates; `probe` (demand fetches): the starvation probe.
+    /// `copyShare` on `reads` with this cache's drive estimates; `probe` (demand reads): the starvation probe.
     private func copyShare(held: Int, other: Int, record: Int, priority: IOPriority = .demand, probe: Bool = false) -> Int {
         var share = Self.copyShare(
             held: held, other: other, record: record, partJobs: 3, on: reads, priority: priority,
@@ -2286,6 +2288,15 @@ package final class FamilyExperts: @unchecked Sendable {
                 counters.guessDrives[drive].completeSeconds += Double(ended &- min(ended, guess.routerAt)) / 1e9
                 counters.guessDrives[drive].completions += 1
             }
+            if guess.exact {
+                let (began, ended) = guessLock.withLock { (guess.startedAt, guess.endedAt) }
+                let d = guess.deliveredFromHot ? 0 : 1
+                earlyReads[d].first = min(earlyReads[d].first, began)
+                earlyReads[d].last = max(earlyReads[d].last, ended)
+                earlyReads[d].service += Double(ended - min(ended, began)) / 1e9
+                earlyReads[d].records += 1
+                earlyReads[d].bytes += banks[key / weights.geometry.experts]!.record
+            }
             core.completeRead(guess.ticket, verified: true)
             return nil
         }
@@ -2337,6 +2348,7 @@ package final class FamilyExperts: @unchecked Sendable {
     /// the GPU runs the mixer. `prefetch`'s slots and victims, with no confidence rule and no guess scored; unstarted
     /// guesses it does not hold are dropped. The bytes are the ones `fetch` reads; its hit counts each as a miss.
     package func demand(layer: Int, experts asked: [Int]) {
+        learnEarlyReads()
         let keys = Set(asked.map { layer * weights.geometry.experts + $0 })
         settle(keeping: keys)
         guess(layer: layer, experts: asked, ahead: false, exact: true)
@@ -2344,6 +2356,20 @@ package final class FamilyExperts: @unchecked Sendable {
     }
     /// Records `demand` read that no fetch has asked for yet.
     private var demanded: Set<Int> = []
+    /// The landed reads of `demand`'s last call, by drive (0 the copy's).
+    private var earlyReads = Array(repeating: (first: UInt64.max, last: UInt64(0), service: 0.0, records: 0, bytes: 0), count: 2)
+    /// Learns each drive's speed from them as `fetch` does from its own reads: with only a prompt's fetches to learn from,
+    /// a whole reply would keep to the drive the last of them favoured.
+    private func learnEarlyReads() {
+        for d in earlyReads.indices {
+            let read = earlyReads[d]
+            earlyReads[d] = (.max, 0, 0, 0, 0)
+            guard read.records > 0, read.last > read.first else { continue }
+            learn(
+                drive: d, bytes: read.bytes, span: Double(read.last - read.first) / 1e9, service: read.service, records: read.records,
+                recordBytes: read.bytes / read.records)
+        }
+    }
 
     private func guess(layer: Int, experts asked: [Int], ahead: Bool, exact: Bool = false) {
         guard let bank = banks[layer], let p = poolOf[layer], let files = try? bank.tensors.map({ try weights.file($0.file) }) else {
@@ -2376,7 +2402,8 @@ package final class FamilyExperts: @unchecked Sendable {
         let fresh = Array(absent.prefix(depth))
         if !ahead, !exact { prefetchObservations?.depthLimited(layer: layer, count: absent.count - fresh.count) }
         let held = fresh.filter { hot?.holds(layer * e + $0) == true }.count
-        var share = copyShare(held: held, other: fresh.count - held, record: bank.record, priority: exact ? .demand : .prefetch)
+        var share = copyShare(
+            held: held, other: fresh.count - held, record: bank.record, priority: exact ? .demand : .prefetch, probe: exact)
         let lastStart = locked { policy.lastStart }
         var prompt = ahead ? locked { policy.passed(usable(p), start: lastStart, pool: p, core) } : nil
         let bound = layer * e + (fresh.first ?? 0)
@@ -2450,6 +2477,7 @@ package final class FamilyExperts: @unchecked Sendable {
             let parts = fromHot ? [-1] : Array(bank.tensors.indices)
             let guess = Guess(ticket: ticket, ahead: ahead, parts: parts.count)
             if exact {
+                guess.exact = true
                 demanded.insert(key)
             } else if !ahead {
                 guess.observation = prefetchObservations?.issued(
@@ -2499,6 +2527,7 @@ package final class FamilyExperts: @unchecked Sendable {
                                 }
                                 let go = !guess.cancelled
                                 guess.started = guess.started || go
+                                if go, guess.startedAt == 0 { guess.startedAt = DispatchTime.now().uptimeNanoseconds }
                                 lock.unlock()
                                 guard go else { return }
                                 probe?(key)

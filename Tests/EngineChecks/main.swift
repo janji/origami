@@ -918,6 +918,7 @@ let tests: [(String, () throws -> Void)] =
         ("family_read_counters_after_grow", familyReadCountersAfterGrow),
         ("family_status_counters_during_request", familyStatusCountersDuringRequest),
         ("family_copies_on_two_drives", familyCopiesOnTwoDrives),
+        ("family_early_reads_return_to_copy", familyEarlyReadsReturnToCopy),
         ("copy_places_follow_speeds", copyPlacesFollowSpeeds),
         ("family_drive_split_outstanding", familyDriveSplitOutstanding),
         ("family_hot_copy_keeper", familyHotCopyKeeper),
@@ -1136,7 +1137,7 @@ let tests: [(String, () throws -> Void)] =
     + familyPrefetchObservationChecks() + syntheticModelChecks() + deepSeekVisionChecks() + familyExpertVariantChecks()
     + boundedWaitChecks() + modelDriveChecks()
     + jsonModeChecks() + arithmeticDigestChecks()
-    + modelRefreshChecks() + familyOverlapChecks()
+    + modelRefreshChecks() + idleRefreshChecks() + familyOverlapChecks()
     + slowDriveReadsChecks() + diskBudgetCapChecks() + downloadRefusalChecks()
     + fuzzReplayChecks() + sessionWireChecks()
 // With no arguments every check runs. `--only a,b` runs the named checks for a quick loop; its report says

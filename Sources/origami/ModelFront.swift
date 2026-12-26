@@ -436,11 +436,14 @@ final class ModelFront: @unchecked Sendable {
     private func arguments(_ row: Row, port: UInt16, trial: UInt64?) -> [String] {
         var arguments = ["serve"]
         for (key, values) in flags.sorted(by: { $0.key < $1.key })
-        where key != "port" && key != "listen" && (row.spec == nil || key != "model") && (trial == nil || key != "memory-limit") {
+        where key != "port" && key != "listen" && (row.spec == nil || key != "model")
+            && (trial == nil || !["memory-limit", "idle-refresh"].contains(key))
+        {
             for value in values { arguments.append("--\(key)=\(value)") }
         }
         return arguments + ["--single-model", "--port", String(port), "--listen", lan ? "lan" : "local"]
-            + (row.spec.map { ["--model", $0] } ?? []) + (trial.map { ["--memory-limit=\($0 / 1_000_000)MB"] } ?? [])
+            + (row.spec.map { ["--model", $0] } ?? [])
+            + (trial.map { ["--memory-limit=\($0 / 1_000_000)MB", "--idle-refresh=false"] } ?? [])
     }
 
     /// What can be known before the running model is stopped for `id` (`ModelScheduler`'s `ready`): it is listed, its

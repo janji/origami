@@ -781,6 +781,14 @@ enum Storage {
                 }
             }
         }
+        // A model's files stay as they are while they move: no server's idle refresh, no `origami refresh`.
+        var weights: ModelRefresh.FileLocks?
+        defer { weights?.release() }
+        if ["model", "setting"].contains(move.item.move) {
+            let files = weightFiles(move.pairs)
+            try IdleRefresh.recover(files)
+            weights = try ModelRefresh.FileLocks(files)
+        }
         for pair in move.pairs {
             try manager.createDirectory(atPath: (pair.to as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         }
@@ -1125,7 +1133,13 @@ enum Storage {
             try Commands.modelSettings(&changes, target: target)
             if !changes.isEmpty { try Settings.write(changes, to: settings.configFile) }
         }
-        if item.role == "model" { retire(item, settings: settings) }
+        if item.role == "model" {
+            let files = weightFiles(item.pieces)
+            let lock = try ModelRefresh.FileLocks(files)  // refused while something rewrites them
+            IdleRefresh.discard(files)
+            lock.release()
+            retire(item, settings: settings)
+        }
         var kept: [String] = []
         for part in item.pieces {
             // A model's folder may hold files that are not the model's (notes, another download): only its own go.
@@ -1152,6 +1166,11 @@ enum Storage {
             + (going.isEmpty ? "" : " and " + going.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))
             + (kept.isEmpty ? "" : "; kept its folder for the other files in it: " + kept.joined(separator: "; "))
             + staying.map { "; kept \($0): \(item.sharedWith[$0]!) reads it too" }.joined()
+    }
+    /// The files of a model's parts, a folder's by name.
+    private static func weightFiles(_ parts: [Part]) -> [URL] {
+        parts.flatMap { part in isFolder(part.from) ? modelFiles(part.from).map { part.from + "/" + $0 } : [part.from] }
+            .map { URL(fileURLWithPath: $0) }
     }
     /// What deleting `item` removes: its own paths, then each experts file elsewhere that no other model reads.
     static func deletes(_ item: Item) -> [String] {

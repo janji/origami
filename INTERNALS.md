@@ -736,7 +736,7 @@ time at a third of the speed adds at least 40% to reading. It is `slow_reads` on
 (`settledBytes`: before that another writer on the drive or a throttling enclosure is more likely than worn blocks),
 the row's `detail` carries `SlowDriveReads.advice`), and `origami doctor` asks the running server for it. A drive slow for minutes on end lowers
 its own healthy rate and stops counting: the signal sees slow periods, not a drive that is slow throughout. Never
-acted on automatically. Check: `slow_drive_reads_share`.
+acted on automatically unless `idle_refresh` is on (`DriveReadHistory.slowed`). Check: `slow_drive_reads_share`.
 
 **Counting toward the next one** (`DriveReadHistory`, `DriveReadLog`, same file). The hot copy has its own counter
 (`HotCopy.reads`, around each record read). After each request the server adds what the model files' counter and the
@@ -754,6 +754,27 @@ banks, or a GGUF's parts (support files are not touched). Per file, 8 chunks of 
 hash (SHA-256), write the same bytes back at the same offsets; `fsync` and `F_FULLFSYNC`; read and hash again; restore
 the original modification time (`utimensat`); the digests must match, else it stops naming the file, the journal kept
 and nothing re-bound. Every write repeats what was just read there, so the file holds the same bytes at every moment.
+
+**References** (`ModelRefresh.Reference`, `<data_dir>/references/<path hash>.json`). A drive that returns wrong bytes
+without an error would have them stored for good by a rewrite, so each 8 MiB piece is compared with a SHA-256 before it is
+written, and a rewrite stops at the first that differs. They are made by reading a file once (`ReferenceReader`) and hold
+while its size, inode, birth and modification times stay. The whole file's SHA-256 is compared with what its publisher lists:
+`.origami-download.json`, Hugging Face's own record (`publishedDigest`) or `VettedBuilds`; a file that differs from a record
+beside it is refused. Without any, the reference says only what the file held that day, and every message says so.
+
+**While idle** (`Streaming/IdleRefresh`, setting `idle_refresh`, off by default). The serving process rewrites the files that
+hold the routed experts (`Refresh.expertFiles`) once the drive reads them slowly (`DriveReadHistory.slowed`:
+at least 1 TB read since the last rewrite) or after `dueBytes` (15 TB), one pass a day at most, with its state in
+`<data_dir>/idle-refresh.json`. A slice is one 8 MiB piece: read, compared, kept in `.<file>.origami-slice` beside the file and
+flushed; written with the modification time put back under the backend's gate (`ServingGate.whileIdle`), the only part a
+request can wait for; flushed, read back uncached, compared, and the kept bytes removed. The bytes are kept, not only their
+digest, as a drive without power-loss protection may lose sectors it was moving at a power cut; `recover` compares and, if
+need be, writes them back at the next start. A slice changes the file's change time: the identity keeps the first one seen
+(`LocalModelIdentity.stamps`) and takes the modification time from the kept slice while one is in flight (`modified`), and
+open readers accept a stat this process's slice left (`rewrote`, `ExactFile.validateIdentity`). Before each slice no other
+process may have the file open. `FileLocks` (`flock` on the weight files) keeps `origami refresh`, a second server, a move, a
+deletion and a download off the same files. A slice that does not read back as written stops all reads of the model's
+drives (`ModelDrive.condemn`) until a restart has repaired it. Checks: `idle_refresh_*`.
 
 **Preflight.** Before the journal is written every file is opened for writing, so a read-only drive, a 0444 file
 or a privacy refusal stops the refresh with nothing changed.
@@ -3933,6 +3954,8 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
   tuning.json                    `origami tune`'s results: "memory@<fingerprint12>@<context>" (and its partial and automatic entries)
   tuning-history.jsonl           one line per tuning run, for `origami report`
   refresh.json                   only while `origami refresh` is unfinished: its journal
+  references/<hash>.json         each refreshed weight file's SHA-256s, one per 8 MiB
+  idle-refresh.json              the idle refresh's progress, or why it stopped, per model folder
   moves/<id>.json                a model move's journal until it is finished or undone (`origami move list|recover`)
   moving.json                    copies a move is writing beside their targets
   former-folders.json            folders settings named before, for the storage map and `uninstall`

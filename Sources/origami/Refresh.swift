@@ -25,12 +25,14 @@ enum Refresh {
             print(
                 "This rewrites the \(files.count) weight file\(files.count == 1 ? "" : "s") of \(url.path) (\(OrigamiPlan.gigabytes(bytes))) in place:"
                     + " each byte is read and written back to the same place, then read again and compared (SHA-256), so the drive stores"
-                    + " them on fresh blocks. It is safe to stop; run it again to continue. Its copies, usage counts and saved prompts"
+                    + " them on fresh blocks. Each part is first compared with its checksum; a file refreshed for the first time is read"
+                    + " once more to make them. It is safe to stop; run it again to continue. Its copies, usage counts and saved prompts"
                     + " stay the model's (moved to the files' new identity, should the rewrite change it).")
             guard Terminal.confirm("Refresh \(url.lastPathComponent)?", yes: yes) else { throw CLIError("Nothing was changed") }
         } else {
             print("Continuing the unfinished refresh of \(url.path)")
         }
+        try IdleRefresh.recover(files)
         let places = ModelRefresh.Places(
             data: settings.dataDir, prompts: settings.promptCacheRoot, folders: settings.storeFolders)
         let offline = settings.storeFolders.filter { !FileManager.default.fileExists(atPath: $0.path) }
@@ -38,6 +40,7 @@ enum Refresh {
         var shown = Date.distantPast
         let outcome = try ModelRefresh.run(
             model: url, family: family, files: files, identity: identity, places: places, epochs: epochs, related: related,
+            known: published,
             progress: { done, total in
                 guard Date().timeIntervalSince(shown) >= 5 || done == total else { return }
                 shown = Date()
@@ -50,7 +53,9 @@ enum Refresh {
                         + (done < total ? ", about \(Int((left / 60).rounded(.up))) min left" : ""))
             })
         // The drive history's count for these files starts again (`origami doctor`, the dashboard's Drive line).
-        DriveReadLog.rewritten(family ? url.deletingLastPathComponent() : url, data: settings.dataDir)
+        let folder = family ? url.deletingLastPathComponent() : url
+        DriveReadLog.rewritten(folder, data: settings.dataDir)
+        IdleRefresh.refreshed(folder, data: settings.dataDir)
         forgetSpeed(url, settings: settings)
         // What stayed keyed by the old identity (a copy on a drive not connected) is named as the model before its refresh.
         if outcome.old != outcome.new, let entry = ModelRegistry.entry(settings.model, settings: settings) {
@@ -59,6 +64,7 @@ enum Refresh {
                 settings: settings)
         }
         print("Rewrote \(outcome.rewritten.count) file\(outcome.rewritten.count == 1 ? "" : "s"); every one read back the same bytes.")
+        for line in ModelRefresh.bases(files, data: settings.dataDir) { print("  " + line) }
         for line in outcome.rebound { print("  " + line) }
         for folder in offline {
             print("  not connected: \(folder.path); copies there keep the old identity and are listed as orphans once it is back")
@@ -110,6 +116,26 @@ enum Refresh {
             forgetSpeed(copy.folder, settings: settings)
             print("Rewrote \(copy.payload.path); it read back the same bytes.")
         }
+    }
+
+    /// A Qwen model's weight files: its shards and its GGUF experts'.
+    static func weightFiles(_ model: ModelSource) -> [URL] {
+        model.shardSizes.keys.sorted().map { model.directory.appendingPathComponent($0) }
+            + (model.ggufExperts?.files.map { URL(fileURLWithPath: $0.path) } ?? [])
+    }
+    /// The weight files an idle server rewrites: the ones with routed experts in them, which every token reads. The others
+    /// (dense weights and DeepSeek's Engram tables, whose reads are few and spread over all of them) are hardly read.
+    static func expertFiles(_ model: ModelSource) -> [URL] {
+        if let files = model.ggufExperts?.files, !files.isEmpty { return files.map { URL(fileURLWithPath: $0.path) } }
+        return Set(model.tensors.filter { $0.key.contains(".switch_mlp.") }.map(\.value.file))
+            .map { model.directory.appendingPathComponent($0) }
+    }
+    static func expertFiles(_ gguf: GGUFSource) -> [URL] {
+        Set(gguf.tensors.values.filter { $0.name.hasPrefix("blk.") && $0.name.contains("_exps.") }.map(\.file)).map(gguf.url)
+    }
+    /// The SHA-256s of the builds Origami lists (`VettedBuilds`).
+    static var published: Set<String> {
+        Set(((try? Wizard.catalog())?.models.values.flatMap { $0.builds } ?? []).flatMap { ($0.files ?? [:]).values.compactMap { $0 } })
     }
 
     /// What the identity of the model at `url` binds (`ModelRefresh`): whether it is a GGUF, its weight files, its identity
@@ -177,9 +203,7 @@ enum Refresh {
             }
         } else {
             let model = try ModelSource(directory: url)
-            files =
-                model.shardSizes.keys.sorted().map { model.directory.appendingPathComponent($0) }
-                + (model.ggufExperts?.files.map { URL(fileURLWithPath: $0.path) } ?? [])
+            files = weightFiles(model)
             identity = { try ModelSource.fingerprint(directory: url) }
             // A Qwen variant's folder links its base's shards: the base and each variant of it.
             func baseOf(_ entry: [String: Any]) -> String? {

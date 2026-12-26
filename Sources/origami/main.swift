@@ -1,14 +1,15 @@
 import Foundation
 import OrigamiEngine
 
-let version = "3.6.0"
+let version = "3.6.0.1"
 
 /// Options that set a setting; every command that reads settings accepts them. Help lists them in this order: the
 /// ones people change most first, the quality knobs last.
 let settingOptions = [
     "model", "context", "port", "memory-limit", "listen", "hot-copy", "store", "quality", "reasoning-effort", "max-thinking-tokens",
     "expert-memory", "hot-copy-dir", "hot-copy-more", "data-dir", "context-dir", "config", "models-dirs", "list-models", "commands",
-    "status-messages", "request-log", "context-on-disk", "prompt-cache-entries", "gpu-keepalive", "speculation", "prompt-reader", "allow-fast",
+    "status-messages", "request-log", "context-on-disk", "prompt-cache-entries", "gpu-keepalive", "idle-refresh", "speculation",
+    "prompt-reader", "allow-fast",
     "experts-per-token", "tail-skip", "tail-skip-misses-only", "late-miss", "confident-above",
 ]
 /// The settings every command's help names; serve's and setup's name them all.
@@ -40,6 +41,8 @@ let optionLines: [String: String] = [
     "gpu-keepalive":
         "--gpu-keepalive true|false|auto\n                              keep the GPU at full speed while replying (default auto: on, except GLM and DeepSeek in Low Power Mode)",
     "prompt-reader": "--prompt-reader <file>|off  a small Qwen3.5 GGUF that shortens long texts for requests that ask (default off)",
+    "idle-refresh":
+        "--idle-refresh true|false   rewrite the model's most-read files while idle, so the drive keeps its speed (default false)",
     "speculation": "--speculation <file>|off    MTP speculative decoding from the model's MTP head file (default off)",
     "request-log": "--request-log <folder>|off  a JSON line per request in that folder (default off)",
     "hot-copy-dir":
