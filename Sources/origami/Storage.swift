@@ -5,10 +5,10 @@ import OrigamiEngine
 
 /// Where Origami's files are, and moving or removing them from the dashboard (`GET v1/storage`, the `move` and `remove`
 /// jobs). The map is read from what Origami already knows, never by searching drives: the model registry and the
-/// configured model, the stores and the hot copy's folder (Qwen's packs, further copies and hot copy, the family engines' packs and hot
-/// copies), the data folder (the family hot copies and support files, downloads and conversions), the saved prompts'
+/// configured model, the hot copies' folders (and the stores of an earlier version: Qwen's packs and copies, which nothing
+/// reads now), the data folder (the hot copies and support files, downloads and conversions), the saved prompts'
 /// folder, and the folders those settings named before (`former`), whose leftovers nothing reads. Each item has a role,
-/// its model (by fingerprint or GGUF key; none: an orphan, unless a model found on this Mac has it) and what may be done with it: a model, a pack or the saved
+/// its model (by fingerprint or GGUF key; none: an orphan, unless a model found on this Mac has it) and what may be done with it: a model or the saved
 /// prompts are moved (copied, read back and compared, then the source deleted), a hot copy is rebuilt where the hot
 /// copy's folder is set (cheaper than a copy: it is made from counts at the next start), and what nothing uses is removed.
 enum Storage {
@@ -23,18 +23,14 @@ enum Storage {
         var kept = false
         /// Its drive answered; an item on one that did not is listed from the registry alone, without actions.
         var readable = true
-        /// What a move updates: `model` (the registry), `setting` (the `model` setting), `pack` (the stores) or `prompts`
+        /// What a move updates: `model` (the registry), `setting` (the `model` setting) or `prompts`
         /// (`context_dir`); nil: not moved.
         var move: String?
         var deleteBlocked: String?
-        /// The model an earlier Origami version (2.x) made it for, under that version's identity: this one never reads it.
+        /// The model an earlier Origami version made it for (a pack or copy of an MLX model, or under 2.x's identity): this one never reads it.
         var earlier: String?
         /// Every name its model is registered under (one folder or fingerprint, two names): a move stops any of them.
         var users: Set<String> = []
-        /// Files outside its path its routed experts are read from (a Qwen folder's `gguf-experts.json`) and the bytes it
-        /// reads of them, which its size counts; each one another model also reads, with that model (`delete` keeps those).
-        var elsewhere: [String] = [], elsewhereBytes: UInt64 = 0
-        var sharedWith: [String: String] = [:]
         /// The identity it is keyed by (a Qwen fingerprint12, a GGUF key), and for an item of no registered model, the
         /// model it was made for in the page's words (`ModelRegistry.formerName`, else its identity).
         var id: String?, owner: String?
@@ -66,19 +62,17 @@ enum Storage {
         var fingerprints: [String: String] = [:]
         var keys: [String: String] = [:]
         var keysKnown = true
-        var fingerprintsKnown = true
         var registered = Set<String>()
         var sources = Set<String>()
         var parents = [settings.modelsDir.path]
         // The files models read (resolved where their drive answers): what holds or is inside one is never removed.
         var needed: [String] = []
-        // Each name's identities (its folder, fingerprint, GGUF key), and the GGUFs a conversion reads with its reader.
+        // Each name's identities (its folder, fingerprint, GGUF key).
         var identities: [String: Set<String>] = [:]
-        var borrowed: [(path: String, reader: String)] = []
         var modelPaths: [String: String] = [:]
-        // Each model's 2.x identity (a Qwen fingerprint12, a GGUF key), which names the copies that version made.
+        // Each model's 2.x identity (a GGUF key), which names the copies that version made.
         var earlierModels: [String: String] = [:]
-        /// `listed` false: a GLM or DeepSeek low-bit variant, whose path is its base's GGUF: counted (its identities, its
+        /// `listed` false: a low-bit variant, whose path is its base's GGUF: counted (its identities, its
         /// experts file) but no item of its own, so nothing done to it moves, deletes or unlists the base's files.
         func add(
             _ name: String, path: String, family: Bool, fingerprint: String?, move: String, experts: [String] = [], listed: Bool = true
@@ -134,33 +128,20 @@ enum Storage {
                 }
             } else if family {
                 keysKnown = false
-            } else if let fingerprint = ModelSource.earlierFingerprint(directory: URL(fileURLWithPath: path)) {
-                earlierModels[String(fingerprint.prefix(12))] = name
+            } else {
+                item.note = "an MLX folder: Origami runs Qwen from GGUFs only since 3.7.0, so nothing uses it"
             }
             needed += item.parts.map { resolved($0.from) } + experts.map { reachable($0) ? resolved($0) : $0 }
-            // A Qwen conversion of a GGUF reads its routed experts from that GGUF, wherever it is.
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: path + "/" + GGUFExperts.file)),
-                let files = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["files"] as? [[String: Any]]
-            {
-                let read = files.compactMap { ($0["path"] as? String).map { reachable($0) ? resolved($0) : $0 } }
-                needed += read
-                borrowed += read.map { ($0, name) }
-                if let outside = expertsElsewhere(path) { (item.elsewhere, item.elsewhereBytes) = outside }
-            }
             if listed { items.append(item) }
         }
         for entry in entries ?? [] {
             guard let name = entry["name"] as? String, let path = entry["path"] as? String else { continue }
             let manifest = entry["manifest"] as? [String: Any]
             let variant = entry["family"] != nil && entry["experts"] != nil
-            // A Qwen folder's fingerprint as the server computes it now: the one recorded when it was added goes stale
-            // when a file's identity changes (a refresh, a move), and the copies made since are keyed by the new one.
-            let live =
-                entry["family"] == nil && reachable(path) ? try? ModelSource.fingerprint(directory: URL(fileURLWithPath: path)) : nil
             add(
-                name, path: path, family: entry["family"] != nil, fingerprint: live ?? manifest?["fingerprint"] as? String, move: "model",
+                name, path: path, family: entry["family"] != nil, fingerprint: manifest?["fingerprint"] as? String, move: "model",
                 experts: ExpertVariant.expertFiles(entry), listed: !variant)
-            // A Qwen variant's folder (`model add --base`) is links to its base's files: moved, it would copy the base.
+            // An earlier version's Qwen variant (`model add --base`) is a folder of links to its base's files: moved, it would copy the base.
             if entry["base"] != nil, ExpertVariant.owns(path, settings: settings), items.last?.path == path,
                 items[items.count - 1].readable
             {
@@ -169,7 +150,7 @@ enum Storage {
             }
             if !variant, let from = (entry["converted_from"] ?? manifest?["converted_from"]) as? String {
                 sources.insert(from)
-                if items[items.count - 1].readable { items[items.count - 1].note = "converted from " + from }
+                if items[items.count - 1].readable, entry["family"] != nil { items[items.count - 1].note = "converted from " + from }
             }
         }
         // The configured model when it is a path or a download not registered: its copies are not orphans. It is named as
@@ -184,13 +165,8 @@ enum Storage {
                 }
             } else if let url = Models.locate(settings.model, settings: settings) {
                 if !registered.contains(url.path) {
-                    let fingerprint = (try? ModelSource(directory: url))?.fingerprint
-                    if fingerprint == nil { fingerprintsKnown = false }
-                    add(ModelFront.servedID(settings), path: url.path, family: false, fingerprint: fingerprint, move: "setting")
+                    add(ModelFront.servedID(settings), path: url.path, family: false, fingerprint: nil, move: "setting")
                 }
-                // A path with nothing there is gone; a drive that does not answer, or a repo id not found, may still hold it.
-            } else if !(spec.map { $0.hasPrefix("/") && reachable($0) } ?? false) {
-                fingerprintsKnown = false
             }
         }
         let profileFolders = (entries ?? []).flatMap { entry in
@@ -203,11 +179,10 @@ enum Storage {
         let hotPlaces = Set([hot].compactMap { $0 } + settings.hotCopyMore.map(\.folder.path))
         let former = former(settings)
         let manager = FileManager.default
-        // A model not registered may be one found on this Mac (by a Qwen fingerprint12 or a GGUF key): its files stay.
+        // A model not registered may be one found on this Mac (by a GGUF key): its files stay.
         var owners: [String: String] = [:]
         for model in found.models {
             guard let name = model["name"] as? String else { continue }
-            if let fingerprint = model["fingerprint"] as? String { owners[String(fingerprint.prefix(12))] = name }
             if let key = model["key"] as? String { owners[key] = name }
         }
         // A move whose carry-over waits for its model's files to be readable: what is keyed on its identity before is its.
@@ -224,7 +199,7 @@ enum Storage {
         func gone(_ model: String?, _ id: String) -> Bool {
             model == nil && owners[id] == nil && waiting[id] == nil && found.unknown == nil
         }
-        /// A copy a 2.x Origami made for `name` (its identity then): unused, whatever the model search found.
+        /// A copy an earlier Origami made for `name` (its identity then): unused, whatever the model search found.
         func earlier(_ item: Item, _ name: String?) -> Item {
             guard let name else { return item }
             var item = item
@@ -243,24 +218,16 @@ enum Storage {
         }
         // A former folder named another way (a link, /tmp for /private/tmp) is a current one: its packs are in use.
         let currentReal = Set((stores + [settings.promptCacheRoot.path]).filter(reachable).map(resolved))
-        // Where an earlier version's setup wrote Qwen's hot mirror (`Stores.mirrorHome`): `hot_copy_dir`, else a store on
-        // the model's drive. A mirror elsewhere is a further copy on another drive.
-        let modelDisk = settings.hotCopyDir == nil ? Models.locate(settings.model, settings: settings).map { Stores.volume($0).disk } : nil
-        func oldHotHome(_ store: String) -> Bool {
-            settings.hotCopy != 0
-                && (settings.hotCopyDir.map { resolved($0.path) == resolved(store) }
-                    ?? (modelDisk != nil && Stores.volume(URL(fileURLWithPath: store)).disk == modelDisk))
-        }
         for folder in unique(stores + former) where reachable(folder) {
             let current = stores.contains(folder)
             if !current, currentReal.contains(resolved(folder)) { continue }
-            // Each Qwen payload is independently movable: full, reduced-width and partial expert copies.
+            // What 3.6 and earlier kept for Qwen's own engine (packs, mirrors, hot and further copies): nothing reads it now.
             for sub in Commands.origamiFolders(in: URL(fileURLWithPath: folder, isDirectory: true)) {
                 let names = Set(children(sub.path))
                 let id = String(sub.lastPathComponent.suffix(12))
                 let first = items.count
                 defer { for index in first..<items.count { items[index].id = id } }
-                let model = fingerprints[id] ?? (fingerprintsKnown ? nil : "?")
+                let made = fingerprints[id] ?? String(sub.lastPathComponent.dropLast(13))
                 var tracked = Set<String>()
                 for header in ["pack.json", "pack-3bit.json", "pack-2bit.json", "mirror.json"] where names.contains(header) {
                     let path = sub.appendingPathComponent(header).path
@@ -272,46 +239,16 @@ enum Storage {
                         continue
                     }
                     tracked.formUnion(files)
-                    var item = Item(path: path, role: header == "mirror.json" ? "hot copy" : "pack", model: model)
+                    var item = Item(path: path, role: header == "mirror.json" ? "hot copy" : "pack")
                     item.parts = files.map { Part(from: sub.appendingPathComponent($0).path, to: sub.lastPathComponent + "/" + $0) }
-                    item.unused = gone(model, id) || !current
-                    item.note =
-                        !current && !gone(model, id) ? elsewhere : orphan(model, id) ?? header.replacingOccurrences(of: ".json", with: "")
-                    item.move = model != nil && model != "?" ? (item.role == "hot copy" ? "hot" : "pack") : nil
-                    // A 3- or 2-bit pack (`expert_bits`, since removed): nothing reads it (`Stores.retiredExperts`).
-                    if header.hasPrefix("pack-") {
-                        item.unused = true
-                        item.note = retired
-                        item.move = nil
-                    }
-                    // The offline hot mirror an earlier version's setup wrote where the hot copy now goes: not read; the
-                    // keeper removes it when it builds the hot copy (`Stores.retireLegacyMirror`).
-                    if header == "mirror.json", current, !gone(model, id), oldHotHome(folder) {
-                        item.unused = true
-                        item.note = "offline mirror of an earlier version; the hot copy built while serving replaces it"
-                        item.move = nil
-                    }
-                    items.append(earlier(item, fingerprints[id] == nil ? earlierModels[id] : nil))
+                    items.append(earlier(item, made))
                 }
-                // Qwen's hot copy (`hot/index.json`), built while serving: moved with `hot_copy_dir`.
-                if names.contains("hot"), manager.fileExists(atPath: sub.appendingPathComponent("hot/index.json").path) {
-                    tracked.insert("hot")
-                    var item = Item(path: sub.appendingPathComponent("hot").path, role: "hot copy", model: model)
-                    item.parts = [Part(from: item.path, to: sub.lastPathComponent + "/hot")]
-                    item.unused = gone(model, id) || !current
-                    item.note = !current && !gone(model, id) ? elsewhere : orphan(model, id)
-                    item.move = model != nil && model != "?" ? "hot" : nil
-                    items.append(earlier(item, fingerprints[id] == nil ? earlierModels[id] : nil))
-                }
-                // A further copy in the hot-copy format (`copy/index.json`), written by `origami setup` on another drive.
-                let further = PackStore.furtherCopyFolder
-                if names.contains(further), manager.fileExists(atPath: sub.appendingPathComponent(further + "/index.json").path) {
-                    tracked.insert(further)
-                    var item = Item(path: sub.appendingPathComponent(further).path, role: "hot copy", model: model)
-                    item.parts = [Part(from: item.path, to: sub.lastPathComponent + "/" + further)]
-                    item.unused = gone(model, id) || !current
-                    item.note = !current && !gone(model, id) ? elsewhere : orphan(model, id) ?? "further copy"
-                    items.append(earlier(item, fingerprints[id] == nil ? earlierModels[id] : nil))
+                for copy in ["hot", "copy"]
+                where names.contains(copy) && manager.fileExists(atPath: sub.appendingPathComponent(copy + "/index.json").path) {
+                    tracked.insert(copy)
+                    var item = Item(path: sub.appendingPathComponent(copy).path, role: "hot copy")
+                    item.parts = [Part(from: item.path, to: sub.lastPathComponent + "/" + copy)]
+                    items.append(earlier(item, made))
                 }
                 let leftovers = names.subtracting(tracked).filter {
                     $0.hasSuffix(".partial") || $0.hasSuffix(".next") || $0.hasSuffix(".tmp")
@@ -319,17 +256,17 @@ enum Storage {
                 for name in leftovers {
                     items.append(
                         Item(
-                            path: sub.appendingPathComponent(name).path, role: "staging", model: model, note: "unfinished copy",
+                            path: sub.appendingPathComponent(name).path, role: "staging", note: "unfinished copy",
                             unused: true))
                 }
                 if tracked.isEmpty && !names.isEmpty && leftovers.isEmpty {
                     items.append(
                         Item(
-                            path: sub.path, role: "support", model: model, note: "Unrecognized or incomplete store; inspect before removing"
+                            path: sub.path, role: "support", note: "Unrecognized or incomplete store; inspect before removing"
                         ))
                 }
             }
-            // GLM and DeepSeek: `family-<key>/pack-<type>` in a store, the hot copy in `family-<key>/hot` in hot_copy_dir.
+            // By GGUF key: `family-<key>/pack-<type>` in an old store, the hot copy in `family-<key>/hot` in hot_copy_dir.
             for child in children(folder) where child.range(of: "^family-[0-9a-f]{16}$", options: .regularExpression) != nil {
                 let key = String(child.dropFirst(7))
                 let base = folder + "/" + child
@@ -360,7 +297,7 @@ enum Storage {
             }
             if !current { items += prompts(folder, unused: true) }
         }
-        // The family engines' counts and default hot copy, and their tokenizer and template, by GGUF key.
+        // Each model's counts and default hot copy, and its tokenizer and template, by GGUF key.
         let data = settings.dataDir.path
         for key in children(data + "/family") where isFolder(data + "/family/" + key) {
             let model = keysKnown || keys[key] != nil ? keys[key] : "?"
@@ -399,13 +336,13 @@ enum Storage {
         for parent in unique(parents) where reachable(parent) {
             for child in children(parent) where !child.hasPrefix(".") {
                 let path = parent + "/" + child
-                // A conversion stopped part way: Qwen's (a folder) keeps its finished shards, GLM's (a file) starts again.
+                // A conversion stopped part way: GLM's (a file), or an earlier version's to MLX (a folder).
                 if child.hasSuffix(".partial") {
                     items.append(
                         Item(
                             path: path, role: "conversion",
                             note: isFolder(path)
-                                ? "unfinished conversion (resume with the same `origami model add`, or delete)"
+                                ? "an unfinished conversion to MLX, which Origami no longer makes; safe to delete"
                                 : "unfinished conversion (start again with the same `origami model add`, or delete)", unused: true))
                     continue
                 }
@@ -425,24 +362,20 @@ enum Storage {
                 }
             }
         }
-        if reachable(settings.modelsDir.path), manager.fileExists(atPath: Models.ggufSupportFolder(settings).path) {
-            items.append(Item(path: Models.ggufSupportFolder(settings).path, role: "support", note: "kept for GGUF conversions"))
+        let ggufSupport = settings.modelsDir.appendingPathComponent(".gguf-support").path
+        if reachable(settings.modelsDir.path), manager.fileExists(atPath: ggufSupport) {
+            items.append(
+                Item(path: ggufSupport, role: "support", note: "was kept for GGUF conversions to MLX; safe to delete", unused: true))
         }
         var builds: [SavedPrompts.Build] = []
         if reachable(settings.promptCacheRoot.path) {
-            // A Qwen `<fingerprint12>-<context>` folder no registered or configured model has, or a family epoch of a GGUF
-            // no model has: a model file no model uses.
-            let known =
-                fingerprintsKnown && entries != nil
-                && entries!.allSatisfy { $0["family"] != nil || ($0["manifest"] as? [String: Any])?["fingerprint"] != nil }
             builds = SavedPrompts.builds(
                 settings.promptCacheRoot,
                 owners: .init(
-                    qwen: fingerprints, family: keys, qwenKnown: known, familyKnown: keysKnown && entries != nil,
+                    qwen: fingerprints, family: keys, familyKnown: keysKnown && entries != nil,
                     former: ModelRegistry.former(settings)))
             for item in prompts(settings.promptCacheRoot.path, unused: false, builds: builds) {
-                let id = PromptCache.modelFolder((item.path as NSString).lastPathComponent).map(String.init)
-                items.append(item.unused ? earlier(item, id.flatMap { earlierModels[$0] }) : item)
+                items.append(item)
             }
         }
         // A move that never finished (the server stopped mid-copy) leaves its staging copy.
@@ -487,25 +420,6 @@ enum Storage {
         for index in items.indices {
             guard let model = items[index].model, let own = identities[model] else { continue }
             items[index].users = Set(identities.filter { !$0.value.isDisjoint(with: own) }.keys)
-            for file in items[index].elsewhere {
-                let real = reachable(file) ? resolved(file) : file
-                let other =
-                    borrowed.first { $0.path == real && !items[index].users.contains($0.reader) }?.reader
-                    ?? items.first { other in
-                        other.path != items[index].path && !other.unused && other.pieces.contains { overlaps(resolved($0.from), real) }
-                    }.map { $0.model ?? $0.name }
-                if let other { items[index].sharedWith[file] = other }
-            }
-            // A conversion reads its experts from that GGUF by its path: moved, the conversion would read nothing.
-            if items[index].move != nil,
-                let reader = borrowed.first(where: { pair in
-                    !items[index].users.contains(pair.reader) && items[index].pieces.contains { overlaps(resolved($0.from), pair.path) }
-                })?.reader
-            {
-                items[index].move = nil
-                items[index].deleteBlocked = "\(reader) reads its experts from it"
-                items[index].note = items[index].deleteBlocked
-            }
         }
         for index in items.indices {
             let item = items[index]
@@ -515,9 +429,6 @@ enum Storage {
             for piece in item.pieces.map({ resolved($0.from) }) {
                 if own.contains(where: { $0 == piece || $0.hasPrefix(piece + "/") }) {
                     items[index].deleteBlocked = "Contains an Origami data folder"
-                }
-                if let dependency = borrowed.first(where: { overlaps(piece, $0.path) && !item.users.contains($0.reader) }) {
-                    items[index].deleteBlocked = "Used by " + dependency.reader
                 }
                 if items.contains(where: { other in
                     other.path != item.path && !other.unused
@@ -549,8 +460,8 @@ enum Storage {
         return (items.filter { seen.insert($0.readable ? resolved($0.path) : $0.path).inserted }, builds)
     }
 
-    /// The saved prompts and long contexts Origami keeps in `folder` (Qwen's `<fingerprint12>-<context>`, the family
-    /// engines' `<epoch16>` and `family-context`), as one item; anything else there is the user's. A folder whose every
+    /// The saved prompts and long contexts Origami keeps in `folder` (`<epoch16>`, `family-context`, and an
+    /// earlier Qwen engine's `<fingerprint12>-<context>`), as one item; anything else there is the user's. A folder whose every
     /// build is unusable (`SavedPrompts`: another build's, a model file no model uses) is an unused item of its own.
     private static func prompts(_ folder: String, unused: Bool, builds: [SavedPrompts.Build] = []) -> [Item] {
         var names = children(folder).filter {
@@ -624,10 +535,9 @@ enum Storage {
                 actions.append("forget")
                 actions.append("relink")
             }
-            // Its size is what it reads: an experts file elsewhere counts too (the drive's roles count only what is there).
             var entry: [String: Any] = [
-                "path": item.path, "name": item.name, "role": item.role, "bytes": item.bytes + item.elsewhereBytes,
-                "allocated_bytes": item.allocated + item.elsewhereBytes,
+                "path": item.path, "name": item.name, "role": item.role, "bytes": item.bytes,
+                "allocated_bytes": item.allocated,
                 "in_use": inUse(item, running: running), "unused": item.unused, "actions": actions,
                 "readable": item.readable, "blocked": item.deleteBlocked ?? NSNull(),
                 "state": !item.readable
@@ -637,7 +547,6 @@ enum Storage {
             // "?": a family item whose model's drive did not answer, so it is neither matched nor an orphan.
             if let model = item.model, model != "?" { entry["model"] = model }
             if let note = item.note { entry["note"] = note }
-            if !item.elsewhere.isEmpty { entry["experts_from"] = item.elsewhere }
             if let owner = item.owner { entry["owner"] = owner }
             guard var drive = drives[name] else { continue }
             var roles = drive["roles"] as? [String: UInt64] ?? [:]
@@ -651,7 +560,7 @@ enum Storage {
             "operations": MoveJournal.pending(settings), "drives": order.compactMap { drives[$0] }, "running": running ?? NSNull(),
             // Folders on a drive renamed or mounted under another name: shown with `origami relink`, never relinked here.
             "relinks": relinks(settings, volumes: mounted).map { ["setting": $0.setting, "from": $0.from, "to": $0.to, "how": $0.how] },
-            "stores": settings.stores.map(\.path), "hot_copy_dir": settings.hotCopyDir?.path ?? NSNull(),
+            "hot_copy_dir": settings.hotCopyDir?.path ?? NSNull(),
             "context_dir": settings.promptCacheRoot.path,
             // Each build's saved prompts, in use, usable by this build or unusable (`SavedPrompts`), as `origami cache` lists them.
             "saved_prompts": prompts.map(\.json),
@@ -668,12 +577,7 @@ enum Storage {
                 !["off", "not_built", "not_needed", "not_possible", "not_connected", "not_read", "failed"].contains(
                     source["state"] as? String ?? "")
             else { return false }
-            if item.path == path { return item.role == "hot copy" ? role == "hot" : ["pack", "more"].contains(role) }
-            guard (item.path as NSString).deletingLastPathComponent == path else { return false }
-            if item.role == "hot copy" {
-                return ["hot", "more"].contains(role) && ["mirror.json", PackStore.furtherCopyFolder].contains(item.name)
-            }
-            return ["pack", "more"].contains(role) && item.name == "pack.json"
+            return item.role == "hot copy" && item.path == path && role == "hot"
         }
         return active ? "active" : "retained"
     }
@@ -682,8 +586,7 @@ enum Storage {
 
     /// Checks moving `item` into `folder` before anything is written: the folder is one the folder browser shows, not
     /// inside the item, without an item of that name, and (unless every part is only renamed on its drive) with the room
-    /// `Models.conversionNeeds` counts: the bytes and 10 GB kept free. A pack does not go to the hot copy's folder, which
-    /// holds the hot copy alone.
+    /// `Models.conversionNeeds` counts: the bytes and 10 GB kept free.
     static func plan(_ item: Item, to asked: String, settings: Settings, items: [Item]) throws -> Move {
         guard item.move != nil, item.readable else {
             throw ServingFailure(
@@ -699,11 +602,8 @@ enum Storage {
         guard Folders.root(of: folder, Folders.roots(settings)) != nil else {
             throw ServingFailure("Items move into a drive, your home folder or Origami's folders only", status: 403)
         }
-        if item.move == "pack", folder == settings.hotCopyDir.map({ resolved($0.path) }) {
-            throw ServingFailure("The hot copy's folder holds the hot copy alone; choose another folder for a pack")
-        }
         let pairs = item.pieces.map { Part(from: $0.from, to: folder + "/" + $0.to) }
-        // What it holds of Origami's (a store, the data or prompts folder, another model) would leave where it is named.
+        // What it holds of Origami's (a copy place, the data or prompts folder, another model) would leave where it is named.
         let held =
             items.filter { $0.path != item.path && !$0.unused && !$0.kept }
             .flatMap { other in other.pieces.map { other.readable ? resolved($0.from) : $0.from } }
@@ -934,8 +834,7 @@ enum Storage {
         } catch { return " Not carried over yet: \(error)." }
     }
 
-    /// What names the item's new place: the registry entry, the `model` setting, the stores (a pack's folder joins them)
-    /// or `context_dir`.
+    /// What names the item's new place: the registry entry, the `model` setting or `context_dir`.
     private static func update(_ move: Move, settings: Settings) throws {
         let item = move.item
         let moved = move.folder + "/" + (item.path as NSString).lastPathComponent
@@ -962,11 +861,6 @@ enum Storage {
             }
         case "setting":
             try Settings.write(["model": moved], to: settings.configFile)
-        case "pack":
-            guard !settings.stores.contains(where: { $0.path == move.folder }), move.folder != settings.homeStore.path else { return }
-            remember(settings)
-            var changed = settings
-            try changed.changeStores { $0.append(.init(path: move.folder)) }
         case "hot":
             // The place that holds it follows it; a copy in a folder no longer used changes no setting.
             var target = try owner(item, settings: settings)
@@ -990,10 +884,7 @@ enum Storage {
 
     private static func message(_ move: Move, settings: Settings) -> String {
         "Moved \(move.item.name) to \(move.folder)."
-            + (move.item.move == "pack" && !settings.stores.contains(where: { $0.path == move.folder })
-                && move.folder != settings.homeStore.path
-                ? " That folder is now one of the stores."
-                : move.item.move == "prompts" ? " Saved prompts and long contexts are kept there now." : "")
+            + (move.item.move == "prompts" ? " Saved prompts and long contexts are kept there now." : "")
     }
 
     /// Per file under `path` (links followed, as `copy` reads them): its size, modification time and inode.
@@ -1158,48 +1049,14 @@ enum Storage {
                 kept.append("\(part.from) (\(left.joined(separator: ", ")))")
             }
         }
-        let going = deletes(item).filter { !item.pieces.map(\.from).contains($0) }
-        for file in going where FileManager.default.fileExists(atPath: file) { try FileManager.default.removeItem(atPath: file) }
-        let staying = item.elsewhere.filter { item.sharedWith[$0] != nil }
         if item.role == "model" { try forget(item, settings: settings) }
         return "Deleted " + item.name
-            + (going.isEmpty ? "" : " and " + going.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))
             + (kept.isEmpty ? "" : "; kept its folder for the other files in it: " + kept.joined(separator: "; "))
-            + staying.map { "; kept \($0): \(item.sharedWith[$0]!) reads it too" }.joined()
     }
     /// The files of a model's parts, a folder's by name.
     private static func weightFiles(_ parts: [Part]) -> [URL] {
         parts.flatMap { part in isFolder(part.from) ? modelFiles(part.from).map { part.from + "/" + $0 } : [part.from] }
             .map { URL(fileURLWithPath: $0) }
-    }
-    /// What deleting `item` removes: its own paths, then each experts file elsewhere that no other model reads.
-    static func deletes(_ item: Item) -> [String] {
-        item.pieces.map(\.from) + (item.role == "model" ? item.elsewhere.filter { item.sharedWith[$0] == nil } : [])
-    }
-
-    /// The GGUF files outside the Qwen folder `folder` its routed experts are read from (`gguf-experts.json`), and the
-    /// bytes read of them: each bank's experts as the manifest records them, else the files' sizes; nil for none.
-    static func expertsElsewhere(_ folder: String) -> (files: [String], bytes: UInt64)? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: folder + "/" + GGUFExperts.file)), data.count <= 1 << 20,
-            let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-            let listed = root["files"] as? [[String: Any]]
-        else { return nil }
-        let inside = [folder, resolved(folder)].map { URL(fileURLWithPath: $0).standardizedFileURL.path + "/" }
-        let outside = listed.filter { file in
-            (file["path"] as? String).map { path in !inside.contains { URL(fileURLWithPath: path).standardizedFileURL.path.hasPrefix($0) } }
-                ?? false
-        }
-        guard !outside.isEmpty else { return nil }
-        let files = outside.compactMap { $0["path"] as? String }
-        func number(_ value: Any?) -> UInt64 { (value as? NSNumber)?.uint64Value ?? 0 }
-        let banks = (root["layers"] as? [[String: Any]] ?? []).flatMap { layer in
-            ["gate", "up", "down"].compactMap { layer[$0] as? [String: Any] }
-        }
-        let read = banks.filter { files.contains($0["path"] as? String ?? "") }.reduce(UInt64(0)) {
-            $0 + number($1["expert_bytes"]) * number(root["experts"])
-        }
-        let whole = outside.reduce(UInt64(0)) { $0 + number($1["size"]) }
-        return (files, read > 0 && read <= whole ? read : whole)
     }
     /// The files of the model in `folder`: its GGUF parts, or its safetensors shards (from the index) and the files that
     /// describe it (config, tokenizer, template, licence, Origami's own records, those a download fetched).
@@ -1212,7 +1069,7 @@ enum Storage {
             "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
             "added_tokens.json", "chat_template.jinja", "chat_template.json", "preprocessor_config.json", "processor_config.json",
             "video_preprocessor_config.json", "merges.txt", "vocab.json", "LICENSE", "model.safetensors",
-            "model.safetensors.index.json", "origami-model.json", "download-provenance.json", ".origami-download.json", GGUFExperts.file,
+            "model.safetensors.index.json", "origami-model.json", "download-provenance.json", ".origami-download.json", "gguf-experts.json",
         ]
         let json = { (name: String) in
             (try? Data(contentsOf: url.appendingPathComponent(name))).flatMap {
@@ -1233,10 +1090,14 @@ enum Storage {
     /// The hot copy place that holds `item`: the index of its `hot_copy_more` entry, -1 for the first place (`hot_copy_dir`,
     /// a store, the data folder), nil for none (a folder no longer used).
     private static func place(_ item: Item, settings: Settings) -> Int? {
-        guard let part = item.pieces.first, part.from.hasSuffix("/" + part.to) else { return nil }
+        guard let part = item.pieces.first else { return nil }
+        guard part.from.hasSuffix("/" + part.to) else {
+            // Without a hot_copy_dir the copy is in the data folder's `family/<key>`, not a place's `family-<key>`.
+            return settings.hotCopyDir == nil && part.from.hasPrefix(settings.dataDir.path + "/family/") ? -1 : nil
+        }
         let folder = resolved(String(part.from.dropLast(part.to.count + 1)))
         if let index = settings.hotCopyMore.firstIndex(where: { resolved($0.folder.path) == folder }) { return index }
-        let first = settings.storeFolders.map { resolved($0.path) } + [resolved(settings.dataDir.appendingPathComponent("family").path)]
+        let first = settings.storeFolders.map { resolved($0.path) }
         return first.contains { folder == $0 || folder.hasPrefix($0 + "/") } ? -1 : nil
     }
     static func forget(_ item: Item, settings: Settings) throws {
@@ -1247,7 +1108,7 @@ enum Storage {
             entries.removeAll { entry in removed.contains { NSDictionary(dictionary: $0).isEqual(to: entry) } }
             return removed
         }
-        // A Qwen low-bit variant's generated folder (links and two small files) goes with it, as `origami model remove`
+        // An earlier version's low-bit Qwen variant (a generated folder: links and two small files) goes with it, as `origami model remove`
         // does; the links' targets, the base's files and the experts file, stay.
         for entry in removed where entry["base"] != nil {
             if let path = entry["path"] as? String, ExpertVariant.owns(path, settings: settings) {
@@ -1272,21 +1133,21 @@ enum Storage {
             throw ServingFailure("Choose an existing model on this host")
         }
         let url = URL(fileURLWithPath: real)
+        guard Models.isGGUF(real) else { throw ServingFailure(Models.notGGUF(url.lastPathComponent)) }
         let report = try ModelCompatibility.check(local: url)
         guard report.verdict == .runs else { throw ServingFailure("That location does not contain a supported model") }
         let entries = try ModelRegistry.entries(settings)
         guard let index = entries.firstIndex(where: { $0["name"] as? String == item.model }) else {
             throw ServingFailure("Add this model to the library first")
         }
-        let manifest = entries[index]["manifest"] as? [String: Any]
-        guard sameQwen(manifest, at: url) else { throw ServingFailure("This is a different model; add it separately") }
+        if let why = ModelRegistry.refusal(entries[index]) { throw ServingFailure(why) }
         if let family = entries[index]["family"] as? String, let gguf = try? GGUFSource(url),
             ModelFamily.detect(gguf: gguf.metadata)?.rawValue != family
         {
             throw ServingFailure("This location holds a different model family")
         }
-        // What is keyed on the identity it had (its fingerprint or key as recorded) moves to the identity it has here.
-        if let old = (manifest?["fingerprint"] ?? entries[index]["key"]) as? String {
+        // What is keyed on the identity it had (its key as recorded) moves to the identity it has here.
+        if let old = entries[index]["key"] as? String {
             var probe = settings
             probe.model = item.model
             _ = try Refresh.rebind(url, before: old, relatedBefore: [:], settings: probe)
@@ -1303,24 +1164,13 @@ enum Storage {
         }
         return "Location updated"
     }
-    /// Whether the Qwen model at `url` is the one `manifest` (its registry entry's) describes. The fingerprint binds each
-    /// file's path: the same model elsewhere is known by what does not (its config, index and shard sizes, as
-    /// `earlierFingerprint` hashes them), else by the size and shape `model add` recorded. True without a fingerprint.
-    static func sameQwen(_ manifest: [String: Any]?, at url: URL) -> Bool {
-        guard manifest?["fingerprint"] != nil else { return true }
-        if let earlier = manifest?["earlier_fingerprint"] as? String { return ModelSource.earlierFingerprint(directory: url) == earlier }
-        let shape = { (all: [String: Any]?) in (all ?? [:]).filter { ["bytes", "shards", "model_type"].contains($0.key) } }
-        let report = shape((try? Diagnostics.inspectReport(url))?.report)
-        return report.count == 3 && NSDictionary(dictionary: report).isEqual(to: shape(manifest))
-    }
-
     // MARK: what Origami remembers
 
-    /// The folders `stores`, `hot_copy_dir` and `context_dir` named before (newest last), which the map also reads for
+    /// The folders `hot_copy_dir`, `context_dir` and an earlier version's `stores` named before (newest last), which the map also reads for
     /// what Origami left there. Called before any of them changes.
     static func remember(_ settings: Settings) {
         let now =
-            settings.stores.map(\.path) + [settings.hotCopyDir?.path, settings.promptCacheRoot.path].compactMap { $0 }
+            settings.storeFolders.map(\.path) + [settings.promptCacheRoot.path]
             + settings.hotCopyMore.map(\.folder.path)
         let all = unique(list(settings, "former-folders.json") + now)
         try? save(settings, "former-folders.json", all)
@@ -1352,7 +1202,7 @@ enum Storage {
 
     // MARK: files
 
-    /// Origami's own folders (the data and models folders, the settings file, the stores and hot copy's folder, the saved
+    /// Origami's own folders (the data and models folders, the settings file, the hot copies' folders, the saved
     /// prompts'), resolved: what holds one is neither moved nor removed.
     private static func ownFolders(_ settings: Settings) -> [String] {
         ([settings.dataDir, settings.modelsDir, settings.configFile, settings.promptCacheRoot] + settings.storeFolders).map(\.path).filter(
@@ -1513,9 +1363,7 @@ extension Storage {
                     return (try? GGUFSource(URL(fileURLWithPath: path))).flatMap { ModelFamily.detect(gguf: $0.metadata)?.rawValue }
                         .map { family == nil || $0 == family } ?? false
                 }
-                let manifest = entry?["manifest"] as? [String: Any]
-                return FileManager.default.fileExists(atPath: path + "/config.json")
-                    && (setting == "model" || manifest?["fingerprint"] != nil && sameQwen(manifest, at: URL(fileURLWithPath: path)))
+                return false  // an MLX folder: followed by its drive's UUID only
             }
             if setting == "context_dir" { return !prompts(path, unused: false).isEmpty }
             return !Commands.origamiFolders(in: URL(fileURLWithPath: path)).isEmpty

@@ -29,7 +29,3 @@ public enum ServingPrompt {
         return try tokenizer.encodeNormalized(messages, tools: request.tools, reasoningEffort: request.reasoningEffort)
     }
 }
-
-extension NativeServingBackend: ServingPromptCounting {
-    public func promptTokens(_ request: ServingRequest) throws -> Int { try ServingPrompt.encode(request, tokenizer: tokenizer).count }
-}

@@ -45,7 +45,8 @@ package enum FamilySupport {
                     byteLevel,
                 ],
             ]
-        case "qwen35":  // the prompt reader's (`PromptReader`): Qwen3.5 counts combining marks as letters, digits one by one
+        // Qwen's (`qwen35` also the prompt reader's): from Qwen3.5 on it counts combining marks as letters, digits one by one.
+        case "qwen35", "qwen4":
             return [
                 "type": "Sequence",
                 "pretokenizers": [
@@ -76,11 +77,15 @@ package enum FamilySupport {
     /// tokenizer.json sets it, as llama.cpp does for them); DeepSeek's and o200k's do not.
     static func ignoreMerges(_ name: String) -> Bool { ["glm4", "llama-bpe", "llama3", "tekken-num3"].contains(name) }
 
-    /// End-of-turn tokens: the GGUF's eos, eot and eom ids.
+    /// The Unicode normalizer the tokenizer applies first: Qwen's reads text in NFC (a GGUF does not say so).
+    static func normalizer(_ name: String) -> Any { ["qwen35", "qwen4"].contains(name) ? ["type": "NFC"] : NSNull() }
+
+    /// End-of-turn tokens: the GGUF's eos, eot and eom ids; Qwen also ends at `<|endoftext|>`, which its GGUFs name only
+    /// as padding.
     package static func stopTokens(_ gguf: GGUFSource) -> Set<Int> {
-        Set(
-            ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
-                .compactMap { gguf.metadata[$0]?.integer.map(Int.init) })
+        var keys = ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"]
+        if gguf.metadata["general.architecture"] == .string("qwen4exp") { keys.append("tokenizer.ggml.padding_token_id") }
+        return Set(keys.compactMap { gguf.metadata[$0]?.integer.map(Int.init) })
     }
 
     /// Writes the support files into `folder` (created; `key` names it by the GGUF's header identity); returns the folder.
@@ -133,7 +138,7 @@ package enum FamilySupport {
             gguf.metadata[key]?.integer.flatMap { id in (0..<Int64(tokens.count)).contains(id) ? tokens[Int(id)] : nil }
         }
         let tokenizer: [String: Any] = [
-            "version": "1.0", "truncation": NSNull(), "padding": NSNull(), "added_tokens": added, "normalizer": NSNull(),
+            "version": "1.0", "truncation": NSNull(), "padding": NSNull(), "added_tokens": added, "normalizer": normalizer(pre),
             "pre_tokenizer": preTokenizer,
             "post_processor": ["type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true],
             "decoder": ["type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true],

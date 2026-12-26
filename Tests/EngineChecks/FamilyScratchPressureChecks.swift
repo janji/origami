@@ -13,11 +13,11 @@ func familyScratchPressureRecovery() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-scratch-pressure-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let settings = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
+    let settings = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
     FamilyExperts.slabBytes = 1
-    FamilySlabStorage.wire = { _, _ in false }
-    FamilySlabStorage.unwire = { _, _ in true }
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = settings }
+    ExpertSlabStorage.wire = { _, _ in false }
+    ExpertSlabStorage.unwire = { _, _ in true }
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = settings }
     let page = UInt64(try FamilyRunner.scratchLength(1))
     for family in [ModelFamily.glm, .deepseek] {
         // Automatic mode skips real-process footprint sampling; the separate physical-denial check below
@@ -154,11 +154,11 @@ func familyScratchRetirementRecheck() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-scratch-retirement-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let settings = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
+    let settings = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
     FamilyExperts.slabBytes = 1
-    FamilySlabStorage.wire = { _, _ in false }
-    FamilySlabStorage.unwire = { _, _ in true }
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = settings }
+    ExpertSlabStorage.wire = { _, _ in false }
+    ExpertSlabStorage.unwire = { _, _ in true }
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = settings }
     let page = UInt64(try FamilyRunner.scratchLength(1))
     // The large LIMIT lets ordinary tiny expert allocations admit against the real check-process footprint;
     // no large buffer is allocated. Only prepareScratch receives the synthetic physical-pressure samples.

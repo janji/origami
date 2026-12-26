@@ -64,7 +64,7 @@ private func safetensors(_ header: String, length: UInt64? = nil, body: Data = D
     return b.data
 }
 
-/// Safetensors headers S1–S18 (`ModelSource.header` and the converter's shard names).
+/// Safetensors headers S1–S18 (`ModelSource.header`).
 func malformedSafetensorsHeaders() throws {
     let root = CheckFixtures.scratch.appendingPathComponent("malformed-st-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -131,37 +131,9 @@ func malformedSafetensorsHeaders() throws {
     // writer raised an uncatchable exception on.
     let infinite = try JSONSerialization.jsonObject(with: Data(#"{"model_type":"qwen4_exp","rope_theta":-1e400}"#.utf8)) as! [String: Any]
     try refuses("S19", "number out of range") { _ = try ModelSource.configJSON(infinite) }
-    // S17: an index naming a shard outside the folder is refused before anything is opened.
-    let source = root.appendingPathComponent("source", isDirectory: true)
-    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
-    try FileManager.default.copyItem(
-        at: CheckFixtures.file("models/official-bf16/config.json"), to: source.appendingPathComponent("config.json"))
-    try safetensors(
-        "{\"model.language_model.norm.weight\":{\"dtype\":\"BF16\",\"shape\":[8],\"data_offsets\":[0,16]}}", body: Data(count: 16)
-    )
-    .write(to: root.appendingPathComponent("x.safetensors"))
-    // A ModelOpt (NVFP4) config served as it is says how to convert it.
-    var modelopt = try JSONSerialization.jsonObject(with: Data(contentsOf: source.appendingPathComponent("config.json"))) as! [String: Any]
-    modelopt["quantization_config"] = ["quant_method": "modelopt"]
-    try refuses("A ModelOpt config", "NVFP4 (ModelOpt) release; `origami model add") {
-        try ModelContract.validate(config: JSONSerialization.data(withJSONObject: modelopt))
-    }
-    // A matrix with a zero dimension would size the converter's row blocks by zero.
-    try safetensors(
-        "{\"model.language_model.layers.0.linear_attn.in_proj_z.weight\":{\"dtype\":\"BF16\",\"shape\":[4,0],\"data_offsets\":[0,0]}}"
-    )
-    .write(to: source.appendingPathComponent("model.safetensors"))
-    try refuses("A zero-width matrix", "does not split into rows of groups") {
-        _ = try CheckpointConverter(source: source, checkContract: false)
-    }
-    for name in ["../x.safetensors", ".hidden.safetensors", ""] {
-        try JSONSerialization.data(withJSONObject: ["weight_map": ["model.language_model.norm.weight": name]])
-            .write(to: source.appendingPathComponent("model.safetensors.index.json"))
-        try refuses("S17 \(name)", "names a shard outside the folder") { _ = try CheckpointConverter(source: source) }
-    }
 }
 
-/// GGUF headers G1–G17 (`GGUFSource` and the GGUF converter's geometry).
+/// GGUF headers G1–G17 (`GGUFSource`).
 func malformedGGUFHeaders() throws {
     let root = CheckFixtures.scratch.appendingPathComponent("malformed-gguf-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -277,15 +249,14 @@ func malformedGGUFHeaders() throws {
     try refuses("G14", "rows of 640 values, not whole Q4_K blocks of 256") {
         _ = try read("g14", gguf(tensors: 1, kvs: 0, body: Data(count: 5 * 144)) { $0.tensor("t", [2, 640], type: 12) })
     }
-    // G15: an unknown type is kept as it is and named by the conversion check.
+    // G15: an unknown type is kept as it is and named by the compatibility check.
     let g15 = try read(
         "g15",
         gguf(tensors: 1, kvs: 1, body: Data(count: 32)) {
             $0.kv("general.architecture", string: "qwen4exp")
             $0.tensor("t", [4], type: 99)
         })
-    try demand(
-        CheckpointConverter.ggufProblem(g15)?.contains("type 99") == true, "G15: \(CheckpointConverter.ggufProblem(g15) ?? "no problem")")
+    try demand(g15.tensors["t"]?.type == 99, "G15: \(String(describing: g15.tensors["t"]))")
     // G16: a split set with a part missing.
     let split = root.appendingPathComponent("split", isDirectory: true)
     try FileManager.default.createDirectory(at: split, withIntermediateDirectories: true)
@@ -294,195 +265,6 @@ func malformedGGUFHeaders() throws {
     }
     try refuses("G16", "has 2 of its 3 parts") { _ = try GGUFSource(split.appendingPathComponent("m-00001-of-00003.gguf")) }
 
-    // G17: geometry from metadata that the tensors do not have. One key head of one state, one value head of one,
-    // hyper-connection rank 8 with 4 streams, while hc_attn_down_inject has only 4 rows.
-    let support = root.appendingPathComponent("support", isDirectory: true)
-    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-    try JSONSerialization.data(withJSONObject: ["text_config": ["num_hidden_layers": 1, "hidden_size": 4, "num_experts": 2]])
-        .write(to: support.appendingPathComponent("config.json"))
-    func model(_ name: String, timeStepRank: UInt32) throws -> GGUFSource {
-        let scalars: [(String, UInt32)] = [
-            ("ssm.group_count", 1), ("ssm.time_step_rank", timeStepRank), ("ssm.state_size", 1), ("ssm.inner_size", 1),
-            ("full_attention_interval", 4), ("hyper_connection.low_rank", 8), ("hyper_connection.count", 4), ("block_count", 1),
-            ("embedding_length", 4), ("expert_count", 2),
-        ]
-        let tensors: [(String, [UInt64])] = [
-            ("blk.0.ssm_conv1d.weight", [3, 4]), ("blk.0.hc_attn_norm.weight", [16]), ("blk.0.hc_attn_down_inject.weight", [4, 16]),
-        ]
-        var body = Data()
-        var offsets: [UInt64] = []
-        for (_, shape) in tensors {
-            offsets.append(UInt64(body.count))
-            body.append(Data(count: Int(shape.reduce(4, *) + 31) / 32 * 32))
-        }
-        return try read(
-            name,
-            gguf(tensors: UInt64(tensors.count), kvs: UInt64(scalars.count + 1), body: body) { b in
-                b.kv("general.architecture", string: "qwen4exp")
-                for (key, value) in scalars { b.kv("qwen4exp." + key, u32: value) }
-                for (index, (name, shape)) in tensors.enumerated() { b.tensor(name, shape, offset: offsets[index]) }
-            })
-    }
-    try refuses("G17 rank 0", "usable qwen4exp.ssm.time_step_rank") {
-        _ = try CheckpointConverter(gguf: model("g17a", timeStepRank: 0), support: support, checkContract: false)
-    }
-    try refuses("G17 rows", "has no rows 0..<8") {
-        _ = try CheckpointConverter(gguf: model("g17b", timeStepRank: 1), support: support, checkContract: false)
-    }
-}
-
-/// The MTP head file (opt-in speculation) is untrusted too: an expert bank that is not 512 records of the 4-bit
-/// layout is refused before anything is reserved or copied, a matrix of the wrong rank is refused, and a failed load
-/// returns its ledger charge.
-func malformedMTPHead() throws {
-    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let root = CheckFixtures.scratch.appendingPathComponent("malformed-mtp-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    let ledger = try MemoryLedger(ceiling: 4_000_000_000, transientMargin: 1)
-    /// The nine expert banks at their real sizes (a sparse file: nothing reads them before the refusals) and a 1-D
-    /// `fc_embedding`; `scalesShape` replaces the shape of the gate projection's scales.
-    func head(_ name: String, scalesShape: [Int]) throws -> URL {
-        var header: [String: Any] = [:]
-        var offset = 0
-        func put(_ tensor: String, _ dtype: String, _ shape: [Int], _ bytes: Int) {
-            header["language_model.mtp." + tensor] = ["dtype": dtype, "shape": shape, "data_offsets": [offset, offset + bytes]]
-            offset += bytes
-        }
-        put("fc_embedding.weight", "BF16", [2560], 5120)
-        for projection in ["gate_proj", "up_proj", "down_proj"] {
-            let bank = "layers.0.mlp.switch_mlp.\(projection)."
-            put(bank + "weight", "U32", [512, 640, 320], 512 * 819_200)
-            put(bank + "scales", "BF16", projection == "gate_proj" ? scalesShape : [512, 640, 40], 512 * 51_200)
-            put(bank + "biases", "BF16", [512, 640, 40], 512 * 51_200)
-        }
-        let json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
-        let url = root.appendingPathComponent(name)
-        var length = UInt64(json.count).littleEndian
-        try (Data(bytes: &length, count: 8) + json).write(to: url)
-        let handle = try FileHandle(forWritingTo: url)
-        try handle.truncate(atOffset: UInt64(8 + json.count + offset))
-        try handle.close()
-        return url
-    }
-    try refuses("MTP bank of one row", "has no MTP head in the 4-bit group-64 MLX layout") {
-        _ = try MTPHead(file: head("bank.safetensors", scalesShape: [1, 13_107_200]), device: device, ledger: ledger)
-    }
-    try demand(ledger.snapshot().reserved == 0, "MTP: a refused bank reserved memory")
-    try refuses("MTP 1-D matrix", "lacks the matrix fc_embedding") {
-        _ = try MTPHead(file: head("vector.safetensors", scalesShape: [512, 640, 40]), device: device, ledger: ledger)
-    }
-    try demand(ledger.snapshot().reserved == 0, "MTP: a failed load kept its ledger charge")
-}
-
-/// Conversion from a Hugging Face cache snapshot of an F32/F16 checkpoint: shards and small files behind relative
-/// symlinks convert and are copied as files; F16/F32 floats are written as bf16 (1 + w for the zero-centred norms,
-/// not for vision); I32 tensors keep 4 bytes per value; other weight formats and partial downloads stay behind; the
-/// manifest names the folder, not its path; the identity follows the shards' modification times; a folder that is not
-/// an Origami conversion is never replaced, an earlier conversion is.
-func converterSourcesAndDestination() throws {
-    let fm = FileManager.default
-    let root = CheckFixtures.scratch.appendingPathComponent("converter-sources-\(UUID().uuidString)", isDirectory: true)
-    defer { try? fm.removeItem(at: root) }
-    let blobs = root.appendingPathComponent("blobs", isDirectory: true)
-    let snapshot = root.appendingPathComponent("snapshot", isDirectory: true)
-    for folder in [blobs, snapshot] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
-    let floats = (0..<256).map { Float($0 % 37) / 16 - 1 }
-    let half = (0..<32).map { Float16(Float($0) / 8 - 2) }
-    var header: [String: Any] = [:]
-    var body = Data()
-    func put(_ name: String, _ dtype: String, _ shape: [Int], _ data: Data) {
-        header[name] = ["dtype": dtype, "shape": shape, "data_offsets": [body.count, body.count + data.count]]
-        body.append(data)
-    }
-    let l = "model.language_model.layers."
-    put(l + "3.self_attn.q_norm.weight", "F32", [8], Array(floats[0..<8]).withUnsafeBytes { Data($0) })
-    put(l + "0.linear_attn.conv1d.weight", "F16", [8, 1, 4], half.withUnsafeBytes { Data($0) })
-    put(l + "0.mlp.gate.weight", "F32", [4, 64], floats.withUnsafeBytes { Data($0) })
-    put(l + "0.linear_attn.in_proj_z.weight", "F32", [4, 64], floats.withUnsafeBytes { Data($0) })
-    put(l + "1.ple.ple_embedding.layer_multipliers", "I32", [3], [Int32(7), -9, 123_456_789].withUnsafeBytes { Data($0) })
-    put("model.visual.blocks.0.norm1.weight", "F32", [8], Array(floats[8..<16]).withUnsafeBytes { Data($0) })
-    let json = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
-    var length = UInt64(json.count).littleEndian
-    try (Data(bytes: &length, count: 8) + json + body).write(to: blobs.appendingPathComponent("weights"))
-    try fm.copyItem(at: CheckFixtures.file("models/official-bf16/config.json"), to: blobs.appendingPathComponent("config"))
-    try Data("{\"t\":1}".utf8).write(to: blobs.appendingPathComponent("tokenizer"))
-    for (name, blob) in [("model.safetensors", "weights"), ("config.json", "config"), ("tokenizer.json", "tokenizer")] {
-        try fm.createSymbolicLink(atPath: snapshot.appendingPathComponent(name).path, withDestinationPath: "../blobs/" + blob)
-    }
-    for name in ["README.md", "pytorch_model.bin", "model-00002.safetensors.part", "optimizer.pt"] {
-        try Data("x".utf8).write(to: snapshot.appendingPathComponent(name))
-    }
-    let converter = try CheckpointConverter(source: snapshot, checkContract: false)
-    let destination = root.appendingPathComponent("converted", isDirectory: true)
-    // A folder that is not an Origami conversion is refused, untouched.
-    try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-    try Data("mine".utf8).write(to: destination.appendingPathComponent("notes.txt"))
-    try refuses("A user's folder as destination", "is not an Origami conversion", code: "destination_exists") {
-        try converter.convert(to: destination)
-    }
-    try demand(fm.fileExists(atPath: destination.appendingPathComponent("notes.txt").path), "The converter touched a folder it refused")
-    try fm.removeItem(at: destination)
-    try converter.convert(to: destination)
-    try converter.convert(to: destination)  // an earlier conversion is replaced
-
-    let copied = Set(try fm.contentsOfDirectory(atPath: destination.path))
-    try demand(
-        copied == [
-            "config.json", "model.safetensors", "model.safetensors.index.json", "origami-model.json", "README.md", "tokenizer.json",
-        ],
-        "Converted folder holds \(copied.sorted())")
-    try demand(
-        (try fm.attributesOfItem(atPath: destination.appendingPathComponent("tokenizer.json").path))[.type] as? FileAttributeType
-            == .typeRegular
-            && (try Data(contentsOf: destination.appendingPathComponent("tokenizer.json"))) == Data("{\"t\":1}".utf8),
-        "tokenizer.json was copied as a link")
-    let manifest =
-        try JSONSerialization.jsonObject(with: Data(contentsOf: destination.appendingPathComponent("origami-model.json"))) as? [String: Any]
-    try demand(
-        manifest?["converted_from"] as? String == "snapshot", "origami-model.json records \(manifest?["converted_from"] ?? "nothing")")
-
-    let url = destination.appendingPathComponent("model.safetensors")
-    let file = try Data(contentsOf: url)
-    let spans = try ModelSource.header(of: url, file: "model.safetensors")
-    func bytes(_ name: String) throws -> Data {
-        guard let span = spans[name] else { throw EngineError("Converter: no \(name) among \(spans.keys.sorted())") }
-        return file.subdata(in: Int(span.offset)..<Int(span.offset + span.length))
-    }
-    func bf16(_ values: [Float]) -> Data { values.map(BF16.encode).withUnsafeBytes { Data($0) } }
-    let o = "language_model.model.layers."
-    try demand(try bytes(o + "3.self_attn.q_norm.weight") == bf16(floats[0..<8].map { $0 + 1 }), "F32 q_norm is not bf16(1 + w)")
-    try demand(
-        spans[o + "0.linear_attn.conv1d.weight"]?.dtype == "BF16" && spans[o + "0.linear_attn.conv1d.weight"]?.shape == [8, 4, 1]
-            && (try bytes(o + "0.linear_attn.conv1d.weight")) == bf16(half.map { Float($0) }), "F16 conv kernel")
-    try demand(try bytes(o + "0.mlp.gate.weight") == bf16(floats), "F32 router is not bf16")
-    try demand(try bytes("vision_tower.blocks.0.norm1.weight") == bf16(Array(floats[8..<16])), "F32 vision norm changed beyond bf16")
-    try demand(
-        try bytes(o + "1.ple.ple_embedding.layer_multipliers") == [Int32(7), -9, 123_456_789].withUnsafeBytes { Data($0) },
-        "I32 tensor bytes")
-    var codes = [UInt32](repeating: 0, count: 32)
-    var scales = [UInt16](repeating: 0, count: 4)
-    var biases = scales
-    floats.withUnsafeBytes { raw in
-        codes.withUnsafeMutableBufferPointer { c in
-            scales.withUnsafeMutableBufferPointer { s in
-                biases.withUnsafeMutableBufferPointer { b in
-                    CheckpointConverter.quantize(
-                        raw.baseAddress!, dtype: "F32", rows: 4, columns: 64, group: 64, codes: c.baseAddress!, scales: s.baseAddress!,
-                        biases: b.baseAddress!)
-                }
-            }
-        }
-    }
-    try demand(
-        try bytes(o + "0.linear_attn.in_proj_z.weight") == codes.withUnsafeBytes { Data($0) }
-            && bytes(o + "0.linear_attn.in_proj_z.scales") == scales.withUnsafeBytes { Data($0) }, "F32 matrix quantization")
-
-    // The same names and sizes saved again: another identity.
-    try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: blobs.appendingPathComponent("weights").path)
-    try demand(
-        try CheckpointConverter(source: snapshot, checkContract: false).identity != converter.identity,
-        "A shard saved again kept the conversion identity")
 }
 
 /// A folder whose chat template lives only in tokenizer_config.json loads with that template, under the same identity

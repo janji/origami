@@ -10,7 +10,7 @@ search; there are no line numbers.
 
 1. [What Origami is](#1-what-origami-is)
 2. [Source map](#2-source-map)
-3. [The model](#3-the-model)
+3. [Qwen3.8-Flash-Next](#3-qwen38-flash-next)
 4. [Weights and formats](#4-weights-and-formats)
 5. [The life of a request](#5-the-life-of-a-request)
 6. [Expert streaming](#6-expert-streaming)
@@ -28,66 +28,39 @@ search; there are no line numbers.
 ## 1. What Origami is
 
 Origami is one native macOS binary (Swift and Metal, no Python, no MLX at run time) that serves
-mixture-of-experts models through an OpenAI-compatible HTTP server on `127.0.0.1`. Version 3.0 serves three, one at
-a time: Qwen3.8-Flash-Next on its own engine (the "Qwen engine", which most of this document describes), and
-GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs on a shared "family engine" (section 4, Family engines).
-Qwen3.8-Flash-Next is a 104 GB mixture-of-experts checkpoint. Origami runs it on Apple-silicon Macs with 24 GB of
-memory or more.
+mixture-of-experts models through an OpenAI-compatible HTTP server on `127.0.0.1`. It serves four families, one model at
+a time, all from GGUF files and all on one engine (section 4, "Family engines": the name dates from when Qwen had one of its own):
+Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk (Mistral 5 Nano and Flash). Qwen's own engine, which read
+MLX folders, was removed in 3.7.0.
 
-**The core idea.** Most of the model's bytes are experts, and each token uses few of them:
-
-| Part | On disk (4-bit, group 64) | Used per token | Where it lives |
-|---|---|---|---|
-| Routed experts: 48 layers × 512, top 10 per layer | 24,576 records × 2,764,800 B ≈ 68 GB | 480 records ≈ 1.3 GB | on SSD; an expert cache in memory holds as many as fit |
-| PLE n-gram table (layer 1) | 320,001,536 rows × 100 B ≈ 32 GB | 16 rows | on SSD, read row by row |
-| Token embedding table | ≈ 0.36 GB | one row | read row by row |
-| Dense weights: attention, linear attention, hyper-connections, shared experts, router, LM head | ≈ 3 GB | all of it | resident in Metal buffers |
-| Vision tower | ≈ 0.9 GB (bf16) | only for images | loaded for one image request, then released |
-
-The dense weights are touched by every token, so they stay resident (`ResidentTensorCache`, about 2.6 GB of raw
-quantized words; `ResidentFloatTensorCache`, about 0.4 GB of FP32 copies of the small float matrices). Everything else
-is streamed: experts are read into a cache of slots, the PLE and embedding rows are read per token. Expert use is
+**The core idea.** Most of a model's bytes are experts, and each token uses few of them: Qwen routes 10 of 512 in each of
+48 layers. The dense weights are touched by every token, so they stay in memory. Everything else is streamed: experts are read
+into a cache of slots, the rows of an n-gram table (Qwen's PLE, DeepSeek's Engram) are read per token. Expert use is
 skewed and repeats from token to token, so the cache, prediction of the next layer's experts and read-ahead turn most
-of the 1.3 GB per token into cache hits. The remaining misses are read from the drives at the rate the SSDs allow.
-
-```mermaid
-flowchart LR
-  C[client] -->|HTTP, 127.0.0.1| S[LocalHTTPServer]
-  S --> B[NativeServingBackend]
-  B --> D[GenerationDriver]
-  D --> E[SerialExecutor]
-  E -->|dense layers| R[(resident weights)]
-  E -->|experts| X[ExpertExecution + ExpertCache]
-  X -->|misses| L[SourceExpertLoader + IOScheduler]
-  L --> M[(model folder: safetensors)]
-  L --> H[(hot copy)]
-  L --> P[(packs and copies on other drives)]
-  D --> PC[(prompt cache on disk)]
-```
+of a token's experts into cache hits. The remaining misses are read from the drives at the rate the SSDs allow.
 
 **Principles that shape the code.**
 
 - **Exact by default.** In exact mode a temperature-0 reply is deterministic and byte-identical across builds that
-  keep the arithmetic. Every GPU kernel reproduces a pinned reference schedule bit for bit (section 12). Speed work
-  that changes rounding is a separate, labelled switch.
-- **One request at a time.** One generation owns the executor and the GPU. Others queue (section 10).
+  keep the arithmetic (section 12). Speed work that changes rounding is a separate, labelled switch.
+- **One request at a time.** One generation owns the engine and the GPU. Others queue (section 10).
 - **Fitted to the Mac.** The plan sizes everything from the Mac's memory, drives and GPU family at start, and the
   memory governor follows the Mac afterwards (section 8).
 - **Forgiving.** Origami refuses only what it cannot run: an architecture its kernels are not specialised for, a GPU
-  without the needed features, a damaged file. Everything else is ignored, converted or worked around.
+  without the needed features, a damaged file. Everything else is ignored or worked around.
 
 ---
 
 ## 2. Source map
 
 The package (`Package.swift`, Swift tools 6.0, macOS 15 or later at run time) has six targets. The build needs the
-macOS 26 SDK: the M5 TensorOps kernel is compiled from Metal 4 source.
+macOS 26 SDK.
 
 | Target | Path | What it is |
 |---|---|---|
 | `CExactIO` | `Sources/CExactIO` | A small C library: exact `pread` loops, file and volume identity, APFS clones, memory counters, page wiring, one atomic store. Its functions are `origami_*` (`origami_pread_exact`, `origami_available_memory`, `origami_wire_pages`, …). |
-| `OrigamiEngine` | `Sources/OrigamiEngine` | The engine library: both engines, their formats, IO, caches, kernels, persistence, planning and the HTTP server. 204 files in 17 subsystem folders (below). |
-| `origami` | `Sources/origami` | The CLI and the front server: argument parsing, settings, stores, model registry and downloads, diagnostics, the dashboard's back end and the server's callbacks. 27 files (below). No arithmetic. |
+| `OrigamiEngine` | `Sources/OrigamiEngine` | The engine library: the models, their formats, IO, caches, kernels, persistence, planning and the HTTP server (below). |
+| `origami` | `Sources/origami` | The CLI and the front server: argument parsing, settings, drives, model registry and downloads, diagnostics, the dashboard's back end and the server's callbacks (below). No arithmetic. |
 | `OrigamiEngineChecks` | `Sources/OrigamiEngineChecks` | Model-free checks that need the engine's `package` internals (the `*SelfChecks` types). Only `engine-checks` links it, so `origami` ships without them. |
 | `EngineChecks` | `Tests/EngineChecks` | The `engine-checks` executable: model-free checks printed as JSON (section 12). |
 | `CDeviceProbe` | `Tests/CDeviceProbe` | Counts the Metal device requests inside `engine-checks`, so only checks that used the GPU can be skipped for it. |
@@ -98,75 +71,31 @@ resolves to and used directly by `TokenizerStack` (for Python's `dict()` in temp
 adapted from SlotStream and MLX (MIT), and the GGUF matrix kernels from llama.cpp's ggml-metal (MIT); see
 `THIRD_PARTY_NOTICES.md`.
 
-`Tests/cli-checks.sh` checks the CLI contract. `Tests/Fixtures` holds small configs, model headers, a route trace,
+`Tests/cli-checks.sh` checks the CLI contract. `Tests/Fixtures` holds the synthetic models' reference replies,
 sampler golden values and GGUF dequantization vectors.
 
 ### The engine by folder
 
-Paths are under `Sources/OrigamiEngine`. "Qwen engine" is the code that runs Qwen3.8-Flash-Next; "family engine" the
-code that runs the GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs (section 4, Family engines).
+Paths are under `Sources/OrigamiEngine`.
 
-| Folder | What it is | Files | Main types |
-|---|---|---|---|
-| `Core` | Low-level pieces every part uses: bf16 rounding, exact file reads, the GPU-interruption retry and command-buffer limit, the `Host` and `Origin` rule, the GPU keep-alive | `ArithmeticDigest`, `BF16`, `CommandBudget`, `ExactFile`, `GPURetry`, `HostGuard`, `RequestGPUKeepAlive` | `BF16`, `CommandBudget`, `ExactFile`, `FileIdentity`, `EngineError`, `GPURetry`, `HostGuard`, `RequestGPUKeepAlive` |
-| `Models` | What a model is: Qwen's architecture contract, checkpoint view and layout; the family geometry read from a GGUF; the tokenizer and chat template; a prompt's images; model identity and compatibility | `LocalModelIdentity`, `ModelCompatibility`, `ModelContract`, `ModelFamily`, `ModelLayout`, `ModelSource`, `PromptImages`, `TokenizerStack`, `VerifiedContentReceipt` | `ModelContract`, `ModelSource`, `QuantizationScheme`, `AffineFormat`, `ModelLayout`, `ModelFamily`, `ModelGeometry`, `PromptImage`, `RoPEPositionMap`, `TokenizerStack`, `ReplyText`, `ModelCompatibility` |
-| `Formats` | Formats on disk and converters: packs and stores, GGUF parsing, dequantization and quantization, ggml-metal's matrix kernels (used by both engines), the checkpoint converters | `CheckpointConverter`, `GGMLMatrixKernels`, `GGUF`, `GGUFConversion`, `GGUFExperts`, `GGUFGrids`, `GGUFQuantize`, `PackStore`, `StoreBuilder`, `StoreFormat` | `CheckpointConverter`, `GGUFSource`, `GGUFQuant`, `GGUFQuantize`, `GGUFExperts`, `GGUFExpertKernels`, `GGMLMatrixKernels`, `PackStore`, `TensorSpan`, `StoreBuilder`, `StoreHeader` |
-| `Memory` | Memory accounting and its policies (the ledger and the governor serve both engines), phase budgets, Qwen's resident tensor caches | `ConversationPhaseBudget`, `MemoryAdmission`, `MemoryAllocationAdmission`, `MemoryBudgetPolicy`, `MemoryCacheRelief`, `MemoryGovernor`, `MemoryLedger`, `ResidentFloatTensorCache`, `ResidentTensorCache`, `WiredMemoryPolicy` | `MemoryLedger`, `MemoryGovernor`, `MemoryGovernorPolicy`, `MemoryBudgetMode`, `ConversationPhaseBudget`, `ResidentTensorCache`, `ResidentFloatTensorCache`, `WiredMemoryPolicy` |
-| `Streaming` | The engine-neutral parts of expert streaming: the IO scheduler, the expert slot core (both engines' caches run on it), the hot copy and its keeper, and pieces both engines already use | `ExpertReadReplica`, `ExpertSlotCore`, `FastLateMissSkip`, `HotCopy`, `HotCopyCurve`, `HotCopyKeeper`, `HotCopyPlaces`, `HotCopyRefreshPlan`, `HotCopySet`, `IOScheduler`, `QualityDial` | `IOScheduler`, `HotCopy`, `HotCopySource`, `HotCopyKeeper`, `QualityDial`, `FastLateMissSkip` |
-| `Qwen/Streaming` | Qwen's expert streaming: the expert cache and its reuse policy, the loader, the read pools, the hot copy's ranking (`RoutingProfile`; the copy itself is `Streaming/HotCopy`), drive calibration, hedge replicas (the race and its arena are `Streaming/ExpertReadReplica`), PLE and host-stage prefetch | `ExpertCache`, `ExpertExecution`, `ExpertReuseCalibration`, `ExpertReusePolicy`, `ExpertSourceOnlineCalibration`, `ExpertSourceSelection`, `HostStagePrefetch`, `HotExpertRanking`, `KnownPLERows`, `PLERowPrefetch`, `PairResidencyBackoff`, `RoutingProfile`, `SourceExpertLoader`, `SpanReadPool` | `ExpertCache`, `ExpertExecution`, `ExpertDemandWindow`, `SourceExpertLoader`, `SpanReadPool`, `ExpertReadReplica`, `ExpertReplicaArena`, `ExpertReusePolicy`, `HotExpertRanking`, `RoutingProfile`, `PLERowPrefetch` |
-| `Qwen/Kernels` | Qwen's quantized and dense Metal kernels and the host arithmetic they reproduce | `DecodeProjectionKernel`, `ExpertMultirowQMV`, `FusedExpertExecution`, `GatheredExpertDecode`, `GatheredExpertTiledKernel`, `GroupedExpertKernel`, `LayerArithmetic`, `LayerMath`, `LayerUnaryArithmetic`, `PinnedDenseLinear`, `PinnedReductions`, `QuantizedMMABF16Kernel`, `QuantizedSchedule`, `QuantizedTensorOpsKernel`, `QuantizedTiled32Kernel`, `QuantizedTiled32PrefetchKernel`, `ReferenceKernels` | `ReferenceKernels`, `QuantizedSchedule`, `GatheredExpertDecode`, `FusedExpertExecution`, `PinnedDenseLinear`, `PinnedReductions`, `LayerMath`, `LayerArithmetic` |
-| `Qwen/Attention` | QSA sparse attention: kernels, indexer, RoPE, selection, paged and file-backed key/value storage | `BatchedTopIndices`, `CompactPrefillReuse`, `CompactSelectedAttention`, `PinnedAttention`, `PinnedIndexer`, `PinnedRoPE`, `PrefillAttentionReuseKernel`, `QSADecodeStorage`, `QSADeviceSelection`, `QSAExactPrefillKernels`, `QSAExecutionBlock`, `QSAExecutionScalars`, `QSAFilePageStore`, `QSAFileStaging`, `QSAFileVector`, `QSAPagedAttentionStorage`, `QSAPages`, `RegisterAttentionKernel` | `PinnedAttention`, `QSAExecutionBlock`, `QSADeviceSelection`, `BatchedTopIndices`, `QSAPageArena`, `QSAPagedStorage`, `QSAImmutablePage`, `QSAFilePageStore`, `QSAFileStaging` |
-| `Qwen/Layers` | Qwen's other layers on the GPU and the host (GDN, hyper-connections, residual injection, PLE), the vision tower, the MTP head | `DevicePLE`, `FusedGDNPreparation`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `GDNBufferRegion`, `GDNDeviceBlock`, `GDNExactKernels`, `GDNInputProjections`, `GDNRecurrentStorage`, `HCDecodeFusionKernels`, `HCExactFusionKernels`, `MTPHead`, `ReferencePLE`, `VisionEncoder` | `GDNDeviceBlock`, `GDNRecurrentStorage`, `FusedHCDecode`, `FusedHyperConnection`, `FusedResidualInjection`, `DevicePLE`, `ReferencePLE`, `PLEHash`, `VisionEncoder`, `MTPHead` |
-| `Qwen/Execution` | Running Qwen: the serial executor, whole-scope prefill and fused decode, early demand and pre-routing, the prefill read-ahead and its policy, reference weights and workspaces, the MTP pair step's schedule, the Qwen serving backend | `DecodeEarlyDemand`, `DecodeFrontierScalars`, `DecodeFrontierWeights`, `DecodePrerouting`, `NativeServingBackend`, `PrefillExpertReadAhead`, `PrefillMoEWorkspace`, `PrefillReadPolicy`, `PrefillReadSchedule`, `PrefillTilePipeline`, `QwenPairSchedule`, `QwenVerifierCostProbe`, `ReferencePhaseWorkspace`, `ReferenceWeights`, `SerialExecutor`, `WholeExecutionScalars`, `WholeExecutionSchedule`, `WholeExecutionWorkspace`, `WholeLayerExecution`, `WholeLayerWeights`, `WholePrefillScope` | `SerialExecutor`, `WholeExecutionSchedule`, `WholeLayerExecution`, `WholePrefillScope`, `DecodeEarlyDemand`, `DecodePrerouting`, `PrefillExpertReadAhead`, `PrefillReadPolicy`, `PrefillMoEWorkspace`, `ReferenceWeights`, `NativeServingBackend`, `ThinkCloser` |
-| `Family` | The family engine: the shared runner, its kernels and routing, the serving backend, saved-state files, tokenizer support, the GLM converter, and opt-in observers | `FamilyBackend`, `FamilyConverter`, `FamilyHostPhaseTiming`, `FamilyKernels`, `FamilyRouteTrace`, `FamilyRouting`, `FamilyRunner`, `FamilyScratchOwnership`, `FamilyStateFile`, `FamilySupport` | `FamilyRunner`, `FamilyModel`, `FamilyServingBackend`, `FamilyKernels`, `FamilyRouting`, `FamilyStateFile`, `FamilySupport`, `FamilyConverter` |
-| `Family/Models` | The forward passes and DeepSeek's Engram reads | `DeepSeekEngramRead`, `DeepSeekModel`, `GLMModel` | `GLMModel`, `DeepSeekModel`, `DeepSeekEngramHash` |
-| `Family/Streaming` | The family engine's resident weights and expert streaming: the expert pools, the hot copy's records (`FamilyHotCopySource`), slab wiring, the guess policy, and opt-in experiments | `FamilyEviction`, `FamilyHedges`, `FamilyHotCopySource`, `FamilyPoolState`, `FamilyPrefetchObservations`, `FamilyPrefetchPolicy`, `FamilySlabStorage`, `FamilyWeights` | `FamilyWeights`, `FamilyExperts`, `FamilySlabStorage`, `FamilyPrefetchPolicy` |
-| `Conversation` | Sequence state, the conversation and its frontiers, checkpoint images and the paged file, the prompt cache (shared by both engines) and prefix reuse | `CheckpointPages`, `ConversationFrontierIndex`, `ConversationFrontierStore`, `ConversationGeometry`, `ConversationScopeCapture`, `ModelCheckpoint`, `PagedCheckpointFormat`, `PagedCheckpointStore`, `PersistentCheckpointStore`, `PersistentConversation`, `PrefixReuseController`, `PromptCache`, `PromptCanary`, `PromptEncodingCache`, `SequenceState`, `State` | `SequenceState`, `QSAState`, `GDNState`, `PersistentConversation`, `ConversationFrontierIndex`, `ConversationFrontierStore`, `ConversationGeometry`, `ModelCheckpoint`, `PagedCheckpointFormat`, `PromptCache`, `PrefixReuseController` |
-| `Serving` | The HTTP server and the engine-neutral parts of a request: parsing and wire formats, sampling, stop strings, tool-call parsing, the model scheduler, the dashboard page, request records; also `GenerationDriver`, Qwen's request loop on `SerialExecutor` (the family backend reuses some of its helpers) | `DashboardAssets`, `DashboardPage`, `DashboardScript`, `DashboardStyles`, `GeneratedTokenSequence`, `GenerationDriver`, `GenerationProgress`, `HTTPIngressPolicy`, `HTTPRequestLifecycle`, `JSONMode`, `LocalHTTPServer`, `ModelScheduler`, `RequestPhaseCounters`, `RequestRecords`, `Sampler`, `SamplingDefaults`, `ServingPrompt`, `ServingProtocol`, `ServingWires`, `StopSequenceFilter`, `ToolCallAnchor` | `LocalHTTPServer`, `BoundedHTTPRequestDecoder`, `ServingRequest`, `ServingStream`, `ToolCallSplitter`, `WireTranslation`, `WireWriter`, `GenerationDriver`, `ReferenceSampler`, `JSONConstraint`, `SamplingDefaults`, `ModelScheduler`, `DashboardPage`, `RequestRecorder` |
-| `Planning` | The start-up plan and runtime assembly: memory and context planning, the validated runtime configuration, the tuner's rules and request overrides, the learned memory budget | `OrigamiPlan`, `OrigamiRuntime`, `ReleaseExecution`, `RuntimeConfiguration`, `SelfTuning` | `OrigamiPlan`, `OrigamiHost`, `OrigamiStorage`, `OrigamiMemory`, `OrigamiRuntime`, `DeferredBackend`, `RuntimeConfiguration`, `SelfTuning`, `TuneOverrides`, `MemoryHistory` |
-| `SelfChecks` | What the checks need inside the engine: where their fixtures are, and the skip error | `CheckFixtures` | `CheckFixtures`, `FixtureUnavailable` |
+| Folder | What it is |
+|---|---|
+| `Core` | Low-level pieces every part uses: bf16 rounding, exact file reads, state files, the GPU-interruption retry, bounded GPU waits and the command-buffer limit, the `Host` and `Origin` rule, the GPU keep-alive, the arithmetic digest |
+| `Models` | What a model is: the family and geometry read from a GGUF, Qwen's shape (`QwenShape`), the tokenizer and chat template, a prompt's images, model identity and compatibility, resumable downloads, `origami refresh`'s rewriting |
+| `Formats` | GGUF parsing, dequantization and quantization, ggml-metal's matrix kernels, the FP8 decoding the GLM converter uses |
+| `Memory` | Memory accounting and its policies: the ledger, the budget and the governor, the room an image borrows, wired memory |
+| `Streaming` | Expert streaming's parts that know no model: the IO scheduler, the slot core, the hot copy, its keeper, places and size curve, drive speeds and estimates, the model drive's loss and return, the idle refresh, the quality dial |
+| `Family` | The engine: the shared runner, its kernels and routing, the serving backend, saved-state files, tokenizer support, NemoChonk's speculative decode, the GLM converter, and opt-in observers |
+| `Family/Models` | The forward passes, vision towers and n-gram table reads of each family |
+| `Family/Streaming` | The resident weights and the expert pools, the hot copy's records, the guess policy, hedged reads |
+| `Reader` | The small model that shortens long texts (section 10, The small reader) |
+| `Conversation` | The prompt cache, its canary, prefix reuse, the prompt encoding cache |
+| `Serving` | The HTTP server and a request's model-free parts: parsing and wire formats, sampling, stop strings, tool-call parsing, the model scheduler, the dashboard page, request records |
+| `Planning` | The start-up plan, runtime assembly, tuning overrides and the learned memory budget |
+| `SelfChecks` | What the checks need inside the engine: where their fixtures are, and the skip error |
 
-The checks that need the engine's `package` internals are the `OrigamiEngineChecks` target (`CompactAttentionSelfChecks`
-to `WholeTokenPlanSelfChecks`, `HostStagePrefetchSelfChecks`, `SpanReadPoolSelfChecks`); the rest of the
-checks are in `Tests/EngineChecks`.
-
-**One shared streaming core, later.** `Streaming/` holds the pieces both engines already share and is where the
-shared expert-streaming core will grow (item S1 of the 3.3.9 roadmap). Today each engine still has its own expert cache and
-read path: `Qwen/Streaming` (slabs, packs, the hot copy and replicas; section 6; the IO scheduler it uses is in `Streaming/`) and `Family/Streaming`
-(pools, the hot copy, guesses and read-ahead; section 4, Family engines).
-
-**Files the rest of this document does not describe**, by group:
-
-- Memory policy: `MemoryBudgetPolicy` (automatic or explicit budget mode, pressure levels, `MemoryGovernorPolicy`),
-  `MemoryAdmission` (planning arithmetic: each phase's fixed owners, allocates nothing), `MemoryAllocationAdmission`
-  (a note only: physical allocation admission lives in `MemoryLedger`), `MemoryCacheRelief` (a status snapshot of the
-  expert bytes released since the last request), `WiredMemoryPolicy` (checks an explicit memory budget against
-  macOS's wired-memory ceiling, `iogpu.wired_limit_mb`; the CLI's `WiredMemory` raises the ceiling, section 13).
-- Request plumbing: `HTTPIngressPolicy` (the routing rule the front and the model process share; small read-only
-  observations get reserved control slots), `HTTPRequestLifecycle` (timing of one connection and request on a
-  monotonic clock; the front's and the model process's views of a proxied request are kept apart),
-  `RequestPhaseCounters` (Qwen's read counters at request and phase boundaries), `ToolCallAnchor` (section 11),
-  `PromptEncodingCache` (bounded reuse of template conversion and tokenization of unchanged parts, per tokenizer, for
-  all three models).
-- Model identity: `LocalModelIdentity` (a local file's incarnation: resolved path, file object and change times; not a
-  content digest), `VerifiedContentReceipt` (the opt-in `origami content` receipts: streamed SHA-256 against a manifest;
-  see `docs/content-receipts.md`), `ModelCompatibility` (judges a checkpoint from its headers, local or by HTTP range
-  reads, for `/v1/models/found` and `/v1/models/check`).
-- Family streaming helpers on the default path: `FamilyPrefetchPolicy` (decides which guessed reads to start; always
-  on, section 4), `FamilySlabStorage` (slab wiring and ledger ownership), `FamilyPoolState`
-  (`FamilyRunner.poolRows`: pooled keys for a run of rows without keeping completed groups' keys and gates),
-  `HotCopyRefreshPlan` (the hot copy's free-space and payload-name rules), `FamilyScratchOwnership` (scratch buffers
-  whose lifetimes never overlap share storage; checks compare it with the reference layout; Qwen's
-  whole-execution workspace uses it too).
-- Opt-in research code, off unless switched on (bounded, and none of it changes an exact reply unless it says so):
-  - family observers: `FamilyRouteTrace` (`ORIGAMI_FAMILY_ROUTE_TRACE=1`), `FamilyHostPhaseTiming` (`ORIGAMI_FAMILY_PHASE_TIMING=1`),
-    `FamilyPrefetchObservations` (`ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS=1`);
-  - the non-exact resident Q4 pack (`ORIGAMI_FAMILY_RESIDENT_Q4_PACK`) was deleted in 3.3.5, never made the default;
-    the research port of the DSpark draft model for DeepSeek-V4.1 was deleted on 2026-11-18 (drafting is parked);
-  - an experiment reached only through an `origami_tune` request override (`TuneOverrides`, for this Mac's own tools):
-    `QwenVerifierCostProbe` (`qwen_pair_probe`, a local diagnostic).
-- MTP support: `QwenPairSchedule` (refuses a pair step the cache cannot hold) and `PairResidencyBackoff` (how often
-  the resident-only pair step is retried after a miss).
+The checks that need the engine's `package` internals are the `OrigamiEngineChecks` target; the rest are in
+`Tests/EngineChecks`.
 
 ### The CLI by file
 
@@ -174,23 +103,22 @@ Paths are under `Sources/origami`.
 
 | Group | Files | What they do |
 |---|---|---|
-| Entry and commands | `main`, `Commands`, `Diagnostics`, `ContentCommand`, `Refresh`, `Terminal` | Parsing and dispatch (`CommandSpec`); setup, serve, stop, start, status, store, model, config, cache, verify, refresh, uninstall; inspect, doctor, bench, report, dashboard; `origami content` (offline content receipts); console output |
-| Settings, models and drives | `Settings`, `Models`, `Stores`, `Folders`, `HotCopy`, `FamilySetup`, `ObservationProvenance` | Settings resolution and the validator; the model registry and Hugging Face downloads; store scanning and calibration; the dashboard's folder browser; where a family hot copy goes; family expert packs at setup; start-up provenance tags (hashes of the explicit, non-secret start-up inputs) |
+| Entry and commands | `main`, `Commands`, `Diagnostics`, `ContentCommand`, `Refresh`, `Terminal` | Parsing and dispatch (`CommandSpec`); setup, serve, stop, start, status, model, config, cache, verify, refresh, uninstall; inspect, doctor, bench, report, dashboard; `origami content` (offline content receipts); console output |
+| Settings, models and drives | `Settings`, `Models`, `Stores`, `Folders`, `HotCopy`, `FamilySetup`, `ObservationProvenance` | Settings resolution and the validator; the model registry and Hugging Face downloads; drives and what 3.6 and earlier left on them; the dashboard's folder browser; where a hot copy goes; start-up provenance tags (hashes of the explicit, non-secret start-up inputs) |
 | The front and the dashboard's back end | `ModelFront`, `Access`, `DashboardState`, `Jobs`, `Storage`, `MoveJournal`, `WiredMemory` | The front and its model processes (section 10); `listen lan`, its QR code and the launchd restart; the `/v1/dashboard` snapshot; the dashboard's jobs; the storage map, moves and their journal; raising macOS's wired-memory ceiling |
-| Status and tuning | `Status`, `FamilyStatus`, `MemoryAdmissionReport`, `ChatCommands`, `Tune`, `TuningSession`, `TuningTradeoffs`, `TuningConditions` | `/v1/status` and `/v1/plan` for Qwen and for the family engines; a coarse memory report; chat commands and saved prompts for both engines (`PromptKeeper`); `origami tune` |
+| Status and tuning | `Status`, `FamilyStatus`, `MemoryAdmissionReport`, `ChatCommands`, `Tune`, `TuningSession`, `TuningTradeoffs`, `TuningConditions` | `/v1/status` and `/v1/plan`; a coarse memory report; chat commands and saved prompts (`PromptKeeper`); `origami tune` |
 
 ---
 
-## 3. The model
+## 3. Qwen3.8-Flash-Next
 
 ### Architecture
 
-`ModelContract` pins the architecture the kernels are specialised for. `ModelContract.validate(config:)` compares
-these values with `config.json` and refuses anything else, naming the field.
+`QwenShape` reads a checkpoint's dimensions from its GGUF; the kernels take them as parameters. Qwen3.8-Flash-Next's:
 
 | | Value |
 |---|---|
-| `model_type` | `qwen4_exp` |
+| `general.architecture` | `qwen4exp` |
 | Layers | 48: QSA sparse attention where `layer % 4 == 3` (12 layers), gated delta net (GDN) elsewhere (36 layers) |
 | Hidden size | 2,560; the residual is 4 hyper-connection streams × 2,560 = 10,240 values per token |
 | Experts | 512 per layer, 10 routed per token, intermediate size 640, plus one gated shared expert |
@@ -201,20 +129,23 @@ these values with `config.json` and refuses anything else, naming the field.
 | Rotary | θ = 10⁷, partial (first 64 of 256 dims); interleaved M-RoPE sections [11, 11, 10] for images |
 | Context | up to 262,144 tokens |
 
+A smaller model of the same architecture (Qwen4-35B-A3B: 40 layers, 256 experts, 8 per token) and builds pruned to fewer experts
+run the same way.
+
 `ModelContract.validate(device:)` probes the GPU instead of matching a chip name: unified memory, Metal family Apple7
 (M1) or later, 32 KiB of threadgroup memory. `ModelContract.supportsBFloatMatrices` is true from Apple8 (M2).
 
 ### The residual stream and one layer
 
-Every value the reference graph stores in bf16 is rounded exactly there (`LayerArithmetic.round`, round to nearest
-even, NaN made quiet). FP32 buffers hold bf16-representable values throughout.
+The graph as the reference defines it, with where it rounds to bf16. The engine computes it in f32 on the family kernels
+(`QwenFamilyModel`, `QwenFamilyKernels`), so its bits are its own, not the reference's.
 
 ```
 residual R [T, 4 × 2560]          embedding row copied into all four streams
-layer 1 only:  R += PLE(R)                                      ReferencePLE / DevicePLE
-(x1, g1) = HC_attn(R)          x1 [T, 2560], g1 [T, 4]          LayerMath.hyperConnection / FusedHCDecode
-a        = QSA(x1) if layer % 4 == 3 else GDN(x1)               QSAExecutionBlock / GDNDeviceBlock
-R[s]     = bf16(R[s] + bf16(a · g1[s]))   s = 0..3              FusedResidualInjection
+layer 1 only:  R += PLE(R)
+(x1, g1) = HC_attn(R)          x1 [T, 2560], g1 [T, 4]
+a        = QSA(x1) if layer % 4 == 3 else GDN(x1)
+R[s]     = bf16(R[s] + bf16(a · g1[s]))   s = 0..3
 (x2, g2) = HC_mlp(R)
 m        = bf16(routed + bf16(shared · gate))                   experts + shared expert
 R[s]     = bf16(R[s] + bf16(m · g2[s]))
@@ -222,7 +153,7 @@ after layer 47:  x = HC_mixer(R) (no gates) → lm_head → logits
 ```
 
 **Hyper-connection (HC).** Each sublayer reads all four streams and writes back into all four. Weights per HC:
-`hc_norm` (stored as 1 + w), a down projection 10,240 → 320 and an up projection 320 → 10,240 (both 4-bit), and a
+`hc_norm`, a down projection 10,240 → 320 and an up projection 320 → 10,240, and a
 dense `block_inject_weight` [4, 10,240].
 
 ```
@@ -241,8 +172,7 @@ the sublayer's output each stream receives.
 causal key. Beyond that, the indexer scores pooled 4-token key blocks (relu dot products of 4 index heads, summed and
 divided by √128), and the query attends to the top 512 blocks (2,048 keys) plus the 0–3 keys of its own unfinished
 block. Projections: q and gate 2,560 → 12,288, k and v 2,560 → 512, index 2,560 → 640, output 6,144 → 2,560.
-Per-head RMS norm and RoPE on q, k, index queries and pooled keys; the output is gated by a sigmoid per element. The
-GPU graph is in section 7.
+Per-head RMS norm and RoPE on q, k, index queries and pooled keys; the output is gated by a sigmoid per element.
 
 **GDN (gated delta net, linear attention).** `in_proj_qkv` 2,560 → 10,240 (q 16×128, k 16×128, v 48×128),
 `in_proj_z` 2,560 → 6,144, dense `in_proj_a`/`in_proj_b` 2,560 → 48, a width-4 causal convolution, and a recurrent
@@ -260,35 +190,24 @@ Value head h uses key head h / 3. S is never rounded to bf16. Masked tokens leav
 
 **MoE.** The router (dense 2,560 → 512, FP32 output) picks the top 10 (ties to the lower index, NaN lowest), a
 softmax over those ten gives the weights, each expert computes `down(SiLU(gate·x) · up·x)`, and the ten outputs are
-summed in a fixed rank order (`pinned_expert_reduce10`). The shared expert (2,560 → 640 → 2,560) is gated by
+summed in a fixed order. The shared expert (2,560 → 640 → 2,560) is gated by
 `sigmoid(shared_expert_gate · x)`.
 
 **PLE (layer 1).** For each token, `PLEHash.rows` hashes the bigram (heads 0–7) and trigram (heads 8–15) of the token
 and its two predecessors into 16 rows of the 320M-row table (an EOS id resets the history). The 16 dequantized rows
 become a key, value and query against the residual; a sigmoid gate, an RMS norm, a width-4 convolution over the last 9
-rows and a SiLU produce a residual update. Only the two previous token IDs matter, so `SequenceState.history` keeps two
-tokens. A row is 100 bytes: 160 4-bit codes, 5 bf16 scales, 5 bf16 biases (group 32).
+rows and a SiLU produce a residual update. Only the two previous token IDs matter, so the state keeps two
+tokens. A row is 160 values in the type the GGUF stores.
 
-**Readout.** After layer 47 the HC mixer (no injection) reduces the four streams to one row, and the 4-bit LM head
+**Readout.** After layer 47 the HC mixer (no injection) reduces the four streams to one row, and the LM head
 (248,320 × 2,560) gives logits for the last row only.
 
-**Arithmetic conventions.** Unary functions take a bf16 input. `LayerUnaryArithmetic.pinned` evaluates the GPU kernel
-`bf16_unary_pinned` once over all 65,536 bf16 inputs for sigmoid, SiLU and softplus, so host and GPU use the same
-tables. Kernels test conservative exponent bounds (non-finite operands, values near underflow, subnormals the GPU would
-flush) and set an exception word; the host then recomputes the flagged tile with the unchanged CPU arithmetic, so
-replies stay exact on rare values (section 12).
 
 ### Images
 
 The language model uses interleaved M-RoPE: a text token's three positions (t, h, w) are equal, so text-only prompts
 are unchanged; an image starting at position p gives its tokens (p, p + row, p + column), and the text after it
-continues at p + max(rows, columns). `RoPEPositionMap` holds this per prompt; `PinnedRoPE` builds per-pair tables from
-it. The vision pipeline is in section 5.
-
-### MTP head
-
-Every release of the model carries a multi-token-prediction head (`language_model.mtp.*`). The main model ignores it.
-The opt-in speculation path that uses it is in section 5.
+continues at p + max(rows, columns). `RoPEPositionMap` holds this per prompt. The vision pipeline is in section 5.
 
 ---
 
@@ -296,293 +215,16 @@ The opt-in speculation path that uses it is in section 5.
 
 ### Opening a model
 
-```mermaid
-flowchart LR
-  F[model folder] --> C["config.json → ModelContract.validate → QuantizationScheme"]
-  F --> I["model.safetensors.index.json → shard list"]
-  I --> H["ModelSource.header per shard → TensorSpan table"]
-  H --> R["requireTensors: 48 × 3 expert banks, 128 PLE shards"]
-  C --> L["ModelLayout.use → group, expert AffineFormat, Metal defines"]
-```
+`GGUFSource` reads v2/v3 headers of one file or a `-0000N-of-0000M` split set (skipping `mmproj*` and `mtp*` files), keeps
+scalars and arrays up to 1,024 elements (longer ones, such as the tokenizer, are read past), reverses shapes into row-major
+order and rounds the data start up to `general.alignment`. Every count, length, offset and shape is bounded before allocation.
+`ModelFamily` and `ModelGeometry` read the family and its numbers from the metadata. `GGUFQuant` has the ggml type table and
+dequantizers bit for bit equal to llama.cpp's gguf-py (`gguf_dequantize`, fixture `Tests/Fixtures/gguf/dequantize.json`).
 
-`ModelSource` is a read-only view of an MLX checkpoint folder. It resolves symlinks (so Hugging Face cache folders
-work), reads the config through `ModelContract`, and takes the shard list from the index's `weight_map` (names with
-`/` or a leading `.` are refused) or a single `model.safetensors`. `header(of:)` parses each shard's safetensors
-header: an 8-byte little-endian length (1 B to 64 MiB), a JSON table, and `data_offsets` relative to the header end.
-That gives one `TensorSpan(file, dtype, offset, length, shape)` per tensor, with names canonicalised to
-`language_model.…` (vision stays `vision_tower.…`). Offsets, lengths, shapes and dtypes are checked against each
-other and the file size before use.
-
-`requireTensors` checks everything the expert and PLE readers address by computed name: every
-`switch_mlp.{gate,up,down}_proj.{weight,scales,biases}` has 512 rows and adds up to the scheme's record size (for
-`gguf-experts`, `GGUFExperts` checks the GGUF's banks instead); every PLE shard has 2,500,012 rows of 80/10/10 bytes.
-
-The model **fingerprint** is SHA-256 over the config, the index, the GGUF expert manifest if any, and each `shard:size`. Stores, routing profiles,
-calibrations and the prompt cache are bound to it, so copying or moving the model keeps them valid. `shardModified`
-lets reads refuse a shard rewritten while serving ("restart it").
-
-### `ModelLayout`: one layout per process
-
-`ModelLayout` holds the process-wide quantization group, the expert `AffineFormat` and the expert record size.
-`ModelLayout.use(scheme, experts:)` sets it before anything is sized or compiled. Every quantized Metal library is
-prefixed with defines from it: `QBITS`, `QGROUP`, `QFP4`, `QPROJ_CODES`, `QPROJ_META`, `QPROJ_BYTES`, and the macros
-`QVAL(code)`, `QSCALE(s, b, i)`, `QBIAS(b, i)`. Every kernel reads a weight as
-`QVAL(code) · QSCALE(...) + QBIAS(...)`.
-
-`OrigamiRuntime.load` calls it with `serving: true`. From then on the layout is fixed for the life of the process:
-changing it is a programming error that stops the process. A running server never plans with another layout,
-and `/v1/plan` previews only the running layout. Checks that test another
-layout (`withGroup32`) switch it without a runtime and restore it.
-
-### Quantization schemes
-
-`QuantizationScheme` (in `ModelSource.swift`) names what `ModelContract.scheme` accepts:
-
-| Scheme | Dense matrices | Experts | Source |
-|---|---|---|---|
-| `affine-4bit-g64` | MLX affine 4-bit, group 64 | same | the original 4-bit MLX release and fine-tunes converted the same way; the output of `origami model add` |
-| `affine-4bit-g32` | MLX affine 4-bit, group 32 | same | `mlx-community` group-32 builds (8-bit router and gates dequantized at load) |
-| `nvfp4-experts` | affine 4-bit, group 64 | NVFP4: E2M1 codes, one E4M3 scale per 16 weights, one FP32 global scale per matrix | NVIDIA's NVFP4 release, converted |
-| `gguf-experts` | affine 4-bit, group 64 | a GGUF's own encodings, per layer and projection (IQ1_M to Q6_K), read from the GGUF | a GGUF whose experts are under 4.5 bits per weight, or pruned, converted (see GGUF experts below) |
-
-Both affine schemes need the PLE table as 4-bit group-32 shards. The small matrices Origami keeps as floats
-(`ModelContract.floatModules`: router `mlp.gate`, `shared_expert_gate`, `block_inject_weight`, GDN
-`in_proj_a`/`in_proj_b`, the indexer's `index_qk_proj`) may arrive as bf16 or as any 2-, 4- or 8-bit affine layout;
-`ResidentFloatTensorCache` dequantizes them at load as `scale · code + bias` in FP32 (the value MLX's affine matmul
-uses).
-
-The engine computes with the zero-centred norms (`CheckpointConverter.plusOneNorms`: `q_norm`, `k_norm`, the
-indexer's and PLE's norms, every `hc_norm`) as stored 1 + w, which is how carloslfu's build and Origami's conversions
-store them; mlx-community's group-32 build stores w. `ModelSource.storesZeroCentredNorms` reads the attention q/k norms
-when a model loads (mean about 0.93 stored as 1 + w, about −0.07 as w; the threshold is 0.5) and, for w, every
-`PackStore.readTensor` of those norms adds the 1 as the converter does (bf16(w + 1)). Check
-`zero_centred_norms_read_as_one_plus_w` (both kinds, and the real checkpoint with `ORIGAMI_MODEL`).
-
-An expert **record** is gate, up and down back to back, each as codes, then scales, then biases. Each projection is
-640 × 2,560 or 2,560 × 640, so all three have the same size:
-
-| Format | Per projection (codes + scales + biases) | Record |
-|---|---|---|
-| 4-bit group 64 | 819,200 + 51,200 + 51,200 | 2,764,800 |
-| 4-bit group 32 | 819,200 + 102,400 + 102,400 | 3,072,000 |
-| NVFP4 (group 16, E4M3 scale byte, FP32 global where the biases would start) | 819,200 + 102,400 + 4 | 2,764,812 |
-
-Code layouts inside a projection:
-
-```
-affine 4-bit   UInt32 words [rows][width/8]; nibble i at word i/8, bits (i%8)*4      QVAL = float(code)
-               scales, biases: bf16 [rows][width/group]
-NVFP4 (QFP4)   E2M1 nibbles, same packing; QVAL places the code bits in a half's exponent and mantissa,
-               which gives value / 2^14 exactly (subnormals too) with no table; QSCALE = E4M3 byte (same trick,
-               scaled back) × the matrix's FP32 global scale; QBIAS = 0
-```
-
-NVFP4 avoids a lookup table on purpose: per-thread indexing into constant memory serialises.
-
-**GGUF experts** (`gguf-experts`, `GGUFExperts.swift`). A Qwen GGUF whose routed-expert banks average under 4.5 bits per
-weight (Origami's own 4-bit records are 4.5, so requantizing would lose quality and the size advantage), or that keeps
-fewer than 512 experts (`CheckpointConverter.keepsExpertsNative`), keeps its banks in the GGUF. `origami model add`
-converts everything else as for any GGUF and writes `gguf-experts.json` beside it (`format: origami-gguf-experts-v1`:
-`experts`, the GGUF `files` with their sizes, and per layer `gate`, `up` and `down` with the file's absolute path, the
-bank's data `offset`, the `stride` from one expert to the next, the ggml `type`, `rows`, `columns` and `expert_bytes`;
-a fused `ffn_gate_up_exps` bank is two parts with a stride of two experts' gate and up), and its config says
-`quantization.expert_format: gguf` and the GGUF's `num_experts`. `ModelSource` reads the manifest as untrusted input
-(at most 1 MiB; 48 layers; the architecture's shapes; types `GGMLMatrixKernels` runs, with a block above 1; every bank
-inside its file; the files present with their recorded sizes; coded `model_incompatible` or `model_incomplete` errors)
-and folds it into the fingerprint, so the model's identity includes where its experts are; moving the GGUF means adding
-it again.
-
-A record is a 16-byte header (magic `OGGX`, layer, expert, 0), then gate, up and down in their GGUF bytes, each from a
-16-byte boundary (ggml's kernels take 16-byte aligned weights), padding zeroed. Each layer has its own part offsets;
-the largest layer's record is `GGUFExperts.recordBytes`. The cache keeps up to three slot sizes
-(`ExpertCache.SizeClasses.grouping`: of the sorted distinct layer sizes, the grouping into at most three classes, each
-its largest member's size, with the least padding); each layer's records go in the smallest class that holds them, so
-a smaller layer leaves at most the rest of its class's slot unused. The cache's byte limit is split between the
-classes by their layers' bytes (each layer keeps the share of records one class gave it), in whole slabs of each; each
-class has its own transient slots, CLOCK hand and reuse victims, a key's victim is always of its class, and the GPU
-table gives each class its own range of slot entries. The prompt read-ahead counts its held records per class. Classes
-are used only when each class's share holds one layer, the demand window and the transient slots; otherwise one size.
-The header lets each kernel that is handed only a record's buffer and offset (decode groups, prefill jobs, the layer
-command) find its layer's types; the kernels' bounds checks take the smallest layer's record
-(`ModelLayout.smallestExpertRecordBytes`). `PackStore.readOriginalExpert` writes the header and reads the three spans
-from the GGUF (through `SpanReadPool` when enabled), with the same identity checks as shard reads. On the GSQ-RCO
-IQ3_XXS release (as of 2026-11-26) the records run from 1,356,816 to 2,329,616 bytes by layer in nine sizes (the experts
-average 2.84 bits per weight): one slot size of 2,329,616 bytes leaves 23.7% of the slot memory as padding, the three
-classes 1,561,616 / 1,971,216 / 2,329,616 bytes leave 4.8%. The pruned Coder (3.33 bits per weight, 256 experts):
-1,510,416 to 2,662,416 bytes.
-
-`GGUFExpertKernels` computes them on ggml's matrix kernels, as llama.cpp does: the bf16 activations widened to f32,
-gate and up (one mul_mv batch dispatch per run of consecutive ranks in decode; mul_mv up to 8 rows and mul_mm above in
-prefill), SiLU(gate) × up in f32, down. Decode keeps `GatheredExpertDecode`'s entry points (`encodeReadyGroup`,
-`encodeRegion`, `evaluate`): each record writes its canonical rank's spans of the shared buffers (the f32 input row in
-`product`, the f32 products in `gate`), so any split into groups gives the same bytes, and the same ten-rank reduction
-reads them. Prefill keeps `FusedExpertExecution`'s jobs and layer command: the workspace's gather and scatter around
-the GGUF tile, stages separated by barriers so a wave's tiles run side by side. The arithmetic differs from the MLX
-schedules (other weights, f32 products, mul_mm's half staging, under which an activation above 65,504 becomes infinite
-in a prompt, as in ggml), so the scheme is NUMERIC against any other build. Queued (pre-encoded) decode runs them too:
-`GGUFExpertKernels.encodeDeferredGroup` is `encodeGroup` for records not known when it is encoded, on ggml's mul_mv
-twins `kernel_mul_mv_gather_<type>` (matrix y at the GPU address the resident lookup or the host fill wrote, input and
-output at its rank's spans, every ggml threadgroup of the matrix in steps of the grid width) and a rank-indexed SwiGLU,
-all on the tile8 kernels' indirect grids (20 or 80 by the record count), so each record computes the joined group's
-bits. The record count must come from the indirect grid, as the tile8 kernels take it: read inside the kernels from the
-grid word, some resident ranks came out wrong in layers whose late group was empty (the host signals before the GPU
-reaches the group), and replies changed from run to run. What it turns off: packs and expert copies (`origami setup` builds none;
-the stores of an MLX build of the same model are not used), the reference CPU expert path and MTP speculation (the head needs 4-bit group-64 experts; off with a note).
-The hot copy applies (`HotCopy.qwenKeeper`, the 4-bit model's keeper, places and counts): its folder is `hot` in this
-model's folder of `hot_copy_dir`, else of the data folder's store, and `Stores.plan` gives none on the GGUF's own drive
-(three reads there against one here at the same speed). A record in the copy is its layer's own bytes
-(`ModelSource.hotCopyRecordBytes`: header and the three parts, without the padding a cache slot adds up to the largest
-layer's record), read for a build from the GGUF (`PackStore.readHotCopyRecord`); `PackStore.readInternalExpert` reads
-it into the slot and zeroes the padding, the bytes `readGGUFExpert` leaves. The automatic size starts at 6,536 records
-of the average size.
-Checks: `gguf_experts_match_reference`, `gguf_expert_manifest_bounds`, `converter_gguf`,
-`gguf_queued_decode_matches_joined`, `gguf_experts_hot_copy_matches_gguf`.
-
-**Low-bit experts on an exact model** (`origami model add <experts.gguf> --base <model>`, `ExpertVariant`). The same
-scheme without a conversion: the experts from a GGUF's transformer part (`GGUFSource(partial:)`: the PLE part need not
-be there), everything else from an exact 4-bit group-64 model. `GGUFExperts.variant` checks the pairing from headers
-and five layers' routers (about 13 MB): qwen4exp without `prism.hadamard.*`, the config's geometry against the GGUF's
-metadata, every token of the base's tokenizer.json at the same id, the router and shared-expert gate of layers 0, 11,
-23, 35 and 47 equal value for value (a base with quantized routers is refused, not compared), banks of the
-architecture's shapes in types `GGMLMatrixKernels` runs; then writes the manifest the converter would. The folder the
-engine opens is generated in `<data_dir>/variants/<name>`: links to the base's files, its config with
-`expert_format: gguf`, and `gguf-experts.json`. The models.json entry adds `base` and `experts`; `model remove`
-deletes only that folder. Check: `gguf_experts_variant_pairing`.
-
-**Pruned experts.** A GGUF that keeps fewer experts per layer (ISTA-DASLab's Coder keeps 256 of 512) runs in the same
-512-expert layout and tables: `ModelLayout.routedExperts` is the GGUF's count, the converter pads the router to 512 rows
-with zeros, and every top-10 selection masks the router columns past the count with NaN, which ranks below every score
-with ties to the lower column (`BatchedTopIndices.maskColumns`, on the GPU in `WholeLayerExecution.encodeRouterSelection`,
-which decode, prefill tiles and pre-routing share, and on the host in the joined path), so they are never chosen. The
-prefill read-ahead skips them, routing ids past the count are refused, and the plan counts every expert as
-48 × the count. Check: `gguf_pruned_router_never_selects_padding`.
-
-**Smaller experts made by Origami (removed).** 3.0 could re-quantise the 4-bit experts to 3 or 2 bits without
-calibration (`expert_bits`, `ExpertRequantize`, `pack-<n>bit.json`) and convert a GLM or DeepSeek GGUF's bigger experts
-with the reference quantiser (`FamilyExpertPack.build`). Published, calibrated low-bit files registered with
-`model add --base` measured better on every count, so both are gone. A retired `expert_bits` (file, variable or named
-model) is reported by `Settings.expertBitsNote` at start and in `status`, `doctor` and `setup`, and never applied;
-`config set` refuses it and `config unset` removes it from the file and the model's entry. What an earlier version
-wrote (`pack-3bit.json`/`pack-2bit.json` with their payloads, `family-<key>/pack-<type>`, `hot-<type>`) is never read:
-`Stores.retiredExperts` lists it with its size and an `rm` command in `status` and `doctor`, and the storage map marks
-it unused.
-
-### Support for other checkpoints
-
-| Piece | Where | New checkpoint, same layout | New quantization layout |
-|---|---|---|---|
-| Architecture geometry | `ModelContract.geometry` | nothing | nothing |
-| Quantization layout | `QuantizationScheme`, `ModelContract.scheme`, `ModelLayout` | nothing | add a case; group 64, group 32 and NVFP4 exist |
-| Expert record layout | `AffineFormat`, `ExpertProjection`, `PackStore.readExpert`, `StoreBuilder` | nothing | follows from the format |
-| Quantized kernels | `ReferenceKernels`, `FusedExpertExecution`, `GatheredExpertDecode`, the tiled and MMA kernels | nothing | groups through `QGROUP`; another bit width needs new unpacking |
-| Resident tensor sizes | `releaseExecution` `resident_tensor_bytes`, `dense_resident_bytes` | nothing (same shapes) | group 32 raises the resident budget by 10/9 (`OrigamiPlan.make`) |
-| Hot-expert ranking | `HotExpertRanking`, then the model's own miss and use counts (`RoutingProfile`) | the hot copy follows its own counts while serving; further copies are re-ranked after 20,000 tokens and `origami setup` | same |
-| Drive calibration | `DriveSpeed` per drive (all models), refined online | measured per Mac | measured per Mac |
-| Tokenizer and chat template | read from the model folder | nothing | nothing |
-| Vision tower | `VisionEncoder` | nothing; a checkpoint without one serves text only | nothing (stored as bf16) |
-| Extra tensors (MTP) | ignored by the main model | nothing | nothing |
-| Unquantized, FP8, NVFP4 and GGUF sources | `CheckpointConverter` | nothing | nothing |
-
-**Adding a checkpoint.** If `origami status --model <folder>` shows the model, it runs. If it is refused, the message
-names the field that differs. Compare a few temperature-0 replies with a known-good build (`origami inspect`, then a
-handful of fixed prompts) before calling it supported.
-
-**Adding a quantization layout.**
-1. Add a `QuantizationScheme` case (its group size and expert `AffineFormat`) and detect it in `ModelContract.scheme`.
-2. `ModelLayout.use(scheme)` then sets the record size (`PackStore.expertBytes`), the projection offsets
-   (`ExpertProjection`) and the Metal defines every quantized kernel indexes scales and records by.
-3. Register the existing parity checks for the new layout (see `withGroup32` in `engine-checks`), run
-   `engine-checks`, then fixed prompts on the real build.
-
-NVFP4 is such a layout. Its expert libraries get `QFP4`; the prefetch and MMA prefill loaders read affine words
-directly and are off for NVFP4.
-
-### Converters (`origami model add`)
-
-`CheckpointConverter` turns a source the engine cannot run into the 4-bit MLX layout once. Planning happens entirely
-in `init`, from headers only; nothing is read or written until the planned config passes `ModelContract.validate`.
-The plan is a list of output shards, each with its tensors and a list of `Work`s mapping one source span to output
-tensors with a `Kind`: `copy` (bytes as they are, in 64 MB pieces), `plusOne` (a zero-centred norm stored as
-bf16(1 + w)), `quantize(group)` and `gateUp(group)` (MLX affine 4-bit; `gateUp` splits a stacked `[E, 2I, H]` into gate
-= the first I rows of each expert and up = the rest), `floats` (GGUF float tensors written as bf16) and
-`literal(Data)` (PLE hash constants that GGUF keeps as metadata). Options on a work: `row` (where a per-expert tensor
-lands in the stack), `scale`/`block` (FP8 block scales), `rowOrder`/`columnOrder` (undoing llama.cpp's head tiling)
-and `negativeLog` (GGUF's `-exp(A_log)`).
-
-```mermaid
-flowchart LR
-  S1[bf16 / F16 / F32 safetensors] --> P[CheckpointConverter.init: plan from headers]
-  S2[FP8, 128×128 block scales] --> P
-  S3[ModelOpt NVFP4] --> P
-  S4[GGUF + official config and tokenizer] --> PG[CheckpointConverter.init gguf:]
-  P --> W["convert: dest.partial, shard by shard, progress file, fsync"]
-  PG --> W
-  W --> M[config, index, tokenizer, template, origami-model.json] --> RN[rename to dest]
-```
-
-**bf16 (transformers layout).** Names map from `model.language_model.*` to `language_model.model.*` and
-`model.visual.*` to `vision_tower.*`; stacked experts (`experts.gate_up_proj` [E, 2I, H], `experts.down_proj`)
-become `switch_mlp`; conv kernels `[C, 1, K]` are relabelled `[C, K, 1]` (same bytes); the zero-centred norms
-(`q_norm`, `k_norm`, the indexer and PLE norms, every `hc_norm`) are stored as bf16(1 + w), the GDN gated norm left
-alone; MTP is dropped; the vision tower is copied. Matrices are quantized with MLX's affine rule, value for value:
-
-```
-scale = max((max − min)/15, 1e-7), sign-flipped toward the endpoint farther from zero
-q0    = round_half_away(edge / scale); if q0 ≠ 0 { scale = edge/q0; bias = edge } else { bias = 0 }
-scale, bias rounded to bf16 (BF16.encode); codes = clamp(round_half_away((v − bias)/scale), 0, 15),
-packed 8 per UInt32, low nibble first
-```
-
-Group 64, the PLE n-gram tables group 32, the float modules left in bf16. The result is byte-identical to the
-original 4-bit MLX release for the same weights (`converter_quantizer_matches_mlx` on 16 real rows;
-`converter_layout` for names, shapes, 1 + w, gate/up and the group-32 PLE override).
-
-**FP8.** The official FP8 release keeps everything in bf16 except the experts: one E4M3 tensor per expert
-(`experts.<e>.gate_proj.weight`, `up_proj`, `down_proj`) with bf16 scales per 128 × 128 block (`weight_scale_inv`).
-`planExperts` stacks each projection's experts into `switch_mlp` (all of a projection's experts must sit in one file,
-as in the release), and each value is decoded as E4M3 times its block's scale, in float, before MLX's quantizer
-(`converter_fp8_experts`). E4M3 has no infinity; S.1111.111 is NaN. FP8 elsewhere converts where Origami quantizes the
-matrix anyway and is refused for a tensor it keeps in floats. On one layer of the release the converted experts share
-82% of their codes with the bf16 conversion and differ from it by 9% RMS, about the 4-bit rounding error itself.
-
-**NVFP4 (ModelOpt).** Expert codes (U8, nibble order already MLX's), E4M3 scales per 16 values and the FP32
-`weight_scale_2` are copied bit for bit into stacked `weight` (U32), `scales` (U8) and `global_scale` (F32 [E])
-tensors with a `mode: nvfp4` override. The rest is quantized to group 64 as above; the FP8 PLE table is decoded and
-quantized at group 32. MTP and `input_scale` are dropped.
-
-**GGUF** (`GGUF.swift`, `GGUFConversion.swift`). `GGUFSource` reads v2/v3 headers of one file or a
-`-0000N-of-0000M` split set (skipping `mmproj*` and `mtp*` files), keeps scalars and arrays up to 1,024 elements
-(longer ones, such as the tokenizer, are read past), reverses shapes into PyTorch order and rounds the data start up to
-`general.alignment`. Every count, length, offset and shape is bounded before allocation. `GGUFQuant` has the ggml type
-table and dequantizers for F32, F16, BF16, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K to Q6_K, IQ4_NL, IQ4_XS and MXFP4, bit
-for bit equal to llama.cpp's gguf-py (`gguf_dequantize`, fixture `Tests/Fixtures/gguf/dequantize.json`); IQ1–3 are
-read too (checked against gguf-py, not on a real file). Ternary, Q1_0 and GGUF NVFP4 are refused by name, as are files with Hadamard rotations folded in
-(`prism.hadamard.*`). `CheckpointConverter.init(gguf:support:)` checks `general.architecture == qwen4exp`, reads the
-geometry from `qwen4exp.*` and undoes llama.cpp's conversion of this model and the Qwen3-Next base it extends:
-
-- the linear attention's value heads are stored tiled across key heads and go back to grouped order: rows of the V
-  part of `in_proj_qkv`, `in_proj_z`, `in_proj_a/b` and the conv channels; columns of `out_proj`; elements of `A_log`
-  and `dt_bias`;
-- `A_log` comes back as log(−x); conv kernels get their trailing 1 back;
-- merged pairs are split: [qkv | gate], [beta | alpha], [hc down | inject] (newer files merge them, older ones do
-  not; both are read);
-- the indexer's q and k are joined into `index_qk_proj`; the single PLE table of 128 × 2,500,012 rows becomes 128
-  shards in eight files; the I64 hash constants come from metadata;
-- any tensor left unconsumed is refused, except the MTP head (`nextn`).
-
-The official `config.json` and tokenizer are fetched from the Hub into `<data_dir>/models/.gguf-support`; the GGUF's
-own `tokenizer.chat_template` wins. Expert banks under 4.5 bits per weight, or of a pruned GGUF, are not converted at
-all: they stay in the GGUF (GGUF experts above), which leaves about 37 GB to write, most of it the PLE table. `converter_gguf` writes a small GGUF with llama.cpp's forward transforms and gets
-the original tensors back. A 4-bit GGUF is quantized twice, so the result is NUMERIC against the original weights
-(on one layer of a Q4_K_XL file: dense Q8_0 matrices 98% equal to the official conversion, Q4_K experts 73%).
-
-**Writing.** `convert(to:)` writes into `<dest>.partial`, shard by shard with an `fsync` each, and records finished
-shards in `conversion-progress.json` under the conversion's identity, so a restart skips them. It then copies the
-config, index, non-weight top-level files and the chat template, writes `origami-model.json` (`converted_from`,
-`source_identity`, `converted`, `chain`), removes any old `dest` and renames the partial folder onto it. A converter
-never writes outside its output folder. Source reads use `ExactFile` with `F_NOCACHE` (one pass, no page-cache
-pollution); quantization runs `DispatchQueue.concurrentPerform` over blocks of 64 rows. Conversion needs the output
-size plus 10 GB free and asks first; an earlier conversion is reused when its `source_identity` matches.
+`ModelCompatibility.familyProblem` says why a file does not run: a missing part, a matrix type no kernel reads, Hadamard
+rotations folded in (`prism.hadamard.*`), a Qwen shape the kernels are not checked for. A folder that is not a GGUF gets one
+sentence everywhere (`Models.notGGUF`): MLX, NVFP4 and FP8 folders of Qwen, and what an earlier version converted, are listed
+and removable but never run.
 
 ### Named models
 
@@ -591,103 +233,28 @@ and a manifest (the `inspect --json` report, the fingerprint and the chat templa
 resolves a name before a path or repo id, so `--model`, the `model` setting and `model default` all take names.
 Removing a name never touches its folder.
 
-### Stores on disk
+### Drives and copies
 
-A store is any folder the user names (`origami store add`), plus the home store `<data_dir>/store`. Origami keeps one
-subfolder per model in it:
-
-```
-<store>/
-  <display-name>-<fingerprint[0..12]>/   found by fingerprint suffix, so renames and copies keep working
-    pack.json + experts.bin + ple.bin     full pack: record i = key i at offset i × stride
-                                          (stride = record rounded up to 4,096; 2,764,800 is already a multiple)
-    copy/index.json + experts-generation-<UUID>.bin   further copy of the most-used experts (another drive), in
-                                          the hot copy's format (`HotCopy`), written by `origami setup`
-    mirror.json + mirror.bin              the same, as earlier versions' setup wrote it: still read in place, never
-                                          written: records in ranking order, offset = index × record bytes
-    *.partial                             only while setup writes; removed on failure and before the next build
-    hot/index.json + experts-generation-<UUID>.bin   the hot copy (`HotCopy`, in `hot_copy_dir`), built while serving
-```
-
-Sizes at 4-bit group 64: a full pack is about 100 GB (68 GB of experts, 32 GB of PLE rows); the automatic hot copy 6,536 records (about 18 GB, each padded to 16 KiB).
-
-**Header** (`StoreHeader`, `format: "origami-store-v1"`, sorted-key JSON, at most 64 MiB, size-checked before it is
-read): `kind`, `model_fingerprint`, `quantization`, `expert_file`, `record_bytes`, `stride`,
-`records[{key, offset, sha256}]`, `ple_file`, `ple_row_bytes` (100),
-`ple_row_count`, `created`. The header binds the payload to the model fingerprint, never to an inode or a volume, so
-stores survive being copied. `StoreHeader.mismatch` checks the fingerprint, the layout, record size and stride, a
-record table with keys in range and unique, offsets exactly `index × stride` and 64-hex digests, completeness for
-packs, no `/` in payload file names, and the payload lengths. A header for another model or layout means "rebuild",
-never "refuse to start".
-
-**Writers** (`StoreBuilder`). Eight workers read records through `PackStore`: from the checkpoint (the nine spans
-issued together on a 16-thread `SpanReadPool`), or from a pack when one exists (one read instead of nine, every read
-digest-checked so a bad pack record is never copied under a fresh digest). Records are written with `F_NOCACHE` into
-`<file>.partial` (created `O_EXCL | O_NOFOLLOW`), hashed (the record bytes, not the padding), fsynced and renamed. The
-PLE table is assembled two shards at a time by interleaving the three shard tensors row by row. The header is written
-last and atomically, so an interrupted build never leaves a valid-looking store.
-
-**Drive calibration** (`Streaming/DriveSpeed`, shared by all three models). Each drive holding the model or a copy
-(Qwen: the model folder and every store with its pack or a copy; GLM and DeepSeek: the GGUF's drive, or the pack's
-that replaces it, and the hot copy's) is measured with the model's record size at random 16 KiB-aligned offsets of
+**Drive calibration** (`Streaming/DriveSpeed`). Each drive holding the model or a copy is measured with the model's record size at random 16 KiB-aligned offsets of
 those files, uncached, at queue depths 1, 4 and 8 (0.75 s each, about 3 s a drive). It runs when a drive has no
 measurement or one older than four weeks, before the server listens (so never during a request), and again on
 `origami setup` and `origami tune`. It is skipped, and the old measurement kept, in low power mode, on battery, or when
 something else moves more than 32 MB/s on the drive just before a point (IOKit's byte counters). The result is saved
-in `<data_dir>/drive-speeds.json`, keyed by volume UUID. Serving compares its own view once per request (Qwen: the
-online estimator's smoothed multiple; GLM and DeepSeek: the drive's moving average) and forgets a measurement that
-stays off by more than 3x for ten minutes (`DriveSpeedReview`), so the next start measures it again: Qwen with a pack
-and both drives measured by the online estimator's multiple, otherwise (Qwen without a pack) by its reads since the
-last request, and every copy place of all three models by its lane in `HotCopySet` (`laneRates`). A per-read rate is
+in `<data_dir>/drive-speeds.json`, keyed by volume UUID. Serving compares its own view once per request (the
+drive's moving average; every copy place by its lane in `HotCopySet`, `laneRates`) and forgets a measurement that
+stays off by more than 3x for ten minutes (`DriveSpeedReview`), so the next start measures it again. A per-read rate is
 compared with the measured range from one reader's rate down to the deepest depth's share (`perReadRatio`), so reads
 in parallel do not count as a slow drive. Each measurement also keeps how the drive was connected
 (`DriveSpeed.connection`: interconnect, internal or external, the registry path from the bus to the drive's controller
 and the PCIe link status), and a drive found on another port or enclosure is measured again at the next start. A copy
 place's drive is measured when the place is added (a 256 MiB probe written uncached in its folder, then deleted),
-not only once it holds a copy, so a new place takes its place in the speed order at once. GLM and DeepSeek start the
+not only once it holds a copy, so a new place takes its place in the speed order at once. The engine starts the
 copies' moving average at the sum of the places' measured rates when several places hold a copy (`seed(places:)`),
 since the split reads from all of them at once; each record then goes to the place expected to finish it first.
-For Qwen with two drives the model and pack drives' curves become `execution.expert_source_calibration`
-(`ExpertSourceCalibration(model:pack:recordBytes:)`); the replica hedge delay is 1.33 × one record's single-reader
-pack time, clamped to [0.1 ms, 1 s]. The model drive's curve is of single reads, while its checkpoint reads are nine
-spans: the online estimator learns that multiple. Until both drives are measured the plan uses
-`ExpertSourceCalibration.neutral` (both drives 1 GB/s at every depth: reads split by outstanding bytes, ties to the
-pack; the hedge waits four single-record reads). Several pack drives scale the external curve with `spread(over:)`: d
-reads in flight keep min(d, drives) drives busy at depth d / drives; the further copy drives are not measured
-separately. GLM and DeepSeek seed their per-drive moving averages (`FamilyExperts.seed`) with the measured rate at a
-token's experts at once; unmeasured, both start equal. Calibration changes only which drive reads a record first and
-when a hedge fires: every drive holds the same bytes.
+The per-drive moving averages start (`FamilyExperts.seed`) at the measured rate at a token's experts at once; unmeasured, all
+start equal. Calibration changes only which drive reads a record first and when a hedge fires: every drive holds the same bytes.
 
-**Hot copy and ranking.** `RoutingProfile` counts which experts this model's decode tokens and prefill scopes use, per
-layer, and which demands found their record outside memory (`missed`: 4 per decode miss, 1 per prompt miss, once per
-window; a prediction still reading that demand adopts counts as the miss it saved; a prediction demand never asks for
-counts nothing), in `<data_dir>/routing-<fingerprint12>.json` (saved at most once a minute and at shutdown). The counts
-decay (`HotCopy.halved`): once they cover 80,000 tokens (twice `HotCopy.decayTokens`; GLM and DeepSeek in uses, at
-their layers times experts per token) every count halves, rounded up, back to 40,000 tokens: twice the 20,000 the
-ranking is trusted from, so a halving never leaves too few to rank by, and an expert the workload moved to overtakes
-the old ones within 80,000 tokens. The files keep their format (only values change). A fast level counts the experts
-it reads, the reads a copy serves; the decay is counted in tokens, so a fast token does not slow it. Qwen's hot
-copy is the shared `HotCopy` (`Streaming/`, the format the family engines use: CRC32 per record, checked on its first
-read), in `hot` of this model's folder of `hot_copy_dir`, else of a store on the model's drive, else of the data
-folder's store (`Stores.hotCopyFolder`). The shared `HotCopyKeeper` builds, tops up and rebuilds it while serving,
-after each reply, from the counts (before the first reply it is `learning`):
-`RoutingProfile.hotCopyChoice` ranks most missed first, then most used, then in the shipped `HotExpertRanking` order
-(6,536 keys ranked from routing traces of the fine-tune Origami was developed on), as many records as the size holds
-(automatic: 6,536). Misses lead because the cache already holds the most used experts: a use-ranked copy would mostly
-duplicate it. It writes one record at a time while no request is admitted (`NativeServingBackend.withIdleHotCopy`, under
-the backend lock `prepare` takes) and attaches the new copy only then (`attachHotCopy` → `PackStore.attachHotCopy`,
-under the store's `hotLock`): a read takes the copy attached when it starts and keeps it. Records are read for a build
-as setup read its 3.0 mirror's: from a store with the pack, every read digest-checked, else the spans. The 3.0 offline
-mirror (`mirror.json` in the hot copy's store, the one `Stores.plan` then read as the hot mirror) is not read; the
-keeper removes it when it starts the first build there (`Stores.retireLegacyMirror`). Other stores off the model's
-drive get a full pack if it fits (a store's `--size` caps it), otherwise the next most-used experts after the hot copy's,
-as a `HotCopy` store in `copy/` of the model folder (records read as for the hot copy, each with its CRC32). A further
-copy an earlier version wrote (`mirror.json`, SHA-256 per record) is kept and read in place beside it; setup never
-rewrites or removes it, and a drive that holds one gets no new copy. Both are read with the pack as `PackStore` copies
-(below). GLM and DeepSeek read several stores the same way (`FamilyExperts.attach(copies:)`, `HotCopySet`); their
-serving attaches every place's store too.
-
-**Hot copy places** (`Streaming/HotCopyPlaces.swift`, all three engines). `hot_copy_dir` is the first place and each
+**Hot copy places** (`Streaming/HotCopyPlaces.swift`). `hot_copy_dir` is the first place and each
 `hot_copy_more` entry another, one per drive, each with its own size and its drive's 20 GB reserve (the one-place rules,
 `HotCopy.placeSettings`). One `HotCopyKeeper` per place; a place's `choose` ranks only the records no faster place
 *holds* (its attached copy), so a record leaves a slower place only once a faster one has written, checked and
@@ -707,14 +274,11 @@ moving a place takes a restart; a size applies at once.
 
 | What | How it is checked |
 |---|---|
-| Model weights | Fingerprint over config, index and shard sizes; shard size and mtime captured at load and re-checked at batch boundaries |
+| Model weights | the key over the parts' names, sizes and identity (`FamilySupport.key`); each file's identity is captured when it is opened and checked on reads |
 | A model file reopened after its drive returned | size and modification time as at the first open, the inode when the volume UUID is unchanged, and the SHA-256 of 64 KiB from the middle of the file taken at the first open (`ModelDrive`) |
-| Hot copy records (either engine) | CRC32 per record in `index.json`, checked on the record's first read since the copy was opened; a mismatch drops that record (read from the model's own files from then on). A read error stops all reads from the copy for 30 s, then it is reopened off the reading thread. `origami verify` checks every record |
-| Store records | SHA-256 per record in the header. While serving, one read in 1,024 is hashed (`storage.integrity: sampled`); a record that fails is dropped from that copy for the life of the process and read from another copy or the checkpoint. `origami verify` hashes every record; `--deep` also compares each record with the checkpoint |
-| Store files | `fstat` identity before and after each copy read; a replaced file disables the copy |
+| Hot copy records | CRC32 per record in `index.json`, checked on the record's first read since the copy was opened; a mismatch drops that record (read from the model's own files from then on). A read error stops all reads from the copy for 30 s, then it is reopened off the reading thread. `origami verify` checks every record |
 | Downloads | size, then SHA-256 for LFS files; a mismatch deletes the part file |
-| Saved conversation images | per-page roots: SHA-256 over 8 KiB chunk digests; a manifest digest; checked on every restore (section 9) |
-| File-backed context pages | a SHA-256 per 8 KiB chunk, checked on every read |
+| Saved conversation states | one SHA-256 over the tokens and every byte, checked on every restore (section 9) |
 | Tokenizer and template | `TokenizerStack.identity` = SHA-256 of the three files' hashes; part of every saved state's identity |
 
 ### Refreshing model files
@@ -723,10 +287,8 @@ Some SSDs read heavily read blocks far below their speed after enough reads (the
 the model files at 125 MB/s 40–70% of the time while fresh copies of the same bytes read at full speed); writing a
 file's own bytes back in place cures it for a while (ROADMAP R15).
 
-**Noticing it** (`Streaming/SlowDriveReads`, shared). Each engine feeds the model files' reads: Family each demand
-batch's span on the GGUF's drive with its bytes (`FamilyExperts.modelDriveReads`, beside the hedge rule's rates); Qwen
-each record read from the checkpoint or its GGUF banks (`PackStore.modelDriveReads`, `begin`/`end` around the read,
-overlapping reads counted as wall time with one running). The current rate is bytes over busy seconds with a
+**Noticing it** (`Streaming/SlowDriveReads`, shared). The engine feeds the model files' reads: each demand
+batch's span on the GGUF's drive with its bytes (`FamilyExperts.modelDriveReads`, beside the hedge rule's rates). The current rate is bytes over busy seconds with a
 one-second decay; the healthy rate its running maximum (once 0.1 s of busy time is in the window), decaying toward it
 with a one-minute time constant; a span counts as slow while the current rate is below a third of the healthy one (the
 hedge rule's stall). `share` = slow / busy seconds since start, and per minute over the last hour. `high` is a share
@@ -736,7 +298,7 @@ time at a third of the speed adds at least 40% to reading. It is `slow_reads` on
 (`settledBytes`: before that another writer on the drive or a throttling enclosure is more likely than worn blocks),
 the row's `detail` carries `SlowDriveReads.advice`), and `origami doctor` asks the running server for it. A drive slow for minutes on end lowers
 its own healthy rate and stops counting: the signal sees slow periods, not a drive that is slow throughout. Never
-acted on automatically unless `idle_refresh` is on (`DriveReadHistory.slowed`). Check: `slow_drive_reads_share`.
+acted on automatically; with `idle_refresh` on it brings the next scan forward. Check: `slow_drive_reads_share`.
 
 **Counting toward the next one** (`DriveReadHistory`, `DriveReadLog`, same file). The hot copy has its own counter
 (`HotCopy.reads`, around each record read). After each request the server adds what the model files' counter and the
@@ -749,8 +311,8 @@ a hot copy whose payload has another name or birth time (a rebuild on new blocks
 once 80% of that is read again. `StatusSource.sinceRewrite` puts it on the status rows, the dashboard's Drive and Hot
 copy lines show it, `origami doctor` prints every entry. Check: `drive_read_history`.
 
-**Rewriting** (`Models/ModelRefresh.run`, `origami refresh`). The weight files are a Qwen folder's shards plus its GGUF
-banks, or a GGUF's parts (support files are not touched). Per file, 8 chunks of 16 MiB at a time, `F_NOCACHE`: read,
+**Rewriting** (`Models/ModelRefresh.run`, `origami refresh`). The weight files are the GGUF's
+parts. Per file, 8 chunks of 16 MiB at a time, `F_NOCACHE`: read,
 hash (SHA-256), write the same bytes back at the same offsets; `fsync` and `F_FULLFSYNC`; read and hash again; restore
 the original modification time (`utimensat`); the digests must match, else it stops naming the file, the journal kept
 and nothing re-bound. Every write repeats what was just read there, so the file holds the same bytes at every moment.
@@ -762,9 +324,20 @@ while its size, inode, birth and modification times stay. The whole file's SHA-2
 `.origami-download.json`, Hugging Face's own record (`publishedDigest`) or `VettedBuilds`; a file that differs from a record
 beside it is refused. Without any, the reference says only what the file held that day, and every message says so.
 
-**While idle** (`Streaming/IdleRefresh`, setting `idle_refresh`, off by default). The serving process rewrites the files that
-hold the routed experts (`Refresh.expertFiles`) once the drive reads them slowly (`DriveReadHistory.slowed`:
-at least 1 TB read since the last rewrite) or after `dueBytes` (15 TB), one pass a day at most, with its state in
+**While idle** (`Streaming/IdleRefresh`, setting `idle_refresh`, off by default). The serving process looks after the files
+that hold the routed experts (`Refresh.expertFiles`). A pass is due after `dueReads` (25) full readings of them since the
+last one began, by `DriveReadHistory.bytes`, or after one if serving saw slow reads (`high`), one a day at most. It times
+every 256 MiB stretch once (8 readers of 8 MiB, uncached, `rates` in MB/s), then goes through those below 70% (`slowShare`)
+of the control: 256 MiB of random data written beside the file, unlinked at once and written again after 16 readings, as it would wear too. Fresh data
+is the yardstick because it is what a rewrite can achieve (measured: rewritten stretches 98–100% of the best, an unread file
+80%, worn stretches 14–53%), it needs no fast stretch in the files, and a drive slow at everything is slow at it too;
+`DriveSpeeds` is measured on the files themselves. A slow moment of the whole drive (131 MB/s for seconds to tens of
+seconds) must not condemn a stretch: its best timing counts, and it is slow only after the scan's timing, a second one, the
+control read at speed, and a third (`judge`). While the control itself is below 70% of its best, or of the files' upper quartile, the
+pass waits 30 s, 60 s, …, and after ten times ends without a verdict (`unclear`; also when more than a quarter of the files is in macOS's file cache, which times as memory). A slow stretch is rewritten slice by slice and
+judged again: fast, it counts as `cured`; else it is listed in `failed`, kept from pass to pass, and left alone once it is
+there twice; two failures with nothing ever cured stop the refresh (`incurable`, `since_rewrite.incurable`). Once a pass cured something the drive history starts again.
+Files shorter than a stretch cannot be timed and are left out. State: `Scan` in
 `<data_dir>/idle-refresh.json`. A slice is one 8 MiB piece: read, compared, kept in `.<file>.origami-slice` beside the file and
 flushed; written with the modification time put back under the backend's gate (`ServingGate.whileIdle`), the only part a
 request can wait for; flushed, read back uncached, compared, and the kept bytes removed. The bytes are kept, not only their
@@ -790,8 +363,7 @@ changed model. With the new identity recorded, a rerun only re-checks the files 
 the same, then re-binds. `serve` refuses the model while its journal exists.
 
 **Lock.** Refused while a server answers on the port (`requireNoServer`) or another process holds a prompt cache
-`.lock` (the flock a server holds on `<context_dir>/<epoch16>/.lock`, or on each epoch in Qwen's
-`<fingerprint12>-<context>`); the refresh then holds those locks itself until it ends.
+`.lock` (the flock a server holds on `<context_dir>/<epoch16>/.lock`); the refresh then holds those locks itself until it ends.
 
 **Re-binding** (`ModelRefresh.rebind(family:old:new:places:epochs:)`, one function for ROADMAP R12 to reuse). Each step
 is atomic (a rename, or a JSON file rewritten beside and renamed over with its permissions) and idempotent (a moved
@@ -800,19 +372,14 @@ folder is found at its new name and its files re-stamped again), so a stop is fi
 | Artefact | Keyed by | Re-bound |
 |---|---|---|
 | Family usage counts and data-folder hot copy | `<data_dir>/family/<key>/{uses,misses}.json`, `hot*/index.json` `identity` = key + representation | folder renamed, key replaced in the index |
-| Family hot copy in `hot_copy_dir`, packs in stores | `<folder>/family-<key>/hot*/index.json`, `pack-*/pack.json` `identity` | folder renamed, key replaced |
+| Hot copy in `hot_copy_dir` | `<folder>/family-<key>/hot/index.json` `identity` | folder renamed, key replaced |
 | Family support files | `<data_dir>/support/<key>` | renamed (rewritten at each start anyway) |
-| Family saved prompts | `<context_dir>/<epoch16>`; `index.json` and `entry-*/state.json` carry the epoch, a hash over the arithmetic digest, the key, the pack, the tensor table and the context | for the current settings: epoch replaced in both files, folder renamed. A state's own SHA-256 covers its tokens and bytes, not the epoch. Other settings' and builds' folders stay and age out as other builds' do |
-| Qwen packs, further copies, hot copy | `<store>/<name>-<fingerprint12>`, `StoreHeader.model_fingerprint`, `hot/index.json` `identity` `qwen <fingerprint> <layout>` | every store, the home store and `hot_copy_dir`: folder renamed, fingerprint replaced |
-| Qwen routing counts | `<data_dir>/routing-<fingerprint12>.json` | renamed |
-| Qwen calibration (before 3.1) | `calibration.json` keys `<fingerprint16>|<drive>|<drive>` (no longer read; `drive-speeds.json` is per drive) | key prefix replaced |
+| Saved prompts | `<context_dir>/<epoch16>`; `index.json` and `entry-*/state.json` carry the epoch, a hash over the arithmetic digest, the key, the tensor table and the context | for the current settings: epoch replaced in both files, folder renamed. A state's own SHA-256 covers its tokens and bytes, not the epoch. Other settings' and builds' folders stay and age out as other builds' do |
 | Tuning | `tuning.json`, `tuning-proposal.json`, `tuning-history.jsonl`: `<id12>@<context>` and `identity.model` | prefix replaced |
-| Registered model | `models.json` `manifest.fingerprint` (Qwen) | replaced |
-| Qwen saved prompts | `<context_dir>/<fingerprint12>-<context>/<epoch16>`: each image embeds the fingerprint in `CheckpointIdentity` and the epoch under its manifest digests | cannot be re-stamped safely, so after a refresh (every byte read back the same) the folder becomes `<fingerprint12>-<context>` of the new fingerprint and records the old one (`earlier-fingerprints.json`); the server finds the saves by it (`PromptCanary.adopt`) and reads them under the identity they were written with. After a move or Locate: deleted, and said so |
 
 Not re-bound: copies on a drive not connected during the refresh (listed as orphans later; the command names those
 folders), and content receipts (`origami content`, wherever the user wrote them: `content check` reports the change; `content
-import` rehashes). Checks: `model_refresh_*` (a synthetic GGUF and a Qwen-shaped folder with a hot copy, counts and a
+import` rehashes). Checks: `model_refresh_*` (a synthetic GGUF with a hot copy, counts and a
 saved prompt; interrupted after file 1 of 3 and between rewrite and re-bind; a write fault; a held lock; a file
 replaced between runs).
 
@@ -875,17 +442,19 @@ system-prompt cache).
 a NaN keeps its sign and top payload and is made quiet. Every CPU bf16 writer uses it. GPU kernels reproduce the same
 rounding with integer bit operations, so the Metal math mode cannot change it.
 
-### Family engines (GLM-5.3-Flash, DeepSeek-V4.1-Flash, NemoChonk)
+### Family engines (Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, NemoChonk)
 
 #### Overview and files
 
-A family GGUF runs on its own engine, not Qwen's. `ModelFamily`/`ModelGeometry` read the family and every number from
+Every model runs on this engine. `ModelFamily`/`ModelGeometry` read the family and every number from
 the file. The parts (folders in section 2: `Family`, `Family/Models`, `Family/Streaming`):
 
 - `FamilyRunner` (shared base) holds the resident wired weights (`FamilyWeights`), the routed-expert slots
   (`FamilyExperts`, below), the Metal kernels (`FamilyKernels`, plus ggml-metal's matrix kernels in
   `GGMLMatrixKernels`) and the command-buffer and MoE helpers.
-- `GLMModel`, `DeepSeekModel` and `NemoChonkModel` are the forward passes.
+- `QwenFamilyModel`, `GLMModel`, `DeepSeekModel` and `NemoChonkModel` are the forward passes.
+- **Qwen** (`QwenFamilyModel`, the graph of section 3): its kernels are `QwenFamilyKernels` (`qw_*`); keys and values are kept in bf16,
+  the rest in f32, about 26 KB of state a token. The n-gram table's rows are read from the GGUF as they are needed.
 - **NemoChonk** (`NemoChonkModel`, after llama.cpp's `nemochonk` graph): three residual streams read, mixed and written
   with fixed weights (`nc_hc_*`); recurrent layers whose gated delta rule makes three updates a token on a 64 × 128
   state per head (`nc_gdp_scan`: the decay on the first, the query read on the last); attention layers with one
@@ -897,7 +466,7 @@ the file. The parts (folders in section 2: `Family`, `Family/Models`, `Family/St
   expert (`moe`'s `sharedInput` and `experts:`). Squared ReLU after a tanh clamp at 16 everywhere. Flash adds its
   selection bias to the router's logits (`routerBiasOnLogits`), Nano to its probabilities. Checked against llama.cpp on
   tiny random models (`family_reference_logits`) and on the real Nano (ROADMAP NC3).
-- `FamilyServingBackend` serves either through the same server: one conversation state that continues when a prompt
+- `FamilyServingBackend` serves each through the same server: one conversation state that continues when a prompt
   extends it (recurrent layers cannot rewind), the tokenizer and template written from the GGUF by `FamilySupport`.
 - **Images (DeepSeek).** With the build's vision projector beside the model (`DeepSeekVisionEncoder.find`: a
   `mmproj*.gguf` of llama.cpp's type `deepseek41v`), a request's images are read as DeepSeek's reference reads them
@@ -1025,8 +594,7 @@ decode only.
 
 #### Command-buffer length and GPU interruptions
 
-Long prompt work is cut into command buffers of at most `FamilyRunner.commitLimit` multiply-adds (`CommandBudget`,
-shared with Qwen's layer command below), committed at points
+Long prompt work is cut into command buffers of at most `FamilyRunner.commitLimit` multiply-adds (`CommandBudget`), committed at points
 where the code takes the encoder afresh, because macOS stopped a long buffer when the display needed the GPU
 (kIOGPUCommandBufferCallbackErrorImpactingInteractivity). The limit starts at 3×10¹⁰ (`commitWork`, about 17 ms of `mm`
 on an M2 Pro) and follows the GPU time completed buffers measure: one longer than 25 ms (`CommandBudget.seconds`: a slower
@@ -1048,20 +616,6 @@ labelled with its step ("layer 23 DSA rows 6144+913"), which a GPU failure names
 with the longest buffer. `synthetic_glm_prompt_buffers` and `synthetic_deepseek_prompt_buffers` read the synthetic
 prompt with a buffer at every commit point, at a limit of four steps (no buffer above the limit plus one step) and at
 the start limit, all bitwise the same, and through a faked abort and `GPURetry`.
-
-Qwen's layer command (`FusedExpertExecution.evaluateDeviceLayer`) ran a layer's whole expert union in one buffer:
-0.43 s of GPU time for an 8,192-token scope (81,920 rows) on an M2 Pro, 0.57 s with a 254-row ungrouped tail. It now
-commits a buffer between waves once the next would take it past its own `CommandBudget` (a tile row counts `rowWork`,
-twice an `mm` multiply-add's time per multiply-add; a tail row, one QMV a row, `qmvRowWork`, ten grouped rows), waits
-only for the last, then checks every buffer's status and fits the limit to their GPU times. A wave ends in a full
-barrier and every tile writes its own scratch set and (token, rank) rows, so the tiles, kernels and their order are
-unchanged: 26 buffers of 17 ms (36 of 14 ms with eight waves), the layer's time unchanged. An abort halves the limit
-for the request's retry (`GPURetry`, from `prepareState`); `prepareDecode` lets it grow back.
-`prefill_layer_command_buffers_bounded` runs the 8,192-token full union and a mixed tail at the start limit, with a
-buffer at every wave (one and eight waves) and through a faked abort (`interruptWait`) and `GPURetry`, all bitwise the
-one-buffer command. Not yet bounded: a prefill tile's attention, router and shared-expert command (one 256-row tile of
-one layer, about 1.6×10¹⁰ `mm` multiply-adds for a GDN layer; a QSA layer's attention adds about 2.6×10¹⁰ at 8K keys),
-unmeasured without the model.
 
 The indexers' scoring and selection (DeepSeek's `index`, GLM's `indexSelect`) grow with the context, so they run in
 slices of rows (`FamilyRunner.sliced`), the buffer committed before a slice that would take it past the limit. Slices
@@ -1086,11 +640,11 @@ tags it `gpu_interrupted` (IOGPU callback errors 14 Impacting Interactivity, 2 t
 timeout; a hang, a page fault or a process macOS ignores stay `gpu_execution_failed`), and `GPURetry` runs the request
 again, at most twice more, after waiting 0.25 s per attempt (`backoff`):
 
-- each attempt starts like a new request (the family backend's restore, Qwen's `prepareState` and restore), since a
+- each attempt starts like a new request (the backend's restore), since a
   half-run slice or decode step has already written its key/value rows and running state;
 - the reply tokens produced so far are replayed through the sampler (its draws stay in step; a token that came out
   differently is logged and the sent one kept), and only text past what was sent is passed on;
-- replay decodes plainly (no MTP draft), one token a step as before, so an exact reply is bitwise the uninterrupted
+- replay decodes plainly, one token a step as before, so an exact reply is bitwise the uninterrupted
   one;
 - a third interruption is a 503 `server_busy`/`gpu_interrupted`, recorded as the request's `finish`; a request that
   succeeded after retries carries `GenerationStatistics.gpuRetries`, `gpu_retries` in its recent-requests row.
@@ -1101,14 +655,14 @@ pass ends with a waited flush (the head's, or a fed DeepSeek slice's own), so no
 Each forward pass runs in its own autorelease pool, and a GPU failure fails the request (`gpu_execution_failed`)
 instead of returning stale values.
 
-**Bounded waits** (`GPUWait`, ROADMAP R2). Every command-buffer wait on both engines' request paths is `waitBounded`: Metal's own
+**Bounded waits** (`GPUWait`, ROADMAP R2). Every command-buffer wait on a request's path is `waitBounded`: Metal's own
 `waitUntilCompleted` (no completion handler, so a buffer and what it binds go as soon as Metal is done, as before),
 with its deadline registered with one watchdog thread that sleeps until the earliest deadline it knows of (a wait
 opened with an earlier deadline wakes it to look again: `gpu_watchdog_earlier_deadline`). Its bound is
 `max(10 s, 20 × work × CommandBudget.seconds / limit)`: `limit` is the work the device ran in 25 ms when last
 measured (never above the start), so the product is at least the expected GPU time on any Mac. Waits whose work is
-not counted (Qwen's single-step buffers, decode) get the floor; the family flush counts every buffer since the last
-waited one, Qwen's layer command its committed buffers. A buffer still running at its bound is waited for three bounds
+not counted (decode) get the floor; the flush counts every buffer since the last
+waited one. A buffer still running at its bound is waited for three bounds
 more, so nothing reuses what it writes. If it ends in that time the wait throws `gpu_stalled`: `GPURetry` treats it as
 an abort (the budget halves, the request runs again from saved state; three in a row are a 503 `server_busy`). If it
 does not, Metal cannot cancel it and its queue cannot be trusted: the watchdog takes the device for lost (`gpu_lost`),
@@ -1127,20 +681,10 @@ The other waits on a request's path that a drive which stopped answering would h
 60 s), and fail the request with `drive_stalled` (503): the wait for the previous reply's prompt-cache saves
 (`PrefixReuseController.drainSaves`; a save still running past its bound fails every waiter at once until it ends,
 since the next request must not run beside it), the family start's warm-up batch and a record the hot copy's keeper
-copies under the backend's lock (a request takes the lock within that bound; Qwen's within the floor), and the two
-family waits for guessed reads (a pool resize gives up and keeps the pool's size until a later one; a demand fetch
+copies under the backend's lock (a request takes the lock within that bound), and the two
+waits for guessed reads (a pool resize gives up and keeps the pool's size until a later one; a demand fetch
 that needs their slots fails). A guess that outlived its bound is not waited for again. Checks:
-`prompt_cache_save_wait_bounded`, `synthetic_guess_stall_bounded`, `synthetic_background_read_stall_bounded`. Qwen's
-demand reads (`SourceExpertLoader.joinAndPin`) wait the same bound, counted from the wait's start (a read queued behind
-a slow drive is not a stall), then cancel the read and fail with `drive_stalled`; its read-ahead and teardown joins
-(`joinDiscarding`, `cancelAndJoin`, retained hedge races) give up one bound after the join starts and leave the read
-running. Nothing is freed under it: its slot stays `reading`, which no
-eviction or slab retirement touches, until the read returns; the completion is refused by the new generation and frees
-the slot (`qwen_demand_read_stall_bounded`, `qwen_read_teardown_stall_bounded`). A next request while the read still
-hangs fails with `expert_phase_busy` (the phase change waits 5 s for outstanding reads). Qwen's embedding and PLE-row
-prefetch joins (`EmbeddingRowPrefetch.wait`, `PLERowPrefetch.wait`, through `ExpertReadStall.join`) wait the same bound
-for their rows (at 1 GB/s) and fail with `drive_stalled`; the hung readers keep their prefetch object (and its ledger
-charge) alive until they return, and a PLE wait lets its token's prefetch hold go (`qwen_row_prefetch_stall_bounded`).
+`synthetic_guess_stall_bounded`, `synthetic_background_read_stall_bounded`.
 Not bounded, by choice: model shutdown's joins (`IOScheduler.shutdown`), off any request's path.
 
 #### Expert pool, heat and victims
@@ -1149,13 +693,13 @@ Not bounded, by choice: model shutdown's joins (`IOScheduler.shutdown`), off any
 holding the same slots per layer, so DeepSeek's mixed expert types do not all pay for the largest. Missing records are
 read with parallel preads, from the hot copy (`HotCopy` in `Streaming/`, below) for the records it holds. Every read runs on the
 pool's own `IOScheduler` (`Streaming/`; its job metadata, 2 KiB per admitted job, is charged to a ledger of its own,
-not the memory governor's): demand jobs, a hot-copy record on `internalSSD` and a GGUF part or a pack record on `externalSSD`, up to 64 at
+not the memory governor's): demand jobs, a hot-copy record on `internalSSD` and a GGUF part on `externalSSD`, up to 64 at
 once per drive. Every job is joined before
 `fetch` returns or throws, but a primary read that lost to its hedge (below). At load every expert
 tensor's shape must match the geometry (gate and up expert width × hidden, down hidden × expert width), else the
 model is refused (`model_incompatible`, naming the tensor and both shapes; `family_expert_shapes`).
 
-**Slots.** The pools are one `ExpertSlotCore` (`Streaming/`, as Qwen's cache), one size class per pool, with
+**Slots.** The pools are one `ExpertSlotCore` (`Streaming/`), one size class per pool, with
 `FamilyEviction` as its policy and observer: keys are layer × experts + expert, a pool's slabs are its own (wired,
 charged to "family-experts", added and retired at the end, the first one possibly short), and every slot change runs
 under the core's lock. A miss reserves its slot (`acquire`, the policy choosing the victim), reads into it, and the
@@ -1196,7 +740,7 @@ served). Nothing is built before the server listens: a finished copy is opened a
   with under 80% of its records still chosen); with no room beside it, the copy in use gives back its least-used
   records down to the new size instead (`giveBack`) and serves on; it is never deleted to make room for its rebuild;
 - otherwise follows usage in place (`HotCopyKeeper.swaps`, `HotCopy.replace`): each chosen record it lacks (that no
-  top-up adds) takes the slot of the same padded size (one size for Qwen, a size class for GLM and DeepSeek) holding
+  top-up adds) takes the slot of the same padded size (its size class) holding
   the least-used record not chosen, an empty slot first, when its counts (misses, then uses, the ranking's order) are
   above the victim's by more than a fifth (the 80% the plan once required before a re-rank: two records of similar use
   never trade places). A batch runs a record at a time inside `withIdle`, ends at a request (after the record in
@@ -1232,13 +776,13 @@ meaning) and refuses one with an empty slot (its keys must be nonnegative), then
 
 **Checksums and durability.** Each record written carries a CRC32 in the index, checked on its first read since the
 copy was opened (`HotCopy.read`). A mismatch drops the record for the rest of the run (counted as
-`rejected_records` in the keeper's status) and the read takes the same bytes from the pack or the GGUF; top-ups and
+`rejected_records` in the keeper's status) and the read takes the same bytes from the GGUF; top-ups and
 rebuilds carry over only records that pass. The payload is flushed with `F_FULLFSYNC` before the index is published,
 and the index is written beside, flushed, renamed over and its folder flushed, so a power cut leaves the old copy or
 the new one. A copy written before checksums (2.x) opens and is read unchecked until it is rebuilt. A dropped record
 still counts as held when `copyShare` splits misses between drives, so until the next rebuild the split plans it on
 the copy's drive and it is then read, after the failed attempt, from the GGUF's. A read that fails (a drive gone, not a
-checksum) stops every read from the copy for 30 s, as `PackStore` does with its copies: they fall back at once instead
+checksum) stops every read from the copy for 30 s: they fall back at once instead
 of retrying a dead drive. The first read after that reopens the payload off the reading thread (same file, first block
 read) and the copy is used again; else it waits another 30 s. The store and the keeper are model-neutral
 (`Streaming/HotCopy.swift`, `HotCopyKeeper.swift`): the engine gives a `HotCopySource` (a record's bytes and a read of it
@@ -1252,7 +796,7 @@ the next build in that folder, and while a new place holds an `experts.next` the
 (still read) from being removed.
 
 **Automatic size** (`Streaming/HotCopyCurve.swift`). From the counts and the keeper's own ranking (its `choose` with
-no limit: `HotCopy.choose` for GLM and DeepSeek, `RoutingProfile.hotCopyChoice` for Qwen), the curve gives, for a
+no limit), the curve gives, for a
 budget, the share of counted expert uses held by the records a copy of that size would really take (the order's
 records that fit, skipping the rest), and `full`, the budget where it stops growing. With `hot_copy` automatic the place
 passes `auto` (the drive's room above `keepFree`, the copy's own bytes counted, and the model's expert bytes), and the
@@ -1260,11 +804,11 @@ keeper grows the budget from the starting size in steps of a tenth of the expert
 (a fifth of what the step would add if all experts were used alike: relative to the model, no machine constant; a last
 step shorter than a tenth, up to the room, is taken), never past the room, the expert set or `full`. Counts that shift
 never shrink a copy (the budget is at least its bytes within the room); a growing budget is reached by top-ups, since a
-larger budget's choice keeps the held records. Falling free space only stops it growing: all three engines size it
+larger budget's choice keeps the held records. Falling free space only stops it growing: every model sizes it
 with `HotCopyRefreshPlan.capacity`, which never puts the budget below what the copy holds, so only a lower `hot_copy`
 or a save's give-back (the disk budget, below) makes it smaller. On the
-development Mac's counters the curve stops at about 195 GB for DeepSeek (98%), 125 GB for GLM (97%) and 54 GB for Qwen
-(98%), so the internal drive's free space is what limits the first two. Checks: `hot_copy_curve` (a hand-computed case and
+development Mac's counters the curve stops at about 195 GB for DeepSeek (98%) and 125 GB for GLM (97%), so the internal drive's
+free space is what limits them. Checks: `hot_copy_curve` (a hand-computed case and
 a replay of the counters on the copy each ranking builds), `hot_copy_automatic_size`.
 
 **Status.** The keeper's state (`learning`, `building`, `paused`, `ready`, `off`, `not_needed`, `not_possible`,
@@ -1272,7 +816,7 @@ a replay of the counters on the copy each ranking builds), `hot_copy_automatic_s
 memory once read, `HotCopyKeeper.Place.unneeded`, so each expert is read once after a start and a copy is not built), progress and drive are `/v1/status`'s `experts_from` (`FamilyStatus.expertsFrom`;
 `HotCopy.place` sizes and places it, `HotCopy.choices` lists the drives the dashboard offers, one per disk, the one in
 use with its own folder). Each finished request's record in `/v1/status` carries `hot_copy`: whether the copy served
-reads during it (`ReadsSince` on `expert_hot_reads`, or Qwen's hot copy reads), from which the card compares writing
+reads during it (`ReadsSince` on `expert_hot_reads`), from which the card compares writing
 speeds. Checks: `family_hot_copy` (write, top-up, rebuild, stop, read-back, a corrupt record, an index without
 checksums), `family_hot_copy_keeper` (the plan rule; background build, pause, live attach, off, a stop mid-build).
 
@@ -1291,13 +835,15 @@ outside the model's buffers, the conversation state, or prompt reading's working
 
 **Which drive reads a miss** (`FamilyExperts.copyShare`). Per fetch or guess, the GGUF-only misses queue on the GGUF's
 drive, and each miss the copy holds goes to the drive whose queue would finish first, latency + (queued + record) /
-rate, ties to the copy: the I/O scheduler's own rule (`IOScheduler.earliestSource`, the one Qwen's reads use with its
-calibration), over the reads it has outstanding on each drive plus the batch's earlier records. Each drive's rate and
-latency are EWMAs (1/8) of what the calls that read from it measured, starting from the drive's measured rate
-(`DriveSpeed`, else equal); while a drive is stalled (its
+rate, ties to the copy: the I/O scheduler's own rule (`IOScheduler.earliestSource`), over the reads it has outstanding on each drive plus the batch's earlier records. Each drive's rate and
+latency are `Streaming/DriveEstimate`s, a moving average: 1/8 of what each
+call that read from it measured, more after a gap (a read stands for the time since the last one), starting from the
+drive's measured rate (`DriveSpeed`, else equal) and no latency (what a call's reads took beyond their bytes at that
+rate), and settling back to those once the drive has had no
+reads for 0.25 s, with a one-second time constant; while a drive is stalled (its
 current rate below a third of its healthy rate, below) the split plans with its current rate instead, so the next
 records after a stalled read go to the other drive. After 64 demand fetches in a row with no copy-held miss read from
-one drive, one is read from it. Notes report
+one drive, one is read from it once it is idle (`StarvationProbe`). Notes report
 `expert_hot_read_gb` and `expert_gguf_read_gb`.
 
 **Decode overlap counters** (always on; per request as `decode.*` phase counters, since start as status's
@@ -1311,9 +857,8 @@ saved after its own reads at its live rate). D: `guess.<copy|model_drive>.{issue
 `router_to_{issue,complete}_{seconds,count}`. E: `router_to_demand_{seconds,layers}` and `router_to_demand_max_seconds`.
 Checks: `family_drive_activity_partition`, `family_overlap_counters_add_up`.
 
-**Hedged reads** (`FamilyHedges`, the race `Streaming/ExpertReadReplica` that Qwen's decode hedging uses). A demand
-miss the copy holds (`HotCopy.holds`: present, not rejected, not paused after a read error) is also on the GGUF (or the
-pack), so `fetch` races its read (the primary: one copy job, or the GGUF's three part jobs) against a replica of the
+**Hedged reads** (`FamilyHedges`, the race is `Streaming/ExpertReadReplica`). A demand
+miss the copy holds (`HotCopy.holds`: present, not rejected, not paused after a read error) is also on the GGUF, so `fetch` races its read (the primary: one copy job, or the GGUF's three part jobs) against a replica of the
 same record from the other drive. The replica is submitted, at demand priority, into a lease of the experts' arena
 (`replicaArena`: a token's experts at the largest record size, 16 KiB stride, charged to the governor's ledger as
 "expert-replica-staging" only at the first hedge, never before) at once when the primary failed, else only when both
@@ -1410,8 +955,8 @@ The bytes are `fetch`'s, so replies are bitwise the same (`family_expert_wave` d
 ranks pay for their reads.
 
 **Prompt read-ahead** (`FamilyExperts.readAhead`). A prompt call of `FamilyRunner.readAheadRows` rows or more
-is expected to use nearly every expert of the next MoE layer: the same rule as Qwen's broad threshold
-(`PromptReadRows.minimum`, at most 0.1% of a layer's experts unused under evenly spread routing; GLM 8 of 288: 246
+is expected to use nearly every expert of the next MoE layer: `PromptReadRows.minimum`
+( at most 0.1% of a layer's experts unused under evenly spread routing; GLM 8 of 288: 246
 rows, DeepSeek 6 of 384: 439). It changes only which reads are issued and when, never the output. So once only its own last wave can still run (after the wave before it
 finished, or right after the only wave's fetch), `moe` calls `FamilyExperts.readAhead` for the next layer's first wave
 (experts 0 ..< its slots / 2): `prefetch`'s reads and GPU-safe victims, but heat 1, no decode guess or recall, and its
@@ -1436,7 +981,7 @@ layer's experts again for the last slice.
 After the hot copy attaches, `serveFamily` has `FamilyServingBackend.warm` fill the empty slots on a utility thread
 from `uses.json` (most used first, then key) with `FamilyExperts.warm`:
 
-- `fetch`'s reads (hot share, pack or three parts) in batches of a token's experts, lowest slot first, never
+- `fetch`'s reads (hot share or the GGUF's parts) in batches of a token's experts, lowest slot first, never
   evicting;
 - each pool keeps two waves' slots (2 × min(experts, slots / 2)) empty for the first prompt;
 - records enter at heat 1, not `scan`, as no miss, the most used stamped last (the heat rule drops the least used
@@ -1477,8 +1022,8 @@ Kernels touch rows below the position only and buffers are bound at encode time,
 `stateLock` is held while the buffers are replaced and while `stateParts` reads them: `/v1/status` reads the state's
 size on its own thread while a request runs.
 
-**The memory governor** (Qwen's `MemoryGovernor`, section 8) holds the family pool too. `serveFamily` makes a ledger
-(`memory_limit`, else `OrigamiPlan.automaticMemory`, as Qwen; floor max(3 GB, RAM/8), OrigamiPlan's) holding the dense weights and
+**The memory governor** (`MemoryGovernor`, section 8) holds the expert pool. `serveFamily` makes a ledger
+(`memory_limit`, else `OrigamiPlan.automaticMemory`; floor max(3 GB, RAM/8), OrigamiPlan's) holding the dense weights and
 working buffers, the held state (moved by `reserveState`) and each expert slab while allocated.
 
 - The pool's slots are counted for its most (`poolMaximum`: `expert_memory`, else the ceiling less the whole state,
@@ -1555,14 +1100,11 @@ one (`QualityDial.runs`); ungated, that slipped once in 14 tasks.
 - Converter: `ORIGAMI_CONVERT_GLM=<FP8 or BF16 folder> engine-checks --only family_converter_real` converts layers
   `ORIGAMI_CONVERT_LAYERS` (default 0,3) and checks them.
 
-### Family engines: one feature layer over two engines
-
-Since 2.3 the features above the forward pass (saved prompts, status, chat commands, the hot copy) are shared by
-both engines.
+### Family engines: the features above the forward pass
 
 #### The model's hooks
 
-A family engine (`FamilyModel`) adds three hooks:
+A model (`FamilyModel`) gives three hooks:
 
 - `stateParts(at:)`: its conversation state at a position as byte ranges of its buffers: rows only ever appended up to
   the position, GLM's recurrent and conv state and DeepSeek's window ring whole;
@@ -1571,8 +1113,7 @@ A family engine (`FamilyModel`) adds three hooks:
 
 #### Saved prompts
 
-With these hooks, saved prompts go into Qwen's `PromptCache` (same index, slot pools, pinning, keep, forget and
-free-disk rule). A slot holds `FamilyStateFile`'s `state.bin` and `state.json`: the tokens and every byte under one
+With these hooks, saved prompts go into `PromptCache` (section 9). A slot holds `FamilyStateFile`'s `state.bin` and `state.json`: the tokens and every byte under one
 SHA-256 (with the level of a non-exact save), read straight into the buffers and checked before use.
 
 `FamilyServingBackend` saves two states, each at least 512 tokens, synchronously at the slice boundary:
@@ -1599,7 +1140,7 @@ A save splits the prefill slice there, so prompt rows on either side may run oth
 - `FamilyStatus` answers `/v1/status` and `/v1/plan` in `StatusSource`'s fields (memory split, experts held, context up
   to the model's maximum, drives, saved prompts).
 - `memory_limit` sizes the expert slots (`FamilyRunner.makeExperts`, `expertBudget(within:)`).
-- Chat commands reach either engine through `PromptKeeper`.
+- Chat commands reach the engine through `PromptKeeper`.
 - The hot copy is automatic when the GGUF is on another drive than the data folder: it starts at half the routed
   experts' bytes, at most 40 GB and the drive's free space less the copy's 20 GB keep-free
   (`HotCopyKeeper.Auto.familyStart`), at least 20 GB, and grows from the usage curve (`HotCopyCurve`, under the hot copy above). On the model's own drive it is `not_possible`, never built. It is built and grown while serving
@@ -1612,10 +1153,6 @@ A save splits the prefill slice there, so prompt rows on either side may run oth
 `GGUFSource.url`) and records its parts in `expertFiles`, which enter `FamilySupport.key`; everything downstream (record
 sizes, size-class pools, the hot copy, counts, saved prompts) follows the tensor table and that key.
 
-Qwen's `CheckpointConverter` also takes MLX affine sources (`AFFINE:<bits>:<group>` spans, 2-, 4- or 8-bit codes
-packed in 32-bit words, per-module widths from the config), decoded as q × scale + bias and quantized again to 4-bit
-group 64.
-
 #### Context on disk
 
 `FamilyRunner.mappedBuffer` maps a file per per-position buffer (`MAP_SHARED`, unlinked at once) as a GPU buffer.
@@ -1626,42 +1163,15 @@ group 64.
 
 ## 5. The life of a request
 
-```mermaid
-sequenceDiagram
-  participant C as Client
-  participant N as network queue
-  participant W as worker (one per connection)
-  participant B as NativeServingBackend
-  participant D as GenerationDriver
-  participant E as SerialExecutor
-  participant Q as save queue
-  C->>N: TCP accept (64 request connections plus 2 for health and status)
-  N->>N: BoundedHTTPRequestDecoder: headers ≤ 32 KiB, body ≤ 24 MiB, 30 s to arrive plus 1 s per 128 KiB
-  N->>W: launch; watch for disconnect (cancels the request)
-  W->>W: Host and Origin checks; JSON structure bound; route
-  W->>W: WireTranslation → OpenAI chat body → ServingRequest.parse
-  W->>W: chat command? answer without the model
-  W-->>C: streaming: headers early, keepalive every 10 s while waiting
-  W->>W: wait for the generation slot (FIFO, a person's turn before an agent's tool turn, 1 h)
-  W->>B: prepare
-  B->>Q: wait for the previous reply's saves
-  B->>B: encode prompt, decode images, fit the output budget
-  B->>D: prepareState → PersistentConversation.prepare (live timeline / frontier / cold)
-  W->>B: run
-  B->>D: generate
-  D->>D: restore the longest saved prefix (PromptCache), encode images still to be read
-  loop each read scope of ≤ 8,192 tokens
-    D->>E: forwardConversationScope (frontiers every 256 tokens)
-  end
-  loop each token until EOS, length, stop or tool call
-    D->>D: sample (ReferenceSampler), detokenize, stop filter, think closer
-    D-->>W: onToken → ServingStream → WireWriter frames → client
-    D->>E: forward the token (forwardWholeDecode)
-  end
-  D->>Q: queue saves: prompt image, reply image, turn and system snapshots
-  W-->>C: final frames, usage; request record
-  W->>W: release the slot, then write the record's texts (request_texts)
-```
+1. The network queue accepts the connection (64 request connections plus 2 for health and status) and parses it
+   (`BoundedHTTPRequestDecoder`); a worker, one per connection, takes it from there and a disconnect cancels the request.
+2. The worker checks the host and origin, translates the body (`WireTranslation`, `ServingRequest.parse`), answers a chat command
+   without the model, and waits for the generation slot.
+3. `FamilyServingBackend.prepare` waits for the previous reply's saves, encodes the prompt, decodes its images and fits the output
+   budget.
+4. The backend continues the conversation in memory or restores the longest saved prefix, reads the rest of the prompt in slices
+   (section 4, Prompt slices and waves), then decodes a token at a time until EOS, length, a stop string or a tool call's end.
+5. The final frames and usage go out, the saves are queued, the slot is released and the request record is written.
 
 ### Arrival, parsing and the queue
 
@@ -1685,7 +1195,7 @@ headers at once and a `: keepalive` comment every 10 s.
 
 ### Prepare
 
-`NativeServingBackend.prepare` holds the backend lock for its steps:
+`FamilyServingBackend.prepare` holds the backend lock for its steps:
 
 1. wait up to 30 s for a predecessor still unwinding;
 2. refuse fast mode where `allow_fast` is false;
@@ -1693,83 +1203,15 @@ headers at once and a `: keepalive` comment every 10 s.
 4. decode and expand the images (`PromptImage`);
 5. clamp the output budget to the room the prompt leaves (a prompt that leaves none is refused in Anthropic's
    wording);
-   then wait for the previous reply's prompt-cache saves (`finishSaves`). A request that continues the conversation
-   from memory (`PersistentConversation.continues`: the live timeline or the last prompt's image is a prefix of it)
-   does not wait: the running save stops at its next page and the saves are put off until the request ends
-   (`resumeSaves`, from the reply's own saves or `retire`), each keeping its image only while the conversation does.
-   A request put off for and then started cold after all writes them before it asks the disk (`restoreConversation`).
-   Check: `prompt_cache_saves_deferred`;
-6. `GenerationDriver.prepareState`: `PersistentConversation.prepare` picks the live timeline if it is a prefix of the
-   new prompt, else the longest in-memory frontier that is, else a cold state; then `SerialExecutor.begin` or
-   `resume` sizes the expert cache for prefill;
-7. take an admission token, retired exactly once by `run` or `deinit`.
+   then wait for the previous reply's prompt-cache saves;
+6. take an admission token, retired exactly once by `run` or `deinit`.
 
 ### Restore and prefill
 
-`GenerationDriver.generate` selects the request mode (exact or fast) and sets the M-RoPE position map. For a cold
-state it asks `PrefixReuseController.restoreConversation` for the longest prompt-cache entry whose token IDs (and image
-keys) are a prefix of the prompt; the entry's pages are verified as they are read and restored into the attention
-arena. If the conversation has a sampled but not yet forwarded token (`emittedButUnconsumed`) and the prompt continues
-with it, it is replayed as a one-row prefill; otherwise it is discarded. An exact request continues a timeline only at a multiple of 256, at
-the prompt's end or past decode rows (`PersistentConversation.continuesWholeRead`): a prompt read that ended inside a
-tile ended in a short tail tile, whose dense projections and experts take other schedules than the full tile a whole
-read computes there. So it backs up to the last multiple of 256 when memory or a save holds it (at most 255 tokens
-read again; saves sit there because reads start there), never replays a pending token as a one-row tile, and then
-computes exactly the tiles a read of the whole prompt computes (`prefill_continuation_whole_read_tiles`). Rows a
-reply decoded cannot equal prompt-read rows (other kernels), so a turn continuing after a reply is not bit-equal to
-the same text read whole.
-
-The rest of the prompt is read by `PrefillReadSchedule`: read scopes of up to 8,192 tokens, each split into 256-row
-compute tiles (`prefill.read_scope`, `prefill.compute_tile`). With `ragged_prefill_scope` a short last tile joins the
-scope instead of becoming a scope of its own. For each scope the driver admits the state's growth, stages frontier
-captures at 256-token offsets and calls `SerialExecutor.forwardConversationScope`. How a scope is computed is below;
-how its experts are read is in section 6.
-
-**A scope's memory.** `WholePrefillScope.layout(tokens:)` sizes a scope's device buffers and host maps against an
-allowance of `max(0, R − 256) × 240,000` bytes, without touching the fixed 2 GB phase reserve. The device cost is about
-174 KB per token (residual 40 KB, MoE input 10 KB, ten ranked contributions 100 KB, shared and routed outputs 10 KB
-each), the host cost about 21 KB. So a scope fits from 1,536 tokens (1,515 with a ragged tail); a shorter one (a short
-prompt or suffix, the one-row replay) charges the shortfall on top. Every scope runs the whole-scope path.
-
-**The whole-scope path** (`forwardWholePrefill`), per scope:
-
-1. `WholeExecutionSchedule.beginScope`; a 256-row workspace (two with `prefill_double_buffer`); a `WholePrefillScope`
-   with seven shared buffers (residual [R][4][2560] FP32, input [R][2560], injection [R][4], routing weights [R][10],
-   shared [R][2560], shared gate [R], routed [R][2560]).
-2. Host prefetch of the scope's embedding rows and PLE rows. With `prefill_ple_overlap` the PLE rows are read behind
-   layer 0 and the expert read-ahead starts when they are in, so 100-byte row reads do not compete with multi-megabyte
-   expert reads; otherwise the read-ahead starts at once. Dense layer weights are warmed two layers ahead.
-3. Per layer, inside an `autoreleasepool`:
-   - **Attention tiles.** Each 256-row tile: copy in from the scope, `WholeLayerExecution.encodeAttentionRouter`
-     (narrow to bf16, attention HC, GDN or QSA, residual injection, MoE HC, router, top-10, softmax), `encodeShared`
-     (the shared expert), copy out, join. A tile with no exception flag is published; a flagged tile is discarded and
-     replayed on the host (`wholeOriginalAttention`, `wholeOriginalRoutingShared`). With `prefill_double_buffer`, GDN
-     layers other than layer 1 pipeline tile t+1 from tile t's provisional GPU state (`PrefillTilePipeline`,
-     `GDNChain`); a replayed tile discards and re-issues its successor. Layer 1 and QSA layers chain their state on
-     the host.
-   - **Experts.** The layer's routing (expert → [(token, rank)]) builds a `PrefillMoEWorkspace`. `consumeLayer` pins the
-     union of the layer's experts from the read-ahead, and `expertDeviceLayer` gathers rows (bf16), runs the grouped
-     expert kernels in waves and scatters results into canonical slots `(token × 10 + rank) × 2560`.
-     At layer 47, whose routed output reaches only the readout, a scope keeps the rows anything reads: the last one
-     when it ends the prompt, the last `captureHiddenRows` for MTP, none otherwise (a prompt cache saves state and
-     the final logits only). Its union is the experts routing a kept row (`keptExperts`), each with its complete
-     row set, so tiles, kernels and the kept rows' ten contributions are unchanged; the workspace (`stale`) leaves the
-     other slots with layer 46's values, which only unread rows reduce. The read-ahead then ends at layer 47
-     (`PrefillExpertReadAhead.layers`) and layer 47's keys take ordinary demand reads. The readout's HC runs on the
-     last tile only. Off when the layer command is off or LayerMath captures; schedule counters `lastLayerRowSkips`,
-     `lastLayerSkipReplays`.
-   - **Mix tiles.** Tile 0's command also runs the ten-rank weighted reduction for the whole scope; each tile then adds
-     routed + shared × gate and the final injection, checks flags (with a host repair in place) and publishes.
-4. After the last scope, the readout runs the HC mixer and the LM head on the last row.
-
-Every error path joins all commands, discards what is pending, closes the read-ahead and marks the sequence invalid.
-A failed state is never reused; its in-memory frontiers survive.
+The longest prompt-cache entry whose token ids (and images) are a prefix of the prompt is restored, unless the conversation in
+memory already is one; the rest is read in slices (section 4). What a restore checks is in section 9.
 
 ### Decode, sampling and streaming
-
-`SerialExecutor.prepareDecode` retires the prefill workspace, builds the token weight plan (`decode_token_plan`: all
-48 layers' weights pinned as leases), sizes the decode cache from the current budget, and preallocates (and on Macs
-with room, wires) the decode slabs. Each token then runs `forwardWholeDecode` (section 6 has its pipeline).
 
 **Sampling** (`Sampler.swift`). `SamplingParameters` holds temperature, top_p, top_k, min_p and presence_penalty;
 `sanitized()` maps NaN, infinite or out-of-range values to the neutral value. `ReferenceSampler.masses` works on the
@@ -1780,11 +1222,11 @@ index ascending) order keeping the token that crosses the threshold, then min-p 
 one uniform from `SplitMixStream` (SplitMix64, 53-bit doubles) and inverts the running CDF. The sampler is `Codable`,
 so its random state is saved with the conversation. With no `seed`, the backend draws a random 64-bit seed.
 
-**Tokens and text.** `GeneratedTokenSequence` appends sampled IDs up to the output budget; an EOS (248,046 or 248,044)
+**Tokens and text.** Sampled IDs are appended up to the output budget; one of the model's EOS tokens
 ends the reply and is neither appended nor forwarded. The tokenizer's delta holds back an incomplete UTF-8 sequence,
 and the streamed text never retracts: the decoded text must extend what was already sent. `ReplyText` gives each step
 the whole reply's decode without decoding the whole reply: with a byte-level decoder and no space clean-up
-(`TokenizerStack.decodesBytewise`: Qwen's and the GGUF families' tokenizers), the text up to the last token where it
+(`TokenizerStack.decodesBytewise`), the text up to the last token where it
 ended in a whole character is kept and only the tokens after it are decoded, which is exact because those bytes start
 a fresh UTF-8 sequence and the decoder adds nothing between tokens; another decoder decodes the whole reply each time.
 
@@ -1804,7 +1246,7 @@ repeated, the single generation slot held throughout).
 **JSON mode** (`JSONMode.swift`). `ServingRequest.responseFormat` holds a `JSONGrammar` compiled at parse time from
 `json_object` (any object) or a JSON Schema (unsupported keywords are a 400 naming them; nodes with no finite value
 are pruned, so every reachable state can still finish). Each request that asks for it gets a `JSONConstraint`, which
-both decode loops consult through two calls: `masked(logits)` before the sampler (refused tokens at -infinity, so
+the decode loop consults through two calls: `masked(logits)` before the sampler (refused tokens at -infinity, so
 temperature, top-k/p, min-p and penalties act on the allowed tokens; greedy stays deterministic; no allowed finite
 logit is a `json_mode` error) and `accept(token)` for every token the reply takes, sampled or forced. Without JSON
 mode the constraint is nil and neither runs. `JSONAcceptor` is a pushdown automaton over the reply's UTF-8 bytes
@@ -1818,7 +1260,7 @@ a mask is a depth-first walk of the trie pruned where the acceptor dies, cached 
 the two newlines after it, which `ServingThinkSplitter` drops; otherwise nothing may precede the value. With tools
 allowed, the reply may begin with the family's tool-call opener (`ToolCallGrammar.open`, matched byte by byte, its
 control token included) and is free from there. Once the value is complete only the end-of-turn tokens are allowed.
-Qwen samples plainly under JSON mode (no MTP drafts). Nothing of the constraint enters saved state.
+Nothing of the constraint enters saved state.
 
 **Output parsing** (`ServingStream`). `ServingThinkSplitter` separates reasoning from content; `ToolCallSplitter` parses
 the served family's tool-call grammar (`ToolCallGrammar`, chosen by `LocalHTTPConfiguration.family`) as one state
@@ -1846,21 +1288,17 @@ waits and after 20 ms of waiting for the router signal. GPU joins are not cancel
 command's length and by `GPUWait`), so a cancel takes effect within one layer in decode or one 256-row tile in prefill; every `defer`
 joins in-flight commands before state is dropped.
 
-**Time limit** (`origami_time_limit`, seconds from arrival; `ServingRequest.deadline`). Both engines check it at
+**Time limit** (`origami_time_limit`, seconds from arrival; `ServingRequest.deadline`). The engine checks it at
 the token boundary where `max_tokens` ends a reply (a token sent, not yet read) and end the reply there with finish
-reason `length`, the conversation kept as `max_tokens` keeps it. At a prompt slice or scope start it fails the request
+reason `length`, the conversation kept as `max_tokens` keeps it. At a prompt slice's start it fails the request
 as a cancel does (the conversation keeps what was read) with 408 `request_timeout`, the front's answer to a request
 that outlives its deadline. `synthetic_time_limit_keeps_conversation` compares a cut reply and its follow-up with the
 same reply cut by `max_tokens`.
 
 ### Finishing and saving
 
-After the last token, `reclaimFrontierLoan` returns the decode cache to the size that leaves room for frontier
-images, the final state is captured, and the saves are queued: the prompt-end image, the full conversation image, the
-image where this turn's reply begins, and for a prompt that starts with a system block, the system-block snapshot
-(section 9). The response ends before the saves run; the next request, `origami save|prompts|forget` and shutdown wait
-for them. `conversation.complete` then suspends the executor (`finishSequence`: cancel and join every read of the
-generation).
+The response ends before the saves run (section 4, Saved prompts); the next request, `origami save|prompts|forget` and shutdown
+wait for them.
 
 Usage reports prompt, cached (`usage.prompt_tokens_details.cached_tokens`) and completion tokens. With `request_log`
 set, `RequestRecorder` writes one JSON line for the request (section 10).
@@ -1873,8 +1311,8 @@ flowchart LR
   B --> C["smart_resize: multiples of 32, 65,536–1,048,576 pixels"]
   C --> E["PromptImage.expand: one image_pad → rows/2 × cols/2 pads; RoPEPositionMap"]
   E --> D["patches(): decode, 16 × 16 patches in 2 × 2 merge-block order, for images prefill still reads"]
-  D --> F["VisionEncoder (MPSGraph, fp32)"]
-  F --> G["PromptImages.inject: features replace the image_pad embeddings"]
+  D --> F["QwenVision (MPSGraph, fp32)"]
+  F --> G["the features replace the image_pad embeddings"]
 ```
 
 `PromptImage` accepts a base64 `data:` URL or an http(s) link fetched with an ephemeral `URLSession` (within a minute,
@@ -1894,439 +1332,42 @@ resize follows transformers' `smart_resize` (sides to multiples of 32, scaled in
 checkpoint would allow 16.8M, far more than an 8K context holds). An image becomes (h/32) × (w/32) tokens, 64 to
 1,024. On the reference test image the patches equal transformers' bit for bit (`prompt_image_preprocessing`).
 
-`VisionEncoder` runs the tower in MPSGraph float32 from the bf16 weights (333 tensors, about 0.9 GB): a linear patch
-embedding, bilinear-interpolated 48 × 48 position embeddings, 2-D rotary, 27 pre-norm blocks, a 2 × 2 merge to 4,608
-and an MLP to 2,560. Attention runs in chunks of 1,024 queries, because MPSGraph's fused attention aborts on some
-shapes on macOS 26. MPSGraph also fuses a softmax-then-matmul into its scaled-dot-product kernel, whose pipelines fail
-to compile for sequences under 512 patches (an assertion inside the framework, so every small image aborted the
-server); the softmax is therefore normalised after the value product, which the optimiser leaves alone. Same
-arithmetic up to rounding: worst per-token cosine 1.0 and largest difference 1.5e-5 against the fused graph on real
-weights. `vision_encoder_small_and_large_images` runs the encoder from a sparse zero-weight file at 16 × 16, 14 × 22
-and 64 × 64 patches. It is NUMERIC against the reference tower (cosine 1.000000 per token in `vision_encoder_reference`,
-which needs reference tensors and is skipped without them).
-The encoder allocates its weights and runs inside its own autorelease pools: Metal autoreleases new buffers, and a
-serving thread drains its pool only when the request ends, so the tower's memory would otherwise stay resident
-through prefill and decode.
+`QwenVisionEncoder` runs the tower in MPSGraph float32 from the projector's GGUF: a linear patch embedding, interpolated position
+embeddings, 2-D rotary, 27 pre-norm blocks, a 2 × 2 merge and an MLP to the model's width. It is NUMERIC against the reference tower.
 
 The tower and its working memory (about 1.1 GB at 4,096 patches) are borrowed from the expert cache for the encode:
-`NativeServingBackend` lowers the ledger budget, trims the cache and restores the budget afterwards if the governor did
-not move it meanwhile. The encode runs inside `generate` once the restored offset is known (`prepareImages`), only for
-images whose tokens prefill still reads; reading an image token before its features exist is an error.
+`NativeServingBackend.withImageRoom` lowers the ledger budget, trims the cache and restores the budget afterwards if the governor did
+not move it meanwhile. Only images whose tokens the prompt read
+still reaches are encoded.
 
 Every image token is the same `<|image_pad|>` ID, so token IDs do not identify an image. Each image gets an `ImageKey`
 (its first token and the SHA-256 of its bytes). The timeline and the in-memory frontiers carry the keys of the images
 they hold, prompt-cache entries a digest of them (nil for text, so text entries are unchanged), and reuse needs the
 keys to match as well as the IDs.
 
-### MTP speculation (opt-in)
-
-With `speculation <file>` (a safetensors file holding `language_model.mtp.*`, about 1.5 GB), `MTPHead` drafts one
-token per step and a two-row step checks it. The head's dense matrices are dequantized once to Float32 on the CPU
-(about 0.4 GB); its 512 routed experts are copied into one Metal buffer in record order and run through the GPU
-gathered decode. A step for slot S RMS-norms the embedding of the token at S+1 and the main
-model's final four-stream residual at S, projects and adds them, runs one hyper-connected attention block (with its
-own KV cache over the last 2,048 slots) and one hyper-connected MoE block, and gives the draft for S+2 through the main
-LM head.
-
-`SerialExecutor.forwardDecodePair` runs [token, draft] as one step in a two-row workspace, where every projection reads
-its weights once (`DecodeProjectionKernel` with two input rows, bit-identical per row; also width 320 for the HC up
-projection). It first tries without host round trips (`pairLayersResident`): each layer's experts come from the GPU
-residency table (`encodeResidentExperts`), one command per segment ending at a QSA layer (whose published keys are read
-back) and after layer 0 (host PLE); GDN rows keep their recurrence and convolution tail on the GPU. If a routed expert
-was not resident, it restores and runs the host-joined step (`pairLayersTile`: one window over both rows' experts,
-`consumeUnion`, row A drives reuse admission). A rejected draft restores the state copies taken before the step (GDN,
-QSA and PLE values share immutable storage; the request's QSA mirrors move back with `rollbackWholeStorage`) and
-decodes the token alone.
-
-`ReferenceSampler.verify(draft:)` accepts with probability p(draft)/Σp, else samples from p without the draft, so
-sampling keeps its distribution; at temperature 0 it accepts exactly when the draft is the argmax. The controller in
-`GenerationDriver` decodes the first two reply tokens plainly, tries at least eight drafts, then continues only while
-`(1 + a) · plain > pair + (1 − a) · plain` with smoothed costs and acceptance a (`speculationPays`), pausing with a
-backoff of 32 tokens doubling to 512. Speculation is exact mode only, 4-bit affine experts only; it does not cover
-deeper drafts, file-backed contexts, fast mode or NVFP4 experts. NUMERIC: the two-row step's
-arithmetic differs from one-row decode (with two rows the dense FP32 matmuls — router, GDN b and a, the shared
-expert's gate, the indexer and HC injection — take MLX's split-K GEMM instead of GEMV or dot, and the HC up projection
-the two-row tile8).
-
-**Exact drafting** (`ORIGAMI_QWEN_DRAFTER`, opt-in, BITWISE). `SerialExecutor.forwardDecodeVerify` reads the token and
-one draft with each row on its own one-row decode workspace (`decodeTile(0)`, `decodeTile(1)`), so every kernel is the
-one plain decode runs for that row: per layer, row 0's attention, router and shared expert, joined and published, then
-row 1's on that state, then both rows' experts from one window over their union and both mixes in one command; layer 1
-adds the host PLE (BITWISE with the device PLE) per row; the readout is plain decode's. It also returns the state after
-row 0 alone (each layer's GDN and QSA values after row 0's publication, row 0's PLE state; restoring it rolls the QSA
-mirrors back to that count). `GenerationDriver` samples the next token from row 0's logits as plain decode would (the
-same draw from the same stream); the draft is kept if it is that token (row 1's logits are then the next step's), else
-the state goes back to row 0, so the reply is plain decode's token for token, greedy or sampled. A flagged layer or
-any other path plain decode would take differently restores the state and turns drafting off for the reply. Drafts:
-the MTP head's argmax (`mtp`) or `NemoChonkLookupDrafts` (`lookup`). Pay or stop: after four rounds, drafting pauses
-(32 tokens doubling to 512) while (1 + accepted) plain steps take less time than a round. The model-free cost bench
-(`--bench-qwen verify`, M2 Pro): two one-row passes cost 1.60× one row's covered GPU time, today's two-row pair step
-1.69×; three rows 2.36× (3.82× on the k-row path), so one draft a round.
-
 ---
 
 ## 6. Expert streaming
 
-This subsystem turns "layer L needs experts E" into exact record bytes in GPU-visible memory as fast as the drives
-allow. It never changes a byte: every source of a record (the checkpoint's nine tensor spans, a pack, a partial copy,
-the hot copy, a hedge replica) holds the identical record, and the reduction over the ten experts has a fixed order.
-Every switch in this section therefore changes timing only and is **BITWISE**, except fast mode.
+This subsystem turns "layer L needs experts E" into exact record bytes in GPU-visible memory as fast as the drives allow; section 4
+describes it (Expert pool, heat and victims; Hot copy and its keeper; Next-layer guess and read-ahead). It never changes a byte:
+every source of a record (the model's file, a hot copy, a hedge replica) holds the identical record. Everything but the quality
+dial therefore changes timing only and is **BITWISE**.
 
-### Routing and canonical order
-
-The router gives each token ten (score, expert) pairs. Their order is fixed (score descending, lower index first on
-ties), and that rank decides where each expert's output lands: contribution slot `(token × 10 + rank) × 2560`.
-`pinned_expert_reduce10` sums the ten slots in a fixed rank order (p0 + p8, p1 + p9, then p1…p7 onto p0). Experts can
-therefore be read, computed and completed in any order and split across commands and groups, and the bytes do not
-change. Reads are issued in a different order from the ranks (by predicted reuse, by what is resident first).
-
-### The expert cache
-
-`ExpertCache` holds records in shared-storage Metal slabs of 8 records (`expert_slots_per_slab`). Its slots, tickets
-and slab mechanics are the model-neutral `ExpertSlotCore` (`Streaming/`: one lock, size classes of record bytes, a
-dense key lookup); Qwen's victim rules below are its policy `ExpertCacheEviction`, and the GPU residency table its
-observer `ExpertGPUResidency`, both called under the core's lock. A key is
-`ExpertKey(layer, expert)`, index `layer × 512 + expert`; `lookup[48 × 512]` maps it to a slot. Each slab is charged to
-the `MemoryLedger` ("expert-slabs") and the reservation is attached to the `MTLBuffer` as an associated object, so the
-charge lives exactly as long as the Metal resource, including copies retained by encoders or residency sets. Slabs are
-allocated lazily (a miss with no free slot allocates one while under the byte limit) and freed only whole, when every
-slot in them is cold. Freed slot indices are reused by the next slab, so the metadata stays bounded.
-
-```
-            acquire (miss)          beginRead             completeRead(verified)
-   free ─────────────────► reserved ────────────► reading ─────────────────────► verified ──pin──► pinned
-    ▲  ▲                       │ cancel              │ completeRead(not verified)   ▲   │           │ last unpin
-    │  └───────────────────────┘                     ▼                              │   └───pin─────┤
-    │                                               free                            │              ▼
-    └──── eviction (CLOCK / reuse victim / resize), never while pinned or held for the GPU ──── evictable
-   (reuse decode: a transient bypass slot goes straight back to free when its last pin retires)
-```
-
-`acquire` returns a hit or reserves a victim and bumps a global 64-bit generation. The `ExpertTicket` (slot,
-generation, key) must match on every later call, so a slow producer can never publish into a recycled slot; a stale
-completion is ignored and counted.
-
-**Eviction.** In prefill, and in decode without reuse admission: the first free slot, then a new slab, then CLOCK (two
-sweeps). Prefill first takes the nearest unpinned *scan* record below the requested key (`passedScanVictim`): prefill
-requests keys in ascending index order, so that record is not needed again before the next scope (Belady for a
-cyclic sweep), while CLOCK would also take records still ahead and flush decode's set. A record is scan when prefill
-filled it; a decode hit or fill clears it, so the records decode used survive a prompt read like a scan (Splash's ARC
-recycler does the same). When the read-ahead runs ahead to its limit (compute-bound scopes) nearly every slot is
-pinned and the two rules pick the same victims; the gain is in read-bound scopes (short follow-ups, slow drives,
-tiled prefill), checked by `cache_prefill_scan_eviction`. In decode with `expert_reuse_admission` (the release setting), `ExpertReusePolicy` scores records:
-
-- per key it keeps the token it was last routed, the gap at that visit and a decayed frequency
-  `mass = mass · e^(−age/32) + (1 − e^(−1/32))`, and looks up a reuse probability in `ExpertReuseCalibration`
-  (10 age × 8 frequency × 4 gap buckets);
-- `score(key) = probability × layerWeight`, where `layerWeight[l] = readCost[l] / (0.5 + distance to l)`, so a record
-  needed soon in a costly layer is worth more;
-- `beginRow(layer, ids)` updates the ten routed keys, protects them for this row and returns them in read order.
-
-Slots 0..<24 are a transient bypass arena. A demanded miss takes, in order: a free regular slot; a new slab; the
-lowest-score unprotected, unpinned record not held for the GPU, if the new key outscores it ("admission"); otherwise a
-transient slot ("bypass": read, used, and freed when its last pin retires, never published to the GPU table);
-otherwise a borrowed slot. Exact demand never fails while any eligible victim exists: the ten lowest scores a row
-prepares skip GPU-held records too, as both of their uses do, so the current layer (held while its own demand is
-requested) cannot fill the list and hide every real victim (`expert_reuse_demand_skips_gpu_held_victims`). Speculative reads
-(`acquireSpeculative`) take nothing for keys already resident or in flight, never take transient or bypass slots, and
-report `noSlot` instead of failing; with the slot override (`decode_prerouting_slot_override`) a prediction may evict
-the lowest-score record outside the target layer and the one before it.
-
-Finding a victim does not scan the slots on every miss: counters of free slots (any index, and outside the transient
-arena) skip the free-slot scan once the cache is full, and speculative reads take the minimum of 48 per-layer
-(score, slot) minima, each recomputed from that layer's 512 lookup entries only when its scores (every row) or one of
-its records' eligibility (complete, pin, unpin, forget, GPU hold or release) changed. Ties keep the lowest slot, so
-the choice is the full scan's, checked against a copy of it by `cache_victim_index`.
-
-**Resizing.** `resize(to:)` (governor trims) lowers the limit and frees cold slabs, coldest first. `resizeQuiescent`
-does the same but refuses (`expert_phase_busy`, with no change) while any slot is reserved, reading or pinned; phase
-changes use it. Raising the limit allocates nothing; demand fills new slabs. `prepareSlabs` (the decode transition,
-`preallocate_decode_slabs`) grows the slabs to the limit while the footprint stays within the budget, free memory stays
-above the floor and no new swap appears, then touches every page or, with `wire_decode_slabs`, `mlock`s it (a failed
-wire falls back to touching and is counted). It takes the cache lock per slab and touches or wires outside it, so reads
-and status do not wait for the pass (`slab_preparation_answers_status`).
-
-### The sequence owner and windows
-
-`ExpertExecution` owns the cache, the loader and the scheduler for one sequence. Construction sizes the IO scheduler
-from the demand window (`expert_window`, 16), early demand (20 records), the fast-mode reserve and the pre-routing
-lanes.
-
-```
-beginSequence ─► setPhase(.prefill): join reads, resizeQuiescent, reuse off, replicas off
-   beginPrefillReadAhead ─► per layer: makeWindow ─► consumeLayer / consumeBatch ─► finishPrefillReadAheadLayer
-beginDecodePhase ─► setPhase(.decode): resizeQuiescent, reuse on (24 transient slots), replicas on
-prepareDecodeSlabs ─► join read producers, cache.prepareSlabs (wire)
-   per token, per layer: makeWindow ─► consumeTenReadyFirst / consumeTen ─► close
-finishSequence ─► close window and read-ahead, cancelAndJoin(generation)
-```
-
-An `ExpertDemandWindow` holds at most `expert_window` pending requests over the layer's sorted, de-duplicated expert
-union. Each request keeps its completed record pinned (a handoff pin) until it is consumed; `joinAndPin` turns that
-into a consumer pin (`LoadedExpert`) that the consuming scope retires after the GPU work completes. Every error path
-retires pins before cancelling and joining what is still pending. Consume modes: `consume` (one), `consumeBatch` (up to
-8), `consumeLayer` (the whole union, prefill), `consumeUnion` (the MTP pair step, up to 20, no waiting), `consumeTen`
-and `consumeTenReadyFirst` (decode: records resident at request time, or the set the GPU table computes, first; then
-the rest; optional fast skip). A demand that finds every slot reading, reserved or pinned retries `expert_slots_busy`,
-because a governor trim can leave the remaining slots briefly busy. It fails only after 30 s of wall time in which no
-read lands on either drive (`IOScheduler.finishedReads` stays still: a stuck cache, or a read that hangs without an
-error); while reads keep landing, each of which frees a slot, a slow drive only makes the request slower
-(`slot_wait_counts_only_idle_time`). A queued read is not progress: it may wait behind a hung one.
-
-### Prediction and read-ahead
-
-**Prefill read-ahead** (`PrefillExpertReadAhead`, `expert_prefill_read_ahead`). A layer's routing is known only when
-the layer runs, and a scope of 1,536 tokens or more uses nearly all 512 experts of each layer. So one producer thread
-per scope requests every expert of every layer in order (index = layer × 512 + expert), keeping as many requests as
-the cache allows, while the consumer (the serving thread) computes layer by layer and borrows those requests instead
-of reading; `finishLayer` drops the ones a layer did not use:
-
-```
-producer (one per scope)                               consumer (serving thread)
-for index in 0..<48·512:                               request(key): wait until requests[index] exists
-  wait while held requests ≥ limit                     joinAndPin, compute on the GPU, join
-  loader.request(key)  (retries expert_slots_busy)     release(keys)
-  requests[index] = request                            finishLayer(L): drop unused keys below (L+1)·512
-  join the first completed pending read                close(): stop, cancel, join producer and reads
-```
-
-The limit is recomputed on every check (`min(slots − window, max(512, cache.slotLimit − window))`), so a governor trim
-lowers it and the producer waits; a 50 ms timed wait catches the cache growing back. A failed read stays in its
-request, and the consumer's join falls back to the model's drive. With `expert_prefill_layer_command` a layer's whole
-union is computed in one command in waves of `expert_layer_waves` tiles.
-
-**Broad or selective** (`PrefillReadPolicy`). The whole-scope prefill starts this broad read-ahead only for a scope of
-at least `minimumBroadRows` rows (`PromptReadRows.minimum`, shared with GLM's and DeepSeek's read-ahead), the fewest
-whose layer union under uniform top-k routing leaves at most 0.1% of a layer's experts unread
-((1 − k/E)^rows ≤ 0.001: 351 rows for 10 of 512; a pruned GGUF's fewer experts lower it), and
-only while routing is dense: the first such scope after a load assumes it, later ones need the last complete scope of
-that size to have used on average at least 75% of each layer's experts, and no layer since to have used fewer (a short
-follow-up's sparse layers reset it). A scope of that size without dense routing behind it reads **routed experts
-only**: each 256-row tile's newly routed experts are handed to the same producer as soon as the tile is joined
-(`hintPrefillExperts`), so they load beside the layer's later tiles instead of after the layer is routed, and nothing
-unrouted is read. A broad read-ahead whose layer's union falls below 75% changes to routed-only at that layer; what it
-already read stays as cache hits. Shorter scopes, live memory pressure, or a cache too small for one layer plus the
-demand window leave each layer reading its own union by demand. After a memory cut a broad scope still runs, holding
-no more records than the smaller cache has (it allocates nothing). The policy picks reads only: rows and arithmetic do
-not change.
-
-**The prompt kernels of 3.3.1** (`OrigamiPlan`, on where the GPU has bfloat matrices; each is an `ORIGAMI_EXECUTION`
-key that turns it off). Three stages follow Splash 1.7.3-m1.1's kernels (Apache-2.0, `THIRD_PARTY_NOTICES.md`) and
-change the bits of a prompt's rows at the same precision (FP32 sums, BF16 activations): `gguf_expert_fused_tile`
-(`GGUFExpertTile.swift`: for a run of expert tiles one gate-and-up dispatch that reads the gathered BF16 rows and
-applies SwiGLU, and one down dispatch that writes to the scatter destination; weights decoded 32 at a time to the
-values ggml's `dequantize_<type>` gives; 8-row blocks past a tile's live rows are skipped),
-`fused_sparse_prefill_attention` (`FusedSparsePrefillAttention.swift`: block lists, then one kernel for query-key
-products, an online softmax held in registers and the value products, then a reduce; a row's result does not depend
-on the other rows of its group) and `gdn_staged_scan` (`GDNExactKernels.swift`: the prompt recurrence with its
-operands staged per 16 tokens and without the Kahan sum). Two keep every bit: `quantized_mma_one_barrier` (the
-64 x 64 dense tile without its SIMD-group barriers and with clamped rows) and `dense_splitk_registers` (the FP32
-split-K matmul and its partition sum in one dispatch, operands in registers). `prefill_device_tail` runs a scope's
-ragged last tile (1 to 255 rows) on the device path padded to 256 rows with copies of its own rows, masked in the
-GDN recurrence and cut back to its rows for attention, routing and publication, instead of the host reference path
-(about 4 s a prompt); with it a prompt under about 1,500 tokens keeps its remainder in its one scope. A tail of one
-or two rows in an attention layer, and a scope under 256 rows, keep the host path.
-
-**Decode early demand** (`DecodeEarlyDemand`, `decode_early_demand`). The attention-and-router command signals an
-`MTLSharedEvent` right after the router and its validity writes, before the shared expert. A serial
-`MTLSharedEventListener` queue checks every validity flag, reads the ten (score, id) pairs and issues the ten demand
-reads before the command completes. Adoption requires the command completed and the keys equal to the joined routing;
-any mismatch cancels and joins the requests. A second event after the mix lets the host publish the layer's attention
-state as soon as the flags are final (`DecodeEarlyDemand.Frontier`).
-
-**Next-layer pre-routing** (`DecodePrerouting`, `decode_next_layer_prerouting`). Inside layer L's command, layer L+1's
-MoE HC and router run on L's post-attention row with the same kernels as the real path, in a private workspace. Its
-callback (on the same listener queue, after early demand) requires zero exception words and finite logits, gates each
-prediction by its margin over the eleventh logit (`decode_prerouting_margin`, 0.1 in the release: a closer guess is not read early;
-on the real model it halved the wrong guesses read, cut model-drive bytes per token by 12% with or without a hot copy,
-and left time per token unchanged on a healthy drive) and issues
-prefetch-priority reads (two extra lanes per drive, 20 records). Predictions change only which records are read early,
-never which records execute. The stage costs about 5.3 ms of GPU a token, so it is skipped while the last 8 tokens
-averaged at most 12 reads for demand (window misses plus predictions demand used) and resumes inside the first token
-whose own count passes 12 (`prerouting_skipped` counts the skipped targets). On a warm turn (~1.5–2 demand reads a
-token) pre-routing off was 5.3 ms a token faster; on a cold one (68.5) on saved 9–14 ms, so it pays from about 21.
-
-**Read hygiene** (`decode_prerouting_read_hygiene`). A prefetch job runs with an `IOReadPriority` token;
-`SpanReadPool` workers take the first non-deferrable item before a deferrable one, and promotion to demand clears the
-token, even mid-read. A decode token's PLE row read takes an `IOPrefetchHold`, so no queued prediction starts before
-that token's rows are in. `cancelQueued` drops a prediction the real route did not select, while it is still queued,
-unshared and not demanded.
-
-### The loader and the IO scheduler
-
-`SourceExpertLoader` keeps one producer per key: a second request for an in-flight key shares its entry, and demand
-promotes a queued prediction. A request holds a handoff pin on the completed slot so it cannot be evicted between I/O
-completion and consumption.
-
-**Placement.** A key the hot copy holds (`PackStore.hasHotExpert`) goes to the internal queue. With `packedPreferred` (one drive), the pack queue while a
-complete pack is open, else internal. With `earliestCompletion` (two drives), `IOScheduler.submitEarliest` picks the
-drive whose calibrated curve finishes first for its current outstanding bytes and jobs (ties to the pack); the choice
-and its admission charge are made atomically under the scheduler lock. GGUF experts have no pack, and their hot copy
-exists only off the file's drive: there a prompt's reads use `earliestCompletion` between the copy (internal queue) and
-the model's own file (the pack queue), with the online calibration learning both drives; replies keep to the copy.
-
-**Scheduling.** `IOScheduler` has two queues: `internalSSD` (the model's drive) and `externalSSD` (every pack drive
-together, with concurrency `lanes × expert_pack_drives`). Each queue has limits on concurrent reads, admitted jobs and
-admitted bytes, each with a share reserved for demand: prefetch never runs on the reserved worker and never takes the
-reserved jobs or bytes, and demand is dispatched first. `beginGeneration` per sequence cancels older work, and stale
-generations cannot submit. Cancellation never makes a destination reusable before its writer stops: a running `pread`
-finishes, and the completion callback (which publishes or frees the slot) runs before the job's admission is released
-and before `join` returns.
-
-**Failure.** A failed external read is retried once on the internal queue (hot copy or checkpoint). An internal failure
-is final ("Original expert read failed"). A record is never substituted or partly published: `completeRead(verified:
-false)` frees the slot.
-
-### The read path across drives
-
-```mermaid
-flowchart LR
-  W["windows / prefill read-ahead / decode predictions"] -->|request| L[SourceExpertLoader: one producer per key]
-  L -->|hit| C[(ExpertCache slot)]
-  L -->|miss: reserve slot| S{IOScheduler placement}
-  S -->|internal queue| I{hot copy holds key?}
-  I -->|yes| HM[("hot copy: 1 read")]
-  I -->|no| O[("checkpoint: 9 tensor spans, issued together on SpanReadPool")]
-  S -->|external queue| PK["PackStore.claim: least busy copy holding the key"]
-  PK --> K1[("pack on drive 2: 1 read")]
-  PK --> K2[("pack or most-used copy on drive 3, 4, …")]
-  PK -. copy fails .-> PK2[next copy, then the internal queue]
-  S -. "decode, two drives: primary slow after delay" .-> RP["replica read on the model drive into ExpertReplicaArena"]
-  HM --> C
-  O --> C
-  K1 --> C
-  K2 --> C
-  RP -->|first success wins| C
-```
-
-`PackStore` holds the open checkpoint shards and the copies: the pack first, then other drives fastest first. `claim`
-picks among the open copies holding the key with the shared rule (`HotCopySet.pick`, in `Streaming/`): an idle copy with
-fewer than 8 reads, or not chosen in 1,024 placements, is probed first; otherwise the one whose reads in flight plus
-this one finish first at its smoothed time per read (`IOScheduler.earliest`, the scheduler's own choice taken to N
-sources; ties to the earlier one), so a lone read uses the fastest drive and a burst spreads across all of them. A pack or
-older mirror read is bracketed by `fstat` identity checks and sampled digests (section 4); a further copy in the hot-copy
-format checks each record's CRC32 on its first read and pauses itself for 30 s after a read error (as the hot copy does).
-On a failure the copy is disabled with one log line and the same operation tries the next copy, finally the
-checkpoint; a copy already tried is not tried again in that read. At most every 30 s, off the serving thread, disabled copies whose header is present again are re-opened
-("is back in use"). Opening a store has a 10 s timeout: a server started by launchd that touches a removable volume
-without the macOS permission would otherwise block on a prompt nobody sees.
-
-A checkpoint read (`readOriginalExpert`) validates the nine `TensorSpan`s and issues them together, each into a
-disjoint range of the destination (about 2.3 ms falling to 1.2 ms per record on an M2 Pro as more run at once). The
-hot copy exists to replace those nine reads with one.
-
-**Decode hedging** (`ExpertReadReplica`, `expert_tail_replicas`, two drives only). The primary read goes to its
-chosen drive. If it is external and still running after a delay (from the calibration, shortened by
-`ExpertSourceOnlineEstimator`'s smoothed ratio of observed to predicted read time, never lengthened), a replica reads
-the same key from the model's drive into a lease of `ExpertReplicaArena` (32 records at a 16 KiB-aligned stride in one
-ledger-charged buffer). The first success publishes. A replica win is consumed from the arena in place; it never
-copies into the slot the primary is still writing, and a started primary runs to completion. A primary still queued
-when its replica wins (a slow drive's backlog) is cancelled (`IOScheduler.cancelQueued`, any priority): it never touched
-its slot, so its cancelled completion frees the slot and retires the race, which returns the lease
-(`expert_replica_win_cancels_queued_primary`). Predicted reads get no hedge until demand adopts them. A request that
-adopts a race's entry after it was published but before it left the in-flight table installs the handoff pin itself
-when none is left (the cache ticket still refuses a record evicted meanwhile;
-`expert_replica_late_adopter_repins`).
-
-Split reads (one record read in parts from several drives, opt-in in 3.1.8) were deleted in 3.2: neutral on the one
-workload that waits on reads (GLM decode, ~3% of reads split) and nothing to win for prompt reads, which are
-GPU-bound. Every expert record is read whole from one source.
-
-**PLE and host-stage rows.** `PLERowPrefetch` de-duplicates a scope's (or token's) PLE rows and reads them concurrently
-into one charged payload: 32 dedicated threads for scopes (GCD does not give 32 concurrent blocking reads), a
-`SpanReadPool` for decode. In race mode (`decode_ple_internal_race` with two drives, `prefill_ple_overlap` for
-scopes) a second reader set reads the same rows from the checkpoint spans; the first source to land a row wins it,
-and for scopes the second reader walks from the last row down, so both add throughput. `KnownPLERows` replays the PLE
-row FIFO cache to read exactly the misses of a host tile. `EmbeddingRowPrefetch` reads a scope's unique embedding rows
-before the expert read-ahead starts (small reads are 3–6 times slower under concurrent multi-megabyte reads).
-`DenseLayerPrefetch` warms the resident dense caches up to two layers ahead.
+**Scheduling.** `IOScheduler` has two queues, `internalSSD` (the hot copy's drive) and `externalSSD` (the model file's). Each
+has limits on concurrent reads, admitted jobs and admitted bytes, each with a share reserved for demand: prefetch never runs on the
+reserved worker and never takes the reserved jobs or bytes, and demand is dispatched first. Cancellation never makes a
+destination reusable before its writer stops: a running `pread` finishes, and the completion callback (which publishes or frees
+the slot) runs before the job's admission is released and before `join` returns.
 
 **When a drive fails.**
 
 | Event | What happens |
 |---|---|
-| A pack drive is unplugged while serving | The first failed read disables that copy (one log line); the same read moves to another copy holding the key, else back to the model's drive. With replicas, the internal replica completes it. New reads go internal. The request continues, slower. |
-| The drive comes back | Re-opened within 30 s, off the serving thread. |
-| A store is missing or invalid at start | Logged ("is not used: …") and skipped; reads use the other copies, then the checkpoint. |
-| The model's own drive leaves (all three models) | `ModelDrive` (`Streaming/ModelDrive.swift`, one per model: `PackStore.drive`, `FamilyWeights.drive`; every `ExactFile` of the checkpoint, its GGUF parts and DeepSeek's Engram tables is opened with it). A read or `fstat` of a model file failing because the device is gone (`fstat` on the descriptor fails, or ENXIO, ENODEV, EBADF, ENOENT, ESTALE or EDEVERR, which a drive being unmounted reads with while `fstat` still answers; a vanished device's dead vnode reads EIO, or short, and fails `fstat`; EIO with `fstat` intact is a bad block, not this) marks the drive away, with one log line. From then on every read of its files fails at once with `drive_away` (clients get `drive_stalled`, 503; Qwen's loader, whose outcome carries only words, rethrows the drive's error): no read waits for the 60 s bound again. Memory contents and the hot copies keep serving; `/v1/status` says `degraded` with the reason (`ServingStatus.driveAway`). |
-| The model's own drive returns | Reads (fast-failing) and a timer every 5 s, off the reading thread, open each file again by its path. A file is accepted only if it is the one first opened: same size and modification time (s and ns), same inode when the volume UUID is the same (the device number may change on a replug, J37), and the same SHA-256 of 64 KiB from the middle of the file, taken at its first open. Existing digests were not used: a Qwen record spans nine tensors and maybe shards, pack digests exist only with a pack, hot copy CRCs only for hot keys. Once every file passes, all descriptors are swapped at once (under the drive's lock, each file's `Mutex`), the generation bumped, the status cleared, and one line logs "returned after N s". A reader still on an old descriptor sees its read fail, and reads its whole range once more on the new one; a range is never filled from two descriptors. `F_NOCACHE` is set again by the same open. An old descriptor is closed when its last holder lets go. Nothing is reloaded. A file that differs (another checkpoint mounted at the path) is refused: the drive stays away and the status says which file and what differs. The front's own `degraded` (it sees the drive unmounted, without reading it) clears when the drive is mounted again; a first reopen is tried as soon as a read finds the drive gone. Checks: `model_drive_returns_family` (GLM and DeepSeek, full requests), `model_drive_returns_qwen` (`PackStore` with a hot copy), `model_drive_swap_never_mixes` (six readers, 100 swaps, a reader held in flight across each). |
-| A checkpoint read fails or a shard changes | The request fails with the cause ("Original expert read failed: …" or "Checkpoint shard … changed since Origami started; restart it"). Nothing is substituted. A shard date that does not fit in nanoseconds counts as changed, never traps (`PackStore`, `ModelSource`). |
-| A pack record fails its sampled digest | That record is dropped from that copy for the life of the process and read from another copy or the checkpoint. `origami verify` finds every bad record. |
-| The hot copy's drive fails a read | Every read skips the copy for 30 s (straight to the checkpoint); the first read after that reopens it off the serving thread. A record failing its CRC32 is dropped alone. |
-| A build is interrupted or the disk fills | No header is written, so there is no half-valid store; partial payloads are removed. |
-| A family demand read hangs (no second source) | After `max(60 s, 20 × bytes / the drive's measured rate)` (`ExpertReadStall`) the request fails with `drive_stalled` ("the model drive stopped answering"). The hung reads are joined on a thread of their own; their slots stay `reading` (never evicted or retired), leave the lookup, and are freed by the next fetch after the reads return. Qwen's demand reads and its embedding and PLE-row prefetches wait the same bound. |
-
-### The GPU residency table
-
-`ExpertCache.gpuTable()` allocates two shared buffers, charged as "decode-residency-table":
-
-- `keys`: 48 × 512 `UInt64`; low 32 bits = slot + 1 (0 = absent), high 32 bits = the epoch at publication;
-- `slots`: one GPU address per slot (`slab.gpuAddress + offset`).
-
-The rules that let a command queued before routing trust this table:
-
-- A record is published (`publishGPU`) only when verified and not a bypass. `forget` zeroes its entry before the
-  lookup changes, so the table never names a recycled slot.
-- `holdForGPU(layer)` marks the layer held, increments the epoch and returns it (E). A queued command trusts only
-  entries with epoch < E: those records were complete before the hold, so their bytes are visible when the command
-  runs. `gpuComputes(keys, E)` applies the same rule on the host, so host and GPU split the ten experts identically.
-- Published records of a held layer are never evicted or freed until `releaseForGPU(layer)`, after that layer's
-  command joins (`releaseForGPU(nil)` at scope end).
-- `holdSlabGrowth(true)` while queued commands exist: no slab is added, so the residency set built from
-  `slabBuffers()` covers every record a queued command can reach. The schedule rebuilds its residency set when
-  `slabGeneration` changes. The set is emptied between requests (it keeps its slabs alive), so the decode phase
-  change (`prepareDecode`, after the decode slabs) builds it again on another thread: making a whole decode cache
-  resident takes up to seconds, which used to land on the reply's first pre-encoded layer. Tokens that start while
-  that build runs take the joined path (byte-identical); later rebuilds cost only the slabs that came or went
-  (`decode_residency_phase_builds`/`_seconds` count the phase change's build, `decode_residency_*` the token path's).
-- Epochs restart only when no layer is held.
-
-### The decode token pipeline with queued experts
-
-`forwardWholeDecode` alternates two one-row workspaces (generations 0 and 1) between consecutive layers, so layer L+1
-can be encoded while layer L runs. `WholeExecutionSchedule` keeps at most four commands in flight. Before layer 0 the
-embedding row is copied into the four streams and the token's 16 PLE rows are read.
-
-With `decode_preencoded_layers`, from layer 2 on, a layer's experts, reduce and mix are committed behind its attention
-before the router has chosen them. The GPU looks up the resident ones itself; the host only reads and hands over the
-missing ones.
-
-```
-GPU queue                                                    host (serving thread) and listener queue
-─────────────────────────────────────────────────────────    ───────────────────────────────────────────────
-cmd A(L): HC_attn + attention(L) + injection + HC_mlp
-          + router(L) ──── signal(router) ──────────────────► listener: early demand reads ten ids → demand reads(L)
-          + pre-route(L+1): HC_mlp + router of L+1 ────────► listener: predictions → prefetch reads(L+1)
-          + shared expert(L)
-cmd X(L)  (queued before routing is known):
-          expert_resident_group: for each of the ten ids,       host waits for signal(router), computes the same
-            keys[L·512+id] → slot, trusted if epoch < E(L);     split with gpuComputes(keys, E(L))
-            writes records, ranks, indirect grids
-          group A: resident experts (tile8, indirect grid)
-          wait(event "late") ◄──────────────────────────────── consumeTenReadyFirst: waits for the late reads, pins,
-                                                                fills group B's records, ranks and grid, signals
-          group B: the late experts                             meanwhile queues cmd A(L+1) and X(L+1)
-          reduce10 (all ten rank slots) + mix + injection
-layers 0–1, or queued experts off: a joined "experts" command after routing (ready group, then late group)
-any exception flag ─────────────────────────────────────────► join all, discard L's attention and L+1's lookahead,
-                                                                replay L on the host path; L+1 takes the joined path
-after layer 47: HC mixer + LM head on the row → logits → sampler
-```
-
-Groups write disjoint rank slots of the shared product and down buffers, and the reduce runs only after all ten are
-written, so any split between groups A and B gives the same bytes. If the GPU takes all ten, the late group is released
-empty at once. `releaseArmed` lets armed commands run empty, so a join never waits on the host. The file-backed context
-turns this path off (section 8); GGUF experts take it on ggml's kernels (section 4).
-
-### Fast mode
-
-v1's fast mode (now the quality dial's internal `QualityDial.lateMissSkip`, reached with the knob `late_miss skip`; not the
-level `fast`) is NUMERIC and opt-in per request. At a decode layer's join point, `FastLateMissSkip` skips routed records whose reads have no outcome yet and
-whose normalised gate is below τ (`fast.late_miss_skip_tau`): their gate becomes 0 and the kept gates are rescaled to
-the routed mass before the reduce is encoded. The heaviest late record is kept when only zero gates would remain, and
-skips are bounded by a reserve of 10 demand records per drive. Skipped reads are not cancelled; they complete into the
-cache. Fast decode rows carry their own timeline epoch, so an exact request never continues a timeline that holds them.
-
+| The model's own drive leaves | `ModelDrive` (`Streaming/ModelDrive.swift`, one per model, `FamilyWeights.drive`; every `ExactFile` of the GGUF's parts is opened with it). A read or `fstat` of a model file failing because the device is gone (`fstat` on the descriptor fails, or ENXIO, ENODEV, EBADF, ENOENT, ESTALE or EDEVERR, which a drive being unmounted reads with while `fstat` still answers; a vanished device's dead vnode reads EIO, or short, and fails `fstat`; EIO with `fstat` intact is a bad block, not this) marks the drive away, with one log line. From then on every read of its files fails at once with `drive_away` (clients get `drive_stalled`, 503): no read waits for the 60 s bound again. Memory contents and the hot copies keep serving; `/v1/status` says `degraded` with the reason (`ServingStatus.driveAway`). |
+| The model's own drive returns | Reads (fast-failing) and a timer every 5 s, off the reading thread, open each file again by its path. A file is accepted only if it is the one first opened: same size and modification time (s and ns), same inode when the volume UUID is the same (the device number may change on a replug, J37), and the same SHA-256 of 64 KiB from the middle of the file, taken at its first open. Once every file passes, all descriptors are swapped at once (under the drive's lock, each file's `Mutex`), the generation bumped, the status cleared, and one line logs "returned after N s". A reader still on an old descriptor sees its read fail, and reads its whole range once more on the new one; a range is never filled from two descriptors. `F_NOCACHE` is set again by the same open. An old descriptor is closed when its last holder lets go. Nothing is reloaded. A file that differs (another checkpoint mounted at the path) is refused: the drive stays away and the status says which file and what differs. The front's own `degraded` (it sees the drive unmounted, without reading it) clears when the drive is mounted again; a first reopen is tried as soon as a read finds the drive gone. Checks: `model_drive_returns_family` (full requests), `model_drive_swap_never_mixes` (six readers, 100 swaps, a reader held in flight across each). |
+| The hot copy's drive fails a read | Every read skips the copy for 30 s (straight to the model's file); the first read after that reopens it off the serving thread. A record failing its CRC32 is dropped alone. |
+| A demand read hangs (no second source) | After `max(60 s, 20 × bytes / the drive's measured rate)` (`ExpertReadStall`) the request fails with `drive_stalled` ("the model drive stopped answering"). The hung reads are joined on a thread of their own; their slots stay `reading` (never evicted or retired), leave the lookup, and are freed by the next fetch after the reads return. |
 ### Quality dial
 
 `QualityDial` (`Sources/OrigamiEngine/Streaming/QualityDial.swift`) is family-neutral: a level name maps to five
@@ -2337,20 +1378,10 @@ step uses the others). A family backend reads the request's dial
 `gates` give the kept routed ranks and their renormalised gates for one token, `substitutes` and `substituteWeight`
 the late-miss substitution. `exact` must stay the unchanged path, and `validated()` refuses impossible knobs.
 
-Qwen applies the dial in the fused decode (`SerialExecutor.forwardWholeDecode`) right after the router: the kept
-ranks' renormalised gates are written into the workspace's router weights before any reduce reads them (for a
-pre-encoded layer, before its late group is signalled), the demand window holds only the kept experts
-(`ExpertDemandWindow.consumeTenReadyFirst(dropped:)` gives `finish` a pinned kept record for each dropped rank, whose
-gate is zero, so every Metal kernel still sees ten ranks), pre-routing predicts only kept ranks, and early demand
-(which reads the routed ten) is off for a dial that drops experts. A dropped expert that the GPU residency table
-already holds is computed with gate zero (no read). Late misses use the v1 fast skip point; `substitute` pins the
-resident expert with the highest router logit outside the routed ten in the skipped rank's place, weighted
-`w · exp(l_sub − l_late)`, then renormalises. Prompt reads and the joined replay path (`fallbacks`, expected 0) stay
-exact; decode rows of a non-exact dial carry their own timeline epoch (`FastLateMissSkip.timelineEpoch`), and v1's
-late-miss skip keeps its old one. The named knob sets are `exact`, `dynamic`, `fast`, `fastest` and `dynamic-fastest`
+Decode rows of a non-exact dial carry their own timeline epoch. The named knob sets are `exact`, `dynamic`, `fast`, `fastest` and `dynamic-fastest`
 (`QualityDial.levels`; `dynamic` and `dynamic-fastest` are `fast`'s and `fastest`'s knobs with `confidentAbove` 0.9);
 settings files store these names. Every model offers the same ladder (`QualityDial.offered`): `exact`, `dynamic`,
-`fast`, and `fastest` only on Qwen; listings, `quality_levels`, the plan, the dashboard and the chat command show only
+`fast`, and `fastest` only on Qwen and NemoChonk; listings, `quality_levels`, the plan, the dashboard and the chat command show only
 those. Every name is still accepted: `LocalHTTPServer` maps a request's dial (named, sticky or the default) with
 `offered(by: configuration.family)` to the knobs the family runs (`QualityDial.runs`: `dynamic-fastest` runs as
 `dynamic`, `fastest` on GLM as `fast`, DeepSeek's `dynamic` and `fast` as `dynamic-fastest` and `fastest`), and
@@ -2363,14 +1394,12 @@ A dial with `confidentAbove` is dynamic: `step(after: logits)` gives one decode 
 token just produced was sampled from: the other knobs when its top-1 probability (`topProbability`, the softmax
 maximum, computed in Double) is at least `confidentAbove`, else exact. The previous token's confidence stands in for
 how hard the next one is, so a reply decodes fast through easy runs and exact where the model hesitated, within a
-sentence too. Qwen's `GenerationDriver` calls `SerialExecutor.selectRequestMode(step)` between decode forwards
-(never inside a forward scope), and the family backend sets `routing` before each decode forward. The dial is
-NUMERIC as a whole: all its decode rows carry its timeline epoch (signature `…-c<p>`), exact steps included, and a
-dynamic reply decodes without MTP speculation (exact only). Teacher forcing measures it from the model's own
+sentence too. The backend sets `routing` before each decode forward. The dial is
+NUMERIC as a whole: all its decode rows carry its timeline epoch (signature `…-c<p>`), exact steps included. Teacher forcing measures it from the model's own
 distribution at each step, as a free reply would.
 
-Tool calls decode exact at every non-exact level: once a reply opens one, both decode loops switch to exact for the
-rest of it (Qwen `selectRequestMode(.exact)` once, the family backend `routing = .exact`), so a call's name and
+Tool calls decode exact at every non-exact level: once a reply opens one, the decode loop switches to exact for the
+rest of it (`routing = .exact`), so a call's name and
 arguments are the model's own. `TokenizerStack.toolCallOpeners` holds the openers the vocabulary has as one token
 (`<tool_call>` for Qwen and GLM-5.3, `｜DSML｜` for DeepSeek-V4.1, whose `<｜DSML｜ calls>` opens with it, and older
 DeepSeeks' `<｜tool▁calls▁begin｜>`), so the check is one integer compare a step; a vocabulary with none of them
@@ -2392,269 +1421,15 @@ decode scores its own greedy pick at each of exact's tokens, then continues from
 - Prefetch never takes demand capacity (the reserved worker, jobs and bytes per drive).
 - A replica never writes into a slot the primary owns; a replica win is pinned until GPU completion.
 - Every source of a key returns identical bytes. All placement policies, hedges, races and copies are BITWISE.
-- Lock order: loader → race → scheduler → ticket; callbacks and wake-ups run outside the scheduler lock. For the
-  read-ahead, an IO ticket's lock is taken before the read-ahead condition, and the producer takes the cache lock inside
-  the condition; nothing takes them the other way round.
-- The shared-event listener reads only signalled GPU buffers and calls the loader; it never touches model or workspace
-  state.
+- Lock order: race → scheduler → ticket; callbacks and wake-ups run outside the scheduler lock.
 
 ---
 
 ## 7. Metal kernels
 
-### Conventions shared by every kernel
+### The engine's kernels
 
-- **Values.** bf16 values are stored as `ushort`. `from_bf16(x) = as_type<float>(x << 16)`. `round_bf16(x)` rounds to
-  nearest even onto the bf16 grid with NaN made quiet, as integer bit operations. Outputs are usually FP32 buffers
-  holding bf16-rounded values: the bf16 boundary the reference graph applies when it casts.
-- **Compilation.** Libraries compile with `MTLMathMode.safe`, so the compiler does not reassociate. The quantized
-  preamble (`ReferenceKernels.quantizedBF16Preamble`) adds `#pragma clang fp contract(off)`, so no FMA is formed
-  implicitly; explicit `fma()` calls appear where the reference has them. The reductions add `fp reassociate(off)`.
-  Elementary functions are `.precise` in the quantized and expert libraries, `.fast` in `PinnedDenseLinear` and
-  `PinnedReductions` (matching MLX's library defaults, with MLX's explicit `precise::rsqrt`/`precise::exp` spelled
-  out). Metal language 3.1 everywhere, except the M5 TensorOps kernel, which is compiled alone as 4.0
-  (`QuantizedTensorOpsKernel.pipeline`) so no other kernel changes language version.
-- **Libraries and owners.** Each Swift owner compiles its own library once, with the defines it needs (section 4):
-  `ReferenceKernels` (dense layout), `FusedExpertExecution` (the same source with the expert layout), `FusedHCDecode`,
-  `DecodeProjectionKernel`, `GatheredExpertDecode`, `PinnedDenseLinear`, `PinnedReductions` (plus an HC-entry library
-  on request), `PinnedAttention` (with `ORIGAMI_PAGED_KV` 1 for paged key/value storage, 0 for contiguous).
-  Pipeline states are built at init or cached per specialisation key, never per call.
-- **Before encoding,** every owner checks: one device `registryID` for the queue and every buffer, shared storage where
-  the CPU writes, minimum lengths from the shape, no output aliasing an input, and a command still `.notEnqueued`.
-- **Allocation.** Temporary buffers carry their ledger reservation as an associated object, so the reservation lives
-  exactly as long as the `MTLBuffer`, including references held by an encoder or a residency set. Synchronous entry
-  points commit, wait and return inside an `autoreleasepool`.
-- **Index widths.** Kernel indices are 32-bit. The largest products at supported shapes stay below 2³²: LM-head words
-  248,320 × 320 (about 7.9e7), synchronous QMM activations 4,096 × 10,240 (4.2e7), outputs 4,096 × 248,320 (1.0e9,
-  split-K 1), attention offsets 262,143 × 512 + 511 (1.3e8). Prefill offsets are
-  scope-local (at most 8,192 rows), so 262,144-token contexts never reach 32-bit kernel indices; host offsets and file
-  offsets are 64-bit `Int`.
-- **Threading.** Every owner's mutable state (pipeline caches, workspaces, counters) belongs to the single serving
-  thread (section 10).
-
-### The exactness vocabulary
-
-Each kernel reproduces a pinned schedule bit for bit: MLX's own kernels at a pinned MLX core revision (1f8e74e3) for
-the quantized, dense, reduction, RoPE and attention paths, or an earlier Origami kernel that does. What fixes a kernel's
-bits is its arithmetic order:
-
-- the lane partition (which values each SIMD lane owns) and the order of the in-lane sums;
-- the SIMD reduction tree;
-- the K order of matrix-multiply chains (ascending K8 blocks from a zero accumulator per partition, fragments in MLX's
-  serpentine order c00, c01, c11, c10);
-- the split-K partition count and the order its partials are combined;
-- where bf16 rounding happens.
-
-Changing any of these is NUMERIC. Tiling changes that keep every output's operation sequence (sharing loads across
-rows, register blocking, prefetch into registers, larger tiles with the same K order) are BITWISE, and each has a check
-that compares bits with the kernel it replaces.
-
-### Quantized projections (dense matrices)
-
-`QuantizedSchedule` reproduces MLX's dispatch rule. Rows below a vector limit (14, 10 or 6 by matrix size) use a QMV
-schedule (`qmv_quad` for widths 64/128, `qmv_fast` with 16 inputs per lane when outputs % 8 == 0 and width % 512 == 0,
-else `qmv` with 8). Larger row counts use QMM with `splitK = min(max(1, 512 / tiles32), width / max(32, group))`,
-lowered until it divides the width. Grouped experts use one partition (MLX's GatherQMM).
-`ReferenceKernels.pinnedProjectionPlan` picks the kernel, tile rows and partial bytes from the actual row count;
-`encodePinnedProjection` recomputes the plan and refuses a mismatch.
-
-The QMV lane arithmetic that every decode projection shares:
-
-```
-for each lane chunk of perLane (8 or 16) consecutive inputs in one quant group:
-    biasSum  += Σ_quads round_bf16(round_bf16(round_bf16(x0 + x1) + x2) + x3)
-    quantSum  = Σ_quads (((x0·q0 + x1·q1) + x2·q2) + x3·q3)                 left to right, FP32
-    result   += fma(scale, quantSum, biasSum · bias)
-out = round_bf16(simd_sum(result))
-```
-
-The QMM tiles share: threadgroup tiles with a 40-element row pitch, loaded once per K32 step between two barriers;
-weights dequantized as `round_bf16(scale · q + bias)` per value (for affine 4-bit the high nibble uses
-`(scale/16) · (byte & 0xF0)`, as MLX does); FP32 `simdgroup_float8x8` fragments; a `round_bf16` of each partition's
-result; split-K partials summed by `qmm_pinned_split_reduce` (or `qmm_split_reduce_serial` for HC tiles). The host
-guarantees N % 32 == 0 (64 for the 64 × 64 tiles), K % 32 == 0 and partition % 64 == 0; only M has a tail guard.
-
-| Kernel | File | Used for | Tiling | Exactness |
-|---|---|---|---|---|
-| `qmv_pinned_reference` | `ReferenceKernels` | one-row projections; the QMV reference | one SIMD group per (row, output) | MLX `qmv`/`qmv_fast` |
-| `projection_tile8` | `DecodeProjectionKernel` | dense decode projections (widths 2,560, 6,144, 10,240; up to 248,320 outputs); `XROWS` 2 for the MTP pair step | 8 output rows per SIMD group, lanes step 512 inputs | BITWISE vs `qmv_pinned_reference`; two rows BITWISE per row at the three widths; the width-320 two-row case (MTP's HC up projection) is NUMERIC vs one row |
-| `qmm_pinned_reference` | `ReferenceKernels` | the split-K QMM reference | one SIMD group per (row, output) | reference |
-| `qmm_pinned_simd_partitions` | `ReferenceKernels` | QMM with SIMD matrices, untiled | 8 × 8 fragments per partition | MLX BlockMMA with FP32 accumulation |
-| `qmm_pinned_tiled_partitions` | `GroupedExpertKernel` | dense prefill, rows < 256 | BM16 BN32 BK32, 64 threads, 3,840 B | BITWISE vs SIMD partitions |
-| `qmm_pinned_tiled32_partitions` | `QuantizedTiled32Kernel` | dense rows ≥ 256 without prefetch; experts ≥ 32 rows for NVFP4 | BM32 BN32 BK32, 128 threads, 5,120 B | BITWISE vs the 16 × 32 tile |
-| `qmm_pinned_tiled32_prefetch_partitions` | `QuantizedTiled32PrefetchKernel` | dense rows ≥ 256; affine 4-bit experts ≥ 32 rows | BM32 plus a register prefetch of the next K32 step | BITWISE vs BM32 |
-| `qmm_pinned_mma_bf16_64x64_partitions` | `QuantizedMMABF16Kernel` | dense full tiles (rows ≥ 256, `quantized_mma_bf16`); expert tiles ≥ 192 rows (`grouped_expert_mma_min_rows`); affine 4-bit, N % 64 | BM64 BN64 BK32, 4 SIMD groups in 2 × 2, each 4 × 4 accumulators, 10,240 B; bfloat × bfloat → float fragments; next K32 step prefetched into registers | BITWISE vs BM32 prefetch on GPUs with bfloat SIMD matrices (M2–M4) |
-| the same name on M5 | `QuantizedTensorOpsKernel` | the same, on Apple10 | each 64 × 64 × 32 step as one `matmul2d` from the same threadgroup tiles into a cooperative FP32 accumulator | NUMERIC vs the kernel above (accumulation order); `tensor_ops_prefill_matches_mma` (relative error < 5e-3) |
-| `qmm_pinned_split_reduce`, `qmm_split_reduce_serial(4)` | `ReferenceKernels`, `HCExactFusionKernels` | combining split-K partials | one thread per output | the reference's combination order |
-
-The prefetch and MMA kernels read affine 4-bit words directly and need 8-byte-aligned bindings, so NVFP4 expert
-records take the plain BM32 kernel.
-
-### Experts
-
-| Kernel | File | Used for | Exactness |
-|---|---|---|---|
-| `expert_gathered_qmv10` | `GatheredExpertDecode` | decode, the joined path: gate, up and down for ten records whose GPU addresses come from an 80-byte argument buffer; grid (outputs × 32, n) | the QMV lane schedule; output to the canonical rank span |
-| `expert_gate_up_product`, `expert_down_tile8` | `GatheredExpertTiledKernel` | decode, the encoded path: 8 rows per SIMD group sharing the activation expansion; gate/up computes `product = round_bf16(SiLU_table[bf16(gate)] · up)` | BITWISE vs qmv10 plus the fused product |
-| `expert_resident_group` | `GatheredExpertDecode` | queued experts: one thread looks the ten ids up in the GPU residency table (epoch rule), writes records, ranks and both indirect grids | integer only |
-| ggml's `mul_mv` (and its batch twin), `mul_mm`, `gguf_expert_widen`, `gguf_expert_swiglu` | `GGUFExpertKernels` | GGUF experts (`gguf-experts`): decode groups by rank run (`mul_mv`) and prefill tiles (`mul_mm` at every row count, so a row's bits do not depend on how many rows of its scope share the expert, and a prompt read across a restored prefix equals it read whole: `gguf_prefill_split_matches_whole`), f32 activations and products | NUMERIC (llama.cpp's arithmetic) |
-| `expert_qmv_rows8` | `ExpertMultirowQMV` | cached experts with more than one row, not grouped: one SIMD group per (output row, 8 input rows) | BITWISE per row vs one-row QMV |
-| `qmm_grouped_tiled_16_32_32` | `GroupedExpertKernel` | grouped expert prefill below 32 rows | BITWISE vs the grouped SIMD path |
-| BM32, BM32 prefetch, 64 × 64 MMA | see above | grouped expert prefill from 32 and 192 rows | as above |
-| `expert_table_silu_product` | `FusedExpertExecution` | SiLU(gate) × up for grouped paths | BITWISE vs the host for the bf16 gates the projections produce |
-| `pinned_expert_reduce10` | `PinnedReductions` | the ten-rank weighted sum: FP32 products, p0 + p8, p1 + p9, then p1…p7 onto p0 | BITWISE vs MLX's small column reduce |
-| `moe_indexed_gather`, `moe_indexed_scatter` | `PrefillMoEWorkspace` | prefill: gather token rows for an expert (narrowed to bf16 with integer RNE), scatter outputs to canonical slots | exact copies |
-
-Every expert kernel reads its weights through `QVAL`/`QSCALE`/`QBIAS`, except the prefetch and MMA tiles
-(affine 4-bit only) and GGUF experts, which run on ggml's kernels for their types. `FusedExpertExecution` runs gate, up, SiLU product and down for 1 to 8 pinned records in one
-command (`evaluateDeviceBatch` gathers and scatters on the GPU); `evaluateDeviceLayer` encodes a whole layer's union
-(up to 512 experts, 256-row tiles) in one encoder, in waves of `expert_layer_waves` tiles with full barriers between
-stages. Gathered decode groups write disjoint rank spans of shared buffers, and descriptors are reused only after the
-command that read them joins.
-
-### Dense FP32-weight projections and reductions
-
-`PinnedDenseLinear` runs the float modules: router 2,560 → 512 (FP32 out), shared-expert gate 2,560 → 1, GDN a/b
-2,560 → 48, index 2,560 → 640, HC injection 10,240 → 4, for 1 to 256 rows. A function constant
-(`origami_dense_bf16`) narrows operands and output to bf16 where the reference does.
-
-| Kernel | Shape | Arithmetic |
-|---|---|---|
-| `origami_dense_dot` | one row, one output | one 512-thread group; 32 items per thread with four accumulators, SIMD sum, then a sum over 16 partials (MLX `dot` for K 2,560) |
-| `origami_dense_mv` | one of rows or outputs is 1 | one threadgroup per output, 32 × 8 or 32 × 1 threads; four adjacent K per lane, a `simd_shuffle_down` tree, then an ascending sum of SIMD-group partials |
-| `origami_dense_splitk`, `origami_dense_accumulate` | otherwise | one 32-thread group per 8 × 8 tile and partition; FP32 8 × 8 MMAs in ascending K8; partitions summed in ascending order |
-
-All BITWISE against MLX reference values (`pinned_dense_scalar_dot_original_binary` and siblings).
-
-`PinnedReductions` (all BITWISE to MLX):
-
-| Kernel | Arithmetic |
-|---|---|
-| `pinned_grouped_rms` | reads of 4 FP32 squares per lane, SIMD sum, threadgroup sum of partials, × the host's `Float(1/Double(g))`, `precise::rsqrt(mean + ε)`, bf16 after normalising and after the weight |
-| `pinned_softmax_rows` | −∞ padding, max, `fast::exp(x − max)`, SIMD then threadgroup sum, multiply by 1/sum; optional bf16 in and out (router: width 10) |
-| `pinned_l2_norm128` | SIMD sum of squares, `precise::rsqrt(sum + 1e-6)`, bf16; optional bf16 scale 128^-0.5 (GDN q/k) |
-| `pinned_gdn_decay` | `precise::exp(−precise::exp(A_log) · softplus)` |
-| `pinned_ple_dot` | bf16 products and adds, `bfloat(simd_sum(float))` per SIMD group then across 20 groups |
-| `pinned_expert_reduce10` | see Experts |
-| HC fused entry (`hc_grouped_rms_fused_v4`, `HCExactFusionKernels`) | narrowing + grouped RMS + narrowing in one dispatch, same geometry as `pinned_grouped_rms` |
-
-### Attention (QSA)
-
-One QSA layer on the GPU (`QSAExecutionBlock.encode`, one command for the layer):
-
-```mermaid
-flowchart TD
-  X[input rows: FP32 + bf16, 2560 wide] --> QG[q + gate proj 12288] & K[k proj 512] & V[v proj 512] & IX[index proj 640, dense]
-  QG --> SPLIT["qsa_split: q 24×256, gate 24×256"]
-  SPLIT --> QN[RMSNorm q per head] --> QR[RoPE q] --> QB[narrow bf16]
-  K --> KN[RMSNorm k per KV head] --> KR[RoPE k] --> KB[narrow bf16]
-  V --> VB[narrow bf16]
-  IX --> ISPLIT["qsa_index_split: 4×128 index queries; raw key after the old tail"]
-  ISPLIT --> POOL["qsa_pool_tail: block = bf16(sum of 4 rows / 4); new tail; flags"]
-  POOL --> PN[RMSNorm + RoPE at position 4b, bf16]
-  ISPLIT --> IQ[RMSNorm + RoPE index queries]
-  IQ & PN --> SC["PinnedIndexer: relu-dot sum / √128 over blocks"]
-  SC --> SEL["QSADeviceSelection: mask future, top 512 blocks, sort, expand ≤ 2051 ids, flags"]
-  QB & KB & VB & SEL --> ATT[PinnedAttention: sparse attention]
-  ATT --> GATE["qsa_gate: bf16(att × sigmoid_table[bf16 gate]), flags"] --> NAR[narrow] --> OUT[output proj 6144 → 2560]
-```
-
-The pool, selection and gate kernels set exception flags where the GPU cannot match the host's handling (magnitudes
-near underflow or overflow, non-finite or subnormal gate operands, duplicate or out-of-range selection ids). After the
-command joins, `Pending.requiresReplay()` reads them; a flagged layer is discarded and replayed on the host
-(`LayerMath`), and every encoded layer ends in exactly one `publish` or `discard`. For the file-backed context with at
-most two rows, the selection runs first in its own command, so staging can bring in only the chunks the selected keys
-touch.
-
-**Data layouts.**
-
-- Queries bf16 `[row][24][256]`. Keys and values token-major bf16 `[token][2 KV heads][256]`, 512 values per token.
-- A key/value page is 256 tokens × 512 bf16 = 256 KiB; 262,144 tokens are 1,024 pages per vector. A pooled index page
-  is 64 blocks × 128 bf16 = 16 KiB.
-- The paged argument table (Metal argument buffers, tier 2): `keys[1024]` and `values[1024]` page pointers, then this
-  command's new keys and values and the committed offset. Token t < offset reads `keys[t/256][(t%256)·512 + col]`;
-  token t ≥ offset reads `newKeys[(t − offset)·512 + col]`. The table is rewritten only where a binding changed, and
-  the old buffers are retained, so a pointer is never reused for another buffer; each encoder calls `useResources` on
-  every page it can reach.
-- Selections are `ids[rows][2051]` (uint32, ascending) with `counts[rows]`. Unselected keys in score buffers hold
-  `0xff7f` (the lowest finite bf16).
-
-| Family | Kernels | What and when | Exactness |
-|---|---|---|---|
-| Decode, ≤ 2 rows, fewer than 1,024 keys | `origami_sdpa_vector` | one 1,024-thread group per (head, row); SIMD group sg takes keys sg, sg + 32, …; FP32 online softmax with `fast::exp` | MLX `sdpa_vector` |
-| Decode, 2-pass | `origami_sdpa_partial`, `origami_sdpa_selected_partial`, `origami_sdpa_partition_positions`, `origami_sdpa_finish` | partition b visits selected keys b, b + P, … ascending; P = 64 (≤ 1,024 keys), 128 (≤ 8K), 256 (≤ 32K), 512 (≤ 64K), 1,024 above; `partition_positions` pre-buckets ids by key % P so `selected_partial` visits the same keys in the same order | MLX 2-pass SDPA |
-| Decode, register (`register_qsa_decode`) | `origami_sdpa_register_fused` | one row, 1,025–32,768 keys, P = 128/256: one 1,024-thread group per head, a threadgroup-atomic bitset of selected keys, bf16 partials kept in registers, then the same final reduction | BITWISE vs the 2-pass kernels |
-| Prefill QK, softmax, PV | `origami_qk_mma(_batched)`, `origami_softmax_short/long(_batched)`, `origami_pv_mma(_batched)` | Steel GEMM 8 × 8 MMA, A = bf16(q/16); softmax in place in MLX's order (short ≤ 4,096 keys, long in 4,096-key online rounds); PV runs the partial BK = 16 tail first, then the aligned prefix (the order Steel GEMM dispatches); batched kernels skip all-zero 8-key tiles while the surviving MMAs keep their absolute order | MLX; PV order checked against values recorded from MLX |
-| Prefill, 8K reuse | `origami_qk_gqa_reuse_k16`, `origami_pv_full_width`, `origami_pv_direct_stripe_c64` | 256 rows, 256–7,680 keys: 96 rows (8 queries × 12 heads) share each key tile; the direct PV keeps fragments in registers (`qsa_exact_kernels`) | BITWISE vs the batched kernels |
-| Prefill, compact (≥ 16,384 keys) | `origami_compact_prepare`, `origami_compact_qk`, `origami_compact_softmax`, `origami_compact_pv` | per row: buckets of selected keys, K8 tile lists and tile masks (`CompactSelectedAttention.Layout`); softmax reproduces the long softmax's rounds, skipping rounds without a selected key (they add exactly 0) | BITWISE vs the batched kernels |
-| Prefill, fused compact (in-memory tiers from 32K, `fused_selected_prefill_attention`) | `origami_compact_union_prepare`, `origami_compact_qk_reuse_dbuf`, `origami_compact_softmax_reuse`, `origami_pv_direct_compact_c64`, `origami_compact_pv_reuse_kv` | a 32,768-bit threadgroup bitmap of K8 tiles gives the ascending union of 8 queries' tiles; QK over the union with double-buffered bf16 tiles; three head-quad units share each V tile | BITWISE vs the batched kernels, up to 256 rows × 262,144 keys |
-| Indexer | `origami_indexer_dots(_paged)`, `origami_indexer_finish`, `origami_indexer_scores(_paged)_tiled` | 8 × 8 FP32 MMA over d = 128; from 4 rows the tiled forms give a 128-thread group 32 row-heads × 32 blocks (the same MMA chain per output, a key read once per 8 rows) and run the finish on the tile, so the dots stay in threadgroup memory (`qsa_indexer_tiled_dots_bytes`); the paged forms widen bf16 pooled pages in place; finish: per-head relu (NaN kept, −0 → +0), sum heads in order, divide by the host's `Float(sqrt(128))` | BITWISE vs the host |
-| Selection | `selection_sorted_chunks`, `selection_merge_chunks`, `selection_radix_top`, `qsa_mask_positions`, `qsa_expand_positions`, `qsa_dense_positions` | bitonic sort of ≤ 1,024 (key, column) pairs, merge by rank; past 2,048 blocks one group per row instead: an 8-bit-a-pass radix select of the 512th key, the better entries, the threshold's lowest columns, a bitonic sort of the 512 (the same pairs in the same order; `qsa_selection_radix_top_bytes`); NaN below −∞, ±0 and subnormals tie, ties to the lower column; blocks in the future masked to −∞ before the sort; the same chunk kernel serves the MoE router | BITWISE vs `top_indices_reference` |
-| RoPE | `origami_rope_inv`, `origami_rope_angles(_pairs)`, `origami_rope_trig`, `origami_rope_rotate` | tables computed on the GPU (CPU libm differs at some positions): inv = pow(10⁷, −2i/64), precise cos/sin rounded to bf16; out = bf16(bf16(x·cos) + bf16(rot·sin)) on dims < 64 | MLX at the pinned revision |
-| Scalars | `qsa_split`, `qsa_index_split`, `qsa_pool_tail`, `qsa_gate`, `qsa_narrow` | splits, the pooled block (sequential FP32 sum / 4 → bf16), the sigmoid gate (65,536-entry table), narrowing | equal to the host arithmetic |
-| Paged table | `origami_paged_argument_layout` | never dispatched: it exists so the host can make the argument encoder for the paged table | — |
-| Reference | `attention_reference` | scalar-order reference, used only by checks and when pinned attention is off | reference |
-
-Production always builds `PinnedAttention(architecture: .medium)`: every Mac, M1 to M5, runs the M2 Pro reduction
-schedule (the partition count by key count above), so exact replies do not depend on the GPU's core count. The largest
-static threadgroup use is 14,912 B; none of it scales with context length. Every prefill variant is checked byte for
-byte against the batched reference, so the same prompt gives the same bits at 8K and at 32K.
-
-### GDN, hyper-connections, injection and PLE
-
-| Kernel | File | Computes | Exactness |
-|---|---|---|---|
-| `gdn_conv_normalize` | `FusedGDNPreparation` | convolution + SiLU + q/k L2 norm, v copy; planar output | BITWISE vs the host; flags out-of-range operands |
-| `gdn_conv_exact_vec4` | `GDNExactKernels` | the same with vector loads | BITWISE vs `gdn_conv_normalize` |
-| `gdn_factors`, `gdn_gate` | `FusedGDNPreparation` | beta and decay; bf16(normed × sigmoidFP32(z)) | BITWISE; flags tiny or non-finite values |
-| `gdn_reference` | `ReferenceKernels` | the recurrence: one SIMD group per value row, four dk lanes per thread, Kahan memory sum, `simd_sum`, FP32 state | reference |
-| `gdn_exact_rows8` | `GDNExactKernels` | the recurrence, one SIMD group per 8 value rows of a head, q/k loaded once per token | BITWISE vs `gdn_reference` (16-byte-aligned q/k, otherwise the reference, counted) |
-| `rmsnorm_pinned`, `rmsnorm_reference` | `ReferenceKernels` | per-head RMS (pinned tree; sequential reference) | MLX `rms_norm` |
-| `hc_decode_narrow`, `hc_decode_lookup_narrow`, `hc_decode_lookup_float` | `FusedHCDecode` | FP32 → bf16 narrowing; table lookups for SiLU and sigmoid | integer only / same tables as the host |
-| `hcd_down_act_v2`, `hcd_up_mix_v2`, `hcd_injection_lookup_v2` (and their predecessors without `_v2`) | `HCDecodeFusionKernels` | one-row HC in four dispatches: fused entry, down + activation, up + epilogue, injection + gate | BITWISE vs the eight-dispatch path |
-| `hc_sigmoid_sum4` | `FusedHyperConnection` | the HC epilogue, one thread per output, a per-output exception bit | BITWISE; host repairs flagged columns |
-| `residual_injection` | `FusedResidualInjection` | y = bf16(r + bf16(x · g)); also the shared-expert combine | BITWISE; one exception word, host recomputes the stripe |
-| `ple_device_dequant`, `ple_device_narrow`, `ple_device_gate`, `ple_device_conv`, `ple_device_state` | `DevicePLE` | the whole PLE in layer 1's command; NaN propagation follows the host's AArch64 operand order | BITWISE vs `ReferencePLE` |
-| `frontier_router_gather`, `frontier_shared_product` | `DecodeFrontierScalars` | one-row router gather (id ≥ 512 writes 0 and flags) and shared-expert SiLU product | BITWISE vs the host |
-| `whole_router_gather`, `whole_shared_product`, `whole_shared_combine`, `whole_convolution_tail` | `WholeExecutionScalars` | the one-row kernels widened to many rows by exact text substitution at unique anchors | BITWISE per element vs the one-row kernels |
-| `bf16_unary_pinned` | `ReferenceKernels` | sigmoid, SiLU, softplus over bf16 inputs; builds the shared unary tables | the table source for host and GPU |
-| `origami_request_keepalive` | `RequestGPUKeepAlive` | two queued one-thread spin commands on a shared flag for the request's lifetime, so the GPU does not drop to a low clock between short commands | no arithmetic |
-
-The keep-alive is the `gpu_keepalive` setting: `true` or `false` reaches the plan as an execution override (the same
-key in `ORIGAMI_EXECUTION` wins), `auto` keeps the plan's choice (on). GLM and DeepSeek run the same keep-alive,
-charged to the governor's ledger, through each reply's decode (not its prompt), so the GPU keeps its clock across
-expert reads; `auto` is on there unless Low Power Mode is on when the reply starts, and a request's `origami_tune`
-wins as on Qwen. Bench (`--bench-family-prefill <model> 512 1 decode,gap=17[,keepalive]`): GPU time a token 9.2 ms on
-GLM and 19.1 ms on DeepSeek with it, near the no-gap figure. On the real models, 200 decode tokens took 37.3 -> 25.8 s
-of GPU time on GLM and 36.7 -> 23.2 s on DeepSeek, with identical replies; the read wait took up most of the
-difference. With every expert resident it only costs: 2-3% GPU time and no wall time on the real models, and on the
-bench without gaps GPU 8.9 -> 9.3 ms and wall 9.4 -> 10.4-11.6 ms a token on GLM (DeepSeek within noise). Which
-experts a reply will route is not known before it, so it stays on. It is a risk on unmeasured Macs: SlotStream,
-whose kernel this is, removed it in 0.2.29 after a MacBook Air M5 decoded 19× slower with it (293.9 s against 15.3 s
-for 128 tokens) and a Mac Studio M1 Max about 6.6× (0.94 against 6.23 tok/s; cause unproven). Where a GPU runs a model
-command only after the queued spin commands, it waits up to two of them. Origami's in-memory tiers poll 1,024 times
-(about 0.1 ms) instead of 200,000 (about 20 ms), which shrinks that wait about 200-fold but does not remove it, and the
-256K file tier, without register attention, still polls 200,000 times. An on/off A/B on the M2 Pro decides `auto`.
-
-GDN decode keeps S on the GPU: each step writes a new `GDNRecurrentStorage` ([output | S | bf16 tail]) instead of
-overwriting its input, so `GDNState` stays a value: checkpoints, frontiers and MTP snapshots share the buffer without
-copying. Prefill tiles return S as a host array so a 256-row output never becomes persistent storage.
-
-### GPU families
-
-| GPU | What differs |
-|---|---|
-| M1 (Apple7) | No bfloat SIMD matrices: `ModelContract.supportsBFloatMatrices` is false, so the plan sets `quantized_mma_bf16 = false` and `grouped_expert_mma_min_rows = 0`. Large tiles run on BM32 prefetch, which gives the same bits as the 64 × 64 MMA kernel. Every other kernel is the same. Replies are byte-identical to M2–M4. |
-| M2–M4 (Apple8, Apple9) | The kernels as described. The tiles were tuned on a 16-core M2 Pro. |
-| M5 (Apple10) | `QuantizedTensorOpsKernel` replaces the 64 × 64 MMA kernel under the same name, bindings and grid. It runs in prefill (dense full tiles and expert tiles of 192 rows or more), never in decode. It is numerically close, not bit-identical, so exact replies on an M5 can differ from M1–M4 at temperature 0. |
-
-`ORIGAMI_NO_BFLOAT_MATRICES=1` forces the M1 kernel set on any Mac. On M2–M4 it is BITWISE (only speed changes). On an
-M5 it also turns off the TensorOps kernel, so it changes that Mac's replies (NUMERIC there) and makes them match M1–M4.
-Section 12 spells out what this means for the README's switch table.
-
-### Family engines' kernels (GLM-5.3-Flash, DeepSeek-V4.1-Flash)
-
-Two libraries, neither used by Qwen. `FamilyKernels` compiles with safe math and precise functions; its kernels are
+Two libraries, and Qwen's own kernels beside them (`QwenFamilyKernels`). `FamilyKernels` compiles with safe math and precise functions; its kernels are
 f32, deterministic for a given Mac and macOS, and follow llama.cpp's glm5-next/deepseek41 graphs without being
 bit-identical to them (`family_kernels_match_reference` compares each with a CPU reference to about 2e-4). Every kernel
 takes a row count, so a prompt slice and a decode row run the same code.
@@ -2722,114 +1497,13 @@ reservation as an associated object, so the charge lives exactly as long as the 
 at execution boundaries, asks the governor for an early check when free memory is below the floor or the footprint is
 above the budget; it never fails a request.
 
-### Planning a start (`OrigamiPlan.make`)
+### Planning a start
 
-1. **Model.** `ModelSource` and `ModelContract.validate` (section 4). `ModelLayout.use` sets the layout.
-2. **Device.** `OrigamiHost.current` probes the GPU (`ModelContract.validate(device:)`), reads physical memory and
-   Metal's recommended working set, and turns bfloat matrices off on M1 or with `ORIGAMI_NO_BFLOAT_MATRICES`.
-3. **Stores.** The CLI's `Stores.scan` reads each store's headers; a header for another model, a short file or an
-   unplugged drive is reported and skipped. `Stores.plan` builds `OrigamiStorage`: the fastest pack off the model's
-   drive (else any pack), the hot copy's folder, the other copies fastest first, the calibration and the
-   number of pack drives. A pack on another physical disk than the model enables two-drive routing; on the same disk the
-   pack is simply preferred (one read instead of nine) and hedging is off.
-4. **Tier.** A context of 8K or 32K takes the smallest tier that holds it. Above 32K the plan tries the in-memory tiers
-   that hold the request (64K, 128K, 256K in memory) and finally the file-backed 256K tier; only an
-   `insufficient_memory` refusal of an in-memory candidate moves to the next.
-5. **Memory.**
-   - reserve (left to macOS and other apps) = max(4 GB, min(30% of RAM, 24 GB));
-   - floor (free memory always left) = max(3 GB, RAM / 8);
-   - cap = min(RAM − reserve, Metal working set); `memory_limit` may set it higher, up to
-     min(working set, RAM − floor), or lower;
-   - start budget = min(cap, free memory now + Origami's own footprint − floor), at least the minimum to run;
-   - process ceiling = cap + a 1 GB transient margin for Metal and Foundation allocations outside the ledger.
-6. **Execution switches.** `baseObject` starts from `releaseExecution` (every optimisation on), adds the fused compact
-   prefill attention on every in-memory tier from 32K up, turns off what the file tier cannot run, applies the drive rules (one drive:
-   `packedPreferred`, no replicas, no PLE race, no online calibration; two drives: `earliestCompletion` with the measured
-   or default calibration; GGUF experts with a hot copy: `earliestCompletion` for prompt reads only; several pack drives: `expert_pack_drives` and a spread calibration), turns off the bfloat
-   MMA kernels without bfloat matrices, then applies `ORIGAMI_EXECUTION` overrides. Group-32 models scale
-   `resident_tensor_bytes` by 10/9.
-7. **Sizing.** The configuration is loaded once with the minimum cache (528 slots: one layer plus the read window) to
-   get `memoryAdmission()`: the fixed owners for a cold prefill, a decode with and without a retained frontier, and
-   a short append. Then, with slab = 8 records:
-   - decode slots = min(24,576, (cap − fixed decode owners) / slab × 8); `expert_memory` caps them and lowers the cap
-     to match;
-   - prefill slots = max(528, min((cap − fixed prefill owners) / slab × 8 − 8, decode)), the cache while the longest
-     prompt scope (8,192 rows) is read; a shorter prompt keeps more (below);
-   - `wire_decode_slabs` when RAM ≥ cap + 8 GB and the context is not file-backed.
-
-   A cap that cannot hold the fixed owners and the minimum cache is refused (`insufficient_memory`). If a plan at the
-   largest limit this Mac allows (`memoryCeiling`, nothing else running) would start, the refusal says to raise
-   `memory_limit` or close apps; else it opens "this model does not fit this Mac at this context", names that limit and
-   what would fit (a smaller context; at 8K, a Mac with more memory), as the family engines' start does
-   (`FamilyRunner.beyondThisMac`, which also names a model that needs less memory). Simulated 8, 16 and 24 GB Macs:
-   `plan_small_macs` (8 GB refuses, 16 GB starts at 8K only, 24 GB starts at 8K and 32K).
-
-   The configuration is loaded again with these sizes; `startUsableBytes` and `availableFloorBytes` are set.
-8. **Context plan.** `OrigamiPlan.contextPlan` plans each in-memory tier against this Mac, largest first, to find where
-   paging starts, and builds the cost note `origami setup`, `origami status`, the start log, `/v1/status`
-   (`context_plan`) and the dashboard show.
-
-`RuntimeConfiguration.load` then validates the configuration as a dependency graph: about 110 typed fields; unknown
-keys and retired switches are ignored with a warning; integers and booleans must be real JSON integers and booleans;
-every fused or exact path names the switches it builds on; the in-memory-only decode switches are refused on the file
-tier; conversation quotas must equal the geometry exactly. Contradictions are refused.
-
-### How memory is split
-
-```
-physical RAM
-├─ left to macOS and other apps: reserve = max(4 GB, min(30% of RAM, 24 GB))
-│     (a larger memory_limit can shrink this down to the floor, max(3 GB, RAM/8))
-└─ Origami's cap = min(RAM − reserve, Metal working set)          [+ 1 GB transient margin outside the ledger]
-   ├─ fixed owners (ConversationGeometry.maximumFixedBytes, MemoryAdmission)
-   │   ├─ resident dense weights: 2.58 GB quantized words + 0.38 GB FP32 float modules (×10/9 at group 32)
-   │   ├─ conversation state: 2.2 GB at 8K/32K; above, the attention arena + 1.1 GB; 2.9 GB on the file tier
-   │   │    arena = context × 25,344 B + 256 MiB   (file tier: 768 B per token, 1 GiB staging, page metadata)
-   │   ├─ host workspace: 512 MiB in decode, 2 GB while a prompt is read
-   │   ├─ GPU tiles: 512 MB for prefill (556 MB above 32K), 2 × 24.6 MB for decode, checkpoint scratch
-   │   ├─ prefill scope: 240,000 B per row above 256, or a small scope's buffers if more (up to about 1.9 GB for 8,192)
-   │   └─ HTTP buffers (about 0.4 GB at the defaults), RoPE tables, cache and IO metadata
-   └─ expert cache: slabs of 8 records, everything the fixed owners leave
-        decode: up to all 24,576 records; prefill: fewer, because its fixed owners are larger
-```
-
-At 8K the fixed owners need about 11 GB, which is why a 16 GB Mac can start but has almost no expert cache.
-
-### Phases and the frontier loan
-
-The expert cache changes size between phases. `ConversationPhaseBudget.expertBytes` computes each phase's cache from
-the **current** usable budget, after that phase's fixed owners, never below 528 slots. So a governor trim between
-requests shrinks the next phase's cache instead of failing the request.
-
-- `SerialExecutor.begin`/`resume` → `prepareUpcomingInput` (`promptCacheBytes`): the cache is resized quiescently to
-  the prompt's budget, then the prefill part of the host workspace is admitted (`ReferencePhaseWorkspace.requirePrefill`).
-  The prompt is charged its real new rows (after the restored prefix), rounded up to whole 256-row tiles and at most one
-  8,192-row scope; below 256 rows it keeps the decode cache. Its cache is the plan's prefill slots plus the scope bytes
-  its rows leave of the 8,192-row charge, plus (with `elastic_decode_residency`) the key/value arena past what this
-  conversation holds and the request can add (`heldArenaBytes`: its pages, the new tokens and `max_tokens`), never more
-  than the decode cache or the current budget allows. That loan is only what the host has free when the prompt read
-  starts, by the governor's growth rule: free memory past `availableFloorBytes` and 1 GB (`MemoryGovernorPolicy.growthSlack`),
-  in whole slabs; with an explicit memory limit, all of it unless macOS reports pressure. With free memory at the floor the
-  limit is the one that counted the whole arena (on a busy Mac that over-count was what kept prompt reads out of
-  pressure). The arena then takes that hold, after the cache is sized; a
-  conversation that fills the context keeps the old limit. So a 600-token
-  prompt gives back only what its own scope needs, and an 8,192-row one gets the plan's prefill slots as before.
-  `prompt_cache_slots` and `prompt_cache_slots_below_decode` (request phase counters) show it.
-- `prepareDecode`: the prefill workspace is retired, the token weight plan is built, the decode cache is sized from
-  the current budget. With `elastic_decode_residency` decode borrows the bytes the retained frontier images are not
-  using (the frontier loan). Decode slabs are preallocated and, on Macs with room, wired.
-- `reclaimFrontierLoan`, before the final capture, returns the decode cache to the size that leaves room for frontier
-  images.
-- The KV loan (elastic tiers): the key/value arena's pages are mmapped as they are written, so its ledger charge
-  is only a reservation. `prepareUpcomingInput` sizes the cache with the arena counted at
-  `ConversationGeometry.heldArenaBytes` (live pages + the request's remaining prompt and `max_tokens` + one page set +
-  256 MiB), shrinks it quiescently, then `QSAPageArena.hold` takes that charge back from the ledger (or lends the
-  rest). Decode and `reclaimFrontierLoan` count the arena at what it holds. The plan configures the decode cache
-  for an empty conversation (`MemoryAdmission.lentArenaFixedBytes`); prefill sizes and `expert_memory`'s cap do not
-  borrow. A page past the hold takes free ledger room, 64 MiB at a time, or is refused like a full arena.
-  A hold the ledger cannot give yet makes that request's decode count the whole arena.
-
-Every phase change is all-or-nothing and refuses while reads are outstanding or slots are pinned.
+`OrigamiHost.current` probes the GPU (`ModelContract.validate(device:)`), reads physical memory and Metal's recommended working set.
+`OrigamiPlan.automaticMemory` is what Origami takes without a `memory_limit`, `OrigamiPlan.memoryCeiling` the most a limit may set. A model
+that cannot start even at the largest limit this Mac allows is refused with "this model does not fit this Mac at this context", the
+limit and what would fit (`FamilyRunner.beyondThisMac`). The dense weights, working buffers and conversation state come off the
+budget first; the rest is expert slots (`FamilyRunner.makeExperts`, `expertBudget(within:)`).
 
 ### The governor
 
@@ -2847,8 +1521,8 @@ free memory now, so repeated checks do not compound:
 - never below the minimum to run.
 
 If the target is at least 0.25 GB below the budget and the governor is not settling (8 s after a shrink, 2 s while
-swap is fresh, never on a critical event), it lowers the budget and calls the runtime's trim, which resizes the expert
-cache to `max(528 slots, allocated − (reserved − usable))` and releases (and unwires) cold slabs at once. Automatic mode
+swap is fresh, never on a critical event), it lowers the budget and calls the runtime's trim, which shrinks the expert
+pool by what is reserved past the budget and releases (and unwires) cold slabs at once. Automatic mode
 has rules of its own, below. An explicit `memory_limit` is the cap and the
 start; after a cut, the cut's target is the level that held, and that 20 s regrowth stops there (a cut that takes
 nothing, its target at or above what is reserved because the model has just loaded, holds no level and stays out of
@@ -2864,12 +1538,11 @@ before the next raise. A level the Mac cannot hold stays down: each raise is cut
 
 Two ledger flags gate optional work. `optionalGrowthAllowed` (new slabs: cache growth, the family pools,
 startup preparation) closes on any distress and reopens after 20 s quiet (×2 per backoff step; automatic: 10 s).
-`optionalReadsAllowed` (Qwen prompt read-ahead; the family engines' guesses and read-ahead only fill existing slots and
-do not read it) closes only while pressure is live:
+`optionalReadsAllowed` closes only while pressure is live:
 an elevated level, a swap relief, a hard-ceiling overrun or (automatic) short free memory at this check, or a cut still
 in its 2 or 8 s settling window (`optionalReadsPaused`). In between, read-ahead and guesses run at the width the current
 budget gives them: they fill slots of the cache that budget already holds, so they cannot raise reserved bytes and cannot
-by themselves cause the next cut (`memory_live_pressure_reads`, `prefill_read_ahead_after_cut`). Each request's counters
+by themselves cause the next cut (`memory_live_pressure_reads`). Each request's counters
 `memory_refused_live` and `memory_refused_below_target` (with `_seconds`: refusals of one cause under 2 s apart joined)
 show what pressure still refused. It logs at most one line per 10 s; a change
 held back by that limit is never lost: it merges with the next change in the same direction ("budget 24.1 GB -> 17.1 GB
@@ -2879,7 +1552,9 @@ in 2 steps"), prints at once before a change in the other direction, and otherwi
 not move when Origami's own memory does. *Down*, to that figure, when free memory stays more than 1 GB (`dip`) under the
 floor for 4 s, at once under half the floor, or when macOS warns or fresh swap appears; so a cut is as large as what the
 others took. A warning with the floor still free costs 1 GB after 4 s (critical: 3 GB at once), and no such cut follows
-another before that one has left the caches (30 s at most). *Up*, after 10 s without any of these, to all of it but 1 GB
+another before that one has left the caches (30 s at most). Its floor is three quarters of a limit's
+(`WiredMemoryPolicy.automaticFloor`: 3.2 GB on a 32 GB Mac, 2.4 on 16) since 3.7.0, which on the replay below adds another
+0.8 GB (20.2 held, 4.9 squeezes an hour, under 2 GB free for 0.6% of the time). *Up*, after 10 s without any of these, to all of it but 1 GB
 in one step, by the least room seen in those 10 s. The history has no say in it; only the brake does: a cut within 120 s of
 a growth keeps the budget at that cut's level for 5 minutes (10, then 20 when it happens again; an hour without a cut
 forgets it). Until 3.6.0.2 the start was learned from two weeks of memory use and growth after a cut was held to 1 GB an
@@ -2932,194 +1607,27 @@ log, `origami status` and `memory_learned.in_force` (the dashboard's memory line
 
 **Trims during a request.** A trim can arrive at any moment. The rules that keep a request alive:
 
-- `trimToBudget` runs from any thread under the cache lock; busy, pinned and GPU-held slots stay.
+- A trim runs from any thread under the slot core's lock; busy and pinned slots stay.
 - Every demand path waits for a slot (`expert_slots_busy`) instead of failing, because a trim can leave every
   remaining slot briefly busy; only 30 s in which no read lands fails it.
-- Qwen's decode cache grows back mid-reply when the budget rises (the governor's 20 s rule), without allocating in the
-  token loop: the governor's `grow` hook starts `ExpertCache.prepareGrowth` on a background thread, which allocates,
-  charges and faults (or wires) the whole slabs that fit both the room left in the budget and the decode phase's own
-  limit (`setGrowthCeiling`, set at each phase change and cleared when the request ends; only with prepared decode
-  slabs), stopping at the host floor or on fresh swap. The slabs stay outside the cache until `attachGrowth` adds them
-  at the next token's start (`forwardScopeImpl`; one line per reply, "expert cache grew back by N slabs mid-reply", N the reply's total, when the sequence ends): the previous
-  token's pre-encoded commands are joined there and slab growth is not held, and attaching refuses while it is. New
-  slots start free; existing slots, records, pins and GPU publications are untouched, and the slab generation moves so
-  the next command's residency set includes the new slabs. Any trim (`trimToBudget`, a phase change) releases prepared
-  slabs first, and a preparation it raced drops its own (a shortcut: slabs still being prepared at that instant count
-  as cache, so that trim can take up to that much extra). Replies are unchanged; only the cache size. Each request's
-  phase changes still size the cache from the budget as before.
-- The prefill read-ahead recomputes its limit from the cache's current slot limit on every check, so it follows the
-  cache down and back up.
 - Admission checks at boundaries only ask the governor to trim; they never throw.
-
-### Context tiers
-
-`ConversationGeometry.contexts` are 8,192, 32,768, 65,536, 131,072 and 262,144 tokens. Any requested context up to
-262,144 is served on the smallest tier that holds it, with requests held to the user's number
-(`NativeServingBackend.servedContext`).
-
-| Tier | Key/value pages | Arena or file | Conversation memory | Notes |
-|---|---|---|---|---|
-| 8K | in memory | 8,192 × 25,344 B + 256 MiB | 2.2 GB | 8 prompt-cache entries |
-| 32K | in memory | 32,768 × 25,344 B + 256 MiB | 2.2 GB | fused compact prefill attention; `prompt_cache_entries` (3) |
-| 64K, 128K | in memory | context × 25,344 B + 256 MiB | arena + 1.1 GB | fused compact prefill attention; `prompt_cache_entries` (3) |
-| 256K in memory | in memory (6.9 GB of pages) | 262,144 × 25,344 B + 256 MiB | arena + 1.1 GB | planned when it fits; a 32 GB Mac holds it with the default settings; fused compact prefill attention; `prompt_cache_entries` (3); 2 connections |
-| 256K in a file | an unlinked sparse file of 13.09 GB in `context_dir` | 768 B per token in memory + 1 GiB staging | 2.9 GB | needs 32 GB of RAM and about 37 GB free; `prompt_cache_entries` (3); 2 connections |
-
-Per token the attention layers keep 25,344 bytes: 12 layers × (512 key + 512 value) bf16, plus 768 bytes of pooled
-index. An in-memory arena holds one full context plus 256 MiB of divergence for branches. Where paging starts is the
-largest tier that plans in memory on this Mac with these settings; every in-memory tier runs every decode optimisation.
-
-**The file tier.** `QSAFilePageStore` keeps the key/value pages in `kv-<UUID>/.extents`, a file created
-`O_EXCL | O_NOFOLLOW` at 0600 in a 0700 folder and unlinked at once (so nothing is left on disk after a crash); the
-descriptor stays open with `F_NOCACHE`. The file is sized for two complete histories plus copy-on-write slack. Each
-256 KiB slot keeps 32 SHA-256 digests (one per full 8 KiB chunk = 8 tokens), a generation, the bytes written and its
-number of live views in anonymous metadata; a page is a view of a slot's first tokens and carries the digest of its
-own last partial chunk. A slot only grows: appending to its longest view writes just the new rows in place (a decoded
-token writes 1 KiB per vector instead of rewriting the up to 256 KiB tail page), while every older view, held by a
-frontier or a saved image, still reads exactly its own rows; appending to an older view copies it into a new slot.
-Every read verifies its chunks and re-checks the descriptor's identity. A partial chunk is cached by its length too. `QSAFileStaging` maps 1 GiB: a
-512 MiB frame bound into the same paged argument table, and a 480 MiB LRU cache of verified 8 KiB chunks. Prefill
-stages whole layers; decode stages only the chunks its at most 2,051 selected keys touch.
-
-The file tier turns off the decode switches admitted on in-memory tiers only, and what depends on them: register
-attention, ragged prefill scopes, early demand, queued experts, the token plan, pre-routing and its read hygiene and
-slot override, the prefill read-ahead and layer command, slab preallocation and wiring, elastic residency and tail
-replicas. Early demand, the token plan and pre-routing were tried at 256K (only their context guard stops them):
-byte-identical output and no gain (2.66 against 2.63 tok/s on an M2 Pro), so they stay off there. Its costs are in
-section 14.
-
-### Macs with more memory
-
-The plan is the same on every size; only the arithmetic changes. From 64 GB the expert cache passes the 1.0.0 cap of
-8,192 slots (about 15,400 experts at 64 GB). At 96 GB decode holds all 24,576 experts and prefill keeps nearly all of
-them. From 128 GB every expert stays in memory once read, in prefill too (`OrigamiPlan.allResident`), and
-`origami setup` builds no pack. The `plan_mac_sizes` check simulates the plan from 16 GB to 192 GB; none of
-these sizes has run on real hardware.
-
-### Resident tensor caches
-
-`ResidentTensorCache` (`resident_tensor_bytes`) keeps exact bytes of fixed weights in shared Metal buffers: LRU with
-group admission (a weight and its scales and biases never evict each other), at most 400 MB per tensor, excluding the
-experts, the PLE tables and the embeddings. Every acquire revalidates the source file's identity; leases pin entries;
-the allocation budget follows the Metal resource, so an escaped buffer stays charged. `ResidentFloatTensorCache`
-(`dense_resident_bytes`, at most 600 MB) holds the FP32 float modules for `PinnedDenseLinear`: bf16 widened in place (a
-bit shift that preserves signed zeros and NaN payloads), quantized float modules dequantized once. The float cache never
-evicts.
-
-With `wire_decode_slabs` (same gate as the slabs, so never on the file tier) both caches `mlock` each new entry's pages
-once its bytes are written: every decode token reads them, and under memory pressure the VM would otherwise compress
-them and make each command wait on decompression. The entry (or float lease) unwires in its deinit, so an evicted
-entry unwires even while an escaped buffer lives on; the ledger charge is unchanged. Buffers under a page, which Metal
-packs together, stay unwired. Snapshots count `wiredBytes` and `wireFallbacks` (a failed wire leaves the buffer usable);
-`prepareDecode` warns about new fallbacks next to the slabs' (`resident_cache_wiring`).
 
 ---
 
 ## 9. State and persistence
 
-### Sequence state
-
-`SequenceState` is one admitted sequence: a `QSAState` for each of the 12 attention layers, a `GDNState` for each of the
-36 GDN layers, a `PLEState` (the 9 × 10,240 bf16 convolution history of layer 1) and `history`, the last two token
-IDs (two EOS IDs before any token). `validate()` checks that every layer's frontier equals `tokenCount`; a failed
-forward sets `valid = false` and the state is never reused.
-
-- `QSAState` holds bf16 keys and values token-major, pooled index keys (one 128-wide row per 4-token block) and a raw
-  tail of 0–3 rows not yet pooled. In serving, the storage is `QSAPagedStorage` pages from the conversation's
-  `QSAPageArena` (or the file store). `append` validates and allocates every page before publishing, so a refusal
-  leaves the old state untouched.
-- Pages are immutable once published (`QSAImmutablePage`). `QSAPagedVector.appending` copies only the last partial
-  page into a fresh mapping, so the live sequence, frontier images and readers share every full page. A Metal wrapper's
-  deallocator retains its mapping, so a GPU reader keeps the bytes and the arena charge alive after the CPU side lets go.
-- `GDNState` is FP32 S [48][128][128] (3 MiB) and a bf16 convolution tail [3][10,240], either host arrays or a
-  published `GDNRecurrentStorage` that is never overwritten (section 7). Copying a state copies references.
-
-### The conversation and its frontiers
-
-`PersistentConversation` owns the live timeline: the token IDs, the producing segments and the current state.
-`prepare` resumes the live state when its timeline is a prefix of the new prompt, else restores the longest in-memory
-frontier that is (`ConversationFrontierIndex`), else starts cold and lets the prompt cache try.
-
-Prefill keeps a full-model frontier every 256 tokens of a read scope (`ConversationScopeCapture`, on both prefill
-paths). A frontier's attention part is a set of shared pages; its recurrent part (the 36 GDN states and their
-convolution tails, 115,458,048 bytes) goes to an unlinked file (`ConversationFrontierStore`, `FrontierRecurrentFile`) in a
-per-process `frontiers-<uuid>` folder (0700; files created `O_EXCL | O_NOFOLLOW` at 0600). Frontiers are bounded by
-`min(context/256 + 2, 130)` on in-memory tiers and by the disk quota on the file tier. A frontier that would take the
-drive below its reserve (`DiskBudget.reserve`, 10 GB) plus one prompt-cache save first makes the hot copies on that
-drive give back the room (the disk budget, below); only when they cannot is it skipped (never failing the request) and
-counted (`disk_budget[].saves_skipped`). Folders left by a process that did not
-exit cleanly hold no live files and are removed at the next start.
-
-### Checkpoint images (`ModelCheckpoint`)
-
-`ModelCheckpoint` is a conversation state image (not model weights):
-
-- **Identity** (`CheckpointIdentity`): the model fingerprint, the tokenizer identity, the chat template's and
-  `config.json`'s SHA-256, and an arithmetic epoch (`origami-` and the prompt cache's epoch).
-- **Segments** (`CheckpointSegment`): every producing forward with its start, count, projection rows, query tile, key
-  extent, phase and a dispatch hash. `PrefillReadSchedule.checkpointSegments` hashes the sorted-key JSON of each tile's
-  shape into `dispatchSHA256`, so an equal prefix computed with a different schedule is not an exact match.
-- **Frontier** (`CheckpointFrontier`): consumed tokens, produced tokens and at most one sampled but unforwarded token.
-- **State**: consumed IDs, the history, the PLE tail, the 36 GDN states, the 12 QSA states and optionally the next
-  token's logits (248,320 FP32).
-
-`restore` validates everything (segments contiguous to the frontier, layer offsets equal to it, exact layer sets)
-before it touches a blank target, then preallocates or rebinds pages and publishes. Any failure leaves the target
-blank. Every host array is charged to the ledger through `CheckpointMemoryLease`, which pre-charges the allocator's
-worst case and shrinks to the measured capacity.
-
-### The paged checkpoint file
-
-One image is one file, `checkpoint.origami` (`PagedCheckpointFormat`, version 2). It has 124 sections in a fixed
-order: `consumed_ids` (i64 × tokens), `history` (2 × i64), `ple_convolution` (9 × 10,240 u16); for each GDN layer
-`recurrent` (48 × 128 × 128 f32) and `tail` (3 × 10,240 u16); for each QSA layer `keys` and `values`
-(tokens × 512 bf16 each), `pooled` (tokens/4 × 128 bf16) and `tail`; then `next_logits` (248,320 f32). Every section
-starts at a page-aligned offset sized for the capacity's maximum (pages of 256 KiB), so the file length is constant
-(6.79 GB logical at 262,144 tokens) and a longer image only fills more pages of a sparse file.
-
-```
-first 16 MiB: the manifest
-  0   8-byte format magic | u64 JSON length | u64 timeline records | u64 root count
-  32  SHA-256 over bytes 0..<32, the JSON, the timeline and the roots
-  64  JSON header {version, capacity, byte order, identity, frontier, hasLogits, sections[{name, dtype, offset, length, rootStart, pages}]}
-      timeline: 44 bytes per producing segment (start, count, projection rows, query tile, phase, 32-byte dispatch hash)
-      roots: 32 bytes per page = SHA-256(u64 length ‖ SHA-256 of each 8 KiB chunk)
-then the sections, page-aligned
-```
-
-Values are little-endian raw bits, so NaN payloads and signed zeros survive. **Loading** checks the exact file size,
-every bound, the manifest digest, that the header equals the layout expected for this capacity, the timeline's
-contiguity and field ranges, and then each page's root as it is read. Nothing is published until every section
-verified and the file's identity (device, inode, size, mtime, ctime) is unchanged. File-backed attention pages expose
-their stored roots, so saving them does not reread the payload.
-
-**Publishing** (`PagedCheckpointStore.writePaged`) runs under the slot's `flock` (`.checkpoint.lock`): remove leftover
-staging, check the quota and free disk, open the directory (it must belong to this user and not be group- or
-world-writable), then write a staging file (`.checkpoint-<uuid>.tmp`, `O_CREAT | O_EXCL | O_NOFOLLOW`, 0600, sparse,
-`F_NOCACHE`). The writer clones a base with APFS and rewrites only the pages whose digest differs: the prompt cache
-passes the image it wrote last (its `base`; a reply's turn, conversation and prompt images share all pages of the
-tokens they share), else the slot's own verified head; the base is trusted only as this process sealed it (its file
-identity unchanged since its write), and a volume without clones writes a fresh image. The manifest is written last, then `F_FULLFSYNC`, a re-check of the head's and the
-directory's identity, `renameat` onto `checkpoint.origami`, an `fsync` of the directory, and a re-open that compares
-identity. A failure before the rename leaves the old head; a kill leaves only a staging file, removed at the slot's
-next save or the next start.
-
 ### The prompt cache
 
 ```
 <context_dir>/                                   default <data_dir>/prompt-cache; must be private to this user
-  <fingerprint12>-<tier>/                        one folder per model and context tier
-    <epoch16>/                                   one per engine arithmetic and settings (see below)
+    <epoch16>/                                   one per model, context, engine arithmetic and settings (see below)
       .lock                                      flock held by the server that owns this folder
       origami-epoch.json                         marker: model, family_key, context, version, build (the tool's);
                                                  arithmetic, canary, builds[], refused? (PromptCanary's)
       index.json                                 {epoch, entries{slot: Entry}, read}   flushed, renamed over
       system-blocks.json                         token IDs of the last 8 system blocks
       entry-0 … entry-(R+11)/                    R regular slots + 12 system slots, 0700
-        checkpoint.origami                       paged image, 0600
-        .checkpoint.lock                         flock for this slot's writers and readers
-      frontiers-<uuid>/                          this process's frontier files (unlinked)
-      kv-<uuid>/                                 file-backed context: one unlinked .extents file
+        state.bin, state.json                    the state's bytes; its tokens, quality level and SHA-256 (`FamilyStateFile`)
 ```
 
 `PromptCache` keeps R regular entries, 8 at 8K and `prompt_cache_entries` above (3 to 8, default 3), plus 12 slots for
@@ -3133,33 +1641,16 @@ and slot folders past the last slot are removed. An
 `turn` or none), an optional name and pin, a mark of the `read` counter at its last use, and a digest of its images.
 
 **Epoch.** The folder name is 16 hex digits of
-`SHA-256(arithmetic digest, model fingerprint, tokenizer identity, context tier, expert mode, ORIGAMI_EXECUTION text, prefill scope)`
-(GLM and DeepSeek: the arithmetic digest, the hot copy's identity, the tensor table, the context and
-the decode path, `familyEpoch`). The arithmetic digest is the engine's own (`ArithmeticDigest.qwen`, `.qwenGGUF` for
-Qwen with GGUF experts, `.family` for GLM and DeepSeek): a SHA-256 over the sources that can change that engine's saved
-state's or its logits' bits, so builds that change none of them share a folder; until 3.1.4 the executable's SHA-256
-stood there and every upgrade started empty, and 3.1.5 to 3.1.8.3 used one digest for all engines, so a change only
-GLM runs dropped Qwen's saves too. `scripts/arithmetic-digest.py` writes them, and lists each covered and left-out path
-with why, and in `ONLY` the files only some engines run (Qwen's folder, `GenerationDriver`, `FastLateMissSkip`,
-`Planning`, `ModelContract`, `ModelLayout`, `PackStore` and the store format for both Qwen engines; `GGUFExperts` for Qwen
-with GGUF experts; the GGUF parser, grids, quantizer, conversion and ggml matrix kernels for Qwen with GGUF experts and the
-family; `Family` and `ModelFamily` for the family); every other covered file is every engine's.
-`arithmetic_digest_current` fails, naming the command, when a covered file changed since, and checks on a copy that a
-family-only change moves only the family digest and a Qwen-only one only Qwen's. 3.1.8.3's folders (keyed on its single
-digest, `ArithmeticDigest.before`) are each engine's while that engine's files are as they were then: at load, when the
-engine's folder does not exist, `PromptCanary.adopt` renames the folder the same settings had under 3.1.8.3's digest to
-it, its marker recording the epoch (and, for Qwen, the fingerprint) its saves were written under (`written_epoch`,
-`written_model`), which the run then uses for the checkpoints' identity and the index; the canary does not list the new
-build, so it is checked before any save is read. Once an engine's files change, `before` is nil and those folders are
-another arithmetic's. In: `CExactIO`, `Core` (bfloat16, exact reads, the state files), `Formats` (weight decoding, ggml matrix
-kernels, record layouts), `Models` (tensor locations, layout, geometry), `Conversation` (the state's format, capture and
-restore, the canary's probe), `Qwen` and `Family` (kernels and forward passes), `GenerationDriver` (Qwen's prompt read
-schedule and decode loop), `QualityDial` and `FastLateMissSkip` (which rows are exact), `RuntimeConfiguration` and
-`ReleaseExecution` (the execution switches that choose kernels). Out: the command-line tool, `Serving` otherwise,
-`Memory`, the rest of `Planning` (sizes), the shared `Streaming` read and copy code, and in the folders above the files
+a SHA-256 of the arithmetic digest, the model's key, the tensor table, the context and the decode path (`familyEpoch`). The
+arithmetic digest (`ArithmeticDigest.family`) is a SHA-256 over the sources that can change a saved
+state's or its logits' bits, so builds that change none of them share a folder. `scripts/arithmetic-digest.py` writes it and lists
+each covered and left-out path with why.
+`arithmetic_digest_current` fails, naming the command, when a covered file changed since. In: `CExactIO`, `Core` (bfloat16, exact reads, the state files), `Formats` (weight decoding, ggml matrix
+kernels, record layouts), `Models` (tensor locations, layout, geometry), `Conversation` (the canary's probe), `Family` (kernels, forward passes, the state's format), `QualityDial` and `FastLateMissSkip` (which rows are exact). Out: the command-line tool, `Serving` otherwise,
+`Memory`, `Planning` (sizes), the shared `Streaming` read and copy code, and in the folders above the files
 that only wait for, retry or keep the GPU busy, read, cache, rank or count expert records, download, refuse or re-bind
 models, turn text into token ids (saves are keyed on the ids), profile or trace, and `PromptCache` itself. A format
-change cannot pass as compatible: the paged file's `version` (2) and `FamilyStateFile`'s layout live in covered files.
+change cannot pass as compatible: `FamilyStateFile`'s layout lives in a covered file.
 
 **The canary** (`PromptCanary`, `PromptCache.settle`). The digest cannot see a compiler's or macOS's changes, so a folder
 is verified, not trusted: its marker (`origami-epoch.json`, beside the tool's model and build fields) holds the
@@ -3178,29 +1669,27 @@ cannot check them: it saves in its own folder and says so once. Only a folder wi
 list the running build keeps the cache closed (no index read, nothing written or removed, saves off) until the runtime
 runs the probe, after the start-up preparation and before routing counts are kept, the warm-up or any request; the log,
 the load progress and `/health`'s `note` say "checking this build against the saved prompts' canary" meanwhile
-(`ORIGAMI_TEST_CANARY_AT_LOAD=1` runs it at every load, for the real-model check): Qwen reads 600 fixed token ids
-(three 256-token tiles, the last ragged) as a teacher-forced exact request does (isolated: no saved prompt read or
-written, no MTP), then 3 decode steps, hashing each step's logits (`NativeServingBackend.canary`); GLM and DeepSeek read 8
+(`ORIGAMI_TEST_CANARY_AT_LOAD=1` runs it at every load, for the real-model check): it reads 8
 fixed ids on a reset model (16 rows: the prompt's dense matrix kernels, above 8 rows; most experts still get fewer
 than 9 rows) and 2 decode tokens, hashing each step's logits and the final state's bytes, with the decode
 uses left out of the usage counts (`FamilyServingBackend.canary`). The ids are ordinary text tokens of every vocabulary
-(100 to 31,999), never through the template; both sizes are `PromptCanary.qwenSize` and `familySize`. Equal: the build
+(100 to 31,999), never through the template (`PromptCanary.familySize`). Equal: the build
 is added and the folder opens ("saved prompts: this build was checked against the folder's canary in N s"). Different: one WARNING line,
 nothing of that folder is restored, written or removed, and the build saves in its own folder (`PromptCanary.ownFolder`:
 16 hex digits of SHA-256 of the folder's name and the executable's digest, its canary naming the folder it `refused`),
 which it goes to directly at its next start. The same executable on a listed folder runs no probe. A probe that throws
-leaves saves off for that run. Cost: Qwen's 600 rows reach nearly every routed expert (up to 68 GB at 4-bit, less what
-memory and the hot copy hold), like reading any 600-token prompt cold; GLM's and DeepSeek's 18 tokens read at most 144
+leaves saves off for that run. Cost: GLM's and DeepSeek's 18 tokens read at most 144
 and 108 records a layer. Checks: `prompt_cache_canary_shared_by_builds`, `prompt_cache_canary_at_stop`, `prompt_cache_canary_refused_and_older_folders`,
 `synthetic_family_canary` (the same bits at three expert budgets and run to run).
 
 Folders this build cannot read (`PromptCanary.whyUnreadable`: another arithmetic, a canary it did not reproduce,
 another build's own folder, or a marker without canary fields, a folder of 3.1.4 or earlier; a folder of the same
 arithmetic not checked against this build yet, with or without its canary, is not one: `notCheckedYet` words it) of the same model and context are removed after 14
-days unused or, first, when a save runs short of disk; a family folder without a marker (an older build's) only after
+days unused or, first, when a save runs short of disk; a folder without a marker (an older build's) only after
 the 14 days, another model's never, nor one holding a pinned or named entry. The start names them once ("saved prompts:
 N saved prompts of this model beside … cannot be used by this build (…)"). `origami cache` lists them and `origami
-cache prune` removes them. An index of another epoch is discarded at start.
+cache prune` removes them. The `<fingerprint12>-<context>/` folders of 3.6 and earlier's Qwen engine are listed the same way,
+as unusable. An index of another epoch is discarded at start.
 
 **The index on disk.** Every write is staged as `.index.json.staging`, flushed with `F_FULLFSYNC`, renamed over
 `index.json` and the folder flushed, one writer at a time, so a crash or power cut leaves the old index or the new
@@ -3208,22 +1697,18 @@ one. An index the drive refuses to read turns saving off for the run (`savesOff`
 damaged is set aside as `index.json.unreadable` and the entries are read back from
 their slots, which hold their tokens; names, pins and image digests are lost (an entry with images then serves no
 request). Before 3.0 an unreadable index deleted every slot. `prompt_cache_unreadable_index_second_server` checks
-this with a family state slot; rebuilding from Qwen checkpoint slots is untested.
+this.
 
 **What is saved.** After each response, on the save queue, for states of at least 512 tokens: the state where this
 turn's reply begins (which the chat's next turn re-renders even when the client drops the reasoning), the full
-conversation state and the prompt-end state, in that order. A request restores the longest saved prefix of its tokens (and images); in-memory
-frontiers take over from there. A Qwen exact request never reuses rows a fast level computed, `allow_fast` on or off.
-GLM and DeepSeek record the level with each save (`state.json`'s `quality`, the dial's signature; absent, as in saves
-before it, for exact) and restore one only into a request of that level, an exact save into any (a save of another
-level is passed over and kept); `family_<glm|deepseek>_exact_never_restores_fast_state`. They also save the
-conversation in memory when the server stops, unloads or switches models
+conversation state and the prompt-end state, in that order. A request restores the longest saved prefix of its tokens (and images). The level is recorded with each save (`state.json`'s `quality`, the dial's signature; absent, as in saves
+before it, for exact), and a save is restored only into a request of that level, an exact save into any (a save of another
+level is passed over and kept); `family_<glm|deepseek|qwen>_exact_never_restores_fast_state`. The conversation in memory is saved too when the server stops, unloads or switches models
 (`FamilyServingBackend.saveLiveConversation`, cancelled past the save bound).
 
-**A saved prompt that does not restore** goes only when it is proven unusable (`PromptCache.forget(_:after:)`, both
-engines): damaged, incomplete or another build's (`prompt_cache_mismatch`), or its file missing from a slot folder that
+**A saved prompt that does not restore** goes only when it is proven unusable (`PromptCache.forget(_:after:)`): damaged, incomplete or another build's (`prompt_cache_mismatch`), or its file missing from a slot folder that
 is there. A read the drive refuses, or a drive that is away, keeps the entry; either way the request reads its prompt.
-Checks: `prompt_cache_read_error_keeps_state`, `prompt_cache_restore_keeps_entry_on_quota`.
+Check: `prompt_cache_read_error_keeps_state`.
 
 **Which entry goes.** A save takes the same tokens' entry, else a free slot of its pool, else the unpinned entry with
 the most prompt tokens read since its last use per token of its own, so a long conversation outlives many short chats.
@@ -3238,7 +1723,7 @@ the save (counted in `disk_budget[].saves_skipped`): saves are
 paused (`savesPaused`, `prompt_cache.saves_paused` in `/v1/status` with the free bytes, the floor and the image), the
 server log says so once, the per-save failure lines stop, and the next save that fits resumes them, logged once.
 
-**The disk budget** (`DiskBudget`, one per volume). The hot copies, the prompt cache and the conversation frontiers
+**The disk budget** (`DiskBudget`, one per volume). The hot copies and the prompt cache
 register what they hold; `/v1/status` `disk_budget` lists per volume who holds how much, the free bytes, the one reserve
 (10 GB), what was given back and for which save, and the saves skipped for space (normally 0); `origami status` and
 `doctor` print one line when a save was skipped or a copy gave back. A save the next request needs is worth more than the
@@ -3256,7 +1741,7 @@ deletes or shrinks it. Only disk changes: the records a copy keeps are the model
 **Copies of several models on one drive** (`IdleHotCopy`, `DiskBudget.take`). At load the server counts every other
 registered model's hot copy places in the disk budget (`HotCopy.shareDrives`, off the start's path: each model's
 settings from its `models.json` entry, its copy folders as its own places would name them, its counts from
-`routing-<fingerprint12>.json` or `family/<key>/uses.json` and `misses.json`, and when it last served from that file's
+`family/<key>/uses.json` and `misses.json`, and when it last served from that file's
 time). The loaded model's places count what those idle copies may give as room (`spare`), so its size is its cap (the
 owner's `hot_copy`) or its automatic size from its own curve (`HotCopyCurve.automatic`, unchanged), as if that room were
 free; before a build, top-up or refill of empty slots writes past the drive's room above its 20 GB reserve, the idle
@@ -3277,8 +1762,7 @@ grower writes only after the give-back returned. A copy reduced this way is a ve
 loaded again its keeper refills the empty slots between requests, at the cost of the now-idle others; refilling is
 growth, not re-ranking, so it spends none of the swaps' 1 GB per hour (`HotCopyKeeper.swaps`' `limit` counts replaced
 records only) and is paced like a build: one record at a time between requests, pausing for each request, with no
-hourly bound. Growth past the file's length is a top-up (appended, one flush at the end: production rebuilt Qwen's 40 GB
-copy in 88 s, so about 45 s of idle time for 20 GB); refilling emptied slots goes through `HotCopy.replace`, with a full
+hourly bound. Growth past the file's length is a top-up (appended, one flush at the end); refilling emptied slots goes through `HotCopy.replace`, with a full
 flush and two index publications per record, so slower per byte (not measured). The keeper's row says what it took and from whom (`took`), the
 backlog the hourly allowance holds back (`backlog_records`, `backlog_bytes`, `backlog_uses`, logged once an hour while
 not zero), and each idle copy's holder row in `disk_budget` its `model`, `cap`, `keep_when_idle`, `floor_bytes`,
@@ -3310,14 +1794,11 @@ because a follow-up re-renders the prompt but not always the reply. Keeping the 
 entry; at most two sessions stay pinned (the one used longest ago gives way). Prompts under 512 tokens and `no_store`
 requests are not saved, so they cannot be kept.
 
-**The dashboard's saved prompts.** `/v1/prompts` (`ChatCommands.prompts` over `PromptKeeper`, so both engines answer it
-the same way) names an entry by `<slot>-<12 hex of its token hash>` (`PromptCache.id`): stable while the entry lives,
-stale rather than naming another once its slot is reused. `GET /v1/prompts/<id>` reads the entry's tokens alone (a
-family engine's `state.json`, or Qwen's `consumed_ids` pages through their digests, `savedIDs`), checks them against the
+**The dashboard's saved prompts.** `/v1/prompts` (`ChatCommands.prompts` over `PromptKeeper`) names an entry by `<slot>-<12 hex of its token hash>` (`PromptCache.id`): stable while the entry lives,
+stale rather than naming another once its slot is reused. `GET /v1/prompts/<id>` reads the entry's tokens alone (`state.json`), checks them against the
 entry's hash, and decodes them with the model's tokenizer; for a system prompt it adds `system_text`, the text without
-what the chat template writes around a system message (found by decoding a chat of placeholders, `systemText`). Qwen's
-snapshot ends at a 256-token boundary, so that text may lack the system prompt's last tokens: `system_whole` is false
-then (the save does not reach the template's close of the system message) and the page says so before an edit. `PATCH` renames (a name
+what the chat template writes around a system message (found by decoding a chat of placeholders, `systemText`).
+`PATCH` renames (a name
 no other entry has) and keeps or releases; keeping a prompt or conversation makes it a kept session, at most two.
 `DELETE` and `POST` (a system prompt's `text` saved under `name` through `saveSystemPrompt`, as `origami save` does;
 with `replace`, the entry it was edited from goes once the new one is saved) take the generation slot and drain the
@@ -3342,13 +1823,9 @@ context-file folders under a private folder in the system temporary folder, whic
 
 ### Save timing
 
-Saves run after the response has ended, on one serial queue (`PrefixReuseController`). The next request,
-`origami save|prompts|forget` and shutdown wait for them first, so a save never overlaps another request. On an 8K
-context with a 4K-token prompt the stream ends 0.25 s after its last token instead of 2.1 s; a request sent at once waits
-for the rest (2.x changelog, 2.0.4). At full 256K a conversation image is up to 6.8 GB and took 40–115 s to save when
-written whole; each save now clones the image saved before it, so a reply's turn, conversation and prompt images
-write only the pages that differ (the recurrent state, the logits and the last key/value pages), not the key/value
-pages of the tokens they share.
+The system prompt's and the whole prompt's states are saved at the slice boundary (section 4, Saved prompts); the reply's save runs after
+the response has ended. The next request, `origami save|prompts|forget` and shutdown wait for it first, within
+`PrefixReuseController.saveBound`, so a save never overlaps another request.
 
 ### How exact a restore is
 
@@ -3356,8 +1833,7 @@ A restored state continues in other steps than a cold run of the same prompt. A 
 token where a cold run reads it as prompt text, and a restored prefix splits the prefill into other scopes, which
 changes how many tokens share an expert in a dispatch and with it the kernel and its rounding. So reuse is NUMERIC.
 Measured on six follow-ups (greedy, 256 tokens, 112 to 5,988 tokens restored): 1 of 6 replies byte-identical to a cold
-run, the first token the same in all 6, the others parting after 24 to 173 characters at near ties. The dispatch
-hashes in each image make sure a restore only continues states that were produced the way the timeline says.
+run, the first token the same in all 6, the others parting after 24 to 173 characters at near ties.
 
 Exact requests never continue a timeline that holds fast-mode rows (their own epoch).
 
@@ -3477,11 +1953,8 @@ data folder's drive (or `&to=`, the folder the job then passes as `model add --t
 - for a Hub checkpoint that converts, the download and the conversion both, the latter from its headers laid out as
   sparse shards in a temporary folder.
 
-A prepare job's `store` is passed as `setup --store`, which saves it in `stores` and tries it first. POSTs need a JSON
-body and, when sent, the page's own Origin (`HostGuard.ownPage`).
-
 **The folder browser** (`Folders`). The page sets every path with one folder browser: `GET /v1/fs` lists the roots
-(each mounted drive under /Volumes, the home folder, ~/Models and Origami's own folders: data, saved prompts, stores,
+(each mounted drive under /Volumes, the home folder, ~/Models and Origami's own folders: data, saved prompts,
 hot copy, model search) with their free space, and the folder settings; `GET /v1/fs?path=[&models]` lists one
 folder's subfolders (with `models`, its `.gguf` files, a split one by its first part, and which folders are
 checkpoints, by `Models.isCheckpoint`). Paths are resolved with `realpath` before they are judged, and only what is
@@ -3499,9 +1972,9 @@ never by searching a drive:
 
 - registered models (a GGUF file with its split parts, by `GGUFSource.parts`) and the configured model when not
   registered;
-- in the stores and the hot copy's folder, Qwen's `<name>-<fingerprint12>` folders (pack, further copy, `hot` copy, a 3- or 2-bit pack an earlier version made (unused), or
-  an interrupted build) and the family engines' `family-<key>/pack-<type>` and hot-copy files (`key` from the parts'
-  names and sizes, `FamilySupport.key(folder:files:)`, no header read);
+- in the hot copies' folders, the `family-<key>` folders (`key` from the parts' names and sizes, `FamilySupport.key(folder:files:)`, no
+  header read), and what 3.6 and earlier wrote for Qwen there and in the `stores` a settings file still names: packs, further copies,
+  hot copies (`Settings`, `Storage`: unused, safe to delete);
 - `<data_dir>/family/<key>` and `support/<key>`;
 - downloads and conversions (by `.origami-download.json`, `.part` or `origami-model.json`) in the models folder and
   beside registered models;
@@ -3509,29 +1982,25 @@ never by searching a drive:
   `saved_prompts` lists each build with its state, size, conversations and kept names (the page's Saved prompts rows;
   `POST /v1/storage/plan {"kind": "prune"}` previews and `POST /v1/jobs {"kind": "prune", "yes": [paths]}` runs
   `SavedPrompts.prune`, a pinned or named folder only when its path is in `yes`);
-- what `<data_dir>/former-folders.json` remembers (the stores, hot copy and context folders before each change, written
+- what `<data_dir>/former-folders.json` remembers (the hot copy and context folders before each change, written
   by `/v1/config` and `config set`), whose leftovers nothing reads.
 
-**Owners, orphans and unused items.** An item matches its model by fingerprint or key; none is an orphan (a family key
-is never called an orphan while a family model's drive does not answer, nor a Qwen fingerprint while the configured
-model is not found or fingerprinted). An item named by a registered model's 2.x identity
-(`ModelSource.earlierFingerprint`: config, index, manifest and shard sizes; `FamilySupport.earlierKey`: part names and
+**Owners, orphans and unused items.** An item matches its model by key; none is an orphan while
+a model's drive does not answer. An item named by a registered model's 2.x identity
+(`FamilySupport.earlierKey`: part names and
 sizes) is "made by an earlier Origami version for <model>; not used by this version; safe to delete (frees N GB)",
 unused whatever the model search found, and never deleted by itself. The configured model is named as the front lists it (`servedID`). Nothing is
 unused while the registry cannot be read, nor anything that holds or lies inside (by `realpath`) a file a model reads:
-a registered or configured model's path and parts, and the GGUFs a Qwen conversion's `gguf-experts.json` reads its
-experts from. A former folder that resolves to a current store or saved prompts' folder is not read as former, and an
+a registered or configured model's path and parts. A former folder that resolves to a current hot copy's or saved prompts' folder is not read as former, and an
 unused item that holds (or is, by another spelling) a used item's file or one of Origami's folders (data, models,
-settings file, stores, hot copy, saved prompts) is kept. An item's `users` are every name sharing its folder,
+settings file, hot copy, saved prompts) is kept. An item's `users` are every name sharing its folder,
 fingerprint or GGUF key: a move stops any of them. Each drive answers within 3 s or is listed without its items.
 `in_use`: the running model's items and the saved prompts while any model runs.
 An item of no registered model carries `owner`, the model it was made for in the page's words: its last name from
 `<data_dir>/former-models.json` (by fingerprint12 or GGUF key: the name, the date and the model that replaced it,
 written by `ModelRegistry.retire` from `model remove`, the page's Unlist and Delete, an add under the same name and
 `origami refresh`), else "from a model no longer registered · <id>"; a `saved_prompts` build of no registered model
-says the same in its `owner`. A Qwen folder whose `gguf-experts.json` reads GGUFs outside it counts the bytes it reads
-of them (its banks' `expert_bytes` × experts, else the files' sizes) in its item's size and in `/v1/models`; its Delete
-removes those files too unless another model reads one (`deletes`, `keeps` in the plan).
+says the same in its `owner`.
 
 **Moving and removing.** `POST /v1/jobs` `{"kind": "move", "path", "to"}` and `{"kind": "remove", "path"}` act only
 on an item the map lists (matched as written or by `realpath`); remove only on an unused one. A move (`Storage.plan`,
@@ -3539,7 +2008,6 @@ then `execute` as an in-process job, `Jobs.run`) checks that the destination:
 
 - is inside a folder browser root and not inside the item;
 - is free of the same name;
-- is not the hot copy's folder for a pack (compared resolved);
 - holds no used item of another and none of Origami's folders;
 - is not a GGUF a conversion reads its experts from;
 - has the bytes plus 10 GB free (`Models.conversionNeeds`), unless every part is renamed on its own drive and holds no
@@ -3553,8 +2021,7 @@ read back with `F_NOCACHE` and compared by size and SHA-256 with the source byte
 file's size, modification time and inode, taken before the copy, are taken again after it: a file written, added or
 removed meanwhile fails the move (the copies removed, the original kept, the file named), and one that differs again
 just before the deletion is kept and named in the outcome (checked through `ORIGAMI_TEST_MOVE_PAUSE`). Then each copy
-is renamed into place. Then the registry path, the `model` setting (every registry name for that path), `stores` (a pack's new
-folder joins them) or `context_dir` is written, and only then is the source deleted; any failure or cancel before that
+is renamed into place. Then the registry path, the `model` setting (every registry name for that path) or `context_dir` is written, and only then is the source deleted; any failure or cancel before that
 removes the copies.
 
 A move of what the running model reads runs inside `ModelScheduler.reload(_:between:)`: the model stops, the files
@@ -3562,20 +2029,20 @@ move, the model starts again (from the old place if the move failed). While no m
 `reload(nil)`, so a request arriving meanwhile waits for it instead of starting a model on files about to be deleted.
 `origami model move <name> <folder>` runs the same plan and execute with the server quit.
 
-A model's move carries what is keyed on its identity (hot copy, usage counts, tuning, GLM and DeepSeek saved prompts)
+A model's move carries what is keyed on its identity (hot copy, usage counts, tuning, saved prompts)
 to the identity the files have at the new place, through `Refresh.rebind` as a refresh does; each move keeps a
 `MoveJournal` record in `<data_dir>/moves/<id>.json` from before its first change until every part is in place and
 re-bound (a cross-drive move flushes the copy fully before the source goes). A failed or cancelled move is undone and
 leaves no record; one interrupted by a stop, or whose model cannot be read when it ends, keeps it: `origami move list`
 shows it and `origami move recover` (the dashboard's Recover) finishes a move that reached its new place and puts back
 one that did not, deleting only what it checked. **Locate…** accepts the same model found elsewhere by what a move
-keeps (config, index and shard sizes: `earlier_fingerprint`), then re-binds. A hot copy in a `hot_copy_more` place is
+keeps (the parts' names and sizes), then re-binds. A hot copy in a `hot_copy_more` place is
 moved or deleted by changing that place; `hot_copy_dir` changes rebuild the copy there while serving.
 
 **Relink** (`Storage.relinks`, `origami relink`). `doctor`, `model list`, the storage map and `relink` note the volume (folder and UUID)
 of each path a setting names in `<data_dir>/volumes.json`; a folder the settings name on a drive now mounted under another name is found by that UUID
-(or, for paths noted before, by its contents: a store's header, the model's path-free identity), and `relink` rewrites
-models, stores, hot copy places and `context_dir` once confirmed, re-binding what is keyed on each model as a move
+(or, for paths noted before, by its contents: the model's path-free identity), and `relink` rewrites
+models, hot copy places and `context_dir` once confirmed, re-binding what is keyed on each model as a move
 does.
 
 ### Threads and the single serving thread
@@ -3591,19 +2058,14 @@ does.
 | Metal completion handlers | lifetimes only |
 
 **The single serving-thread invariant.** One generation runs at a time, and everything it touches belongs to the thread
-that runs it: `SerialExecutor` (one active sequence, one executing scope), the kernel owners' pipeline caches and
-counters, the workspaces, the attention storage, the GDN and PLE state. Locks in those types guard only against
-re-entry and against status reads. The other threads touch the executor only through narrow, locked doors: the
-governor's `trimToMemoryBudget` (under the cache lock), status snapshots (locked copies), and the listener queue, which
-reads only signalled GPU buffers and calls the loader.
+that runs it: the `FamilyRunner`, its buffers and its conversation state. The other threads touch them only through narrow, locked
+doors: the governor's trim (under the slot core's lock) and status snapshots (locked copies).
 
 **Metal objects on serving threads.** A work item lives for a whole request, and its autorelease pool drains only when
-it ends. Metal autoreleases command buffers, encoders and new buffers, so every forward entry point
-(`forwardScope`, `forwardConversationScope`, `forwardDecodePair`, the phase preparations) runs in an `autoreleasepool`,
-and so does each layer, tile and segment inside it. The vision encoder allocates and runs inside its own pools.
+it ends. Metal autoreleases command buffers, encoders and new buffers, so every forward pass runs in an `autoreleasepool`. The vision encoder allocates and runs inside its own pools.
 Without this, a request's transient Metal objects (and their memory) would stay alive until it finished.
 
-`DeferredBackend` answers status at once and forwards requests once `OrigamiRuntime.load` finishes in a detached task,
+`serve` answers status at once and forwards requests once the model has loaded in a detached task,
 so the port answers within a second of start and requests sent meanwhile wait (`/health` says `loading`).
 
 ### Endpoints
@@ -3617,12 +2079,12 @@ so the port answers within a second of start and requests sent meanwhile wait (`
 | `GET /api/tags`, `/api/version`, `/api/show`, `/api/ps` | Ollama model information |
 | `GET /v1/models`, `/v1/models/<id>` | the model id (`origami` from `origami serve` unless `list_models`), and its `-<level>` twins (one per fast level the model offers) when non-exact levels are allowed; each entry (`LocalHTTPServer.modelEntry`) adds what harnesses read for their thinking menus: `reasoning_efforts`, OpenRouter's `supported_parameters`, `context_length` and Ollama's `capabilities` (every family thinks; `vision` from the checkpoint's vision tower in the model's own server, by family in the front's listing) |
 | `GET /health` (also `/v1/health`, and `/` for non-browser clients) | `loading`, `ready` or `failed`, the queue, the server defaults, the endpoints and the request fields understood |
-| `GET /v1/status` | memory, the running request, the last 50 requests (each with `hot_copy`: whether the hot copy served reads; the front keeps those of model processes that stopped, so they outlive an idle unload, a switch or Stop), saved prompts, drives, the context plan, the last 50 log lines, and `experts_from`: each place the experts are read from with its share of reads (Qwen's from the store's counters: mirror, each pack or copy, the model's files), the drives the hot copy may go to (`choices`) and a pack may move to (`moves`), Qwen's drives for a further copy (`copy_to`: without a pack, only drives with room for the whole pack plus the 10 GB setup keeps free, each with the pack's `bytes`) and settings that do nothing for this model (`unused_settings`) |
+| `GET /v1/status` | memory, the running request, the last 50 requests (each with `hot_copy`: whether the hot copy served reads; the front keeps those of model processes that stopped, so they outlive an idle unload, a switch or Stop), saved prompts, drives, the context plan, the last 50 log lines, and `experts_from`: each place the experts are read from with its share of reads, the drives the hot copy may go to (`choices`) and settings that do nothing for this model (`unused_settings`) |
 | `GET /v1/plan?context=&memory_limit=&expert_memory=&hot_copy=&context_dir=&quality=` | the memory plan another setting would give, without applying it |
 | `POST /v1/config` | saves those six settings for the next start (the dashboard's Apply); a family `hot_copy_dir` on the model's drive is refused; a retired `expert_bits` is refused unless empty (the Clear that removes it) |
-| `POST /v1/hot-copy` | the Experts card: `{"build": true}` (top up or build now), `{"drive": "<drive path>"\|"auto"}` (saved as `hot_copy_dir`: none on the data folder's drive, the data folder's store there for Qwen, whose automatic copy goes beside the model, `/Volumes/<drive>/Origami/hot-copy` elsewhere), `{"size": "40GB"\|"auto"\|"off"}` (`hot_copy`), and for Qwen `{"copy": "<drive path>"}` (adds `/Volumes/<drive>/Origami/store` to `stores`, where setup writes all experts or a further copy); applied while the model serves (either engine) and answered with its `hot_copy` row; for Qwen's `copy` the front starts `origami setup` as a job of its own kind (`{"job": "hot-copy", "reload": …}`), refused while a reload is pending, and reloads after it only if the job changed what the model reads (`Stores.signature`: the stores' headers, their times and payload sizes) or the copy was turned off, on or moved; setup fails, saying what it needs, what is kept free, what is free and what 2.x copies hold there, when a further copy has no room |
+| `POST /v1/hot-copy` | the Experts card: `{"build": true}` (top up or build now), `{"drive": "<drive path>"\|"auto"}` (saved as `hot_copy_dir`: none on the data folder's drive, `/Volumes/<drive>/Origami/hot-copy` elsewhere), `{"size": "40GB"\|"auto"\|"off"}` (`hot_copy`); applied while the model serves and answered with its `hot_copy` row |
 | `GET`, `PATCH`, `DELETE /v1/prompts/<id>`, `POST /v1/prompts` | one saved prompt's text; rename and keep; delete; save a system prompt's text (the running model only) |
-| `GET`, `POST`, `DELETE /v1/jobs` | the dashboard's job: adding a model (with `"base"`: a GGUF of low-bit experts as a variant of that exact model, as `model add --base`), or moving or removing a storage item (`"drive": true` moves a pack to that drive's store, the Experts card's Move…), or removing unusable saved prompts (`prune`); its progress; cancel (front only) |
+| `GET`, `POST`, `DELETE /v1/jobs` | the dashboard's job: adding a model (with `"base"`: a GGUF of low-bit experts as a variant of that exact model, as `model add --base`), or moving or removing a storage item , or removing unusable saved prompts (`prune`); its progress; cancel (front only) |
 | `GET /v1/storage` | the storage map: each drive with its size, free space and Origami's bytes by role, and its items (path, role, model, size, in use, unused, actions) (front only) |
 | `GET /v1/models/found`, `GET /v1/models/check?source=&to=` | models on this Mac Origami could add; what adding one would do and whether there is room (front only) |
 | `GET /v1/fs?path=&models`, `POST /v1/fs/mkdir` | the dashboard's folder browser: roots and folder settings, one folder's entries, a new folder (front only) |
@@ -3695,14 +2157,11 @@ for reading and answered 503; otherwise it gets the 503 itself.
   open only a tool call (the named tool's, also beside JSON mode), and a reply whose call still cannot be read is a
   422 `tool_choice_unmet` naming the tool (`ServingStream.finish`).
 - **Sampling defaults** when a field is omitted (`SamplingDefaults`, per mode: thinking, not thinking, tools): the
-  model's recommendation, read once at start (Qwen: `generation_config.json`, else the GGUF its experts come from;
-  GLM and DeepSeek: the GGUF's `general.sampling.temp`, `.top_k`, `.top_p`, `.min_p`, `.penalty_present`), over the
+  model's recommendation, read once at start (the GGUF's `general.sampling.temp`, `.top_k`, `.top_p`, `.min_p`, `.penalty_present`), over the
   fallback, which is Qwen's model card: temperature 0.7 without thinking, 1.0 with thinking, 0.2 when tools are
   declared and thinking is off (thinking takes its own set with tools too: until 3.3.3 it got 0.2, and its think
   blocks looped); top_p 0.8 / 0.95 / 0.9 in the same order; top_k 20; min_p 0; presence_penalty 1.5 for plain chat, else 0.
-  Qwen's recommendation splits modes, so a single set from its files sets the thinking mode alone (its
-  generation_config.json holds exactly the fallback's thinking values, so Qwen's defaults are unchanged bit for bit);
-  a GGUF's set applies to every mode. `sampling custom` sets the saved values in every mode over that;
+  A GGUF's set applies to every mode. `sampling custom` sets the saved values in every mode over that;
   `sampling_override` ignores the request's values. The settings live in the model's models.json entry when the model
   is a named one (`Settings.modelKeys`), else in config.json. A byte-identical reply needs an
   explicit `temperature: 0` (and the same presence penalty, which acts before the greedy pick). `top_p: 0` keeps only
@@ -3769,7 +2228,7 @@ Edits survive ordinary refreshes; `If-Match` rejects stale saves. The common sav
 and distinguishes draft, saved and reload-required state. The host folder browser supports raw paths, filtering,
 2,000-name pages and writability checks. Unknown or offline inventory items cannot be destructively guessed.
 
-`Storage` inventories individual Qwen headers and payloads as separate items, and family packs/caches by format.
+`Storage` inventories models, hot copies, saved prompts and what earlier versions left as separate items.
 Moves preserve verified bytes and use `MoveJournal` records under `data_dir/moves/` before mutating files. Recovery
 verifies copies before deleting either, and checks the identity of renamed sources. Model ownership and borrowed
 GGUF dependencies prevent unsafe deletion or movement. Full model settings now live with registered models;
@@ -3778,35 +2237,32 @@ settings are captured only after the matching configuration reaches ready state.
 build toolchain, external fonts or services are required.
 
 
-`StatusSource.report` (in the CLI) builds `/v1/status`. `StatusSource.preview` builds `/v1/plan`: it runs
-`OrigamiPlan.make` and `contextPlan` for the query's settings, always with the running expert width (other widths are
-scaled by record size within the same cache budget, because the layout is fixed once a runtime loads), and returns the
-memory split (fixed, experts, context, other apps), the experts held per width, the drives, the `config set` commands
+`StatusSource.report` (in the CLI) builds `/v1/status`. `StatusSource.preview` builds `/v1/plan` for the query's settings and returns the
+memory split (fixed, experts, context, other apps), the experts held, the drives, the `config set` commands
 that would apply the plan, and an impact table of M2 Pro measurements (estimate rows use misses ∝ experts^−1.085 and
-about 35% of decode waiting on misses). `POST /v1/config` (`Commands.configWriter`, served by the Qwen and family
-servers alike) validates every key first (`model`, `context`, `memory_limit`, `expert_memory`,
-`hot_copy`, `context_dir`, `quality`, `reasoning_effort`, and the folders `stores`, `hot_copy_dir`, `models_dirs`, each
+about 35% of decode waiting on misses). `POST /v1/config` (`Commands.configWriter`, served by every
+model's server) validates every key first (`model`, `context`, `memory_limit`, `expert_memory`,
+`hot_copy`, `context_dir`, `quality`, `reasoning_effort`, and the folders `hot_copy_dir`, `models_dirs`, each
 a full path; an empty model removes the setting), then writes them; they take effect when the front reloads the model.
 
 ### Configuration
 
 **User settings** live in `config.json` in the data folder (or the file `--config` / `ORIGAMI_CONFIG` names, for
 example one per port). Each key resolves in this order: a command-line flag (`--memory-limit`; underscores become
-dashes), then `ORIGAMI_<KEY>` (`ORIGAMI_MEMORY_LIMIT`), then a named model's settings (source "model"), then the file, then the default. `stores` is special: `--store` (repeatable, replaces the list), then `ORIGAMI_STORES`
-(comma-separated), then the file's `[{path, size}]`. `origami config` shows each value with its source. Writes are an
+dashes), then `ORIGAMI_<KEY>` (`ORIGAMI_MEMORY_LIMIT`), then a named model's settings (source "model"), then the file, then the default. What is gone (`Settings.retired`: `stores`, `speculation`, `expert_bits`,
+`memory_auto_measure`) is ignored with a sentence, as an option, a variable or a key. `origami config` shows each value with its source. Writes are an
 atomic read-modify-write of the whole file, and `config set`, the dashboard and the CLI flags share one validator.
 
 | Key | Default | Effect |
 |---|---|---|
 | `model` | the original 4-bit release if present | a folder, a Hugging Face repo id or a registered name |
-| `stores` | none | folders for expert copies, each with an optional size |
 | `data_dir` | `~/Library/Application Support/Origami` | caches, hot copies, downloads, settings |
 | `memory_limit` | fitted to the Mac | the cap; above the automatic share up to Metal's working set |
 | `expert_memory` | what `memory_limit` leaves | the expert cache's share |
 | `context` | 8k | any length up to 262,144 |
 | `context_dir` | `<data_dir>/prompt-cache` | the prompt cache and a file-backed context |
 | `hot_copy` | automatic (up to 6,536 experts) | the hot copy's size, or `off` |
-| `hot_copy_dir` | automatic | the hot copy's folder: Qwen's hot copy (`<model folder>/hot/` of a store scanned like the others, never given a pack unless it is also listed in `stores`) and the family hot copy (`family-<GGUF key>/hot/` there, beside any of its packs); one that does not answer at start is skipped |
+| `hot_copy_dir` | automatic | the hot copy's folder (`family-<GGUF key>/hot/` there); one that does not answer at start is skipped |
 | `models_dirs` | none | more folders `Models.found` searches |
 | `port` | 11439 | the HTTP port on 127.0.0.1 |
 | `allow_fast` | true | whether requests may choose a level other than exact |
@@ -3814,9 +2270,8 @@ atomic read-modify-write of the whole file, and `config set`, the dashboard and 
 | `max_thinking_tokens` | none | a thinking budget for requests that set none |
 | `commands` | true | chat commands |
 | `status_messages` | false | status lines in streamed replies |
-| `gpu_keepalive` | auto (on; Qwen: the plan's `gpu_keepalive`; GLM and DeepSeek: off in Low Power Mode) | the GPU keep-alive spin per reply, every model: `true`, `false` or `auto` |
+| `gpu_keepalive` | auto (on; GLM and DeepSeek: off in Low Power Mode) | the GPU keep-alive spin per reply, every model: `true`, `false` or `auto` |
 | `request_log` | off | a folder for request records |
-| `speculation` | off | the MTP head file |
 | `prompt_cache_entries` | 3 | saved prompts above 8K, 3 to 8 (8K keeps 8); each up to `PromptCache.entryDiskBytes(context)` |
 | `api_key` | off | the key every request must carry; a setting or `ORIGAMI_API_KEY`, never a flag, shown only as set or off |
 | `listen` | local | `lan`: the front binds every IPv4 interface at its next start; children stay on loopback and get `--listen` |
@@ -3827,12 +2282,6 @@ Which of these change replies is in section 12. Sizes are decimal (`20GB`, `500M
 are tokens or `Nk` (× 1,024). Values that are not
 finite, negative or out of range are refused with a message, never trapped. The settings file is written 0600 (it may
 hold the API key).
-
-**The engine's configuration.** The CLI turns settings into `OrigamiPlan.make` arguments; the plan builds the
-`RuntimeConfiguration` JSON (`context_limit`, `process_ceiling_bytes`, `execution`, `prefill`, `prefix_cache`,
-`quotas`, `storage`, `fast`). The `execution` object holds every internal switch (`releaseExecution`, about 80 keys).
-These are not user settings; the plan owns them. `ORIGAMI_EXECUTION` (a JSON object) overrides them for one server as a
-development helper (section 12), and its text enters the prompt-cache epoch.
 
 ### Concurrency limits
 
@@ -3888,7 +2337,7 @@ main.swift: parse(argv) → (positional, flags[name] = [values], switches)
    --help / --version never run the command (no disk access); unknown option or extra argument → exit 2
       │
       ▼
-Commands.{setup, serve, status, power (stop, start), store, model, config, cache, verify, uninstall}
+Commands.{setup, serve, status, power (stop, start), model, config, cache, verify, uninstall}
 Diagnostics.{inspect, doctor, bench, report, dashboard}, ContentCommand.run (content), Tuning.run (tune)
       │ every command starts with Settings.load(flags:)
       ▼
@@ -3896,7 +2345,7 @@ errors → "origami: <description>" on stderr; exit 1 (2 for usage)
 ```
 
 **Parsing.** `--key value`, `--key=value`, bare switches, and `-h`, `-V`, `-y`. A value may start with `-` but not `--`.
-Every command except `help` and `version` accepts the eleven setting options (`--model`, `--store`, `--context`,
+Every command except `help` and `version` accepts the setting options (`--model`, `--context`,
 `--port`, `--memory-limit`, `--allow-fast`, `--reasoning-effort`, `--max-thinking-tokens`, `--expert-bits`,
 `--data-dir`, `--config`); a command's own options come from its `CommandSpec`. Without a terminal (launchd, a model
 switcher), questions are never asked: commands that would ask fail unless `--yes` is given.
@@ -3926,11 +2375,8 @@ defaults are unchanged.
 ### Tool boundaries and mixed-format cache allocation
 
 `ToolCallAnchorTracker` recognizes vocabulary marker IDs directly and other markers incrementally from new decoded
-bytes, once per reply. Qwen keeps an immutable `ModelCheckpoint` at that boundary in the existing frontier index,
-retaining recurrent owners and shared KV pages without a recurrent-file write. Both host arrays and retained GPU
-state count against the frontier quota; pressure can evict it. An already consumed MTP draft has no pending token.
-Family engines copy only `stateParts(at: 0)`'s nonempty recurrent/ring regions, keep the append-only KV prefix live,
-and consume or discard the anchor before the next request overwrites state. Their anchor is capped at 256 MiB and
+bytes, once per reply. The engine copies only `stateParts(at: 0)`'s nonempty recurrent/ring regions, keeps the append-only KV prefix live,
+and consumes or discards the anchor before the next request overwrites state. The anchor is capped at 256 MiB and
 charged against the expert budget; trim, failure and unrelated input discard it. Captures require exact mode and
 saved-state permission; teacher-forced replies create none. Prefix matching remains strict, with no suffix reuse
 across an earlier edit. Anchors are in-memory only and ordinary prompt persistence is unchanged.
@@ -3949,9 +2395,8 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
   models.json                    named models: {name, path, added, manifest}
   fast-mode.json                 `origami quality <level>` (or `fast on|off`) per system-prompt key
   drive-speeds.json              this Mac's drive read speeds at 1, 4 and 8 readers, keyed by volume UUID, with when
-  calibration.json               before 3.1: Qwen's drive speeds per model and drive pair (no longer read)
-  routing-<fingerprint12>.json   this model's expert miss and use counts (ranks the hot copy)
-  tuning.json                    `origami tune`'s results: "memory@<fingerprint12>@<context>" (and its partial and automatic entries)
+  family/<key>/                  this model's expert use and miss counts (they rank the hot copy), and its default hot copy
+  tuning.json                    `origami tune`'s results: "memory@<model>@<context>" (and its partial and automatic entries)
   tuning-history.jsonl           one line per tuning run, for `origami report`
   refresh.json                   only while `origami refresh` is unfinished: its journal
   references/<hash>.json         each refreshed weight file's SHA-256s, one per 8 MiB
@@ -3962,11 +2407,10 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
   volumes.json                   each named folder's volume UUID, for `origami relink`
   memory-history.json            the governor's 10-minute fits and trims (`MemoryHistory`), per Mac
   presets.json                   the dashboard's presets: each name's settings as `config set` takes them (`Presets.keys`)
-  store/                         the home store
+  store/                         what 3.6 and earlier wrote for Qwen (no longer read)
   prompt-cache/                  the prompt cache unless context_dir is set (section 9)
   models/<owner>--<name>/        downloads (+ .origami-download.json {repo, revision})
-  models/<name>-4bit/            conversions
-  models/.gguf-support/          the official config and tokenizer for GGUF conversions
+  models/<name>.gguf             GLM conversions
 ~/Library/Logs/Origami           the log folder of the README's LaunchAgent
 ```
 
@@ -3974,51 +2418,40 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
 
 | Command | What it does |
 |---|---|
-| `setup [--yes] [--no-pack] [--full-pack]` | Finds the model (a registered name, a path, the data folder's downloads, LM Studio's and SlotStream's folders, the Hugging Face cache) or offers to download it; prints the Mac; merges `--store` into `stores`; plans memory; builds what is missing (below); calibrates the drives; prints the memory and context plan. Safe to run again. |
+| `setup [--yes] [--answer <step>=<choice>] [--json]` | The first-time wizard (`Wizard`): this Mac, the models of `VettedBuilds`, the hot copy, context and memory, the service. Without a terminal it sets up the one model named. Safe to run again. |
 | `serve` | Starts the server (below). |
 | `stop`, `start` | Ask the running server to unload its model (a running request gets 30 s; the front stays up and answers 503 `stopped`; kept across restarts) or to load it again and wait until it is ready (section 10, The front). |
-| `status [--json]` | The version, model, Mac, memory plan, context plan, every store, the prompt cache and the server's state. |
-| `store add <folder> [--size]`, `store remove <folder>`, `store list` | Adds a store (with a size cap), removes one (deleting only Origami's per-model folders in it, recognised by a valid store header, listed before confirmation), or lists them. |
-| `model list [--json]`, `model add <folder\|file.gguf\|org/repo> [--name] [--expert-bits 2\|4\|8] [--lossy]` (the last for a GLM-5.3-Flash checkpoint), `model remove <name>`, `model default <name>` | The model registry. `add` converts a bf16, FP8, NVFP4 or GGUF source once into `models/<name>-4bit` (asking first; reused when `source_identity` matches); a conversion that quantizes weights a second time (`CompatibilityReport.lossy`, docs/models.md's matrix) is named first and needs `--lossy` or a yes. `remove` never touches the folder; `default` writes the name into `model`. `move <name> <folder>` moves its files as the dashboard's Move does, with the server quit. |
+| `status [--json]` | The version, model, Mac, memory plan, context plan, the hot copy, the prompt cache and the server's state. |
+| `store …` | Refused with what replaced it (removed in 3.7.0, as `model standalone`). |
+| `model list [--json]`, `model add <folder\|file.gguf\|org/repo> [--name] [--expert-bits 2\|4\|8] [--lossy]` (the last for a GLM-5.3-Flash checkpoint), `model remove <name>`, `model default <name>` | The model registry. `add` registers a GGUF as stored, and converts a GLM-5.3-Flash safetensors checkpoint once into a GGUF (asking first); a conversion that quantizes weights a second time (`CompatibilityReport.lossy`, docs/models.md's matrix) is named first and needs `--lossy` or a yes. `remove` never touches the folder; `default` writes the name into `model`. `move <name> <folder>` moves its files as the dashboard's Move does, with the server quit. |
 | `move [list]`, `move recover [<id>]` | Lists the moves a stop interrupted, or finishes or undoes them (`MoveJournal`). |
 | `relink [--yes]` | Finds the folders settings name on a drive now mounted under another name and uses the new places once confirmed (`Storage.relinks`). |
 | `service install\|remove [--label]` | Writes `~/Library/LaunchAgents/<label>.plist` (this binary's `serve` with the setting options given, folders made absolute, and this shell's `ORIGAMI_*` variables), prints it and loads it; or stops and deletes it. |
 | `config [--json]`, `config get\|set\|unset <key> [value]` | Lists every key with its value and source, or changes one through the shared validator. |
-| `cache [prune [--all] [--yes]]` | Lists the saved prompts per model, tier and build (Qwen's `<context_dir>/<fingerprint12>-<tier>/<build>`, the family engines' `<context_dir>/<epoch16>`, a context left on disk) with size, last use and state (`SavedPrompts`): "in use" (a server holds its `.lock`), "usable by this build" or "unusable: <reason>" (another or an earlier build, by `SavedPrompts.whyUnreadable`: Qwen and family epoch folders carry the `origami-epoch.json` marker naming their build; a model file no registered or configured model has; a family context file of a process gone). `prune` removes the unusable ones, also while a model is loaded: each folder is locked (its `.lock`) and renamed aside before it is deleted, so a folder a server holds is never touched; `--all` also removes this build's and is refused while a model is loaded (after `origami stop` it runs). A build with named or pinned entries, or an index that cannot be read, stays unless `--yes`; it prints what it removes with sizes and what it kept and why. It touches only Origami's own folders. |
-| `verify [--deep]` | Re-hashes every record of each pack and further copy, and checks every hot copy record (either engine's) against its CRC32; `--deep` also compares each record with the model's own. |
+| `cache [prune [--all] [--yes]]` | Lists the saved prompts per model, tier and build (`<context_dir>/<epoch16>`, a context left on disk, and the folders of the Qwen engine of 3.6 and earlier) with size, last use and state (`SavedPrompts`): "in use" (a server holds its `.lock`), "usable by this build" or "unusable: <reason>" (another or an earlier build, by `SavedPrompts.whyUnreadable`: epoch folders carry the `origami-epoch.json` marker naming their build; a model file no registered or configured model has; a family context file of a process gone). `prune` removes the unusable ones, also while a model is loaded: each folder is locked (its `.lock`) and renamed aside before it is deleted, so a folder a server holds is never touched; `--all` also removes this build's and is refused while a model is loaded (after `origami stop` it runs). A build with named or pinned entries, or an index that cannot be read, stays unless `--yes`; it prints what it removes with sizes and what it kept and why. It touches only Origami's own folders. |
+| `verify [--deep]` | Checks every hot copy record against its CRC32; `--deep` also compares each record with the model's own. |
 | `content verify\|import\|check` | Checks an explicit, ordered list of files against pinned SHA-256 digests and writes or checks a receipt bound to those files ([docs/content-receipts.md](docs/content-receipts.md)); loads no model. |
 | `refresh [--model <name>] [--yes]` | Rewrites the model's weight files in place and moves what was keyed by their old identity to the new one (`ModelRefresh`, see "Refreshing model files" under Digests and identity). Refuses while a server answers on the port or holds a prompt-cache `.lock`. |
-| `uninstall [--yes]` | Refuses while a server runs; lists, then deletes, Origami's per-model folders in every store and the home store, the family engines' `family-<key>/hot` and `pack-<type>` folders there and their `family/<key>` counts, its prompt-cache folders, `drive-speeds.json`, `calibration.json`, `models.json`, `fast-mode.json`, `former-folders.json`, `moving.json`, routing counts, the config file and the log folder. Inside a custom `data_dir` or `context_dir` it removes only what Origami made. Model weights and `models/` stay: a registered model, or a folder with `.gguf` or `.safetensors` files, inside a folder it would delete is left out and named (`modelPlaces`). |
+| `uninstall [--yes]` | Refuses while a server runs; lists, then deletes, Origami's folders in the hot copy places, in `<data_dir>/store` and in the `stores` a settings file still names, the `family/<key>` counts, its prompt-cache folders, `drive-speeds.json`, `calibration.json`, `models.json`, `fast-mode.json`, `former-folders.json`, `moving.json`, usage counts, the config file and, with the default data folder only, the log folder. Inside a custom `data_dir` or `context_dir` it removes only what Origami made. Model weights and `models/` stay: a registered model, or a folder with `.gguf` or `.safetensors` files, inside a folder it would delete is left out and named (`modelPlaces`). |
 | `dashboard` | Runs `/usr/bin/open http://127.0.0.1:<port>/dashboard` (no shell). |
-| `doctor` | Checks, without loading the model: settings, the GPU (Apple7+, unified memory, 32 KiB threadgroup memory), the model and fingerprint, that the chat template renders and honours `enable_thinking`, stores, read routing and calibration, the memory plan, 10 GB free in the data folder, the server's state. Prints `ok`/`fix` lines; exits 1 on any `fix`. |
+| `doctor` | Checks, without loading the model: settings, the GPU (Apple7+, unified memory, 32 KiB threadgroup memory), the model, that the chat template renders and honours `enable_thinking`, the hot copy, drive speeds, the memory plan, 10 GB free in the data folder, the server's state. Prints `ok`/`fix` lines; exits 1 on any `fix`. |
 | `inspect [folder\|file.gguf] [--json]` | Groups a folder's safetensors headers (or a GGUF's tensor table) by family (experts, attention, linear attention, PLE, HC, router, …) with format, count and size, and says whether Origami runs it, converts it, or refuses it and why. |
 | `bench` | Times three fixed streaming requests against the running server (temperature 0, thinking off, nothing saved): a question, a story and a 5–6K-token document with a fresh prefix; reports time to first token, prefill and decode rates. |
 | `report` | Prints `origami status --json` with the home folder shortened to `~`, then `bench` when a server is ready: a block to paste into an issue. |
 | `help [command]`, `--version` | Help and version. |
 
-**What `setup` builds** (4-bit experts):
-
-- a full pack on another drive (or with `--full-pack` even on the model's drive), in the first store with room
-  (free space − 10 GB, within the store's size cap), unless one exists or `--no-pack`;
-- nothing for the hot copy: the server builds and keeps it while serving (`HotCopyKeeper`, below);
-- on each further store off the model's drive, a full pack where it fits, else the next most-used experts;
-- a drive calibration when a pack sits off the model's drive.
-
-On a Mac where the plan keeps every expert in memory (`allResident`) it builds no stores ("Stores not needed").
-
 **What `serve` does.**
 
-1. Loads the settings and the model; scans and plans the stores; computes the context plan.
+1. Loads the settings and the model; finds the drives and the hot copy places.
 2. Builds `LocalHTTPConfiguration`: the port, the context limits, the defaults (`reasoning_effort`,
    `max_thinking_tokens`, `commands`, `status_messages`) and the callbacks: `statusReport` and `planReport`
    (`StatusSource`), `configWriter` (the dashboard's Apply), `stickyQuality`, `commands` (`ChatCommands.handler`) and
    `recordRequest` (`RequestRecorder`).
-3. Starts the server with a `DeferredBackend`, so the port answers within a second.
-4. Loads `OrigamiRuntime` in a detached task (plan, ledger, tokenizer, checkpoint identity, prompt cache, conversation,
-   executor, driver, optional MTP head, backend, governor), then logs "ready in N s". A load failure becomes `failed`
+3. Starts the server before the model, so the port answers within a second.
+4. Loads the model in a detached task (ledger, tokenizer, weights, expert pool, prompt cache, governor), then logs "ready in N s". A load failure becomes `failed`
    in `/health`.
 5. On SIGINT or SIGTERM it stops the server, waits for the running request (30 s), drains the saves and flushes the
-   routing counts.
+   usage counts.
 
 Logs go to stderr with ISO-8601 stamps (the front stamps a model process's lines that have none); the last 50 lines are kept for `/v1/status` and the dashboard.
 
@@ -4037,8 +2470,8 @@ resumable with `Range`, up to 8 retries with backoff, size then SHA-256 checked 
 
 **Exact** (the default) computes every routed expert of every token with arithmetic pinned to a reference. At
 temperature 0 a reply is deterministic: the same build, settings and request give the same bytes, and builds that keep
-the arithmetic give the same bytes as each other. **Fast** (opt-in per request, section 6) skips a rare late expert
-instead of waiting for its read; it is about 25% faster in decode and its replies differ slightly.
+the arithmetic give the same bytes as each other. The other levels (opt-in per request or as the default,
+section 6, Quality dial) use fewer experts or do not wait for a late one, so their replies differ slightly.
 
 ### BITWISE and NUMERIC
 
@@ -4047,44 +2480,18 @@ instead of waiting for its read; it is about 25% faster in decode and its replie
 
 What makes exact replies reproducible:
 
-1. **Pinned schedules.** Every kernel reproduces a reference bit for bit (section 7): MLX's quantized, dense, reduction,
-   RoPE and attention kernels at a pinned core revision, or an earlier Origami kernel that does. Faster variants keep
-   each output's operation sequence and have a check comparing bits.
-2. **Fixed reduction orders.** The lane partition, the in-lane sum order, the SIMD tree, the ascending K order of MMA
-   chains in serpentine fragment order, the split-K partition count and combination order, the partial-tail-first PV
-   order, the ten-rank expert reduction (p0 + p8, p1 + p9, then p1…p7 onto p0), and where bf16 rounding happens.
-   Compile options forbid reassociation and implicit FMA.
-3. **Canonical layout.** Expert outputs land in rank slots `(token × 10 + rank) × 2560`, so read order, completion
-   order, batch boundaries and the split between queued and late groups cannot change a byte.
-4. **One schedule on every Mac.** Attention always runs the M2 Pro schedule (`PinnedAttention(architecture: .medium)`),
-   so the partition counts do not depend on the GPU's core count.
-5. **Exact reads.** Every source of an expert record holds identical bytes; a short read is an error, never a partial
+1. **Fixed kernels per shape.** Which kernel a matrix takes depends on its row count, width and type only (up to 8 rows
+   decode's, more the prompt's: section 4, Matrix kernels and numeric notes). Libraries compile with safe math, and each kernel
+   is checked against a CPU reference (`family_kernels_match_reference`).
+2. **Fixed reduction orders.** Split commands, waves and read orders write disjoint slots, and the reductions run over them in one
+   order.
+3. **Exact reads.** Every source of an expert record holds identical bytes; a short read is an error, never a partial
    record.
-6. **Host replay.** Kernels flag the rare values the GPU cannot round like the host (non-finite operands, values near
-   underflow, subnormals Metal would flush, out-of-range ids). A flagged tile or layer is discarded and recomputed on the
-   host with the original expressions, so the reply stays exact.
-7. **Deterministic sampling.** At temperature 0 the sampler takes the argmax (lowest index on ties) and draws nothing;
+4. **Deterministic sampling.** At temperature 0 the sampler takes the argmax (lowest index on ties) and draws nothing;
    with a seed, sampling is reproducible.
 
-What each fast kernel is proven against (each by a model-free check that compares bits):
-
-| Kernel | Bit-identical to |
-|---|---|
-| `projection_tile8` (one and two rows at 2,560, 6,144, 10,240) | `qmv_pinned_reference` (MLX `qmv_fast`) |
-| `expert_qmv_rows8`, tile8 experts, `expert_gathered_qmv10` | one-row QMV plus the fused SiLU product |
-| `qmm_pinned_tiled_partitions`, `qmm_grouped_tiled_16_32_32` | `qmm_pinned_simd_partitions` (MLX BlockMMA) |
-| BM32 → BM32 prefetch → 64 × 64 bfloat MMA | each the previous one (M2–M4; the MMA kernel is not run on M1) |
-| `PinnedDenseLinear` | MLX `dot`, GEMV and GEMM reference values |
-| `PinnedReductions` | MLX RMS norm, softmax, column reduce, L2 norm |
-| every prefill attention variant (8K reuse, compact, fused compact, direct PV) | the batched attention kernels, up to 256 rows × 262,144 keys |
-| register decode attention | the 2-pass decode kernels |
-| `gdn_exact_rows8`, `gdn_conv_exact_vec4` | `gdn_reference`, `gdn_conv_normalize` |
-| HC fusion (four dispatches), HC exact fusion, residual injection, device PLE, whole-execution scalars | the host or one-row arithmetic |
-| prefill double buffering, the layer command, read-ahead, queued experts, early demand, pre-routing | the sequential path (scheduling only) |
-
-Not bit-identical, by design: the M5 TensorOps prefill tile (close, relative error < 5e-3), the two-row width-320
-projection used only by MTP, fast mode, the MTP pair step, and the vision tower (MPSGraph
-float32 against the reference tower: cosine 1.000000).
+Not bit-identical, by design: a prompt row and the same row decoded, the quality levels other than exact, and the vision towers (MPSGraph
+float32 against the reference towers: cosine 1.000000).
 
 ### What the README's switch table means
 
@@ -4092,34 +2499,27 @@ The README labels user-facing switches. The precise statements behind those labe
 
 | Switch | Label and its exact scope |
 |---|---|
-| `stores`, drives, `hot_copy`, `context_dir`, `status_messages`, `commands`, `request_log`, `port`, `gpu_keepalive` | BITWISE: they change where bytes come from, timing or what is shown, never the model's tokens. |
-| `memory_limit`, `expert_memory` | BITWISE within a context tier: they size caches and the decode slabs. Above 32K, a value that moves the context between memory and the file tier changes the reply's arithmetic (next row). |
-| `context` | The in-memory tiers (8K to 256K in memory) differ only in switches whose checks prove them bit-identical, so the same prompt gives the same reply on each; this follows from the checks, not a measured comparison. The file-backed tier runs without `ragged_prefill_scope` (a prompt's short last tile becomes its own scope, a different expert grouping), so it is NUMERIC against the in-memory tiers; its other disabled switches are scheduling only. |
-| `ORIGAMI_NO_BFLOAT_MATRICES` | BITWISE on M1–M4 (it swaps the 64 × 64 MMA kernel for the bit-identical BM32 prefetch kernel). On an M5 it also turns off the TensorOps kernel, so there it is NUMERIC (and makes the M5 match M1–M4). |
-| the Mac itself | M1 to M4 give the same bytes. An M5 can differ in exact mode, because its prefill tile is not bit-identical. |
+| Drives, `hot_copy`, `context_dir`, `status_messages`, `commands`, `request_log`, `port`, `gpu_keepalive` | BITWISE: they change where bytes come from, timing or what is shown, never the model's tokens. |
+| `memory_limit`, `expert_memory` | BITWISE: they size the expert pool. |
+| `context_on_disk` | BITWISE: the same bytes, kept in files. |
 | prompt-cache reuse (a saved prompt, a chat's next turn) | NUMERIC (section 9): replies agree until a near tie. |
-| fast mode, `speculation` | NUMERIC. |
+| `quality` other than `exact` | NUMERIC. |
 | `reasoning_effort`, thinking budgets and the request's thinking fields | change what is asked, so replies differ by design. |
 | omitted `temperature` | the defaults (0.7, 1.0 with thinking, 0.2 with tools and no thinking) sample; exactness needs `temperature: 0`. |
 
 ### `engine-checks`
 
-`Tests/EngineChecks/main.swift` registers 639 named checks (3.0.0). None needs the model; most need the GPU. They
+`Tests/EngineChecks/main.swift` registers about 500 named checks. None needs a real model; most need the GPU. They
 cover:
 
 - exact IO and file identity, the memory ledger, bf16, the safetensors and GGUF parsers (malformed headers included),
-  the converters' bytes against MLX and gguf-py reference values;
-- every kernel against its reference (bit comparisons, boundary values, NaN and infinity handling, exception flags and
-  host repair), at group 64, group 32 (`withGroup32`), NVFP4 and GGUF experts; the TensorOps twin forced on any
-  GPU (`QuantizedTensorOpsKernel.forced`) for closeness;
-- the layers (GDN, HC, PLE, attention, MoE) on small synthetic models, the whole-execution schedule, prefill
-  double-buffering, the layer command, read-ahead, queued experts and their GPU residency table;
-- the expert cache, reuse policy, IO scheduler, loader, replicas, pack copies and failures, the hot copy;
+  dequantized values against gguf-py's;
+- the kernels against a CPU reference, in every ggml type;
+- each family on a small synthetic model: slices, waves, read-ahead, split commands, the decode pipeline;
+- the expert pools, the IO scheduler, hedged reads, drive failures, the hot copy;
 - conversation state, frontiers, checkpoint images (corruption and replacement detection), the prompt cache;
-- the planner from 16 GB to 192 GB (`plan_mac_sizes`), the file-backed tier (`plan_256k_file_backed`), the
-  configuration validator;
 - the sampler, stop filter, think closer, the HTTP decoder and its limits, every wire format, chat commands, image
-  preprocessing, and the speculative path's algebra.
+  preprocessing.
 
 Run it from the package root (small fixtures are read from `Tests/Fixtures`):
 
@@ -4132,21 +2532,19 @@ Tests/cli-checks.sh .build/release/origami             # the CLI contract
 
 The output is JSON (`schema: origami-engine-checks-v1`): `testCount`, `availableTestCount`, `scope`,
 `failureCount`, `skippedCount`, `failures`, each check's `{name, passed, skipped, milliseconds}`, shape reports
-from several families, and `measurements`: speed figures some checks take beside their assertions (a prompt-cache save
-with and without its clone base, one-row file-KV appends in place and copying, and with `ORIGAMI_MODEL` the reply
-text of an 8,192-token reply decoded whole and incrementally). A check that throws `FixtureUnavailable` is skipped with its reason. On a machine whose GPU
+from several families, and `measurements`: speed figures some checks take beside their assertions. A check that throws `FixtureUnavailable` is skipped with its reason. On a machine whose GPU
 cannot run Origami's kernels (no Metal device, or no Apple7 with unified memory, as on CI virtual machines), the
 report's `gpuProblem` says why, and a failing check is reported as skipped only if it asked for a Metal device during
 its run (a small C target, `CDeviceProbe`, counts `MTLCreateSystemDefaultDevice` calls); any other failure fails.
 `gpu_skips_only_checks_that_use_metal` covers the rule. A few checks read optional inputs
 and skip without them: `ORIGAMI_VISION_REFERENCE` (reference tensors from the transformers vision tower),
-`ORIGAMI_MODEL` (a real model folder) and `ORIGAMI_IMAGE_LINK` (an http image to fetch).
+`ORIGAMI_MODEL` (a real model) and `ORIGAMI_IMAGE_LINK` (an http image to fetch).
 
 `Tests/cli-checks.sh <binary>` is hermetic (a temporary data folder and config, `ORIGAMI_PORT=1`; its `uninstall --yes`
 case is skipped where `~/Library/Logs/Origami` exists, since uninstall removes that folder). It checks that
 every command's `--help` prints its usage and exits 0 without creating the data folder, usage errors (exit 2), status,
 doctor, inspect, model, bench and report with no model, the `--json` outputs, `config set`/`get` round trips and their
-refusals, and `store add --size`.
+refusals, and that what 3.7.0 removed says why.
 
 CI (`.github/workflows/ci.yml`) runs on every push and pull request on a macOS 26 runner: debug and release builds with
 no warnings in Origami's sources, `cli-checks.sh` (with the dashboard script checks; it requires node), then
@@ -4154,21 +2552,15 @@ no warnings in Origami's sources, `cli-checks.sh` (with the dashboard script che
 skip for anything but a missing or unusable GPU or an optional `ORIGAMI_*` input. Then the model-free Python checks
 (codec, feature screen, the `Tools/bench` unit tests, tuning flow and jobs, family status observations, front proxy
 metrics) and the two standalone Swift checks (observation provenance, tuning conditions). Not in CI:
-`Tests/dashboard-control-checks.py`, which starts a server. No model is downloaded, so `vision_encoder_reference`
-(which needs `ORIGAMI_VISION_REFERENCE`) is skipped there; no real-model reference capture exists for it yet.
+`Tests/dashboard-control-checks.py`, which starts a server. No model is downloaded.
 
 A change that touches arithmetic must leave temperature-0 replies byte-identical on a fixed set of prompts against the
 previous build, or say which switch changes them and why (CONTRIBUTING.md).
 
 ### Development helpers
 
-- `ORIGAMI_EXECUTION` (a JSON object) overrides internal execution switches for one server. Unknown or retired keys
-  are ignored with a warning, contradictions are refused, and its text enters the prompt-cache epoch, so its saved
-  states never mix with normal ones.
-- `ORIGAMI_NO_BFLOAT_MATRICES=1` runs the M1 kernel set on a newer Mac.
-
 The research diagnostics used while the engine was built (GPU and per-layer profilers, input captures, hidden-state
-dumps, trace plans) are not part of 3.0. What remains is bounded and off unless asked for: the family engine's
+dumps, trace plans) are not part of 3.0. What remains is bounded and off unless asked for: the engine's
 observers and experiments behind `ORIGAMI_FAMILY_*` variables, and the request-scoped experiments of `origami_tune`
 (both listed in section 2).
 
@@ -4184,7 +2576,7 @@ observers and experiments behind `ORIGAMI_FAMILY_*` variables, and the request-s
 | Web pages in a browser on this Mac | not trusted | the `Host` and `Origin` checks, no CORS headers, JSON content types |
 | Request bodies, headers and images | not trusted | bounds before parsing; validation |
 | Image links | not trusted | public addresses only (resolved, on every redirect and as connected); time, size, redirect and format bounds |
-| Model files, MTP heads, GGUF files, store headers, saved state | not trusted | bounded parsers; digests; identity checks |
+| Model files (GGUF, safetensors), saved state | not trusted | bounded parsers; digests; identity checks |
 | The data folder and `context_dir` | must be private to this user | ownership and mode checks; 0600/0700 files; a drive without file ownership (exFAT, FAT: `MNT_IGNORE_OWNERSHIP` and not APFS or Mac OS Extended) turns saves off (`PromptCache.savesOff`); an external APFS or Mac OS Extended drive mounted with ownership ignored keeps saving and says so once (`savesNote`) |
 | Hugging Face | trusted over TLS | revision pinning, sizes and SHA-256 digests |
 
@@ -4253,18 +2645,16 @@ observers and experiments behind `ORIGAMI_FAMILY_*` variables, and the request-s
   by hash, in 0600 files, only when `request_log` is set).
 
 **Files.**
-- Model files (safetensors and GGUF headers, the MTP head, store headers) are parsed with bounds on sizes, offsets,
+- Model files (safetensors and GGUF headers) are parsed with bounds on sizes, offsets,
   shapes and counts; allocation is never driven by an unchecked header value; what cannot be read is refused with a
-  message. GLM and DeepSeek expert tensors must match the model's geometry, and a shard date out of range is refused.
+  message. Expert tensors must match the model's geometry.
 - The family hot copy's records carry CRC32s checked on first read; the hot copy and the prompt-cache index are
   published with `F_FULLFSYNC`, a rename and a folder flush; one server owns a prompt-cache folder (`.lock`).
 - Converters never write outside their output folder; source shard names with `/` or a leading `.` are refused.
 - Prompt-cache images, frontier files and the context file are created 0600 in 0700 folders with
   `O_EXCL | O_NOFOLLOW`, in folders that must belong to this user and not be group- or world-writable; every image is
-  verified (manifest digest, page roots, file identity) before it is restored. Store payloads are written through
-  freshly created `O_EXCL | O_NOFOLLOW` partial files.
-- `origami uninstall`, `store remove` and `cache prune` delete only Origami's own folders (recognised by a valid store
-  header or the `<fingerprint12>-<tier>` cache name), never a user's files in a shared folder, and never the model.
+  verified (manifest digest, page roots, file identity) before it is restored.
+- `origami uninstall` and `cache prune` delete only Origami's own folders (recognised by their names and index files), never a user's files in a shared folder, and never the model.
 - Downloads are pinned to a revision; LFS files are checked against their SHA-256.
 - `origami report` shortens the home folder to `~`.
 - Subprocesses are started directly (`Process`), never through a shell:
@@ -4294,21 +2684,18 @@ table has what it measured). Rows marked
 | | Status | Notes |
 |---|---|---|
 | M2 Pro, 32 GB | **tested** | every number in this section |
-| Other M2, M3, M4 chips, ≥ 24 GB | expected | the same kernels (Apple8+); tiles tuned on the 16-core GPU, so speed may differ |
-| M5 chips, ≥ 24 GB | expected | the TensorOps prefill tile: exact replies can differ slightly from other Macs; its speed is not measured |
-| M1 chips, ≥ 24 GB | expected | Apple7: the bfloat matrix kernels are off. Forced on the M2 Pro (`ORIGAMI_NO_BFLOAT_MATRICES=1`): byte-identical replies on the fixed test prompts and 8–10% slower prefill (a 6K document at 132 against 146 tok/s). Never run on an M1 |
+| Other M2, M3, M4 chips, ≥ 24 GB | expected | the same kernels |
+| M5 chips, ≥ 24 GB | expected | never run |
+| M1 chips, ≥ 24 GB | expected | Apple7. An engine until 3.6 ran on an M1 with 16 GB; not run since |
 | 24 GB Macs | simulated | `memory_limit 16.8GB` on the 32 GB Mac starts and serves |
-| 16 GB Macs | simulated, not recommended | the fixed owners at 8K need about 11 GB; `memory_limit 11.2GB` starts with the smallest cache and serves, but a real 16 GB Mac has less free memory |
-| 64 GB to 192 GB Macs | planned only | `plan_mac_sizes`: 64 GB caches about 15,400 experts; 96 GB decodes with all 24,576 and keeps 98–99.8% through prefill; from 128 GB every expert stays in memory and `setup` builds no copies |
-| One drive | tested | checkpoint spans plus the hot copy; on this Mac about as fast as two drives |
-| Two drives | tested | a full pack on the second drive, earliest-completion routing, hedged tail reads, PLE row races |
-| Three or more drives | checked with a stand-in | a copy on each further drive, read least busy first; a disk image on the internal drive standing in for a third drive took 16% of the packed reads, with byte-identical replies and no speed change |
-| Contexts 8K to 256K | tested | in memory up to 262,144 on a 32 GB Mac with the default settings; the file tier where it does not fit |
-| `carloslfu/Qwen3.8-Flash-Next-MLX-4bit` (original release) | **tested** | downloaded and set up by `origami setup`; correct answers on the fixed test prompts; 7.6 tok/s decode with the model on an external drive |
-| `mlx-community/Qwen3.8-Flash-Next-4bit` (group 32) | **tested** | the eight ballpark cases on the M2 Pro from the external drive, no pack: every answer right (one reply byte-identical to group 64's, the others worded differently), 2.2–4.3 tok/s decode; every quantized kernel has a group-32 variant that matches the reference bit for bit on random weights (`group32_*` checks) |
-| GGUFs with GGUF experts (ISTA-DASLab GSQ-RCO, the pruned Coder) | built, kernels checked | `origami model add` keeps their experts in the GGUF; the computation is checked against a CPU reference of the dequantized weights; replies and speed not measured on the real files yet |
-| GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs (family engine) | **tested** | on the M2 Pro, models on an external USB4 drive; figures under Measured figures |
-| bf16, FP8, NVFP4, GGUF sources | converted in part | bf16: three official shards (414 tensors) byte-identical to the MLX conversion; FP8: one layer compared; GGUF: two layers of a real file checked; NVFP4: kernels checked, two layers compared |
+| 16 GB Macs | not recommended | few experts fit in memory; not measured on 3.7.0 |
+| 64 GB to 192 GB Macs | expected | more experts stay in memory; not measured on 3.7.0 |
+| One drive | tested | the model file alone: no copy is kept on its own drive |
+| Two drives | tested | a hot copy on the second drive, each read on the drive that finishes first, hedged reads |
+| Three or more drives | checked on fixtures | `hot_copy_more` |
+| Contexts 8K to 256K | tested | in memory up to a quarter of what Origami may use, else in files (`context_on_disk`) |
+| Qwen3.8-Flash-Next GGUFs | checked on small models | see the changelog of 3.7.0 for runs of the real build |
+| GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs | **tested** | on the M2 Pro, models on an external USB4 drive; figures under Measured figures |
 
 "Expected" means: no known reason it fails, never run. `origami report` output from other Macs is welcome
 (CONTRIBUTING.md).
@@ -4317,6 +2704,8 @@ table has what it measured). Rows marked
 
 Today's builds on the development Mac (M2 Pro, 32 GB; models on an external drive, hot copies on the internal SSD).
 The 4-bit MLX figures of 2.x (against SlotStream, per drive, release to release) are in the 2.x changelog.
+
+Qwen's figures are of the engine it had until 3.6.
 
 **Qwen3.8-Flash-Next, ISTA-DASLab's IQ3_XXS experts, exact, 128K** (3.3.4.1 serving an agent's real traffic on 2–3
 December: 349 replies, 169K tokens written; ROADMAP 0.19):
@@ -4334,8 +2723,7 @@ token, 3.3.0 → 3.3.1: 15.7 → 8.5 at 1.1K tokens, 16.6 → 10.8 at 1.8K, 26.8
 0.19 item 12). Writing in 3.2.2 (CHANGELOG): GPU kernels 58 → 53 ms a token; two same-prompt pairs against 3.2.1,
 9.84 → 10.88 and 9.79 → 9.91 tok/s.
 
-The figures below were measured on 2.0.4 with the 4-bit MLX Qwen and not since; they stand until a test window measures
-today's builds.
+The figures below were measured on 2.0.4 with the 4-bit MLX Qwen, which 3.7.0 no longer reads.
 
 **Long contexts** (README, Context: what stays in memory; 2.x changelog, 2.0.4):
 
@@ -4345,37 +2733,15 @@ today's builds.
 | 32K | 6.3 tok/s |
 | 46K, 101K, 157K-token conversations | 5.2, 4.5, 4.3 tok/s (the 157K prompt was read in 27 minutes, 96 tok/s) |
 
-| File-backed 256K tier | Figure |
-|---|---|
-| Decode after 30K tokens | 1.5–2.6 tok/s (the same 31K conversation in memory: 5.6) |
-| Decode at full context | 1.8 tok/s |
-| A 30,287-token prompt | about 400 s (6.5 minutes), decode 2.6 tok/s; on 32K: 241 s and 6.29 tok/s; 32K with the same switches off: 3.26 tok/s |
-| A follow-up restoring 29,464 tokens | 5.4 s |
-| A 259,205-token prompt | 67 minutes (80 tok/s falling to 55); facts hidden at 1% and 55% depth both recalled; follow-ups restoring 259K tokens in 5–8 s |
-| Disk | about 37 GB free needed; a full conversation peaked at 52 GB while the server ran |
-| Saves | up to 6.8 GB per reply at full context, 40–115 s after the reply |
-
-About half of the gap between the file tier and 32K in memory is the decode optimisations that run in memory only, half
-the file-backed attention (README, Requirements).
-
 **Prompt reuse.** A 7K-token system prompt with 24 tools, on a small memory budget: cold time to first token 60.7 s;
 another user message 9.5 s (14.5 s after a restart); a snapshot is about 350 MB and takes about 0.5 s to save after the
 reply. A short suffix still touches most experts once, so a hit is seconds, not instant. Claude Code and Codex read a
 7K–11K-token system prompt on their first request (about 100 s; README, Integration). A stream ends 0.25 s after its
 last token instead of 2.1 s since saves run after the reply (2.x changelog, 2.0.4).
 
-**Modes and formats.**
-- Fast mode: about 25% faster decode, 93.9% top-1 agreement with exact mode (README, Fast mode).
-- NVFP4 experts: 8.1% RMS error against bf16 on two layers (4-bit group 64: 9.5%, group 32: 8.3%); expert kernels cost
-  the same within noise (ten-expert decode 759 against 727 µs, grouped prefill 1.96 against 1.95 ms) (README, Models;
-  2.x changelog, 2.0.4).
-- FP8 conversion: on one layer, 82% of codes shared with the bf16 conversion, 9% RMS difference. A Q4_K_XL GGUF layer:
-  dense Q8_0 matrices 98% equal to the official conversion, Q4_K experts 73% (README, Models).
+**Images and memory pressure.**
 - Images: the vision tower takes 1 to 4 s per image and borrows about 2 GB from the expert cache (README, Run); 4 s for
   4,096 patches in fp32.
-- MTP speculation: 79% of drafts accepted on the test replies; on a 32 GB Mac a checking step costs about 2.5 plain steps
-  (experts outside memory), so it turns itself off; GPU time without drive reads puts it at about 1.7 plain steps, so
-  even with every expert in memory it pays only when most drafts are accepted (README, MTP speculation).
 - Memory pressure: with another app taking up to 24 GB, three of three long prompts completed (2.0.2 failed one); one of
   three squeezed requests failed on 2.0.3 with "All expert slots are reading", none after the fix (2.x changelog, 2.0.4,
   Changed).
@@ -4391,60 +2757,22 @@ only moderately skewed: the ~1,000 records that fit in memory covered about 45% 
 
 ### Known limits
 
-- **Three models, one at a time.** Qwen3.8-Flash-Next (4-bit MLX group 64 or 32, NVFP4 experts, GGUF experts, or a
-  conversion) on the Qwen engine; GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs on the family engine. Each runs in its
-  own model process, and the front runs one at a time and switches between them (section 10): one model per process,
-  one expert width per server, one generation at a time. Not for video, audio, Intel Macs or Linux.
-- **Exactness on M5.** The TensorOps prefill tile is close, not bit-identical; exact replies there can differ from
-  M1–M4.
-- **Tuning.** Kernel tiles were tuned for the 16-core M2 Pro; a tile auto-tune at setup waits for a report from
-  another GPU.
-- **Large Macs.** 64 GB and more are planned by simulation only. Untested: preparing up to 68 GB of decode slabs before
-  the first token, and the demand victim list's linear scan (once per row) over 24,576 slots.
-- **The file-backed tier.** A cold full-context prompt takes about an hour; decode is 1.8–2.6 tok/s; each reply's
-  conversation is saved as one image of up to 6.8 GB, and a request sent sooner waits for it. The frontier files fill
-  free space down to the 10 GB floor plus room for one saved image and are removed when the server stops; the start-up
-  disk check counts only the key/value file and the saved states.
-- **Fused prefill attention** (`fused_selected_prefill_attention`) is off on the file tier, whose pages the bit-identity
-  checks do not cover; every in-memory tier from 32K up runs it.
-- **Drives.** Reads have no per-read timeout: a hung removable drive stalls the reads on it until macOS fails them, and
-  decode hedging covers this only with two drives. Unplugging a pack drive mid-run falls back and re-opens the copy when
-  it returns, but this was not exercised with a physical unplug. A copy's size is fixed when it is built (remove its
-  folder to rebuild it at another size). The pack's PLE rows are length-checked at open; only expert records carry
-  digests.
-- **Expert ranking.** The hot copy follows the model's own counts from the first reply (keys they leave tied keep the shipped order; before it is
-  learning and not built); further copies on other drives move to it only when `origami setup` runs again (no idle-time
-  rebuild), and `ExpertReuseCalibration`, the reuse policy's fitted table, comes from the development fine-tune's
-  routing.
+- **One model at a time.** Each runs in its own model process, and the front runs one at a time and switches between them
+  (section 10); one generation at a time. Not for video, audio, Intel Macs or Linux.
+- **Expert ranking.** The hot copy holds the experts the model's own counts rank first, so it is built only after some replies.
 - **Restores.** Prompt-cache reuse is NUMERIC (section 9).
-- **Images.** Encoded in fp32; video is not supported; a GGUF's separate mmproj file (its vision tower) is not read, so a
-  converted GGUF serves text.
-- **Formats refused.** 8-bit MLX builds; GGUF ternary, Q1_0/Q2_0, GGUF NVFP4 and Hadamard-folded files.
+- **Images.** Encoded in fp32, through the projector beside the model; video is not supported.
+- **Formats refused.** Everything but GGUF (GLM-5.3's safetensors convert once); GGUF ternary, Q1_0, GGUF NVFP4 and
+  Hadamard-folded files.
 - **APIs.** Responses' `previous_response_id`, server-side tools and Ollama's `format` are not supported; `raw` and
   `suffix` on `/api/generate` are refused.
 - **Security.** Without `api_key` (the default) there is no authentication on the loopback port (section 13).
-- **Copies without a full pack.** The packed lane is read only while a complete pack is open: if the only full pack's
-  drive is unplugged, a partial copy on a third drive stops being read even for the experts it holds (slower, never
-  wrong).
-- **Speculation and the exact timeline.** Rows produced by an accepted MTP pair step are saved under the exact epoch
-  like plain decode rows, so a follow-up continues from them; only non-exact quality rows get their own epoch.
-- **The MTP head after an image.** The head's own key/value cache uses token indices as positions, so after an image it
-  drafts with shifted positions; this lowers acceptance, never output, which always comes from the verified step.
-- **Empty attention selections.** When every selected block is invisible, the ≤ 2-row (decode) kernels return zeros and
-  the ≥ 3-row (prefill) kernels a uniform average over all keys, as MLX's two kernels do.
-- **macOS 15.** `arrayAdmissionBytes` assumes libmalloc's block sizes as measured on macOS 26; on macOS 15 a larger
-  block would refuse a prompt-cache restore (the reply still runs, from a cold prefill).
 
 ### Open gaps
 
 - Family engines: GLM-5.3's 316-token prompt is further from the reference (cosine 0.995) than its 5-token one;
   decode still spends most of its time waiting on expert reads (Measured figures, above), although DeepSeek guesses
-  and reads the next layer's experts by default (GLM has the guess off; section 4, Next-layer guess and read-ahead);
-  their packs and the MLX 8-bit conversion are checked on fixtures only; MLX 3-, 5- and 6-bit packing is not read.
-- A whole bf16, FP8 or GGUF release has not been converted on the development Mac (disk), and no fixed-prompt quality
-  run was done on a converted FP8 or GGUF model.
-- No Mac other than the M2 Pro has run Origami; M5 speed and M1 speed are unmeasured on real hardware.
-- MTP speculation does not cover deeper drafts, file-backed contexts, fast mode or NVFP4 experts, and
-  pays only on Macs that hold every expert in memory, which are untested.
+  and reads the next layer's experts by default (GLM has the guess off; section 4, Next-layer guess and read-ahead).
+- No Mac other than the M2 Pro has run Qwen on today's engine; M5 speed is unmeasured.
 - 8-bit key/value storage for long contexts is not built.
 - Distribution (a signed, notarised binary; a Homebrew tap) is not set up.

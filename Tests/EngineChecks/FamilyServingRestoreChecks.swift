@@ -12,7 +12,7 @@ import OrigamiEngine
 /// its prompt was saved already. Before the fix the last one restored the earlier server's state, not the live one.
 func familyServingRestoreMatchesLive(_ family: ModelFamily) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-serving-restore-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -25,7 +25,8 @@ func familyServingRestoreMatchesLive(_ family: ModelFamily) throws {
                 return Character(UnicodeScalar(UInt8(97 + (state >> 33) % 26)))
             })
     }
-    let a = [["role": "user", "content": text(2_470, seed: 11)]]
+    // Half of the Qwen fixture's 512 ids are single bytes, which rarely decode and encode to themselves: this prompt's reply does.
+    let a = [["role": "user", "content": text(2_470, seed: family == .qwen ? 16 : 11)]]
     let turn = ["role": "user", "content": text(12, seed: 12)]
     for (scenario, fillerType, earlier) in [("restored", 1, false), ("live", 4, false), ("live over an earlier save", 4, true)] {
         func require(_ condition: Bool, _ what: String) throws {
@@ -109,7 +110,7 @@ func familyServingRestoreMatchesLive(_ family: ModelFamily) throws {
 /// B's whole prompt was saved over A's fast rows and the exact request restored it.
 func familyExactNeverRestoresFastState(_ family: ModelFamily) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-fast-state-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }

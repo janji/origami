@@ -1,14 +1,14 @@
 import Foundation
 import OrigamiEngine
 
-let version = "3.6.0.2"
+let version = "3.7.0"
 
 /// Options that set a setting; every command that reads settings accepts them. Help lists them in this order: the
 /// ones people change most first, the quality knobs last.
 let settingOptions = [
-    "model", "context", "port", "memory-limit", "listen", "hot-copy", "store", "quality", "reasoning-effort", "max-thinking-tokens",
+    "model", "context", "port", "memory-limit", "listen", "hot-copy", "quality", "reasoning-effort", "max-thinking-tokens",
     "expert-memory", "hot-copy-dir", "hot-copy-more", "data-dir", "context-dir", "config", "models-dirs", "list-models", "commands",
-    "status-messages", "request-log", "context-on-disk", "prompt-cache-entries", "gpu-keepalive", "idle-refresh", "speculation",
+    "status-messages", "request-log", "context-on-disk", "prompt-cache-entries", "gpu-keepalive", "idle-refresh",
     "prompt-reader", "allow-fast",
     "experts-per-token", "tail-skip", "tail-skip-misses-only", "late-miss", "confident-above",
 ]
@@ -21,10 +21,8 @@ let switchOptions: Set<String> = [
 ]
 let optionLines: [String: String] = [
     "model":
-        "--model <name|folder|file>  model to use: a name from `origami model list`, a folder, a .gguf or a Hugging Face repo\n                              (default: \(Models.defaultRepo) if present)",
+        "--model <name|folder|file>  model to use: a name from `origami model list`, or a .gguf file\n                              (a split one: its first part)",
     "name": "--name <name>               the name to list the model under (default: its folder's name)",
-    "store":
-        "--store <folder>            a folder for copies of the experts (repeatable); replaces the configured ones for this run\n                              (setup: adds it to them and builds there first)",
     "context":
         "--context <tokens>          context length, any up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most): 8k, 32k, 100000, 256k (default 8k)",
     "port": "--port <n>                  server port (default 11439)",
@@ -34,16 +32,15 @@ let optionLines: [String: String] = [
     "hot-copy": "--hot-copy <size>|off|auto  disk space for a copy of the most-used experts, which reads faster (default auto)",
     "commands": "--commands true|false       answer `origami <verb>` chat messages (default true)",
     "context-on-disk":
-        "--context-on-disk true|false|auto\n                              GLM and DeepSeek: their context in files on disk (default auto: when it is large)",
+        "--context-on-disk true|false|auto\n                              keep the context in files on disk (default auto: when it is large)",
     "list-models": "--list-models true|false    list every model and switch by name (default false: one model, `origami`)",
     "status-messages":
         "--status-messages true|false\n                              show progress of long prompts in streamed replies (default false)",
     "gpu-keepalive":
-        "--gpu-keepalive true|false|auto\n                              keep the GPU at full speed while replying (default auto: on, except GLM and DeepSeek in Low Power Mode)",
+        "--gpu-keepalive true|false|auto\n                              keep the GPU at full speed while replying (default auto: on, except in Low Power Mode)",
     "prompt-reader": "--prompt-reader <file>|off  a small Qwen3.5 GGUF that shortens long texts for requests that ask (default off)",
     "idle-refresh":
-        "--idle-refresh true|false   rewrite the model's most-read files while idle, so the drive keeps its speed (default false)",
-    "speculation": "--speculation <file>|off    MTP speculative decoding from the model's MTP head file (default off)",
+        "--idle-refresh true|false   find and rewrite the parts of the model's files the drive reads slowly, while idle (default false)",
     "request-log": "--request-log <folder>|off  a JSON line per request in that folder (default off)",
     "hot-copy-dir":
         "--hot-copy-dir <folder>|auto\n                              folder for the copy of the most-used experts (default auto)",
@@ -75,10 +72,9 @@ let optionLines: [String: String] = [
         "--expert-bits 2|4|8         converting a GLM-5.3-Flash checkpoint: Q2_K, Q4_K or Q8_0 experts (default 2)",
     "data-dir": "--data-dir <folder>         where caches, the hot copy and downloads go",
     "config": "--config <file>             use another settings file (e.g. one per port)",
-    "size": "--size <size>               most space Origami may use in that folder, e.g. 200GB",
     "label": "--label <label>             the service's launchd label (default com.origami.serve)",
     "yes": "-y, --yes                   answer yes to questions (downloads, deletions)",
-    "answer": "--answer <step>=<choice>    one step's choice, e.g. qwen=qwen-mlx-4bit, glm=custom:<owner/name or file>, service=no",
+    "answer": "--answer <step>=<choice>    one step's choice, e.g. qwen=qwen-iq3s, glm=custom:<owner/name or file>, service=no",
     "lossy": "--lossy                     convert even when the conversion quantizes weights a second time (it is named first)",
     "check": "--check                     ask GitHub for the newest release now, even if it was asked today",
     "deep": "--deep                      also compare every record with the model's weights",
@@ -89,8 +85,6 @@ let optionLines: [String: String] = [
     "family":
         "--family                    any model (a folder, a .gguf, or a Hugging Face repo id), judged from its headers only:\n                              family, geometry, tensor types, and whether Origami runs it",
     "all": "--all                       remove every saved prompt, this build's too",
-    "no-pack": "--no-pack                   do not copy the experts to another drive",
-    "full-pack": "--full-pack                 copy the experts even onto the model's own drive",
     "tradeoffs": "--tradeoffs true            compare quality modes without changing settings",
     "quality-floor": "--quality-floor <level>     lowest quality to compare (default the model's mildest level after exact)",
     "minutes": "--minutes <n>               time limit: 3 to 60 minutes (default 30); with --tradeoffs 3 to 30 (default 8)",
@@ -103,10 +97,10 @@ let help = """
     reading their experts from the SSD.
 
     Start here:
-      1. origami setup          set up this Mac step by step: the models (Qwen: 104 GB), drives, start at login
+      1. origami setup          set up this Mac step by step: the models (Qwen: 85 GB), drives, start at login
       2. origami serve          start the server at http://127.0.0.1:11439/v1 and leave it running
       3. origami dashboard      open the dashboard (in another terminal)
-      A GLM or DeepSeek GGUF instead: origami serve --model /path/to/model.gguf
+      A GGUF you already have instead: origami serve --model /path/to/model.gguf
 
     Usage: origami <command> [options]
 
@@ -120,15 +114,14 @@ let help = """
                             Start the server at each login (a LaunchAgent), or stop and remove it
 
     Models and drives:
-      setup                 Find or download the model, measure the drives, build the expert copies
-      model list|add|replace|standalone|remove|move|default
+      setup                 Choose and download the models, measure the drives, choose the settings
+      model list|add|replace|remove|move|default
                             Manage named models; `model add <experts.gguf> --base <model>` adds low-bit experts
-      store list|add|remove Use folders on other drives for copies of the experts
       move list|recover     Finish or undo a move a stop interrupted
       relink                Follow a drive that was renamed or mounted under another name
       refresh               Rewrite the model's files in place when its drive reads them slowly
       verify [--deep]       Check the expert copies against their checksums
-      inspect [folder]      Show what a model folder or GGUF holds and whether Origami runs it
+      inspect [file]        Show what a GGUF or model folder holds and whether Origami runs it
       cache [prune]         List saved prompts, or remove those no build can read
 
     Settings and speed:
@@ -174,8 +167,8 @@ let commands: [String: CommandSpec] = [
     "setup": .init(
         usage: "setup [--yes] [--answer <step>=<choice>]... [--json] [options]",
         summary:
-            "Set up this Mac, one step at a time: it looks at the memory and drives, offers the vetted builds of each model\n(Qwen is downloaded by default; GLM and DeepSeek are offered) or your own, where each kind of file goes, context,\nmemory and quality, starting at login, and a first test request. Return takes each default, --yes takes them all,\n--answer gives one (steps: \(Wizard.order.joined(separator: ", "))), --json shows the steps and changes nothing.\nRun again, it keeps what is set up. With --model or --store, or in a script without --yes or --answer, it sets up that\none model as before: finds or downloads it, measures the drives and copies the experts to a faster drive",
-        options: ["yes", "answer", "json", "lossy", "no-pack", "full-pack"]),
+            "Set up this Mac, one step at a time: it looks at the memory and drives, offers the vetted builds of each model\n(Qwen is downloaded by default; GLM and DeepSeek are offered) or your own, where each kind of file goes, context,\nmemory and quality, starting at login, and a first test request. Return takes each default, --yes takes them all,\n--answer gives one (steps: \(Wizard.order.joined(separator: ", "))), --json shows the steps and changes nothing.\nRun again, it keeps what is set up. With --model, or in a script without --yes or --answer, it sets up that one\nmodel: checks it, measures its drives and makes it the default",
+        options: ["yes", "answer", "json", "lossy"]),
     "serve": .init(
         usage: "serve [options]",
         summary:
@@ -193,15 +186,14 @@ let commands: [String: CommandSpec] = [
         usage: "status [--json] [options]",
         summary: "Show the server, the model, the memory limit in force, the drives, the expert copies and the saved prompts",
         options: ["json"]),
+    // Gone since 3.7.0; still known, with its old options, so an old script is told what replaced it.
     "store": .init(
-        usage: "store list\n       origami store add <folder> [--size 200GB]\n       origami store remove <folder> [--yes]",
-        summary: "List, add or remove folders (on any drive) where Origami keeps copies of the model's experts",
-        options: ["size", "yes", "no-pack", "full-pack"], arguments: 2),
+        usage: "store", summary: "Removed in 3.7.0: see `origami config set stores`", options: ["yes"], arguments: 2),
     "model": .init(
         usage:
-            "model list [--json]\n       origami model add <folder|org/repo|file.gguf> [--name <name>] [--to <folder>] [--expert-bits 2|4|8] [--lossy] [--yes]\n       origami model add <experts.gguf> --base <model> [--name <name>] [--yes]\n       origami model replace <name> <folder|org/repo|file.gguf> [--base <model>] [--to <folder>] [--lossy] [--yes]\n       origami model standalone <name> [--to <folder>]\n       origami model remove <name>\n       origami model move <name> <folder>\n       origami model default <name>",
+            "model list [--json]\n       origami model add <file.gguf|folder|org/repo> [--name <name>] [--to <folder>] [--expert-bits 2|4|8] [--lossy] [--yes]\n       origami model add <experts.gguf> --base <model> [--name <name>] [--yes]\n       origami model replace <name> <file.gguf|folder|org/repo> [--base <model>] [--to <folder>] [--lossy] [--yes]\n       origami model remove <name>\n       origami model move <name> <folder>\n       origami model default <name>",
         summary:
-            "List, add, remove, move or choose the default of the models Origami knows by name; `origami serve --model <name>` serves one.\n`model add <experts.gguf> --base <model>` adds a faster variant of an exact model whose experts come from a low-bit file\n(replies differ from the exact model's). `model replace` puts another build under a name, keeping its settings, presets\nand default; the server keeps running and loads it at the next request; what was kept for the old files is named.\n`model standalone` copies a variant's base files into a folder of its own (compared byte for byte), so the base can go.\nA request may name `qwen`, `glm`, `deepseek` or `nemochonk`: the default model of that family, else the one added last. `model move` moves a model's files with the server quit, as the dashboard's Move:\nrenamed on the same drive, else copied, read back and compared before the original goes; its hot copy, counts and\nsaved prompts follow it",
+            "List, add, remove, move or choose the default of the models Origami knows by name; `origami serve --model <name>` serves one.\n`model add <experts.gguf> --base <model>` adds a faster variant of an exact model whose experts come from a low-bit file\n(replies differ from the exact model's). `model replace` puts another build under a name, keeping its settings, presets\nand default; the server keeps running and loads it at the next request; what was kept for the old files is named.\nA request may name `qwen`, `glm`, `deepseek` or `nemochonk`: the default model of that family, else the one added last. `model move` moves a model's files with the server quit, as the dashboard's Move:\nrenamed on the same drive, else copied, read back and compared before the original goes; its hot copy, counts and\nsaved prompts follow it",
         options: ["name", "to", "base", "expert-bits", "json", "lossy", "yes"], arguments: 3),
     "move": .init(
         usage: "move [list]\n       origami move recover [<id>]",
@@ -216,7 +208,7 @@ let commands: [String: CommandSpec] = [
     "relink": .init(
         usage: "relink [--yes] [options]",
         summary:
-            "When a drive was renamed or mounted under another name, find the folders Origami's settings name on it (models,\nstores, hot copy places, context_dir) by the drive's volume UUID or their own contents, show each, and use the new\nplaces once confirmed; what is keyed on a model moves with it. Quit `origami serve` first",
+            "When a drive was renamed or mounted under another name, find the folders Origami's settings name on it (models,\nhot copy places, context_dir) by the drive's volume UUID or their own contents, show each, and use the new\nplaces once confirmed; what is keyed on a model moves with it. Quit `origami serve` first",
         options: ["yes"]),
     "config": .init(
         usage:
@@ -236,7 +228,7 @@ let commands: [String: CommandSpec] = [
     "cache": .init(
         usage: "cache [prune [--all] [--yes]] [options]",
         summary:
-            "List the saved prompts per model, context and Origami build (Qwen, GLM and DeepSeek), each \"in use\", \"usable by this\nbuild\" or \"unusable: <reason>\". prune lists, with sizes, then removes the unusable ones: older builds', those of model\nfiles no model uses and a GLM or DeepSeek context left on disk. It runs while a model is loaded and never removes a\nfolder a running server holds. A build holding pinned or named conversations is kept unless --yes. --all removes this\nbuild's too, with the server quit or stopped (`origami stop`)",
+            "List the saved prompts per model, context and Origami build, each \"in use\", \"usable by this\nbuild\" or \"unusable: <reason>\". prune lists, with sizes, then removes the unusable ones: older builds', those of model\nfiles no model uses and a context left on disk. It runs while a model is loaded and never removes a\nfolder a running server holds. A build holding pinned or named conversations is kept unless --yes. --all removes this\nbuild's too, with the server quit or stopped (`origami stop`)",
         options: ["all", "yes"], arguments: 1),
     "refresh": .init(
         usage: "refresh [--copy] [--model <name>] [--yes] [options]",
@@ -316,7 +308,7 @@ func parse(_ arguments: [String]) throws -> (positional: [String], flags: [Strin
 // Whole lines as they are printed, also into a pipe (the dashboard's jobs read a command's progress from one).
 setvbuf(stdout, nil, _IOLBF, 0)
 do {
-    let (positional, flags, switches) = try parse(Array(CommandLine.arguments.dropFirst()))
+    var (positional, flags, switches) = try parse(Array(CommandLine.arguments.dropFirst()))
     let name = positional.first ?? (switches.contains("version") && !switches.contains("help") ? "version" : "help")
     guard let spec = commands[name] else { throw CLIError.usage("Unknown command \"\(name)\". See `origami help`.") }
     // `--help` and `--version` never run the command.
@@ -330,6 +322,16 @@ do {
     }
     // A dashboard job's tune gets the server's own options, which describe the model it measures.
     let job = name == "tune" && ProcessInfo.processInfo.environment["ORIGAMI_JOB"] != nil
+    // What only packs and drafting used is ignored with a line on stderr, never refused: an installed service must still start.
+    if spec.settings || job {
+        if !switches.contains("single-model") {
+            for line in Settings.retiredGiven(flags, switches: switches) {
+                FileHandle.standardError.write(Data("origami: warning: \(line)\n".utf8))
+            }
+        }
+        for option in Settings.retiredOptions.keys { flags.removeValue(forKey: option) }
+        switches.subtract(Settings.retiredSwitches)
+    }
     let allowed = Set((spec.settings || job ? settingOptions : []) + spec.options)
     if let option = (Array(flags.keys) + Array(switches)).sorted().first(where: { !allowed.contains($0) }) {
         // tune measures the server as it runs: a setting given here would only label the result for a model it does not run.
@@ -353,7 +355,7 @@ do {
     case "serve": try await Commands.serve(flags: flags, single: switches.contains("single-model"))
     case "status": try Commands.status(flags: flags, json: switches.contains("json"))
     case "stop", "start": try await Commands.power(start: name == "start", flags: flags)
-    case "store": try await Commands.store(rest, flags: flags, switches: switches)
+    case "store": throw Commands.store()
     case "move": try Commands.moves(rest, flags: flags)
     case "relink": try Commands.relink(flags: flags, yes: switches.contains("yes"))
     case "service": try Commands.service(rest, flags: flags, yes: switches.contains("yes"))

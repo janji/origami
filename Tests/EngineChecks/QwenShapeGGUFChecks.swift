@@ -2,10 +2,8 @@ import Foundation
 import OrigamiEngine
 
 /// A qwen4exp GGUF header (metadata and tensor table only, the weights a virtual run of zeros) with Qwen4-35B-A3B's
-/// numbers converts under its own name and yields `QwenShape.a3b35`; the config the converter writes for it passes
-/// `ModelContract.validate` with that shape. Flash's numbers yield `.flash` and no name of their own, so a Flash GGUF's
-/// conversion keeps the support folder's config untouched, also when its header lacks a number (`converter_gguf` checks the rest of that path). A header with
-/// a number no verified shape has is refused by the search's verdict, naming the key.
+/// numbers yields `QwenShape.a3b35` and runs under its own name; Flash's yields `.flash` and no name of its own, also
+/// when its header lacks a number. A header with a number no verified shape has is refused, naming the key.
 func qwenGGUFShapeVerdict() throws {
     func require(_ condition: Bool, _ what: String) throws { if !condition { throw EngineError("Qwen GGUF shape: " + what) } }
     func header(_ shape: QwenShape, name: String, change: [String: UInt32] = [:], drop: Set<String> = []) throws -> GGUFSource {
@@ -28,12 +26,19 @@ func qwenGGUFShapeVerdict() throws {
             ("attention.indexer.key_length", shape.indexerHeadDim), ("attention.indexer.top_k", shape.indexerBudget),
             ("ple.heads_per_ngram", shape.headsPerNgram),
         ].filter { !drop.contains($0.0) }
-        // (name, shape in PyTorch order, ggml type): the tensors the shape is read from.
-        let tensors: [(String, [Int], UInt32)] = [
+        // (name, shape in PyTorch order, ggml type): the tensors the shape is read from, and each layer's experts.
+        var tensors: [(String, [Int], UInt32)] = [
             ("token_embd.weight", [shape.vocab, shape.hidden], 8),
+            ("output.weight", [shape.vocab, shape.hidden], 8),
             ("per_layer_token_embd.weight", [shape.pleRows, shape.pleRowValues], 30),
             ("blk.3.indexer.k_proj.weight", [shape.indexerKVHeads * shape.indexerHeadDim, shape.hidden], 30),
         ]
+        for l in 0..<shape.layers {
+            for part in ["gate", "up", "down"] {
+                let (outputs, inputs) = part == "down" ? (shape.hidden, shape.expertWidth) : (shape.expertWidth, shape.hidden)
+                tensors.append(("blk.\(l).ffn_\(part)_exps.weight", [shape.experts, outputs, inputs], 8))
+            }
+        }
         u32(3)
         u64(UInt64(tensors.count))
         u64(UInt64(scalars.count + 3))
@@ -73,14 +78,14 @@ func qwenGGUFShapeVerdict() throws {
     try require(try QwenShape(gguf: a3b) == .a3b35, "the 35B's header is not QwenShape.a3b35: \(try QwenShape(gguf: a3b))")
     let report = ModelCompatibility.check(gguf: a3b, source: "a3b")
     try require(
-        report.verdict == .converts && report.family == .qwen && report.familyName == "Qwen4-35B-A3B",
+        report.verdict == .runs && report.family == .qwen && report.familyName == "Qwen4-35B-A3B",
         "the 35B's verdict is \(report.verdict.rawValue) (\(report.reason)) as \(report.familyName ?? "nothing")")
 
     let flash = try header(.flash, name: "Qwen3.8-Flash-Next")
     try require(try QwenShape(gguf: flash) == .flash, "Flash's header is not QwenShape.flash")
     let flashReport = ModelCompatibility.check(gguf: flash, source: "flash")
     try require(
-        flashReport.verdict == .converts && flashReport.modelName == nil && flashReport.familyName == "Qwen3.8-Flash-Next",
+        flashReport.verdict == .runs && flashReport.modelName == nil && flashReport.familyName == "Qwen3.8-Flash-Next",
         "Flash's verdict is \(flashReport.verdict.rawValue) as \(flashReport.familyName ?? "nothing")")
     // A number an older converter leaves out is the verified shape's of the same width and depth.
     let sparse = try header(.flash, name: "Sparse", drop: ["attention.indexer.top_k", "ple.heads_per_ngram", "ssm.conv_kernel"])
@@ -90,20 +95,6 @@ func qwenGGUFShapeVerdict() throws {
     try require(
         other.verdict == .refused && other.reason.contains("num_experts_per_tok is 6, expected 8"),
         "an unverified shape: \(other.verdict.rawValue), \(other.reason)")
-
-    // The 35B's config as the converter writes it (Flash's support config with the GGUF's numbers, the n-gram table on
-    // GGUF layer 1, a 4-bit group-32 override per table shard as the converter adds them).
-    var support =
-        try JSONSerialization.jsonObject(with: Data(contentsOf: CheckFixtures.file("models/official-bf16/config.json"))) as! [String: Any]
-    var quantization: [String: Any] = ["group_size": 64, "bits": 4, "expert_format": "gguf"]
-    for shard in 0..<QwenShape.a3b35.pleShards {
-        quantization["model.layers.1.ple.ple_embedding.ngram_embedding.shard_\(shard)"] = ["group_size": 32, "bits": 4]
-    }
-    support["quantization"] = quantization
-    let written = try JSONSerialization.data(
-        withJSONObject: CheckpointConverter.shapeConfig(support, shape: .a3b35, pleLayers: [1]), options: [.sortedKeys])
-    try require(try ModelContract.validate(config: written) == .ggufExperts, "the 35B's config is not a GGUF-experts layout")
-    try require(try ModelContract.shape(config: written) == .a3b35, "the 35B's config reads as another shape")
 }
 
 /// The hot copy's reserve (`hot_copy_free`): 5% of the drive, at least 5 GB and at most 20 GB (unchanged from 400 GB up);

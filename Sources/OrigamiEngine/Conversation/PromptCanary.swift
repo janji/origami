@@ -5,7 +5,7 @@ import Foundation
 /// the sources that can change that engine's saved state's or its logits' bits), not on the executable, so builds that
 /// compute the same bits share it. Its marker (`origami-epoch.json`, beside the model, key and build fields the command-line tool writes there)
 /// records the arithmetic digest, the canary (the SHA-256 of the bits of a fixed probe run on the real model from a cold
-/// state: `qwenProbe`, `familyProbe`) and the builds (`build`: executable SHA-256 and macOS build) that reproduced it. A
+/// state: `familyProbe`) and the builds (`build`: executable SHA-256 and macOS build) that reproduced it. A
 /// build not listed runs the probe before any saved prompt is read when the folder holds one (`PromptCache.settle`) and
 /// uses the folder only when its bits are equal; otherwise it saves in its own folder (`ownFolder`). A new or empty folder
 /// lists the build that makes it at once, and that build writes the canary while idle once it saved something
@@ -80,8 +80,7 @@ public enum PromptCanary {
         return (epoch, model)
     }
     /// Keeps saves whose key moved while their bits did not. `candidates`: the earlier keys of `folder`'s saves, each an
-    /// epoch with the model identity it binds: the same settings under 3.1.8.3's single digest while the engine's files
-    /// are unchanged since (`ArithmeticDigest.before`), and the model as it was before a refresh, move or Locate that
+    /// epoch with the model identity it binds: the model as it was before a refresh, move or Locate that
     /// proved its bytes unchanged (`ModelRefresh.rebind`). When `folder` does not exist, the first candidate's folder
     /// beside it that has a marker and no server holds is renamed to it; its marker records the identity its saves were
     /// written under (`writtenAs`) and takes `arithmetic`. Its canary does not list this build, so the probe runs before
@@ -189,16 +188,10 @@ public enum PromptCanary {
         let span = max(1, min(vocabulary, 32_000) - 100)
         return (0..<count).map { 100 + ($0 * 7_919 + 13) % span }
     }
-    /// The probes' sizes, prompt tokens then decode steps. Qwen: three 256-token tiles (the last ragged) and the decode
-    /// step. GLM and DeepSeek: a prompt above 8 rows (the prompt matrix kernels, not only the decode ones) and the decode
+    /// The probe's size: a prompt above 8 rows (the prompt matrix kernels, not only the decode ones) and the decode
     /// step, kept short because every token reads its experts from disk.
-    package static let qwenSize = (prompt: 600, decode: 3), familySize = (prompt: 16, decode: 2)
-    /// Qwen's probe: the prompt, then the decode steps teacher-forced on fixed tokens (one more: the last is not read).
-    package static func qwenProbe(vocabulary: Int) -> (prompt: [Int], decode: [Int]) {
-        let ids = probeTokens(qwenSize.prompt + qwenSize.decode + 1, vocabulary: vocabulary)
-        return (Array(ids.prefix(qwenSize.prompt)), Array(ids.dropFirst(qwenSize.prompt)))
-    }
-    /// GLM's and DeepSeek's probe: the prompt, then each decode token read alone.
+    package static let familySize = (prompt: 16, decode: 2)
+    /// The probe: the prompt, then each decode token read alone.
     package static func familyProbe(vocabulary: Int) -> (prompt: [Int], decode: [Int]) {
         let ids = probeTokens(familySize.prompt + familySize.decode, vocabulary: vocabulary)
         return (Array(ids.prefix(familySize.prompt)), Array(ids.dropFirst(familySize.prompt)))

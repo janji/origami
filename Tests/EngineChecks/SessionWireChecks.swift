@@ -86,14 +86,14 @@ private func toolChoicePromptPrefixStays() throws {
     try check(try tokenizer.decode(only).hasSuffix("<user>You must call one of the provided tools.<assistant>"), "system-only chat")
 }
 
-/// J29 with N7: on the synthetic GLM and DeepSeek models, `tool_choice` required makes every reply open a tool call,
+/// J29 with N7: on the synthetic models, `tool_choice` required makes every reply open a tool call,
 /// and a named choice opens that tool's call, even beside JSON mode.
 private func toolChoiceRequiredDecodesACall() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-tool-choice-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    for family in [ModelFamily.glm, .deepseek] {
+    for family in [ModelFamily.glm, .deepseek, .qwen] {
         let weights = try FamilyWeights(gguf: GGUFSource(try syntheticFamilyGGUF(family, in: folder)), device: device)
         let tokenizer = try tinyFamilyTokenizer(
             "{% for m in messages %}{{ m.content }}{% endfor %}", fillerTexts: jsonFillers(weights.geometry.vocab - 261))
@@ -111,8 +111,8 @@ private func toolChoiceRequiredDecodesACall() throws {
             ),
         ] {
             try check(
-                opener.hasPrefix(family == .glm ? "<tool_call>" : "<｜DSML｜ calls>")
-                    && (choice is String || opener.hasSuffix("lookup") || opener.hasSuffix("lookup\">")),
+                opener.hasPrefix(family == .deepseek ? "<｜DSML｜ calls>" : "<tool_call>")
+                    && (choice is String || opener.hasSuffix("lookup") || opener.hasSuffix("lookup\">") || opener.hasSuffix("lookup>")),
                 "\(family) opener \(opener)")
             for seed in 0..<4 {
                 var fields: [String: Any] = [
@@ -334,7 +334,7 @@ private func familyTwoChatsKeepTheirSaves() throws {
 /// work once its requests have ended.
 private func familyStopSavesTheConversation() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    for family in [ModelFamily.glm, .deepseek] {
+    for family in [ModelFamily.glm, .deepseek, .qwen] {
         let fixture = try FamilyChatFixture(family)
         var restored: [Bool: (cached: Int, before: Int)] = [:]
         for stops in [false, true] {

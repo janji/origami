@@ -4,25 +4,45 @@ import Darwin
 import Foundation
 import Synchronization
 
-/// The idle refresh (`idle_refresh`, off by default): `origami refresh` in small slices while a server is idle, so a drive
-/// that slows down on heavily read blocks gets them rewritten: as soon as it does, or before that when much was read. It rewrites only the files the caller
-/// names (the ones holding the routed experts, never a hot copy), one slice (`ModelRefresh.Reference.sliceBytes`) at a time,
-/// and goes on where it stopped until the pass is complete.
+/// The idle refresh (`idle_refresh`, off by default): while a server is idle it finds the parts of the model's most-read
+/// files that the drive reads slowly and rewrites those in place, so they are stored on fresh blocks. It works on the files
+/// the caller names (the ones holding the routed experts, never a hot copy) and goes on where it stopped.
+///
+/// Slowness belongs to stretches of data: on the worn SSD this was measured on, every 512 MiB of a much-read file had its
+/// own speed, the same within 3% on a second pass (440 to 1,700 MB/s; an unread file 2,580), and rewriting 6 GiB brought
+/// exactly those to 3,200. So a pass (`Scan`) times every stretch once, then judges each that is below `slowShare` of what
+/// the drive does with data just written to it (`Control`). That yardstick needs no fast stretch among the files, so a file
+/// worn throughout is seen, and a drive that is simply slow is slow at it too, so nothing is rewritten there. (The saved
+/// `DriveSpeeds` would not do: they are measured on these same files.) The same drive also falls to 131 MB/s as a whole for
+/// up to tens of seconds: a stretch's best timing counts, and it is slow only when timed slow in the scan and twice more
+/// around a control that read at speed.
 ///
 /// One slice: read uncached; compared with its reference (`ModelRefresh.Reference`), and not written when it differs; its
 /// bytes kept in a file of their own (`KeptSlice`), flushed; then, under the backend's lock and only while no request runs or
 /// arrives, written and the modification time put back; then, without the lock, flushed (`F_FULLFSYNC`), read back uncached
-/// and compared; then the kept bytes are removed. So a request waits at most for one slice's write.
+/// and compared; then the kept bytes are removed. So a request waits at most for one slice's write (a timing stops for it
+/// after the 8 MiB reads in flight).
 ///
-/// Anything unexpected (a slice that differs, a read, write or flush that fails, a drive that left, a file replaced) ends it
-/// for these files until `origami refresh` has run or they are downloaded again: never a second try on a drive that may be
+/// A drive that leaves while it is only being timed is waited for. Anything else unexpected (a slice that differs, a read,
+/// write or flush that fails, a drive that left during a rewrite, a file replaced) ends it for these files until `origami refresh` has run or they are downloaded again: never a second try on a drive that may be
 /// failing.
 package final class IdleRefresh: @unchecked Sendable {
-    /// A pass starts once the drive reads the files slowly (`DriveReadHistory.slowed`), and in any case after this many bytes
-    /// were read from them since they were last rewritten.
-    /// Reading slowed after 35 to 40 TB on the one drive this was measured on, so 15 TB leaves more than half of that as a
-    /// margin for drives that slow sooner, and is about one pass per day of heavy use.
-    package static let dueBytes = 15e12
+    /// A stretch below this share of the control's speed is slow. Rewritten stretches read at 98-100% of it, an unread file at
+    /// 80%, the best worn stretch at 53%.
+    /// shortcut: a drive that reads settled data at under 70% of just written data (some QLC drives may) has all of it
+    /// rewritten each pass; tell the two apart when such a drive turns up.
+    static let slowShare = 0.7
+    /// A pass starts once the files were read in full this many times since the last one (heavy use brought slow reading back
+    /// after 25 to 60), or once more if serving sees the drive read them slowly (`DriveReadHistory.high`). So a scan reads at
+    /// most a few percent of what serving did, whatever the model's size.
+    package static let dueReads = 25.0
+    /// Long enough to be timed well (85 ms at 3 GB/s), short enough to leave fast data alone.
+    static let stretchBytes: Int64 = 256 << 20
+    /// Reads at a time in a timing.
+    static let readers = 8
+    /// The whole drive slow this often in a row, waiting longer each time (27 minutes in all), ends a pass without a verdict.
+    /// So does a file that another program's reading left in memory, which seems faster than any drive.
+    static let spells = 10
     /// At most one pass in this time, whatever was read: it bounds what is written to the drive.
     package static let passInterval: TimeInterval = 86_400
     /// Idle this long before the first slice, so a conversation's pauses between turns are left alone.
@@ -40,7 +60,7 @@ package final class IdleRefresh: @unchecked Sendable {
         let rewritten: @Sendable () -> Void
         /// `idle`: no request runs or arrives, and nothing else of the server's reads the drive (a hot copy being built).
         /// `whileIdle` runs its work while requests wait, or returns false without running it (`ServingGate.whileIdle`).
-        /// `rewritten`: a pass is complete; the server's own counts of the drive's speed start again.
+        /// `rewritten`: a pass made slow parts fast again; the server's own counts of the drive's speed start again.
         package init(
             idle: @escaping @Sendable () -> Bool, whileIdle: @escaping @Sendable (() throws -> Void) throws -> Bool,
             busy: @escaping @Sendable (URL) -> Bool = IdleRefresh.macBusy, rewritten: @escaping @Sendable () -> Void = {}
@@ -91,6 +111,9 @@ package final class IdleRefresh: @unchecked Sendable {
         /// Asked once the slice is kept (`false`) and once it is written (`true`), with its offset: true leaves everything
         /// as a crash at that moment would.
         package var crash: ((Bool, Int64) -> Bool)?
+        /// The speed (MB/s) a timed read of a file's stretch counts as, by path (nil: the control) and offset.
+        package var speed: ((String?, Int64) -> Int)?
+        package var stretch = IdleRefresh.stretchBytes
         package init() {}
     }
 
@@ -104,19 +127,54 @@ package final class IdleRefresh: @unchecked Sendable {
         }
         var files: [File]
         let started: Date
+        /// Where a pass of 3.6.0.1 and 3.6.0.2, which rewrote everything, was. Unused, but those versions need them to read this.
         var index = 0
         var offset: Int64 = 0
+        /// Nil in a pass of those versions.
+        var scan: Scan?
         var finished: Date?
         var stopped: String?
         var stoppedAt: Date?
         /// The earliest day a file's reference was made from the file itself, where no publisher lists its SHA-256.
         var recorded: Date?
-        var total: Int64 { files.reduce(0) { $0 + $1.stamp.size } }
-        var done: Int64 { files.prefix(index).reduce(offset) { $0 + $1.stamp.size } }
+        var stretches: [Stretch] { scan.map { Self.stretches(files.map(\.stamp.size), $0.stretch) } ?? [] }
+        /// Each file in stretches of `length`, the rest of it in the last one; a file shorter than one cannot be timed.
+        static func stretches(_ sizes: [Int64], _ length: Int64) -> [Stretch] {
+            sizes.enumerated().flatMap { file, size in
+                let count = size / length
+                return (0..<count).map {
+                    Stretch(file: file, offset: $0 * length, length: $0 == count - 1 ? size - $0 * length : length)
+                }
+            }
+        }
+        /// Two rewrites did nothing, and none ever helped these files.
+        var incurable: Bool { stopped != nil && scan?.incurable == true }
         /// Whether it is about these files as they are now.
         func covers(_ paths: [String]) -> Bool {
             files.map(\.path) == paths && files.allSatisfy { ModelRefresh.Stamp($0.path)?.unwritten($0.stamp) == true }
         }
+    }
+    struct Stretch {
+        let file: Int, offset: Int64, length: Int64
+    }
+    struct Scan: Codable {
+        let stretch: Int64
+        /// `DriveReadHistory.bytes` when it began.
+        var read: Double
+        /// Each stretch's best speed so far, MB/s.
+        var rates: [Int] = []
+        /// The first stretch not judged yet and, once it was found slow, how much of it is rewritten.
+        var judged = 0
+        var rewritten: Int64?
+        var slow = 0, cured = 0
+        var wrote: Int64 = 0
+        /// Kept from pass to pass: whether a rewrite ever helped these files, and the stretches one did not help (a stretch
+        /// listed twice is left as it is).
+        var helped = false
+        var failed: [Int] = []
+        /// The control never read at speed (`spells`): the stretches from `judged` on were not judged.
+        var unclear = false
+        var incurable: Bool { !helped && failed.count >= 2 }
     }
     static func file(_ data: URL) -> URL { data.appendingPathComponent("idle-refresh.json") }
     private static func decode(_ data: Data) throws -> [String: Pass] { try JSONDecoder().decode([String: Pass].self, from: data) }
@@ -138,27 +196,51 @@ package final class IdleRefresh: @unchecked Sendable {
     }
     /// Whether it takes care of the files in `folder`: on, and not stopped.
     package static func healthy(_ folder: URL, data: URL, on: Bool) -> Bool { on && passes(data)[DriveReadLog.key(folder)]?.stopped == nil }
+    /// Whether it stopped because rewriting does not cure the drive of the files in `folder`.
+    package static func incurable(_ folder: URL, data: URL) -> Bool { passes(data)[DriveReadLog.key(folder)]?.incurable == true }
     /// One plain sentence for the status and `origami doctor`; nil when it is off and never ran.
     package static func line(_ folder: URL, data: URL, on: Bool) -> String? {
-        func day(_ date: Date) -> String { date.formatted(.iso8601.year().month().day()) }
-        guard let pass = passes(data)[DriveReadLog.key(folder)] else {
+        guard let pass = passes(data)[DriveReadLog.key(folder)], pass.scan != nil || pass.finished != nil || pass.stopped != nil else {
             return on
-                ? "The idle refresh is on: it rewrites them when the drive gets slow at reading them, or after \(DriveReadHistory.amount(dueBytes))."
+                ? "The idle refresh is on: when these files were read in full about \(Int(dueReads)) times, or the drive reads them slowly,"
+                    + " it times every part of them and rewrites the slow ones."
                 : nil
         }
         if let why = pass.stopped { return "The idle refresh stopped on \(day(pass.stoppedAt ?? pass.started)): \(why)." }
-        if let finished = pass.finished {
-            return "The idle refresh last rewrote them on \(day(finished)); every part "
-                + (pass.recorded.map { "matches what it was on \(day($0))." } ?? "matches the SHA-256 their publisher lists.")
+        guard let scan = pass.scan else {
+            return "The idle refresh last rewrote them on \(day(pass.finished ?? pass.started)); every part \(basis(pass))."
         }
+        if let finished = pass.finished { return "The idle refresh last timed them on \(day(finished)): \(outcome(pass, scan))." }
+        let count = pass.stretches.count
         return
-            "The idle refresh has rewritten \(DriveReadHistory.amount(Double(pass.done))) of \(DriveReadHistory.amount(Double(pass.total)))"
+            (scan.rates.count < count
+            ? "The idle refresh has timed \(scan.rates.count) of their \(count) parts"
+            : "The idle refresh timed their \(count) parts and has checked \(scan.judged) of them: \(scan.slow) slow,"
+                + " \(OrigamiPlan.gigabytes(UInt64(scan.wrote))) rewritten")
             + (on ? "; it continues while Origami is idle." : "; it is off now.")
+    }
+    private static func day(_ date: Date) -> String { date.formatted(.iso8601.year().month().day()) }
+    private static func basis(_ pass: Pass) -> String {
+        pass.recorded.map { "matches what it was on \(day($0))" } ?? "matches the SHA-256 their publisher lists"
+    }
+    /// What a finished pass found and did.
+    private static func outcome(_ pass: Pass, _ scan: Scan) -> String {
+        var text = "\(scan.slow == 0 ? "none" : "\(scan.slow)") of \(scan.unclear ? scan.judged : pass.stretches.count) parts read slowly"
+        if scan.wrote > 0 {
+            text += "; \(OrigamiPlan.gigabytes(UInt64(scan.wrote))) rewritten, all of which \(basis(pass))"
+        }
+        if scan.slow > scan.cured { text += "; \(scan.slow - scan.cured) stayed slow" }
+        return text + (scan.unclear ? "; the drive's own speed could not be told then, so the other parts could not be judged" : "")
     }
 
     /// The history's sentence with this refresh's own (`line`).
     package static func text(_ history: DriveReadHistory, _ folder: URL, data: URL, on: Bool) -> String {
-        [history.text(idle: healthy(folder, data: data, on: on)), line(folder, data: data, on: on)].compactMap { $0 }.joined(separator: " ")
+        let cure =
+            incurable(folder, data: data)
+            ? "rewriting them did not help"
+            : healthy(folder, data: data, on: on)
+                ? "the idle refresh looks for the slow parts while Origami is idle, at most once a day, and rewrites those" : nil
+        return [history.text(cure: cure), line(folder, data: data, on: on)].compactMap { $0 }.joined(separator: " ")
     }
 
     // MARK: the slice in flight
@@ -250,7 +332,10 @@ package final class IdleRefresh: @unchecked Sendable {
     }
     /// The files are being deleted: what was kept of them goes too.
     package static func discard(_ files: [URL]) {
-        for file in files { try? KeptSlice.remove(file.standardizedFileURL.resolvingSymlinksInPath().path) }
+        for path in files.map({ $0.standardizedFileURL.resolvingSymlinksInPath().path }) {
+            try? KeptSlice.remove(path)
+            unlink(Control.path(path))
+        }
     }
     private static func repair(_ path: String) throws {
         guard FileManager.default.fileExists(atPath: KeptSlice.url(path).path) else { return }
@@ -317,13 +402,51 @@ package final class IdleRefresh: @unchecked Sendable {
     private var open: Open?
     private var reader: ModelRefresh.ReferenceReader?
     private var unsaved: Int64 = 0
+    /// By drive (`Stamp.device`): a variant's experts file may be on another than its base's.
+    private var controls: [Int64: Control] = [:]
+    private var spells = 0
+    private var buffers: Buffers?
+
+    /// Data just written to the drive, so how fast it reads is how fast a rewritten stretch would. Written again after
+    /// `looks` readings, as it would wear too.
+    private final class Control {
+        static let looks = 16
+        static func path(_ file: String) -> String {
+            let url = URL(fileURLWithPath: file)
+            return url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).origami-speed").path
+        }
+        let fd: Int32, path: String
+        var looked = 0
+        /// MB/s.
+        var best = 0
+        init(beside file: String) throws {
+            path = Self.path(file)
+            fd = Darwin.open(path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw EngineError("Cannot create \(path): \(String(cString: strerror(errno)))") }
+            _ = fcntl(fd, F_NOCACHE, 1)
+            unlink(path)  // gone with this process, however it ends; a file system that refuses has it removed at the end
+        }
+        deinit {
+            Darwin.close(fd)
+            unlink(path)
+        }
+    }
+    /// What the timed reads go to: 64 MiB, only while a pass works.
+    private final class Buffers {
+        let each = (0..<IdleRefresh.readers).map { _ in
+            UnsafeMutableRawBufferPointer.allocate(byteCount: ModelRefresh.Reference.sliceBytes, alignment: 16384)
+        }
+        deinit { for buffer in each { buffer.deallocate() } }
+    }
 
     /// The weight file being rewritten.
     private final class Open {
+        let path: String
         let fd: Int32, reference: ModelRefresh.Reference
         let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: ModelRefresh.Reference.sliceBytes, alignment: 16384)
         let back = UnsafeMutableRawBufferPointer.allocate(byteCount: ModelRefresh.Reference.sliceBytes, alignment: 16384)
         init(_ path: String, _ reference: ModelRefresh.Reference) throws {
+            self.path = path
             self.reference = reference
             fd = Darwin.open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw EngineError("Cannot open \(path) for writing: \(String(cString: strerror(errno)))") }
@@ -391,6 +514,7 @@ package final class IdleRefresh: @unchecked Sendable {
             slices: while !stopped && host.idle() {
                 if ProcessInfo.processInfo.systemUptime - looked >= 2 {
                     if host.busy(URL(fileURLWithPath: paths[0])) {
+                        buffers = nil
                         try save()
                         return 30
                     }
@@ -399,9 +523,10 @@ package final class IdleRefresh: @unchecked Sendable {
                 switch try step(now) {
                 case .moved: continue
                 case .yielded: break slices
-                case .waits:
+                case .waits(let seconds):
                     try save()
-                    return 30
+                    buffers = nil
+                    return seconds
                 case .finished: return 60
                 case .crashed:
                     close()
@@ -409,9 +534,14 @@ package final class IdleRefresh: @unchecked Sendable {
                 }
             }
             quietSince = nil
+            buffers = nil
             try save()
             return 1
         } catch let error as EngineError where error.code == "files_busy" {
+            return 60
+        } catch  where pass?.scan?.rewritten == nil && paths.contains(where: { ModelRefresh.Stamp($0) == nil }) {
+            try? save()
+            close()
             return 60
         } catch {
             halt(String(describing: error), now)
@@ -424,9 +554,13 @@ package final class IdleRefresh: @unchecked Sendable {
         let last = Self.passes(data)[DriveReadLog.key(folder)]
         let same = last?.covers(paths) == true
         if same, last?.stopped != nil { return false }
-        let goesOn = same && last?.finished == nil
+        let goesOn = same && last?.finished == nil && last?.scan?.stretch == hooks.stretch
+        let history = DriveReadLog.history(folder, data: data)
         if !goesOn {
-            guard let history = DriveReadLog.history(folder, data: data), history.slowed || history.bytes >= Self.dueBytes,
+            let sizes = paths.compactMap { ModelRefresh.Stamp($0)?.size }
+            guard let history, !Pass.stretches(sizes, hooks.stretch).isEmpty else { return false }
+            let times = (history.bytes - (last?.scan?.read ?? 0)) / Double(sizes.reduce(0, +))
+            guard times >= Self.dueReads || history.high && times >= 1,
                 now.timeIntervalSince(last?.started ?? .distantPast) >= Self.passInterval,
                 !history.rewritten || now.timeIntervalSince(history.since) >= Self.passInterval
             else { return false }
@@ -442,10 +576,12 @@ package final class IdleRefresh: @unchecked Sendable {
                 guard let stamp = ModelRefresh.Stamp(path) else { throw EngineError("\(path) is not a readable file") }
                 return Pass.File(path: path, stamp: stamp)
             }
-            pass = Pass(files: files, started: now)
+            var scan = Scan(stretch: hooks.stretch, read: history?.bytes ?? 0)
+            if same, let before = last?.scan, before.stretch == scan.stretch { (scan.helped, scan.failed) = (before.helped, before.failed) }
+            pass = Pass(files: files, started: now, scan: scan)
         }
         try save()
-        event("idle refresh: \(goesOn ? "continuing to rewrite" : "rewriting") the model's most-read files while idle")
+        event("idle refresh: \(goesOn ? "still " : "")looking for parts of the model's most-read files that the drive reads slowly")
         return true
     }
     private func save() throws {
@@ -457,6 +593,9 @@ package final class IdleRefresh: @unchecked Sendable {
         pass = nil
         self.open = nil
         reader = nil
+        controls = [:]
+        buffers = nil
+        spells = 0
         locks?.release()
         locks = nil
     }
@@ -471,100 +610,255 @@ package final class IdleRefresh: @unchecked Sendable {
         event("idle refresh stopped: \(why)")
     }
 
-    private enum Step { case moved, yielded, waits, finished, crashed }
-    /// One slice, or one piece of a file's first reading for its reference.
+    private enum Step {
+        case moved, yielded
+        case waits(Double)
+        case finished, crashed
+    }
+    /// One timing or judgement of a stretch, one slice of a slow one, or one piece of a file's first reading for its reference.
     private func step(_ now: Date) throws -> Step {
-        guard let current = pass else { return .yielded }
-        guard current.index < current.files.count else {
-            DriveReadLog.rewritten(folder, data: data, now: now)
-            host.rewritten()
-            pass?.finished = now
-            try save()
-            close()
-            event("idle refresh: every part of the model's most-read files was rewritten and read back the same")
-            return .finished
-        }
-        let file = current.files[current.index]
-        let path = file.path
-        guard let open else {
-            if let reference = ModelRefresh.Reference.load(path, stamp: file.stamp, data: data) {
-                self.open = try Open(path, reference)
-                return .moved
-            }
-            let reading = try reader ?? ModelRefresh.ReferenceReader(path, width: 1)
-            reader = reading
-            if try !reading.next() {
-                self.open = try Open(path, reading.finish(stamp: file.stamp, data: data, known: known))
-                reader = nil
-            }
+        guard let current = pass, let scan = current.scan else { return .yielded }
+        let stretches = current.stretches
+        guard scan.rates.count == stretches.count else {
+            guard let rate = try time(current, stretches[scan.rates.count]) else { return .yielded }
+            pass?.scan?.rates.append(rate)
             return .moved
         }
-        let offset = current.offset
-        let length = Int(min(Int64(ModelRefresh.Reference.sliceBytes), file.stamp.size - offset))
-        if length > 0 {
-            let bytes = UnsafeMutableRawBufferPointer(rebasing: open.bytes[..<length])
-            guard ModelRefresh.read(open.fd, bytes, at: offset) else {
-                throw EngineError("Reading \(path) failed: \(String(cString: strerror(errno)))")
+        guard scan.judged < stretches.count else { return try finish(now) }
+        let index = scan.judged
+        let stretch = stretches[index]
+        if let done = scan.rewritten, done < stretch.length { return try rewrite(current, stretch, done) }
+        switch try judge(current, stretch, index) {
+        case .stopped: return .yielded
+        case .unknown:
+            spells += 1
+            guard spells > Self.spells else { return .waits(30 * Double(spells)) }
+            pass?.scan?.unclear = true
+            return try finish(now)
+        case .fast:
+            if scan.rewritten != nil {
+                pass?.scan?.cured += 1
+                pass?.scan?.helped = true
+                pass?.scan?.failed.removeAll { $0 == index }
             }
-            guard open.reference.holds(UnsafeRawBufferPointer(bytes), at: offset) else { throw open.reference.mismatch }
-            guard !Self.openElsewhere(try unchanged(file, open.fd)) else { return .waits }
-            try KeptSlice(stamp: file.stamp, offset: offset, length: length, sha256: ModelRefresh.digest(bytes)).save(path, bytes)
-            if hooks.crash?(false, offset) == true { return .crashed }
-            var problem: String?
-            var restored = false
-            var crashed = false
-            let ran: Bool
-            do {
-                ran = try host.whileIdle {
-                    try unchanged(file, open.fd)
-                    hooks.write?(path, offset, bytes)
-                    Self.left.withLock { left in
-                        if !ModelRefresh.write(open.fd, bytes, at: offset) {
-                            problem = "Writing \(path) failed: \(String(cString: strerror(errno)))"
-                        }
-                        if hooks.crash?(true, offset) == true {
-                            crashed = true
-                            return
-                        }
-                        restored = ModelRefresh.restore(open.fd, file.stamp.modified)
-                        if let now = Self.identity(open.fd) { left[[now.device, now.inode]] = now }
-                    }
+            pass?.scan?.rewritten = nil
+            pass?.scan?.judged += 1
+        case .slow where scan.rewritten == nil:
+            pass?.scan?.slow += 1
+            if scan.failed.count(where: { $0 == index }) < 2 { pass?.scan?.rewritten = 0 } else { pass?.scan?.judged += 1 }
+        case .slow:
+            pass?.scan?.failed.append(index)
+            pass?.scan?.rewritten = nil
+            pass?.scan?.judged += 1
+            if pass?.scan?.incurable == true {
+                throw EngineError("rewriting does not cure this drive: the parts it rewrote read as slowly as before")
+            }
+        }
+        spells = 0
+        return .moved
+    }
+    private func finish(_ now: Date) throws -> Step {
+        if let scan = pass?.scan, scan.cured > 0 {
+            DriveReadLog.rewritten(folder, data: data, now: now)
+            pass?.scan?.read = 0
+            host.rewritten()
+        }
+        // Without a verdict: due again at the next pass's time, not after as much reading again.
+        if let pass, pass.scan?.unclear == true {
+            self.pass?.scan?.read -= Self.dueReads * Double(pass.files.reduce(0) { $0 + $1.stamp.size })
+        }
+        pass?.finished = now
+        try save()
+        if let pass, let scan = pass.scan { event("idle refresh: \(Self.outcome(pass, scan))") }
+        close()
+        return .finished
+    }
+
+    private enum Verdict { case fast, slow, unknown, stopped }
+    /// Whether the stretch reads slowly: its best timing so far, then two more with the control's between them, are all below
+    /// `slowShare` of the control's best. Unknown while the control is slow too: the whole drive is.
+    private func judge(_ current: Pass, _ stretch: Stretch, _ index: Int) throws -> Verdict {
+        let file = current.files[stretch.file]
+        let control = try controls[file.stamp.device] ?? Control(beside: file.path)
+        controls[file.stamp.device] = control
+        /// Whether the drive reads the control at speed now: near its best, and not far below the files themselves (their
+        /// upper quartile: a few parts may have come from memory), should its best be of a slow moment.
+        func sound() throws -> Bool? {
+            guard let rate = try time(control) else { return nil }
+            control.best = max(control.best, rate)
+            let rates = zip(current.stretches, current.scan?.rates ?? []).filter {
+                current.files[$0.0.file].stamp.device == file.stamp.device
+            }
+            .map(\.1).sorted()
+            return Double(rate) >= Self.slowShare * Double(max(control.best, rates[rates.count * 3 / 4]))
+        }
+        if control.best == 0 {
+            var found = false
+            for _ in 0..<3 {
+                guard let now = try sound() else {
+                    control.best = 0
+                    return .stopped
                 }
-            } catch {
-                try KeptSlice.remove(path)  // nothing was written
-                throw error
+                found = found || now
             }
-            if crashed { return .crashed }
-            guard ran else {
-                try KeptSlice.remove(path)
-                return .yielded
+            guard found else {
+                control.best = 0
+                return .unknown
             }
-            if !restored { problem = problem ?? "Cannot restore the modification time of \(path) (restart Origami: it does that first)" }
-            if problem == nil, !ModelRefresh.flush(open.fd) { problem = "Flushing \(path) failed: \(String(cString: strerror(errno)))" }
-            let back = UnsafeMutableRawBufferPointer(rebasing: open.back[..<length])
-            guard ModelRefresh.read(open.fd, back, at: offset), open.reference.holds(UnsafeRawBufferPointer(back), at: offset) else {
-                // The kept slice stays, for the next start's `recover`; until then nothing may be answered from these bytes.
-                let why =
-                    (problem.map { $0 + ". " } ?? "")
-                    + "A part of \(path) did not read back as it was written. Origami stopped reading the model's files; restart it, and it"
-                    + " repairs that part from the copy it kept, or says that the file must be downloaded again"
-                ModelDrive.condemn(why)
-                throw EngineError(why, code: "idle_refresh_damage")
-            }
-            if let problem {
-                if restored { try KeptSlice.remove(path) }
-                throw EngineError(problem)
-            }
-            try KeptSlice.remove(path)
-            pass?.offset += Int64(length)
-            unsaved += Int64(length)
         }
-        if offset + Int64(length) >= file.stamp.size {
-            if open.reference.publisher == nil { pass?.recorded = min(current.recorded ?? .distantFuture, open.reference.date) }
-            pass?.index += 1
-            pass?.offset = 0
+        var best = current.scan?.rates[index] ?? 0
+        func fast() -> Bool { Double(best) >= Self.slowShare * Double(control.best) }
+        func again() throws -> Bool {
+            guard let rate = try time(current, stretch) else { return false }
+            best = max(best, rate)
+            pass?.scan?.rates[index] = best
+            return true
+        }
+        if fast() { return .fast }
+        guard try again() else { return .stopped }
+        if fast() { return .fast }
+        guard let now = try sound() else { return .stopped }
+        guard now else { return .unknown }
+        guard try again() else { return .stopped }
+        return fast() ? .fast : .slow
+    }
+
+    /// MB/s of reading a stretch now; nil when a request arrived meanwhile.
+    private func time(_ current: Pass, _ stretch: Stretch) throws -> Int? {
+        let path = current.files[stretch.file].path
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw EngineError("Cannot open \(path): \(String(cString: strerror(errno)))") }
+        defer { Darwin.close(fd) }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        return try time(fd, path, stretch.offset, stretch.length).map { hooks.speed?(path, stretch.offset) ?? $0 }
+    }
+    /// The same of the control, written first when it is new or worn.
+    private func time(_ control: Control) throws -> Int? {
+        if control.looked % Control.looks == 0 {
+            let bytes = room().each[0]
+            for offset in stride(from: 0, to: hooks.stretch, by: bytes.count) {
+                guard host.idle(), !stopped else { return nil }
+                arc4random_buf(bytes.baseAddress!, bytes.count)  // a drive may compress anything else
+                guard ModelRefresh.write(control.fd, bytes, at: offset) else {
+                    throw EngineError("Writing \(control.path) failed: \(String(cString: strerror(errno)))")
+                }
+            }
+            guard ModelRefresh.flush(control.fd) else {
+                throw EngineError("Flushing \(control.path) failed: \(String(cString: strerror(errno)))")
+            }
+        }
+        guard let rate = try time(control.fd, control.path, 0, hooks.stretch) else { return nil }
+        control.looked += 1
+        return hooks.speed?(nil, 0) ?? rate
+    }
+    private func time(_ fd: Int32, _ path: String, _ offset: Int64, _ length: Int64) throws -> Int? {
+        nonisolated(unsafe) let room = room().each
+        let next = Atomic<Int64>(offset)
+        let interrupted = Atomic<Bool>(false)
+        let failed = Atomic<Int32>(0)
+        let started = DispatchTime.now().uptimeNanoseconds
+        DispatchQueue.concurrentPerform(iterations: room.count) { reader in
+            while !interrupted.load(ordering: .relaxed), failed.load(ordering: .relaxed) == 0 {
+                let at = next.add(Int64(room[reader].count), ordering: .relaxed).oldValue
+                guard at < offset + length else { return }
+                guard host.idle(), !stopped else { return interrupted.store(true, ordering: .relaxed) }
+                let bytes = UnsafeMutableRawBufferPointer(
+                    rebasing: room[reader][..<Int(min(Int64(room[reader].count), offset + length - at))])
+                errno = 0
+                if !ModelRefresh.read(fd, bytes, at: at) { failed.store(errno == 0 ? EIO : errno, ordering: .relaxed) }
+            }
+        }
+        let code = failed.load(ordering: .relaxed)
+        guard code == 0 else { throw EngineError("Reading \(path) failed: \(String(cString: strerror(code)))") }
+        guard !interrupted.load(ordering: .relaxed) else { return nil }
+        return Int(Double(length) * 1e3 / Double(max(1, DispatchTime.now().uptimeNanoseconds - started)))
+    }
+    private func room() -> Buffers {
+        let room = buffers ?? Buffers()
+        buffers = room
+        return room
+    }
+
+    /// The slice of a slow stretch after the `done` bytes of it that are rewritten.
+    private func rewrite(_ current: Pass, _ stretch: Stretch, _ done: Int64) throws -> Step {
+        let file = current.files[stretch.file]
+        let path = file.path
+        guard let open, open.path == path else {
             self.open = nil
+            let opened: Open
+            if let reference = ModelRefresh.Reference.load(path, stamp: file.stamp, data: data) {
+                opened = try Open(path, reference)
+            } else {
+                let reading = try reader ?? ModelRefresh.ReferenceReader(path, width: 1)
+                reader = reading
+                guard try !reading.next() else { return .moved }
+                opened = try Open(path, reading.finish(stamp: file.stamp, data: data, known: known))
+                reader = nil
+            }
+            if opened.reference.publisher == nil { pass?.recorded = min(current.recorded ?? .distantFuture, opened.reference.date) }
+            self.open = opened
+            return .moved
         }
+        let offset = stretch.offset + done
+        let length = Int(min(Int64(ModelRefresh.Reference.sliceBytes), stretch.length - done))
+        let bytes = UnsafeMutableRawBufferPointer(rebasing: open.bytes[..<length])
+        guard ModelRefresh.read(open.fd, bytes, at: offset) else {
+            throw EngineError("Reading \(path) failed: \(String(cString: strerror(errno)))")
+        }
+        guard open.reference.holds(UnsafeRawBufferPointer(bytes), at: offset) else { throw open.reference.mismatch }
+        guard !Self.openElsewhere(try unchanged(file, open.fd)) else { return .waits(30) }
+        try KeptSlice(stamp: file.stamp, offset: offset, length: length, sha256: ModelRefresh.digest(bytes)).save(path, bytes)
+        if hooks.crash?(false, offset) == true { return .crashed }
+        var problem: String?
+        var restored = false
+        var crashed = false
+        let ran: Bool
+        do {
+            ran = try host.whileIdle {
+                try unchanged(file, open.fd)
+                hooks.write?(path, offset, bytes)
+                Self.left.withLock { left in
+                    if !ModelRefresh.write(open.fd, bytes, at: offset) {
+                        problem = "Writing \(path) failed: \(String(cString: strerror(errno)))"
+                    }
+                    if hooks.crash?(true, offset) == true {
+                        crashed = true
+                        return
+                    }
+                    restored = ModelRefresh.restore(open.fd, file.stamp.modified)
+                    if let now = Self.identity(open.fd) { left[[now.device, now.inode]] = now }
+                }
+            }
+        } catch {
+            try KeptSlice.remove(path)  // nothing was written
+            throw error
+        }
+        if crashed { return .crashed }
+        guard ran else {
+            try KeptSlice.remove(path)
+            return .yielded
+        }
+        if !restored { problem = problem ?? "Cannot restore the modification time of \(path) (restart Origami: it does that first)" }
+        if problem == nil, !ModelRefresh.flush(open.fd) { problem = "Flushing \(path) failed: \(String(cString: strerror(errno)))" }
+        let back = UnsafeMutableRawBufferPointer(rebasing: open.back[..<length])
+        guard ModelRefresh.read(open.fd, back, at: offset), open.reference.holds(UnsafeRawBufferPointer(back), at: offset) else {
+            // The kept slice stays, for the next start's `recover`; until then nothing may be answered from these bytes.
+            let why =
+                (problem.map { $0 + ". " } ?? "")
+                + "A part of \(path) did not read back as it was written. Origami stopped reading the model's files; restart it, and it"
+                + " repairs that part from the copy it kept, or says that the file must be downloaded again"
+            ModelDrive.condemn(why)
+            throw EngineError(why, code: "idle_refresh_damage")
+        }
+        if let problem {
+            if restored { try KeptSlice.remove(path) }
+            throw EngineError(problem)
+        }
+        try KeptSlice.remove(path)
+        pass?.scan?.rewritten = done + Int64(length)
+        pass?.scan?.wrote += Int64(length)
+        if done + Int64(length) == stretch.length { pass?.scan?.rates[current.scan?.judged ?? 0] = 0 }  // timed anew
+        unsaved += Int64(length)
         if unsaved >= Self.savedEvery { try save() }
         return .moved
     }

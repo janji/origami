@@ -5,8 +5,7 @@ import Foundation
 /// level is a set of knobs; a model may run a level with other knobs (`offered(by:)`, DeepSeek's), and users see the
 /// name on that model's ladder (`name(_:)`). Each knob is also settable alone (`origami config set
 /// experts_per_token 6` and so on). The knobs are plain values so any family backend can read them and apply those it
-/// supports; Qwen applies the expert knobs in its fused decode (`SerialExecutor`) and
-/// `confidentAbove` between decode steps (`GenerationDriver`).
+/// supports.
 ///
 /// The knobs act on decode rows only: a prompt is always read exactly, so saved prompt state is shared by every level,
 /// and decode rows of a non-exact level carry their own timeline epoch (`timelineEpoch`), so an exact request never

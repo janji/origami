@@ -36,24 +36,27 @@ def lowbit_gguf(path, typ, n):
 
 with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
     root = pathlib.Path(temporary).resolve(); data = root / 'data'; data.mkdir()
-    models = [data / 'models' / name for name in ('first', 'second')]
-    for model in models:
-        model.mkdir(parents=True); (model / 'config.json').write_text('{}'); (model / 'weights.bin').write_bytes(b'model fixture')
+    models = [data / 'models' / name / (name + '.gguf') for name in ('first', 'second')]
+    for model in models: lowbit_gguf(model, 8, 4)
     registry = data / 'models.json'
-    variant = data / 'models' / 'second-q2'; variant.mkdir(); (variant / 'config.json').write_text('{}')
-    registry.write_text(json.dumps({'models': [{'name': model.name, 'path': str(model), 'manifest': {'fingerprint': ('a' if model.name == 'first' else 'b') * 64}} for model in models]
-        + [{'name': 'second-q2', 'path': str(variant), 'base': 'second', 'experts': str(variant / 'experts.gguf')}]}))
+    lowbit_gguf(root / 'second-q2' / 'experts.gguf', 10, 4)
+    registry.write_text(json.dumps({'models': [{'name': model.stem, 'path': str(model), 'family': 'glm'} for model in models]
+        + [{'name': 'second-q2', 'path': str(models[1]), 'family': 'glm', 'base': 'second', 'experts': str(root / 'second-q2' / 'experts.gguf')}]}))
     store = data / 'store'; payload = store / ('first-' + 'a' * 12); payload.mkdir(parents=True)
     for stem in ('pack', 'pack-3bit', 'mirror'):
         (payload / (stem + '.bin')).write_bytes((stem + ' fixture').encode())
         (payload / (stem + '.json')).write_text(json.dumps({'format': 'origami-store-v1', 'expert_file': stem + '.bin'}))
-    (payload / 'hot').mkdir(); (payload / 'hot' / 'index.json').write_text('{}')
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'sampling': 'custom', 'temperature': 1.1, 'stopped': True, 'models_dirs': '[]', 'port': port}))
     config.chmod(0o600)
     env = {k:v for k,v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
+    def key_of(model):
+        shown = subprocess.run([binary, 'status', '--config', str(config), '--model', str(model), '--json'], env=env, stdout=subprocess.PIPE, text=True).stdout
+        return json.loads(shown)['model']['key']
+    keys = [key_of(model) for model in models]
+    first_hot = store / ('family-' + keys[0]) / 'hot'; first_hot.mkdir(parents=True); (first_hot / 'index.json').write_text('{}')
     env['ORIGAMI_TEST_MOVE_PAUSE'] = str(root / 'move-pause')  # pauses a copying move only while that file exists
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
@@ -212,9 +215,9 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         check(code == 409 and code2 == 200 and [p['name'] for p in renamed['presets']] == ['Other', 'Short']
               and renamed['presets'][1]['values']['context'] == '16k', 'a rename keeps the values and refuses a name in use')
         # A hand-edited preset never changes who reaches Origami, and one whose model was removed is refused.
-        presets.write_text(json.dumps(dict(json.loads(presets.read_text()), Open={'model': 'first', 'context': '8k', 'listen': 'lan'}, Gone={'model': 'removed'})))
+        presets.write_text(json.dumps(dict(json.loads(presets.read_text()), Open={'model': 'first', 'context': '8k', 'listen': 'lan', 'memory_auto_measure': 'true'}, Gone={'model': 'removed'})))
         code, _ = call('v1/presets/Open', {}, state()['revision'])
-        check(code == 200 and 'listen' not in json.loads(config.read_text()) and state()['saved_settings']['context']['value'] == '8k',
+        check(code == 200 and not {'listen', 'memory_auto_measure'} & set(json.loads(config.read_text())) and state()['saved_settings']['context']['value'] == '8k',
               "using a preset writes only a preset's own keys")
         code, refusal = call('v1/presets/Gone', {}, state()['revision'])
         check(code == 409 and 'no longer added' in refusal['error']['message'] and state()['configured_model'] == 'first', "a preset whose model is gone is refused")
@@ -229,29 +232,58 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         code, _ = call('v1/config', {'models_dirs': '["relative/path"]'})
         check(code == 400, 'relative host paths are rejected')
         listing = items(); copies = [x for x in listing if x['role'] in ('pack', 'hot copy')]
-        retired = [x for x in copies if x['path'].endswith('pack-3bit.json')]
+        retired = [x for x in copies if x['path'].startswith(str(payload))]
         copies = [x for x in copies if x not in retired]
-        check(len(retired) == 1 and retired[0]['unused'] and 'move' not in retired[0]['actions'] and 'earlier Origami' in retired[0]['note'],
-              'a 3-bit pack an earlier version made is listed as unused, never moved')
-        check(len(copies) == 3 and all('move' in x['actions'] for x in copies) and any(x['path'].endswith('/hot') for x in copies)
-              and any(x['path'].endswith('mirror.json') and x['note'].startswith('offline mirror') for x in copies), 'full and hot copies (and a 3.0 mirror) are separate movable items')
+        check(len(retired) == 3 and all(x['unused'] and 'move' not in x['actions'] and 'earlier Origami' in x['note'] for x in retired),
+              'the packs and the mirror an earlier version made are listed as unused, never moved: ' + repr(retired))
+        check([x['path'] for x in copies] == [str(first_hot)] and 'move' in copies[0]['actions'], "the model's hot copy is a movable item of its own: " + repr(copies))
         destination = data / 'destination'; destination.mkdir()
         hot = next(x for x in copies if x['role'] == 'hot copy')
         code, preview = call('v1/storage/plan', {'kind': 'move', 'path': hot['path'], 'to': str(destination)})
         check(code == 200 and preview['copy_bytes'] == 0, 'same-volume move preview needs no duplicate disk space')
         job({'kind': 'move', 'path': hot['path'], 'to': str(destination), 'revision': preview['revision']})
-        moved = destination / payload.name / 'mirror.json'
-        check(moved.exists() and not pathlib.Path(hot['path']).exists() and (payload / 'pack.bin').exists(), 'moving a hot copy preserves sibling full copies')
+        moved = destination / ('family-' + keys[0]) / 'hot'
+        check((moved / 'index.json').exists() and not first_hot.exists() and (payload / 'pack.bin').exists(), 'moving a hot copy leaves the other files alone')
         check(state()['saved_settings']['hot_copy_dir']['value'] == str(destination), 'cache placement follows the move')
         job({'kind': 'delete', 'path': str(moved)})
         check(not moved.exists() and state()['saved_settings']['hot_copy']['value'] == 'off', 'explicit hot-copy deletion disables automatic regeneration')
-        # Further hot copy places (`hot_copy_more`), saved from the card as the full list of places after the first.
+        # The same for a copy in the default place, the data folder's `family/<key>/hot`; one left there once hot_copy_dir names another folder changes nothing.
+        chosen, listed = config.read_text(), registry.read_text(); default_hot = data / 'family' / keys[0] / 'hot'
+        def default_copy(**settings):
+            unset = lambda d: {k: v for k, v in d.items() if k not in ('hot_copy', 'hot_copy_dir')}
+            config.write_text(json.dumps(dict(unset(json.loads(chosen)), **settings)))
+            registry.write_text(json.dumps({'models': [unset(m) for m in json.loads(listed)['models']]}))
+            default_hot.mkdir(parents=True); (default_hot / 'index.json').write_text('{}')
+        default_copy(); from_default = data / 'from-default'; from_default.mkdir()
+        job({'kind': 'move', 'path': str(default_hot), 'to': str(from_default)})
+        check((from_default / moved.parent.name / 'hot' / 'index.json').exists() and state()['saved_settings']['hot_copy_dir']['value'] == str(from_default),
+              'moving a copy out of the default place sets hot_copy_dir')
+        default_copy(hot_copy_dir=str(from_default)); job({'kind': 'delete', 'path': str(default_hot)})
+        check(state()['saved_settings']['hot_copy']['value'] != 'off', 'deleting a copy left in the default place keeps the one in use on')
+        default_copy(); job({'kind': 'delete', 'path': str(default_hot)})
+        check(not default_hot.exists() and state()['saved_settings']['hot_copy']['value'] == 'off', 'deleting a copy in the default place disables automatic regeneration')
+        shutil.rmtree(from_default); shutil.rmtree(default_hot.parent); config.write_text(chosen); registry.write_text(listed)
+        # Further hot copy places (`hot_copy_more`), saved from the card as the full list of places after the first. Every
+        # folder here is on one drive, and none may be the model's: a model on a drive not connected stands in.
         place = data / 'second-place'
+        code, saved = call('v1/hot-copy', {'places': [{'folder': str(place), 'size': '40GB'}]}, state()['revision'])
+        check(code == 409 and "model's own drive" in saved['error']['message'], "a further place on the model's own drive is refused")
+        def configured(name):
+            listed = json.loads(registry.read_text())
+            listed['models'] = [m for m in listed['models'] if m['name'] != 'away'] + ([{'name': 'away', 'path': '/Volumes/origami-check-absent/away.gguf', 'family': 'glm'}] if name == 'away' else [])
+            registry.write_text(json.dumps(listed)); config.write_text(json.dumps(dict(json.loads(config.read_text()), model=name)))
+        def places_of(name, places=None):
+            listed = json.loads(registry.read_text()); entry = next(m for m in listed['models'] if m['name'] == name)
+            entry.pop('hot_copy_more', None)
+            if places: entry['hot_copy_more'] = json.dumps(places)
+            registry.write_text(json.dumps(listed))
+        configured('away')
         code, saved = call('v1/hot-copy', {'places': [{'folder': str(place), 'size': '40GB'}]}, state()['revision'])
         check(code == 200 and saved['saved'] == ['hot_copy_more'] and state()['saved_settings']['hot_copy_more']['value'] == str(place) + '=40.0 GB',
               'a further hot copy place is saved with its own cap')
+        configured('first'); places_of('first', [{'folder': str(place), 'size': 40000000000}])
         # A copy in that further place: Move moves that place and Delete turns that place off; the first place is untouched.
-        further = place / ('first-' + 'a' * 12) / 'hot'; further.mkdir(parents=True); (further / 'index.json').write_text('{}')
+        further = place / ('family-' + keys[0]) / 'hot'; further.mkdir(parents=True); (further / 'index.json').write_text('{}')
         elsewhere = data / 'place-moved'; elsewhere.mkdir()
         first_place = {k: state()['saved_settings'][k]['value'] for k in ('hot_copy', 'hot_copy_dir')}
         job({'kind': 'move', 'path': str(further), 'to': str(elsewhere)})
@@ -267,23 +299,21 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
             entry = next(m for m in json.loads(registry.read_text())['models'] if m['name'] == 'second')
             return json.loads(entry['hot_copy_more'])
         own, own_moved = data / 'second-own', data / 'second-moved'; own_moved.mkdir()
-        listed = json.loads(registry.read_text())
-        next(m for m in listed['models'] if m['name'] == 'second')['hot_copy_more'] = json.dumps([{'folder': str(own), 'size': 30000000000}])
-        registry.write_text(json.dumps(listed))
-        copy = own / ('second-' + 'b' * 12) / 'hot'; copy.mkdir(parents=True); (copy / 'index.json').write_text('{}')
+        places_of('second', [{'folder': str(own), 'size': 30000000000}])
+        copy = own / ('family-' + keys[1]) / 'hot'; copy.mkdir(parents=True); (copy / 'index.json').write_text('{}')
         job({'kind': 'move', 'path': str(copy), 'to': str(own_moved)})
         check(second_places() == [{'folder': str(own_moved), 'size': 30000000000}] and state()['saved_settings']['hot_copy_more']['value'] == str(elsewhere) + '=off',
               "moving another model's copy moves that model's own place: " + repr(second_places()))
         job({'kind': 'delete', 'path': str(own_moved / copy.parent.name / 'hot')})
         check(second_places() == [{'folder': str(own_moved), 'size': 0}] and state()['saved_settings']['hot_copy_more']['value'] == str(elsewhere) + '=off',
               "deleting another model's copy turns that model's own place off: " + repr(second_places()))
-        listed = json.loads(registry.read_text()); next(m for m in listed['models'] if m['name'] == 'second').pop('hot_copy_more')
-        registry.write_text(json.dumps(listed))
+        places_of('second'); places_of('first'); configured('away')
         code, saved = call('v1/hot-copy', {'places': [{'folder': str(place), 'size': '40GB'}]}, state()['revision'])
         code, saved = call('v1/hot-copy', {'places': [{'folder': str(place)}, {'folder': str(data / 'third')}]}, state()['revision'])
         check(code == 409 and 'same drive' in saved['error']['message'], 'a second place on one drive is refused')
         code, saved = call('v1/hot-copy', {'places': []}, state()['revision'])
         check(code == 200 and state()['saved_settings']['hot_copy_more']['value'] == '(none)', 'removing every further place')
+        configured('first')
         # The size slider sends a size in GB to a tenth (a share of the experts is converted on the page): saved as bytes.
         sizes = {}
         for size in ('18.5GB', 'auto', '40GB', 'off'):
@@ -294,9 +324,10 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         script = re.search(r'<script>\n([\s\S]*?)</script>', urllib.request.urlopen(base + 'dashboard').read().decode()).group(1)
         check(all(field in script for field in ('popularity', 'room_bytes', 'counted_uses', 'held_bytes', 'tokens')), 'the page reads the hot copy row\'s popularity and each drive\'s room')
         target = data / 'relocated-models'; target.mkdir()
+        weights = models[0].read_bytes()
         job({'kind': 'move', 'path': str(models[0]), 'to': str(target)})
-        check((target / 'first' / 'weights.bin').read_bytes() == b'model fixture', 'model move preserves contents and updates its registered path')
-        check(json.loads(registry.read_text())['models'][0]['path'] == str(target / 'first'), 'registry points to the verified destination')
+        check((target / 'first.gguf').read_bytes() == weights, 'model move preserves contents and updates its registered path')
+        check(json.loads(registry.read_text())['models'][0]['path'] == str(target / 'first.gguf'), 'registry points to the verified destination')
         # A moved GLM model keeps what is keyed on its identity (path, file and dates): its counts, its hot copy and its
         # tuning go to the new key; a stop between "committed" and the journal's end is finished by Recover.
         kept_models = registry.read_bytes()
@@ -343,11 +374,11 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
               and not list((data / 'moves').glob('*.json')), 'a failed move puts the copy back and leaves no journal: ' + repr(failed.get('error')))
         shutil.rmtree(data / 'family'); (data / 'tuning.json').unlink()
         registry.write_bytes(kept_models); call('v1/config', {'models_dirs': '[]'})
-        # A Qwen variant's generated folder is links to its base's files: no Move. Any folder linking into another
+        # A Qwen variant's generated folder (an earlier version's) is links to its base's files: no Move. Any folder linking into another
         # item's files is refused a move, which would copy them whole.
         kept_models = registry.read_bytes()
-        vq = data / 'variants' / 'vq'; vq.mkdir(parents=True); (vq / 'config.json').write_text('{}'); (vq / 'weights.bin').symlink_to(models[1] / 'weights.bin')
-        linky = data / 'models' / 'linky'; linky.mkdir(); (linky / 'config.json').write_text('{}'); (linky / 'weights.bin').symlink_to(models[1] / 'weights.bin')
+        vq = data / 'variants' / 'vq'; vq.mkdir(parents=True); (vq / 'config.json').write_text('{}'); (vq / 'weights.bin').symlink_to(models[1])
+        linky = data / 'models' / 'linky'; linky.mkdir(); (linky / 'config.json').write_text('{}'); (linky / 'weights.bin').symlink_to(models[1])
         listed = json.loads(kept_models)['models']
         registry.write_text(json.dumps({'models': listed + [{'name': 'vq', 'path': str(vq), 'base': 'second'}, {'name': 'linky', 'path': str(linky)}]}))
         at = {x.get('model'): x for x in items() if x['role'] == 'model'}
@@ -356,7 +387,7 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         check(code == 409 and 'links to' in refusal['error']['message'] and not (target / 'linky').exists(),
               "a folder linking into another model's files is not moved")
         job({'kind': 'forget', 'path': str(vq)})
-        check(not vq.exists() and (models[1] / 'weights.bin').read_bytes() and linky.exists(),
+        check(not vq.exists() and models[1].read_bytes() and linky.exists(),
               "unlisting a variant removes its generated folder of links, not the files they point to")
         registry.write_bytes(kept_models)
         # A move that copies (a folder holding a link is copied, not renamed) and whose source file is written during the
@@ -392,80 +423,35 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         try: job({'kind':'recover','id':ident})
         except AssertionError: pass
         check(original.exists() and copied.exists() and (recovery / (ident+'.json')).exists(), 'recovery preserves both locations when verification fails')
-        job({'kind':'forget','path':str(target/'first')})
-        check((target/'first').exists() and not any(x['name']=='first' for x in json.loads(registry.read_text())['models']), 'unlisting keeps model files on disk')
-        # A model whose experts are read from GGUF files outside its folder is as large as what it reads of them (the banks
-        # its manifest records), and Delete names the files that go and the one another model reads too, which stays.
-        kept_models = registry.read_bytes()
-        outside = root / 'ista'; outside.mkdir()
-        mine_gguf, theirs_gguf = outside / 'mine.gguf', outside / 'theirs.gguf'
-        for f in (mine_gguf, theirs_gguf): f.write_bytes(bytes(5000))
-        def experts_manifest(files):
-            return json.dumps({'format': 'origami-gguf-experts-v1', 'experts': 4, 'files': [{'path': str(f), 'size': 5000} for f in files],
-                               'layers': [{p: {'path': str(f), 'expert_bytes': 100} for p in ('gate', 'up', 'down')} for f in files]})
-        standalone = data / 'models' / 'standalone'; standalone.mkdir(); (standalone / 'config.json').write_text('{}')
-        (standalone / 'model.safetensors').write_bytes(bytes(1000)); (standalone / 'gguf-experts.json').write_text(experts_manifest([mine_gguf, theirs_gguf]))
-        reader = data / 'models' / 'reader'; reader.mkdir(); (reader / 'config.json').write_text('{}')
-        (reader / 'gguf-experts.json').write_text(experts_manifest([theirs_gguf]))
-        folder_bytes = sum(f.stat().st_size for f in standalone.iterdir())
-        registry.write_text(json.dumps({'models': json.loads(kept_models)['models'] + [
-            {'name': 'standalone', 'path': str(standalone), 'manifest': {'bytes': folder_bytes}}, {'name': 'reader', 'path': str(reader)}]}))
-        item = next(i for i in items() if i['role'] == 'model' and i.get('model') == 'standalone')
-        check(item['bytes'] == folder_bytes + 2400 and item['experts_from'] == [str(mine_gguf), str(theirs_gguf)],
-              'a model whose experts are read from GGUFs outside its folder counts the part it reads of them: ' + repr(item['bytes']))
-        until = time.time() + 10
-        while True:
-            listed = {e['id']: e['origami'] for e in call('v1/models?all')[1]['data'] if e.get('origami')}
-            if listed['standalone']['bytes'] != folder_bytes or time.time() > until: break
-            time.sleep(.1)
-        check(listed['standalone']['bytes'] == folder_bytes + 2400, 'and so does its size in the model listing: ' + repr(listed['standalone']['bytes']))
-        code, plan = call('v1/storage/plan', {'kind': 'delete', 'path': str(standalone)})
-        check(code == 200 and plan['deletes'] == [str(standalone), str(mine_gguf)] and plan['keeps'] == [{'path': str(theirs_gguf), 'why': 'reader reads it too'}],
-              'its Delete names the files that go and the experts file another model reads, which stays: ' + repr(plan))
-        job({'kind': 'delete', 'path': str(standalone)})
-        check(not standalone.exists() and not mine_gguf.exists() and theirs_gguf.exists(), 'and deletes those, keeping that one')
-        # The GGUF a registered folder reads its experts from is that model's file: the search for models on this Mac
-        # lists it while no model reads it, and no longer once one does.
-        read_gguf = outside / 'read.gguf'; lowbit_gguf(read_gguf, 8, 4)
-        call('v1/config', {'models_dirs': json.dumps([str(outside)])})
-        def found_read():
-            for _ in range(20):  # a search under way answers with the last one
-                code, body = call('v1/models/found?fresh')
-                if not body.get('searching'): break
-                time.sleep(.5)
-            return any(m['path'] == str(read_gguf) for m in body['models'])
-        check(found_read(), 'a GGUF no model reads is found on this Mac')
-        (reader / 'gguf-experts.json').write_text(experts_manifest([theirs_gguf, read_gguf]))
-        check(not found_read(), 'a GGUF a registered model reads its experts from is not offered as a model to add')
-        shutil.rmtree(reader); shutil.rmtree(outside); registry.write_bytes(kept_models)
+        job({'kind':'forget','path':str(target/'first.gguf')})
+        check((target/'first.gguf').exists() and not any(x['name']=='first' for x in json.loads(registry.read_text())['models']), 'unlisting keeps model files on disk')
         # A replaced model's files say whose they are: a row of no registered model names it by its last name, marked
-        # replaced, with the date; a file older than that record by its fingerprint; unlisting a model keeps its name.
+        # replaced, with the date; a file older than that record by its key; unlisting a model keeps its name.
         kept_models, kept_config = registry.read_bytes(), config.read_text()
         config.write_text(json.dumps(dict(json.loads(kept_config), model='newer')))
-        newer = data / 'models' / 'newer'; newer.mkdir(); (newer / 'config.json').write_text('{}')
+        newer = data / 'models' / 'newer' / 'newer.gguf'; lowbit_gguf(newer, 8, 4); newer_key = key_of(newer)
         registry.write_text(json.dumps({'models': json.loads(kept_models)['models'] + [
-            {'name': 'newer', 'path': str(newer), 'manifest': {'fingerprint': 'e' * 64}}]}))
+            {'name': 'newer', 'path': str(newer), 'family': 'glm'}]}))
         former = data / 'former-models.json'
-        former.write_text(json.dumps({'d' * 12: {'name': 'older', 'replaced_by': 'newer', 'at': '2026-11-26'}}))
-        copies = [store / (stem + '-' + mark * 12) for stem, mark in (('older', 'd'), ('gone', 'f'), ('newer', 'e'))]
+        former.write_text(json.dumps({'d' * 16: {'name': 'older', 'replaced_by': 'newer', 'at': '2026-11-26'}}))
+        copies = [store / ('family-' + key) for key in ('d' * 16, 'f' * 16, newer_key)]
         for copy in copies: (copy / 'hot').mkdir(parents=True); (copy / 'hot' / 'index.json').write_text('{}')
-        group = data / 'prompt-cache' / ('d' * 12 + '-32768'); (group / ('1' * 16)).mkdir(parents=True)
-        (group / ('1' * 16) / 'index.json').write_text(json.dumps({'entries': {'one': {}, 'two': {}}}))
+        group = data / 'prompt-cache' / ('1' * 16); group.mkdir(parents=True)
+        (group / 'origami-epoch.json').write_text(json.dumps({'model': 'older', 'family_key': 'd' * 16, 'context': 32768, 'version': '3.6.0', 'build': '0' * 16}))
+        (group / 'index.json').write_text(json.dumps({'entries': {'one': {}, 'two': {}}}))
         def hot_of(copy): return next(i for i in items() if i['path'] == str(copy / 'hot'))
         builds = {b['path']: b for b in call('v1/storage')[1]['saved_prompts']}
         check('model' not in hot_of(copies[0]) and hot_of(copies[0]).get('owner') == 'older (replaced by newer 2026-11-26)'
-              and builds[str(group / ('1' * 16))].get('owner') == 'older (replaced by newer 2026-11-26)'
-              and hot_of(copies[1]).get('owner') == 'from a model no longer registered · ' + 'f' * 12 and hot_of(copies[2]).get('model') == 'newer',
-              "a replaced model's hot copy and saved prompts name it, marked replaced, and a file older than that record its fingerprint: "
-              + repr([hot_of(c).get('owner') or hot_of(c).get('model') for c in copies] + [builds.get(str(group / ('1' * 16)))]))
+              and builds[str(group)].get('owner') == 'older (replaced by newer 2026-11-26)'
+              and hot_of(copies[1]).get('owner') == 'from a model no longer registered · ' + 'f' * 16 and hot_of(copies[2]).get('model') == 'newer',
+              "a replaced model's hot copy and saved prompts name it, marked replaced, and a file older than that record its key: "
+              + repr([hot_of(c).get('owner') or hot_of(c).get('model') for c in copies] + [builds.get(str(group))]))
         job({'kind': 'forget', 'path': str(newer)})
         today = time.strftime('%Y-%m-%d', time.gmtime())
-        check(json.loads(former.read_text())['e' * 12] == {'name': 'newer', 'at': today} and hot_of(copies[2]).get('owner') == 'newer (removed ' + today + ')',
+        check(json.loads(former.read_text())[newer_key] == {'name': 'newer', 'at': today} and hot_of(copies[2]).get('owner') == 'newer (removed ' + today + ')',
               'unlisting a model keeps its last name for the files it leaves: ' + repr(hot_of(copies[2]).get('owner')))
-        for folder in copies + [group, newer]: shutil.rmtree(folder)
+        for folder in copies + [group, newer.parent]: shutil.rmtree(folder)
         former.unlink(); registry.write_bytes(kept_models); config.write_text(kept_config)
-        code, _ = call('v1/config', {'memory_auto_measure': 'true'}, state()['revision'])
-        check(code == 200 and state()['saved_settings']['memory_auto_measure']['value'] == 'true', "the Memory line's switch saves memory_auto_measure")
         check('starting ' not in (root/'server.log').read_text(), 'all checks ran without starting an inference process')
     except Exception:
         log.flush(); print((root/'server.log').read_text(), file=sys.stderr); raise
@@ -488,9 +474,9 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
 """
 with tempfile.TemporaryDirectory(prefix='origami-pending-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(WORKER); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -559,9 +545,9 @@ if not marker.exists():
     print('origami: the model drive is not readable yet', file=sys.stderr, flush=True); sys.exit(1)
 port = int(""", 1)
 with tempfile.TemporaryDirectory(prefix='origami-restart-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(FLAKY); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -601,9 +587,9 @@ if not marker.exists():
     except OSError as error: print(f'origami: Cannot listen on 127.0.0.1:{port} ({error.strerror}); is another server using it? Pick one with --port.', file=sys.stderr, flush=True); sys.exit(1)
 http.server.ThreadingHTTPServer(""", 1)
 with tempfile.TemporaryDirectory(prefix='origami-taken-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(TAKEN); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -636,11 +622,11 @@ with tempfile.TemporaryDirectory(prefix='origami-taken-') as temporary:
 with tempfile.TemporaryDirectory(prefix='origami-mount-') as temporary:
     root = pathlib.Path(temporary).resolve(); data = root / 'data'; data.mkdir()
     volume = 'OrigamiMountCheck' + uuid.uuid4().hex[:6]; point = pathlib.Path('/Volumes/' + volume)
-    (root / 'src' / 'first').mkdir(parents=True); (root / 'src' / 'first' / 'config.json').write_text('{}')
+    (root / 'src').mkdir(parents=True); (root / 'src' / 'first.gguf').write_bytes(b'GGUF')
     subprocess.run(['hdiutil', 'create', '-quiet', '-srcfolder', str(root / 'src'), '-volname', volume, '-fs', 'HFS+', '-format', 'UDRO', str(root / 'drive.dmg')], check=True, timeout=120)
     attach = lambda: subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', str(root / 'drive.dmg')], check=True, timeout=60)
     detach = lambda: subprocess.run(['hdiutil', 'detach', '-quiet', '-force', str(point)], timeout=60) if point.exists() else None
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(point / 'first'), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(point / 'first.gguf')}]}))
     worker = root / 'worker.py'; worker.write_text(WORKER); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -692,9 +678,9 @@ HISTORY = WORKER.replace("{'status': 'ready', 'queue': {'busy': False, 'queued':
              'prompt_tokens': 1000, 'cached_tokens': 900, 'completion_tokens': 200, 'ttft_s': 0.5, 'decode_tps': 8.0, 'stage_seconds': {'generation': 1.0}}
             for i in range(30)]}}""", 1).replace("import http.server, json, sys", "import http.server, json, os, sys", 1)
 with tempfile.TemporaryDirectory(prefix='origami-history-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(HISTORY); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -758,9 +744,9 @@ with tempfile.TemporaryDirectory(prefix='origami-front-') as temporary:
     root = pathlib.Path(temporary).resolve(); data = root / 'data'
     entries = []
     for name in ('first', 'second', 'broken', 'slow', 'slowbroken', 'crasher'):
-        folder = data / 'models' / name; folder.mkdir(parents=True); (folder / 'config.json').write_text('{}')
-        entries.append({'name': name, 'path': str(folder), 'manifest': {'fingerprint': 'a' * 64}})
-    entries.append({'name': 'unplugged', 'path': '/Volumes/origami-check-absent/unplugged', 'manifest': {'fingerprint': 'b' * 64}})
+        folder = data / 'models' / (name + '.gguf'); folder.parent.mkdir(parents=True, exist_ok=True); folder.write_bytes(b'GGUF')
+        entries.append({'name': name, 'path': str(folder)})
+    entries.append({'name': 'unplugged', 'path': '/Volumes/origami-check-absent/unplugged.gguf'})
     (data / 'models.json').write_text(json.dumps({'models': entries}))
     worker = root / 'worker.py'; worker.write_text(FRONT); worker.chmod(0o755)
     with socket.socket() as sock:
@@ -943,17 +929,18 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
 """
 with tempfile.TemporaryDirectory(prefix='origami-memory-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(MEMORY); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
+    # memory_auto_measure, removed in 3.6.1, still saved: the server starts all the same.
     config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port, 'memory_auto_measure': True}))
     config.chmod(0o600)
     env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
-    env['ORIGAMI_TEST_WORKER'] = str(worker); env['ORIGAMI_AUTO_MEASURE_IDLE'] = '1'
+    env['ORIGAMI_TEST_WORKER'] = str(worker)
     log = open(root / 'server.log', 'w+')
     process = subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
     base = f'http://127.0.0.1:{port}/'
@@ -963,9 +950,6 @@ with tempfile.TemporaryDirectory(prefix='origami-memory-') as temporary:
         try:
             with urllib.request.urlopen(request, timeout=60) as response: return response.status, response.read()
         except urllib.error.HTTPError as error: return error.code, error.read()
-    def line():
-        try: return json.loads((data / 'tuning.json').read_text())['entries']['memory-auto@first@32768'].get('line')
-        except (OSError, ValueError, KeyError): return None
     def trial_loaded(seconds=60):
         until = time.time() + seconds
         while time.time() < until:
@@ -975,23 +959,19 @@ with tempfile.TemporaryDirectory(prefix='origami-memory-') as temporary:
     def job_state(): return (json.loads(call('v1/jobs')[1])['job'] or {}).get('state')
     def running_trial(): return json.loads(call('v1/status')[1]).get('trial')
     try:
-        # J71: an automatic search, cancelled during a trial: the line says it restores during the closing reload, and the
-        # final state after it; never "measuring" once it has ended.
-        check(trial_loaded(), 'an idle server starts the memory search by itself and loads a trial limit')
+        # J71: a search cancelled during a trial: the saved limit is loaded again before the job is reported ended.
+        def search():
+            try: return call('v1/jobs', {'kind': 'tune', 'mode': 'memory'})[0]
+            except OSError: return None  # not listening yet
+        until = time.time() + 60
+        while search() != 202 and time.time() < until: time.sleep(.2)
+        check(trial_loaded(), 'a memory search loads a trial limit')
         time.sleep(.5)
         call('v1/jobs', method='DELETE')
-        seen, until = [], time.time() + 40
-        while time.time() < until:
-            now = line()
-            if not seen or seen[-1] != now: seen.append(now)
-            if job_state() != 'running' and now and 'restoring' not in now and now != 'memory: measuring automatically while idle; a request stops it': break
-            time.sleep(.02)
-        after = seen[seen.index(next(l for l in seen if l and 'restoring' in l)):] if any(l and 'restoring' in l for l in seen) else []
-        check(after and after[-1] == 'memory: automatic measurement stopped: cancelled; will try again tomorrow'
-              and not any('measuring automatically' in (l or '') for l in after) and running_trial() is False,
-              'Cancel: "cancelled; restoring your saved limit" during the reload, then the final line, at the saved limit: ' + repr(seen))
+        until = time.time() + 40
+        while 'finding the fastest memory limit: cancelled' not in (root / 'server.log').read_text() and time.time() < until: time.sleep(.05)
+        check(job_state() == 'cancelled' and running_trial() is False, 'a cancelled memory search ends at the saved limit: ' + repr((job_state(), running_trial())))
         # J55: an app's request during a trial is answered at the saved limit, after the trial ended; the search stops.
-        config.write_text(json.dumps(dict(json.loads(config.read_text()), memory_auto_measure=False)))
         code, _ = call('v1/jobs', {'kind': 'tune', 'mode': 'memory'})
         log.seek(0); log.truncate()
         check(code == 202 and trial_loaded(), 'a memory search from the dashboard loads a trial limit')
@@ -1048,8 +1028,8 @@ with tempfile.TemporaryDirectory(prefix='origami-drive-') as temporary:
         print('skip  the model drive going away (hdiutil cannot make an image here)')
     else:
         attach()
-        model = pathlib.Path('/Volumes/' + name + '/first'); model.mkdir(); (model / 'config.json').write_text('{}')
-        (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+        model = pathlib.Path('/Volumes/' + name + '/first.gguf'); model.write_bytes(b'GGUF')
+        (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
         worker = root / 'worker.py'; worker.write_text(WORKER); worker.chmod(0o755)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -1106,9 +1086,9 @@ SLOW = WORKER.replace("{'status': 'ready', 'queue': {'busy': False, 'queued': 0}
         {'role': 'hot', 'drive': 'internal drive', 'state': 'building', 'progress': {'done_bytes': 12000000000, 'total_bytes': 40000000000, 'seconds_left': 600}}]}}""", 1)
 assert SLOW != WORKER
 with tempfile.TemporaryDirectory(prefix='origami-slowed-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(SLOW); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
@@ -1159,30 +1139,32 @@ with tempfile.TemporaryDirectory(prefix='origami-slowed-') as temporary:
 # folder with a pinned conversation stays until its own tick.
 import fcntl
 with tempfile.TemporaryDirectory(prefix='origami-prune-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; lowbit_gguf(model, 8, 4)
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'family': 'glm'}]}))
     worker = root / 'worker.py'; worker.write_text(WORKER); worker.chmod(0o755)
-    context = root / 'context'; group = context / ('a' * 12 + '-32768')
+    context = root / 'context'
+    shown = subprocess.run([binary, 'status', '--data-dir', str(data), '--config', str(root / 'none.json'), '--model', str(model), '--json'], stdout=subprocess.PIPE, text=True).stdout
+    key = json.loads(shown)['model']['key']
     build = hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()[:16]
-    arithmetic = re.search(r'name: "qwen", value: "([0-9a-f]{64})"', (pathlib.Path(__file__).resolve().parent.parent / 'Sources/OrigamiEngine/Core/ArithmeticDigest.swift').read_text()).group(1)
+    arithmetic = re.search(r'name: "family", value: "([0-9a-f]{64})"', (pathlib.Path(__file__).resolve().parent.parent / 'Sources/OrigamiEngine/Core/ArithmeticDigest.swift').read_text()).group(1)
     identity = hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest() + ' Version %s (Build %s)' % tuple(
         subprocess.check_output(['sw_vers', flag], text=True).strip() for flag in ('-productVersion', '-buildVersion'))
-    def epoch(folder, marker_build=None, index=None):
+    def epoch(folder, marker_build=None, index=None, key=key):
         folder.mkdir(parents=True); (folder / 'entry-0').mkdir(); (folder / 'entry-0' / 'checkpoint.origami').write_bytes(b'x' * 4096)
         # This build's own marker also names it as the canary's fields do (`PromptCanary`): the arithmetic digest and the
         # executable on this macOS.
         mine = {'arithmetic': arithmetic, 'builds': [identity]} if marker_build == build else {}
-        if marker_build: (folder / 'origami-epoch.json').write_text(json.dumps({'model': 'first', 'context': 32768, 'version': '3.1.3', 'build': marker_build, **mine}))
+        if marker_build: (folder / 'origami-epoch.json').write_text(json.dumps({'model': 'first', 'family_key': key, 'context': 32768, 'version': '3.1.3', 'build': marker_build, **mine}))
         if index is not None: (folder / 'index.json').write_text(json.dumps(index))
         return folder
-    running = epoch(group / ('1' * 16), build, {'epoch': '1', 'entries': {'0': {'tokens': 600}}})
-    older = epoch(group / ('2' * 16), '0' * 16, {'epoch': '2', 'entries': {}})
-    unmarked = epoch(group / ('3' * 16))
-    pinned = epoch(group / ('4' * 16), '0' * 16, {'epoch': '4', 'entries': {'0': {'tokens': 600, 'pinned': True}}})
-    held = epoch(group / ('5' * 16), '0' * 16)
-    mine = epoch(group / ('6' * 16), build)
-    orphan = epoch(context / ('b' * 12 + '-32768') / ('7' * 16), build)
+    running = epoch(context / ('1' * 16), build, {'epoch': '1', 'entries': {'0': {'tokens': 600}}})
+    older = epoch(context / ('2' * 16), '0' * 16, {'epoch': '2', 'entries': {}})
+    unmarked = epoch(context / ('3' * 16))
+    pinned = epoch(context / ('4' * 16), '0' * 16, {'epoch': '4', 'entries': {'0': {'tokens': 600, 'pinned': True}}})
+    held = epoch(context / ('5' * 16), '0' * 16)
+    mine = epoch(context / ('6' * 16), build)
+    orphan = epoch(context / ('7' * 16), build, key='b' * 16)
+    replaced = epoch(context / ('a' * 12 + '-32768') / ('8' * 16), build)  # the Qwen engine's that 3.7.0 replaced
     # The running server's lock and a second server's.
     locks = [open(folder / '.lock', 'w') for folder in (running, held)]
     for lock in locks: fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1221,16 +1203,17 @@ with tempfile.TemporaryDirectory(prefix='origami-prune-') as temporary:
         states = {pathlib.Path(b['path']).name: (b['state'], b.get('reason')) for b in call('v1/storage')[1]['saved_prompts']}
         check(states == {'1' * 16: ('in_use', None), '2' * 16: ('unusable', 'made by another Origami build (version 3.1.3)'),
                          '3' * 16: ('unusable', 'made by an earlier Origami build'), '4' * 16: ('unusable', 'made by another Origami build (version 3.1.3)'),
-                         '5' * 16: ('in_use', None), '6' * 16: ('usable', None), '7' * 16: ('unusable', 'a model file no model uses')},
+                         '5' * 16: ('in_use', None), '6' * 16: ('usable', None), '7' * 16: ('unusable', 'a model file no model uses'),
+                         '8' * 16: ('unusable', 'saved by the Qwen engine of Origami 3.6 and earlier, which 3.7.0 replaced')},
               'with a model loaded, the storage map says which saved prompts are in use, usable by this build or unusable and why: ' + repr(states))
         code, refusal = call('v1/jobs', {'kind': 'prune', 'yes': []}, origin='http://elsewhere.example')
         check(code == 403 and refusal['error']['message'] == "Start jobs from this server's own page" and older.exists(), 'Remove unusable starts only from the page itself')
         code, plan = call('v1/storage/plan', {'kind': 'prune'})
         going = {pathlib.Path(b['path']).name: b['kept'] for b in plan['folders']}
-        check(code == 200 and going == {'2' * 16: [], '3' * 16: [], '4' * 16: ['a pinned prompt'], '7' * 16: []}, 'the preview lists the unusable folders, the pinned one with what it keeps: ' + repr(going))
+        check(code == 200 and going == {'2' * 16: [], '3' * 16: [], '4' * 16: ['a pinned prompt'], '7' * 16: [], '8' * 16: []}, 'the preview lists the unusable folders, the pinned one with what it keeps: ' + repr(going))
         done = job({'kind': 'prune', 'yes': [], 'revision': plan['revision']})
-        check(not older.exists() and not unmarked.exists() and not orphan.exists() and all(f.exists() for f in (running, held, mine, pinned))
-              and 'Kept ' + str(group.name) + '/' + '4' * 16 in done.get('message', ''),
+        check(not older.exists() and not unmarked.exists() and not orphan.exists() and not replaced.exists() and all(f.exists() for f in (running, held, mine, pinned))
+              and 'Kept ' + '4' * 16 in done.get('message', ''),
               'with the model loaded, older builds and a model file no model uses go; the running, a held, this build\'s and the pinned folder stay: ' + repr(done.get('message')))
         done = job({'kind': 'prune', 'yes': [str(pinned)], 'revision': plan['revision']})
         check(not pinned.exists() and running.exists() and held.exists() and (running / 'entry-0' / 'checkpoint.origami').exists(),
@@ -1249,9 +1232,9 @@ with tempfile.TemporaryDirectory(prefix='origami-prune-') as temporary:
 # While stopped, the dashboard's status polls and a monitor's health checks are answered 503 "stopped" every few seconds
 # (about 40,000 lines a day in the front's request records): not written. A request the stop refuses still is.
 with tempfile.TemporaryDirectory(prefix='origami-stopped-polls-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
     config = root / 'config.json'
@@ -1296,9 +1279,9 @@ with tempfile.TemporaryDirectory(prefix='origami-stopped-polls-') as temporary:
 STALLED = WORKER.replace("    def do_GET(self):", """    def do_GET(self):
         if pathlib.Path(os.environ['STALL_MARKER']).exists() and self.path.startswith('/v1/status'): time.sleep(60)""", 1).replace("import http.server", "import os, pathlib, time, http.server", 1)
 with tempfile.TemporaryDirectory(prefix='origami-stalled-') as temporary:
-    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first'; model.mkdir(parents=True)
-    (model / 'config.json').write_text('{}')
-    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model), 'manifest': {'fingerprint': 'a' * 64}}]}))
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; model = data / 'models' / 'first.gguf'; model.parent.mkdir(parents=True)
+    model.write_bytes(b'GGUF')
+    (data / 'models.json').write_text(json.dumps({'models': [{'name': 'first', 'path': str(model)}]}))
     worker = root / 'worker.py'; worker.write_text(STALLED); worker.chmod(0o755)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]

@@ -69,7 +69,7 @@ package final class HotCopy: @unchecked Sendable {
     /// After a read error no read touches the copy until then; the first read after it reopens the copy off its thread.
     private var disabledUntil: Date?, reopening = false
     private var delay: TimeInterval = 30
-    /// Seconds a copy that failed a read stays unused before it is tried again (as `PackStore` does with its copies).
+    /// Seconds a copy that failed a read stays unused before it is tried again.
     package var retryDelay: TimeInterval {
         get { checking.withLock { delay } }
         set { checking.withLock { delay = newValue } }
@@ -584,7 +584,7 @@ package final class HotCopy: @unchecked Sendable {
         try step(5)
     }
 
-    /// The index as `PagedCheckpointStore` publishes: flushed beside, renamed over (then `renamed`), the folder flushed.
+    /// The index as `FamilyStateFile` publishes: flushed beside, renamed over (then `renamed`), the folder flushed.
     private static func publish(_ index: Index, folder: URL, renamed: () -> Void = {}) throws {
         let staging = folder.appendingPathComponent(".index.json.staging")
         try JSONEncoder().encode(index).write(to: staging)
@@ -686,13 +686,15 @@ package final class HotCopy: @unchecked Sendable {
             return sum.overflow ? Int.max : sum.partialValue
         }
     }
+    /// Tokens a model's counts must cover before its own ranking is trusted.
+    package static let minimumTokens = 20_000
     /// Counts decay so a copy follows a changed workload: once a model's counts cover `2 * decayTokens` tokens, every
     /// use and miss halves (rounded up, so a counted key stays), back to `decayTokens`: twice the
-    /// `RoutingProfile.minimumTokens` the ranking is trusted from, so a halving never leaves too few counts to rank by.
+    /// `minimumTokens` the ranking is trusted from, so a halving never leaves too few counts to rank by.
     /// The halving changes values only: the files stay readable by earlier builds. Counted in tokens (Qwen's layer
     /// windows), or in uses for the family engines (`tokens * usesPerToken`), at any quality level: a fast level
     /// counts the experts it reads, which are the reads a copy serves.
-    package static let decayTokens = 2 * RoutingProfile.minimumTokens
+    package static let decayTokens = 2 * minimumTokens
     /// `uses` and `misses` halved as often as their uses reach `2 * floor` (nil: below it, unchanged).
     package static func halved(_ uses: [Int: Int], _ misses: [Int: Int], floor: Int) -> (uses: [Int: Int], misses: [Int: Int])? {
         guard floor > 0, uses.values.reduce(0, &+) >= 2 * floor else { return nil }

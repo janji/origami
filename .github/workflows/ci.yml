@@ -92,7 +92,6 @@ jobs:
           python3 -B -m unittest discover -s Tools/bench
           python3 -B Tests/tuning-flow-checks.py .build/release/origami
           python3 -B Tests/tuning-job-checks.py --output "$RUNNER_TEMP/tuning-job-checks"
-          python3 -B Tests/auto-measure-checks.py --output "$RUNNER_TEMP/auto-measure-checks"
           python3 -B Tests/family-status-observations-checks.py
           python3 -B Tests/front-proxy-metrics-checks.py
       - name: Python checks that need the GPU

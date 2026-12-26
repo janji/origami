@@ -14,6 +14,13 @@ public enum WiredMemoryPolicy {
         return (physicalMemoryBytes - headroom) / mebibyte * mebibyte
     }
 
+    /// The free memory automatic mode leaves macOS: three quarters of what a limit of the user's must leave. On a 32 GB Mac
+    /// (3.2 GB) eight days of samples showed macOS warning in under 1% of the time at 2 to 3.5 GB free, and swapping hard
+    /// only under 1.5 GB; the automatic budget keeps 1 GB more when it grows (`MemoryGovernorPolicy`).
+    public static func automaticFloor(physicalMemoryBytes: UInt64) -> UInt64 {
+        (physicalMemoryBytes - maximumBudgetBytes(physicalMemoryBytes: physicalMemoryBytes)) / 4 * 3
+    }
+
     public struct Plan: Sendable, Equatable {
         public let requestedBudgetBytes: UInt64
         public let maximumBudgetBytes: UInt64

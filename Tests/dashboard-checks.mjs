@@ -89,30 +89,13 @@ confirmed = []; run('modelByJob = false; $("quality").value = "1"'); await run("
 const last = JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body);
 check(confirmed.length === 0 && last.model === "qwen3.8-flash-next-4bit" && last.quality === "dynamic", "a model picked from the menu needs no extra confirm");
 
-// The folders section and its browser: a folder chosen for expert copies joins the stores, saved comma-separated.
+// The folders section: the saved prompts' folder and the model search, no folder for the experts.
 routes["v1/fs"] = { roots: [{ name: "Home", path: "/Users/me", drive: "internal drive", free_bytes: 5e11 }],
   settings: { stores: [{ path: "/Volumes/A/Origami", drive: "A", free_bytes: 1e12 }, { path: "/Users/me/o/store", drive: "internal drive", free_bytes: 5e11 }], hot_copy_dir: null, data_dir: "/Users/me/o", models_dirs: [],
               context_dir: { path: "/Users/me/pc", drive: "internal drive", free_bytes: 5e11 } } };
 await run("loadFolders()"); await settle();
-check(!/Expert folders|Hot copy/.test(element("folders").innerHTML), "a GLM or DeepSeek model has no expert folders, and the hot copy is not a folder here");
+check(!/Expert folders|Hot copy/.test(element("folders").innerHTML), "there are no expert folders, and the hot copy is not a folder here");
 run('kind = "qwen"; ready = true; showFolders()');
-const folders = () => element("folders").innerHTML.replace(/<wbr>/g, "");
-check(/Expert folders/.test(folders()) && /\/Volumes\/A\/Origami/.test(folders()) && !/\/Users\/me\/o\/store/.test(folders()) && /\/<wbr>Volumes\/<wbr>A/.test(element("folders").innerHTML),
-  "Qwen's 4-bit build lists its expert folders, never the data folder's own; paths wrap after their slashes");
-run('noModel = true; showFolders()');
-check(!/Expert folders/.test(element("folders").innerHTML), "with no model running the expert folders are hidden");
-run('noModel = false; kind = "fixed"; xFrom = { sources: [] }; showFolders()');
-check(/Expert folders/.test(element("folders").innerHTML), "a one-width Qwen build lists them too: its pack and copies go there");
-run('xFrom = { no_hot_copy: "x", sources: [] }; showFolders()');
-check(!/Expert folders/.test(element("folders").innerHTML), "a GGUF, whose experts stay in their file, does not");
-run('kind = "qwen"; xFrom = null; showFolders()');
-run('browse = async () => ({ path: "/Users/me/o/store", drive: "internal drive", free_bytes: 5e11 })');
-const configs = () => sent.filter((r) => r.path === "v1/config").length, configsBefore = configs();
-await run('folderAction("store-add", "", null)'); await settle();
-check(configs() === configsBefore && element("folders-note").textContent === "Origami already uses its data folder.", "the data folder cannot be added as an expert folder");
-run('browse = async () => ({ path: "/Volumes/B/Origami", drive: "B", free_bytes: 2e12 })');
-await run('folderAction("store-add", "", null)'); await settle();
-check(JSON.parse(JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body).stores).join(",") === "/Volumes/A/Origami,/Volumes/B/Origami", "a folder chosen for expert copies joins the stores");
 // How many conversations are kept (`prompt_cache_entries`): shown with the saved prompts' folder, saved as a choice is made.
 run("folderSettings.prompt_cache_entries = 5; showFolders()");
 check(/data-act="entries"[\s\S]*<option selected>5<\/option>/.test(element("folders").innerHTML), "the folders card shows how many conversations are kept");
@@ -778,7 +761,7 @@ const setupLine = (name) => {
   return element("ml").hidden ? null : element("ml-text").textContent;
 };
 check(setupLine("automatic, started small") === "Memory limit: Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then).", "Setup: automatic, a stale measurement");
-check(setupLine("the measured limit") === "Memory limit: Automatic uses the 22.6 GB Origami measured on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back.", "Setup: the measured limit says what measured means");
+check(setupLine("the measured limit") === "Memory limit: Automatic uses the 22.6 GB Origami measured on 22 Nov. It is the most memory this Mac kept for Origami without macOS taking any back.", "Setup: the measured limit says what measured means");
 check(setupLine("your limit, which this Mac does not keep") === "Memory limit: You set this limit yourself.", "Setup: your own limit");
 run("dashboard = " + keptDashboard);
 // The page itself: Storage and folders is one closed section; the drive buttons the card replaced are gone.
@@ -998,6 +981,9 @@ drive.since_rewrite = { bytes: 5.1e12, due: true, high: false, text: "5.1 TB rea
 run("showNow(" + JSON.stringify(counted) + ")");
 counting = element("health").innerHTML;
 check(/data-m="warn"[^>]*><\/i><span class="label">Drive/.test(counting) && /likely soon/.test(counting) && /data-copy-text="origami refresh --model glm-5.3-flash"/.test(counting), "near the last slowdown's amount, the Drive line warns ahead with the command for the served model");
+drive.since_rewrite = { ...drive.since_rewrite, high: true, incurable: true };
+run("showNow(" + JSON.stringify(counted) + ")");
+check(!/data-copy-text="origami refresh/.test(element("health").innerHTML), "where rewriting did not help, the Drive line offers no command for it");
 run("showNow(" + JSON.stringify(nowStatus) + ")");
 check(/data-b="differs"[^>]*><b>Low-bit experts<\/b> · replies differ from exact/.test(element("badges").innerHTML) && !/Exact/.test(element("badges").innerHTML),
   "a low-bit variant says its replies differ from exact, beside the model's name");
@@ -1096,11 +1082,11 @@ run('$("context").value = keptContext; gate()');
 run('notice({ status: "degraded", degraded: "The model\'s drive is not answering: reconnect it; reading resumes by itself, with no reload" })');
 check(run("noticeKind") === "degraded" && !element("notice").hidden && element("notice-title").textContent === "The model's drive is not answering"
   && element("notice-retry").textContent === "Reload" && !element("notice-retry").hidden, "a drive that is gone says so in the notice, with Reload");
-// A first run: what Origami found, the download it is made for, or your own file, as the one next action.
+// A first run: what Origami found or your own file, as the one next action.
 run('models = []; found = { models: [{ name: "qwen", path: "/m/qwen", bytes: 1e11, drive: "SSD", verdict: "runs" }] }; notice({ status: "failed", failure: "No model found", download: "o/Qwen" })');
 check(run("noticeKind") === "missing" && element("notice").hidden && !element("first").hidden && element("picker").hidden
-  && /data-madd="\/m\/qwen"[^>]*>Add qwen · 100 GB/.test(element("first").innerHTML) && /Download Qwen…/.test(element("first").innerHTML) && /Choose a file or folder…/.test(element("first").innerHTML),
-  "a first run offers what Origami found, the download and your own file");
+  && /data-madd="\/m\/qwen"[^>]*>Add qwen · 100 GB/.test(element("first").innerHTML) && /Choose a file or folder…/.test(element("first").innerHTML),
+  "a first run offers what Origami found and your own file");
 // The setup steps, as `origami setup` asks them (`GET v1/setup`): each step's choices with the default chosen, the
 // custom build, starting at login left to Terminal; Set up sends the choices as one setup job.
 check(/data-first="wizard"[^>]*>Set up this Mac…/.test(element("first").innerHTML), "a first run offers the setup steps");
@@ -1133,7 +1119,7 @@ routes["v1/models"] = { data: [{ id: "qwen3.8-flash-next", origami: { model: "qw
 await run("loadModels()"); await settle();
 check(run("models.length") === 0, "the not-found default is not listed as an added model");
 run('found = { models: [] }; reloading = false; notice({ status: "failed", failure: "No model found", download: "o/Qwen" })');
-check(/Download Qwen…/.test(element("first").innerHTML) && !/data-mload/.test(element("first").innerHTML) && element("picker").hidden, "a first run with nothing found offers the download and your own file");
+check(/No model yet\. Set up this Mac, or choose your own\./.test(element("first").innerHTML) && !/data-mload/.test(element("first").innerHTML) && element("picker").hidden, "a first run with nothing found offers the setup and your own file");
 // A model added but not loaded: Load, and no empty Model menu beside it.
 run('models = [{ id: "q4", origami: { model: "q4", setting: "q4" } }]; notice({ status: "failed", failure: "No model found" }); gate()');
 check(/data-mload="q4"[^>]*>Load q4/.test(element("first").innerHTML) && element("picker").hidden && element("use-model").hidden, "a model added but not loaded has one Load button");
@@ -1154,7 +1140,7 @@ searching.memory.budget_mode = "explicit";
 run('dashboard = { ...(dashboard || {}), reload_required: true }; initial = current(); modelChoice = modelInitial');
 run('showJob(' + JSON.stringify({ kind: "tune", title: "Finding the fastest memory limit", state: "running", stage: "Loading at 21.0GB", lines: [], seconds: 5, started: 77 }) + ')');
 run("showNow(" + JSON.stringify(searching) + "); gate()");
-check(element("savebar").hidden && /A memory search is running/.test((element("health").innerHTML + element("flow-mem").innerHTML)) && !/data-hact="auto-measure"/.test((element("health").innerHTML + element("flow-mem").innerHTML))
+check(element("savebar").hidden && /A memory search is running/.test((element("health").innerHTML + element("flow-mem").innerHTML))
   && /Loading at 21\.0 GB/.test(element("job-stage").textContent), "a memory search shows its limit as under test, in the page's GB, and no reload bar");
 run('showJob(null); gate()');
 check(!element("savebar").hidden && !element("reload-saved").hidden && element("save").hidden && element("apply").hidden, "a saved draft shows Reload alone");

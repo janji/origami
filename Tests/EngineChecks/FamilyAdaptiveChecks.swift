@@ -31,29 +31,29 @@ func familyAdaptivePrefetchPolicy() throws {
 /// the host's wired-memory limit or pin pages. The ledger charge follows an escaped Metal view after cache retirement.
 func familySlabWiringLifetime() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let saved = (FamilySlabStorage.wire, FamilySlabStorage.unwire)
-    defer { (FamilySlabStorage.wire, FamilySlabStorage.unwire) = saved }
+    let saved = (ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
+    defer { (ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = saved }
     let bytes = Int(getpagesize())
     let ledger = try MemoryLedger(ceiling: UInt64(8 * bytes), transientMargin: 1)
-    let accounting = FamilySlabWiring()
+    let accounting = ExpertSlabWiring()
     var escaped: MTLBuffer?
     var wireCalls = 0
     var unwireCalls = 0
-    FamilySlabStorage.wire = { _, _ in
+    ExpertSlabStorage.wire = { _, _ in
         wireCalls += 1
         return wireCalls != 2
     }
-    FamilySlabStorage.unwire = { _, _ in
+    ExpertSlabStorage.unwire = { _, _ in
         unwireCalls += 1
         return true
     }
     try autoreleasepool {
         let firstBuffer = device.makeBuffer(length: bytes, options: .storageModeShared)!
         let secondBuffer = device.makeBuffer(length: bytes, options: .storageModeShared)!
-        var first: FamilySlabStorage? = FamilySlabStorage(
+        var first: ExpertSlabStorage? = ExpertSlabStorage(
             buffer: firstBuffer, ledger: ledger,
             reservation: try ledger.reserve(bytes: UInt64(bytes), category: "family-experts"), wiring: accounting)
-        var second: FamilySlabStorage? = FamilySlabStorage(
+        var second: ExpertSlabStorage? = ExpertSlabStorage(
             buffer: secondBuffer, ledger: ledger,
             reservation: try ledger.reserve(bytes: UInt64(bytes), category: "family-experts"), wiring: accounting)
         escaped = first!.buffer
@@ -77,11 +77,11 @@ func familySlabWiringLifetime() throws {
     try familyAdaptiveRequire(
         accounting.snapshot.ownedBytes == 0 && ledger.reservedBytes == 0, "last Metal owner did not retire its charge")
 
-    FamilySlabStorage.wire = { _, _ in true }
-    FamilySlabStorage.unwire = { _, _ in false }
+    ExpertSlabStorage.wire = { _, _ in true }
+    ExpertSlabStorage.unwire = { _, _ in false }
     try autoreleasepool {
         let buffer = device.makeBuffer(length: bytes, options: .storageModeShared)!
-        var slab: FamilySlabStorage? = FamilySlabStorage(
+        var slab: ExpertSlabStorage? = ExpertSlabStorage(
             buffer: buffer, ledger: ledger,
             reservation: try ledger.reserve(bytes: UInt64(bytes), category: "family-experts"), wiring: accounting)
         escaped = slab!.buffer

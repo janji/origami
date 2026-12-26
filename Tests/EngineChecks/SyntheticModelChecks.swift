@@ -17,16 +17,18 @@ func syntheticModelChecks() -> [(String, () throws -> Void)] {
     [
         ("synthetic_glm_end_to_end", { try syntheticEndToEnd(.glm) }),
         ("synthetic_deepseek_end_to_end", { try syntheticEndToEnd(.deepseek) }),
-        ("synthetic_family_canary", { for family in [ModelFamily.glm, .deepseek] { try syntheticCanary(family) } }),
+        ("synthetic_qwen_end_to_end", { try syntheticEndToEnd(.qwen) }),
+        ("synthetic_family_canary", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticCanary(family) } }),
         ("synthetic_glm_prompt_buffers", { try syntheticPromptBuffers(.glm) }),
         ("synthetic_deepseek_prompt_buffers", { try syntheticPromptBuffers(.deepseek) }),
-        ("synthetic_prompt_cancel_resumes", { for family in [ModelFamily.glm, .deepseek] { try syntheticPromptCancelResumes(family) } }),
-        ("synthetic_restore_cancel_keeps", { for family in [ModelFamily.glm, .deepseek] { try syntheticRestoreCancelKeeps(family) } }),
-        ("synthetic_prompt_loan", { for family in [ModelFamily.glm, .deepseek] { try syntheticPromptLoan(family) } }),
-        ("synthetic_prompt_loan_returned", { for family in [ModelFamily.glm, .deepseek] { try syntheticPromptLoanReturned(family) } }),
+        ("synthetic_qwen_prompt_buffers", { try syntheticPromptBuffers(.qwen) }),
+        ("synthetic_prompt_cancel_resumes", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptCancelResumes(family) } }),
+        ("synthetic_restore_cancel_keeps", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticRestoreCancelKeeps(family) } }),
+        ("synthetic_prompt_loan", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptLoan(family) } }),
+        ("synthetic_prompt_loan_returned", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptLoanReturned(family) } }),
         (
             "synthetic_read_ahead_under_pressure",
-            { for family in [ModelFamily.glm, .deepseek] { try syntheticReadAheadUnderPressure(family) } }
+            { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticReadAheadUnderPressure(family) } }
         ),
     ]
 }
@@ -48,14 +50,24 @@ private let syntheticPromptTokens = 2_100
 private let syntheticDecodeTokens = 24
 private let syntheticContinueTokens = 8
 
+/// Two fifths of the routed experts' bytes, so records are evicted; Qwen's fixture also gets room for the state kept at a
+/// slice's end (13 MB, held in the expert cache's share), which its small experts do not leave.
+func evictingBudget(_ family: ModelFamily, _ routed: Int) -> UInt64 { UInt64(routed * 2 / 5) + (family == .qwen ? 32 << 20 : 0) }
+
+extension ModelFamily {
+    /// The name in this file's checks and references.
+    var short: String { ["glm", "deepseek", "qwen"][[ModelFamily.glm, .deepseek, .qwen].firstIndex(of: self)!] }
+}
+
 /// A GGUF in the family's layout with every tensor role its engine reads, at a small width: Q8_0 dense matrices, F32
 /// norms, routers and hyper-connection mixes, routed experts cycling Q4_K, Q2_K and Q8_0 by layer (several record sizes).
 /// Without `weights` the tensors are zero bytes (the header is the same; the GGUF fuzzer's seed). `expertTypes` gives
 /// some layers' banks other types (gate, up, down; the same values encoded, or for a type without an encoder here, Q3_K
-/// and IQ2_XXS, bytes from the tensor's name with small block scales), every other tensor unchanged; `tokens` a tokenizer.
+/// and IQ2_XXS, bytes from the tensor's name with small block scales), every other tensor unchanged; `tokens` a tokenizer. Qwen's is `qwenFamilyFixture`, whatever these say.
 func syntheticFamilyGGUF(
     _ family: ModelFamily, in folder: URL, weights: Bool = true, expertTypes: [Int: [Int]] = [:], tokens: [String] = []
 ) throws -> URL {
+    if family == .qwen { return try qwenFamilyFixture(in: folder, little: false) }
     var rng = SyntheticRNG(state: family == .glm ? 0x5EED_0001 : 0x5EED_0002)
     let hidden = 256
     let vocab = 2_048
@@ -382,7 +394,7 @@ private func syntheticPromptLoan(_ family: ModelFamily) throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-synthetic-loan-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) prompt loan: " + what) }
     }
@@ -441,7 +453,7 @@ private func syntheticPromptLoanReturned(_ family: ModelFamily) throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-synthetic-loan-back-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) prompt loan returned: " + what) }
     }
@@ -528,7 +540,7 @@ private func syntheticPromptBuffers(_ family: ModelFamily) throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-synthetic-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) prompt buffers: " + what) }
     }
@@ -577,7 +589,7 @@ private func syntheticEndToEnd(_ family: ModelFamily) throws {
     let hot = try syntheticConversation(path, hotCopy: true, flipPrefetch: false, in: folder, device: device)
     let flipped = try syntheticConversation(path, hotCopy: true, flipPrefetch: true, in: folder, device: device)
     let drives = try syntheticConversation(path, hotCopy: true, flipPrefetch: false, in: folder, device: device, hotDrives: 3)
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func fail(_ what: String) -> EngineError { EngineError("synthetic \(name): " + what) }
     // The budget must make the cache work: misses beyond the slots (records read again), hot-copy reads only with a copy,
     // prefetches only with prefetch on, prompt read-ahead.
@@ -610,7 +622,7 @@ private func syntheticEndToEnd(_ family: ModelFamily) throws {
 }
 
 /// A cancel while the serving backend reads a follow-up turn's prompt, on the synthetic model's real forward pass: the
-/// conversation goes back to the last point read whole (any slice end for GLM; for DeepSeek one with no fed row within
+/// conversation goes back to the last point read whole (any slice end for GLM and Qwen; for DeepSeek one with no fed row within
 /// its tail, else the turn's start) and the resent request reads only the rows after it. Its reply tokens, the logits and
 /// state saved at the prompt's end and the whole state after the reply are the bits of the same two turns never
 /// cancelled. Cancels land inside a slice and at the last slice (once its layer steps have begun while the position is that slice's
@@ -621,7 +633,7 @@ private func syntheticPromptCancelResumes(_ family: ModelFamily) throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-synthetic-cancel-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) prompt cancel: " + what) }
     }
@@ -652,7 +664,7 @@ private func syntheticPromptCancelResumes(_ family: ModelFamily) throws {
         resend: String? = nil
     ) throws -> Result {
         try autoreleasepool {
-            let model = try makeFamilyModel(weights, expertBudget: UInt64(routed * 2 / 5), context: 8_192) { _ in }
+            let model = try makeFamilyModel(weights, expertBudget: evictingBudget(family, routed), context: 8_192) { _ in }
             let runner = model as! FamilyRunner
             // One slice a pass (the default groups several when memory allows), so every slice end is a point to keep.
             runner.prefillSlices = 1
@@ -747,11 +759,11 @@ private func syntheticPromptCancelResumes(_ family: ModelFamily) throws {
     let deepSeekTail =
         family == .deepseek
         ? try autoreleasepool {
-            try makeFamilyModel(weights, expertBudget: UInt64(routed * 2 / 5), context: 8_192) { _ in }.promptTail ?? 0
+            try makeFamilyModel(weights, expertBudget: evictingBudget(family, routed), context: 8_192) { _ in }.promptTail ?? 0
         } : 0
-    let followUp = family == .glm ? text(3 * slice + 500) : text(2 * slice + max(1, deepSeekTail / 2) - 1)
+    let followUp = family != .deepseek ? text(3 * slice + 500) : text(2 * slice + max(1, deepSeekTail / 2) - 1)
     var cases: [(String, (FamilyRunner, GenerationControl) -> Void, kept: Int)] = []
-    if family == .glm {
+    if family != .deepseek {
         cases = [
             ("inside the second slice", inside(start + slice), start + slice),
             ("between the second and third slices", between(start + 2 * slice), start + 2 * slice),
@@ -811,7 +823,7 @@ private func syntheticRestoreCancelKeeps(_ family: ModelFamily) throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-synthetic-restore-cancel-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) restore cancel: " + what) }
     }
@@ -836,7 +848,7 @@ private func syntheticRestoreCancelKeeps(_ family: ModelFamily) throws {
         [["role": "user", "content": opening], ["role": "assistant", "content": "XYZ"], ["role": "user", "content": followUp]], tokens: 6)
     /// A new process on the shared saved prompts: the model, its backend and their cache.
     func server() throws -> (FamilyModel, FamilyServingBackend, PromptCache) {
-        let model = try makeFamilyModel(weights, expertBudget: UInt64(routed * 2 / 5), context: 8_192) { _ in }
+        let model = try makeFamilyModel(weights, expertBudget: evictingBudget(family, routed), context: 8_192) { _ in }
         let ledger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)
         let cache = try PromptCache(
             root: cacheRoot, epoch: "synthetic", entries: 3, entryBytes: PromptCache.entryDiskBytes(context: 8_192) * 2, ledger: ledger,
@@ -919,7 +931,7 @@ private func syntheticReadAheadUnderPressure(_ family: ModelFamily) throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-synthetic-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) read-ahead under pressure: " + what) }
     }

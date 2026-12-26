@@ -1,8 +1,7 @@
 import Foundation
 import OrigamiEngine
 
-/// `/v1/status` and `/v1/plan` for the family engines (GLM-5.3-Flash, DeepSeek-V4.1-Flash), in the fields Qwen's
-/// `StatusSource` reports, so the dashboard shows them the same memory strip, dials, drives and saved prompts. Their
+/// `/v1/status` and `/v1/plan` for the running model: its memory strip, dials, drives and saved prompts. Its
 /// memory: the dense weights and working buffers (fixed), the conversation state (context; its size at any length
 /// from the model's own state parts) and the expert slots (experts), which take what `expert_memory` gives, else what
 /// `memory_limit` leaves, else what was free at start.
@@ -14,9 +13,6 @@ final class FamilyStatus: @unchecked Sendable {
     private let released: String
     /// The GGUF's files' bytes.
     private let modelBytes: UInt64
-    /// The stores (`stores`, set in the file), which this model never writes to, that hold nothing of Origami's
-    /// (another model's pack keeps its store), read once at start: what the Experts card offers to clear.
-    private let idleStores: [String]
     private let keeper: HotCopyPlaces?, events: EventLog
     /// The settings as last saved: the hot copy's drive and size change while serving (`update`).
     private let lock = NSLock()
@@ -44,15 +40,6 @@ final class FamilyStatus: @unchecked Sendable {
         modelBytes = gguf.files.reduce(UInt64(0)) {
             $0 + (Models.fileSize(gguf.folder.appendingPathComponent($1)).map { UInt64(max(0, $0)) } ?? 0)
         }
-        idleStores =
-            settings.sources["stores"] != "file"
-            ? []
-            : settings.stores.map(\.path).filter { path in
-                let store = URL(fileURLWithPath: path, isDirectory: true)
-                // A drive that does not answer may hold something: it is kept.
-                return store != settings.homeStore && Stores.answers(store, within: 3) && Commands.origamiFolders(in: store).isEmpty
-                    && !((try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []).contains { $0.hasPrefix("family-") }
-            }
     }
 
     /// The routed experts' own types, as `IQ2_XXS + IQ1_S`.
@@ -70,7 +57,6 @@ final class FamilyStatus: @unchecked Sendable {
         "hot_copy":
             "size of the hot copy, e.g. 40GB, or off (default: automatic, from 20–40 GB growing with the usage curve, when the copy's drive is not the model's); built while serving after the first reply",
         "hot_copy_dir": "folder for the hot copy, on a drive other than the model's (default: the data folder)",
-        "stores": "folders where Qwen's expert copies may be written; GLM and DeepSeek write nothing there",
         "data_dir": "Origami's settings, usage counts, hot copy and saved prompts",
     ]
 
@@ -130,25 +116,10 @@ final class FamilyStatus: @unchecked Sendable {
         return [
             "released": released,
             "split": ["reads": reads.reads, "memory": reads.memory, "hot_copy": reads.hot, "model_drive": reads.drive],
-            "sources": sources, "unused_settings": unusedSettings(),
+            "sources": sources, "unused_settings": StatusSource.retiredSettings(settings),
             "unused_drives": HotCopy.unusedDrives(
                 settings, reads: url, used: keeper == nil ? [] : HotCopy.folders(settings), depth: geometry.expertsPerToken),
         ]
-    }
-
-    /// Settings saved in the config file that do nothing for this model, for the card's Clear: a retired `expert_bits`,
-    /// and `stores`, where it writes nothing. Flags and environment are not cleared.
-    func unusedSettings() -> [[String: String]] {
-        let settings = lock.withLock { current }
-        var out = StatusSource.retiredSettings(settings)
-        // All of them, or none: Clear empties `stores`.
-        if !idleStores.isEmpty, idleStores.count == settings.stores.filter({ $0.path != settings.homeStore.path }).count {
-            out.append([
-                "key": "stores", "label": "Expert folders " + idleStores.joined(separator: ", "),
-                "why": "this model writes nothing there",
-            ])
-        }
-        return out
     }
 
     /// Whether `bytes` of per-position state go to disk: more than a quarter of what Origami may use on this Mac.
@@ -241,7 +212,7 @@ final class FamilyStatus: @unchecked Sendable {
         return report
     }
 
-    /// The plan another setting would give, as `StatusSource.preview` answers for Qwen: the memory split, the experts
+    /// The plan another setting would give: the memory split, the experts
     /// held, the context and the drives. Estimates past the running setting scale the state and the expert slots.
     func preview(_ query: [String: String]) throws -> [String: Any] {
         var changed = settings
@@ -252,7 +223,7 @@ final class FamilyStatus: @unchecked Sendable {
             return .some(bytes)
         }
         if let text = query["context"], !text.isEmpty {
-            // GLM's and DeepSeek's previews keep the bound they had (each model's own is applied below).
+            // Each model's own limit is applied below.
             guard let tokens = Settings.parseContext(text), tokens <= 262_144 else {
                 throw ServingFailure("context is a token count up to 262144")
             }

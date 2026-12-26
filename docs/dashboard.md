@@ -75,9 +75,8 @@ the dashboard's server already runs.
     taking any back, Origami's own estimate, or a memory search running now), and only then what to know or do: macOS
     took memory back (when and why, and that it grows back by itself), Origami started lower and grows, your limit is
     more than this Mac keeps or less than a measurement found (with **Use 25.5 GB**). Its buttons: **Measure the best
-    limit** (or **Measure again**), **Measure by itself when idle** / **Stop measuring by itself**, **Change the
-    limit…**. Then each model drive, what was read from it since its files were last written, with a warning and the
-    `origami refresh` command when it reads far below its own speed; the hot copy (size, share of expert uses it
+    limit** (or **Measure again**), **Change the limit…**. Then each model drive, what was read from it since its files
+    were last written, with a warning and the `origami refresh` command when it reads far below its own speed; the hot copy (size, share of expert uses it
     holds, build progress); tuning; who can reach Origami.
   - **Update**, a quiet line when GitHub has a newer release ("3.2.3 is available", checked at the server's start and
     then at most once a day; `update_check false` turns it off): the release's first lines, its **Replies** paragraph
@@ -150,15 +149,14 @@ disk shows as unavailable. Files Origami cannot prove it owns are never offered 
 - **Move…** shows the destination and the space it needs. On the same drive a move is a rename. Across drives,
   Origami copies each file, checks its SHA-256 by reading it back, updates its records, then removes the original.
   The destination needs the item's size plus 10 GB free. A model using those files pauses and reloads afterwards.
-  A moved model keeps its hot copies, usage counts, tuning and (GLM and DeepSeek) saved prompts; Qwen's saved prompts
-  start again.
+  A moved model keeps its hot copies, usage counts, tuning and saved prompts.
 - **Delete…** previews the item, its size and what it affects; for a model download no model uses any more, it says the whole download would have to be fetched again. Deleting a hot copy also turns automatic hot copying
   off for that model. Smaller experts an earlier version made are listed as not used and can be deleted. Files another model
   uses, and folders holding Origami's own data, are protected. Deleting a model removes only its own files (its weights,
   config, tokenizer, template and licence, and what Origami wrote there); a folder that holds anything else stays, and
   the result names what is left.
-- **Unlist…** removes a model from the library and keeps its files; a Qwen low-bit variant's small generated folder
-  of links goes too, as `origami model remove` does, never the base's files or the experts file. **Locate…** checks
+- **Unlist…** removes a model from the library and keeps its files; the small generated folder of links
+  that a Qwen low-bit variant of 3.6 or earlier has goes too, as `origami model remove` does, never the base's files or the experts file. **Locate…** checks
   and records a new location; the start-failure notice then says **Try again** loads it from there.
 - A copy that Origami 2.x made shows as "made by an earlier Origami version for <model>; not used by this version;
   safe to delete". This version never reads it; **Remove** frees its space, and the hot copy is built again.
@@ -176,10 +174,10 @@ disk shows as unavailable. Files Origami cannot prove it owns are never offered 
 
 - **Folders Origami uses** sets the folder for saved prompts and long contexts, how many conversations are kept there
   (**Conversations kept**, `prompt_cache_entries`, 3 to 8; a supervisor with sub-agents needs more than 3), the
-  folders the model search looks in and, for Qwen's 4-bit build, the expert folders. Each applies at the next reload
+  folders the model search looks in. Each applies at the next reload
   (**Reload now**), the model search at once.
 
-Full and partial expert copies move independently, even when they share a folder. Turning a cache off keeps its
+Packs of experts that 3.6 and earlier wrote for Qwen are listed as not used and can be deleted. Turning a cache off keeps its
 files for reuse.
 
 ## Tuning for this Mac
@@ -241,6 +239,3 @@ Mac for the running model and context. Too low a limit starves the expert cache;
   changes the setting itself; the dashboard's **Use …** sets it and reloads, after asking. Without a `memory_limit`
   the automatic budget uses the result at the next start, until it goes stale (see
   [settings.md](settings.md#memory)), and the memory line says so.
-- **Measure by itself when idle** on the Memory line (`memory_auto_measure`) lets the server run this search by itself after
-  half an hour without requests, while no limit of yours is set and none measured is current; the line then says what
-  it found or why it stopped ([settings.md](settings.md#memory)).

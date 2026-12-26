@@ -208,32 +208,6 @@ public struct ReferenceSampler: Codable, Sendable {
         return first.map { survivors[$0] } ?? values.count - 1
     }
 
-    /// Speculative check of a one-token greedy draft (draft distribution one-hot at `draft`): accepted with probability
-    /// p(draft); otherwise a token from p with the draft removed, so the output keeps p's distribution. At temperature 0
-    /// the draft is accepted exactly when it is the argmax.
-    public mutating func verify(draft: Int, logits: [Float], parameters: SamplingParameters, generated: [Int: Int] = [:]) throws -> (
-        accepted: Bool, token: Int
-    ) {
-        var probabilities = try Self.masses(logits: logits, parameters: parameters, generated: generated)
-        guard probabilities.indices.contains(draft) else { throw EngineError("Draft outside the vocabulary") }
-        if parameters.sanitized().temperature == 0 {
-            let best = try Self.argmax(probabilities)
-            return (best == draft, best)
-        }
-        let total = probabilities.reduce(Float(0), +)
-        if Float(random.uniform()) * total < probabilities[draft] { return (true, draft) }
-        probabilities[draft] = 0
-        let rest = probabilities.reduce(Float(0), +)
-        guard rest > 0 else { return (true, draft) }
-        let threshold = Float(random.uniform()) * rest
-        var cumulative: Float = 0
-        for (index, p) in probabilities.enumerated() where p > 0 {
-            cumulative += p
-            if cumulative >= threshold { return (false, index) }
-        }
-        return (false, probabilities.lastIndex(where: { $0 > 0 })!)
-    }
-
     /// The k-th largest value, which a full (value desc, index asc) sort places at k - 1, without sorting the
     /// vocabulary: only `values[i] < threshold` reads it, so the top-k cut is the same bit for bit.
     private static func kthLargest(_ values: [Float], _ k: Int) -> Float {
@@ -254,29 +228,5 @@ public struct ReferenceSampler: Codable, Sendable {
             state = SplitMixStream.mix(state)
             return Float(state >> 40) / Float(1 << 24) * 8 - 4
         }
-    }
-}
-
-/// General speculative-sampling algebra (acceptance min(1, p/q) and the residual max(p - q, 0)) for any draft
-/// distribution. Only engine-checks use it; serving verifies one-hot greedy drafts with `ReferenceSampler.verify`.
-package enum SpeculativeCorrection {
-    private static func normalized(_ masses: [Double]) throws -> [Double] {
-        guard !masses.isEmpty, masses.allSatisfy({ $0.isFinite && $0 >= 0 }) else { throw EngineError("Invalid speculative masses") }
-        let total = masses.reduce(0, +)
-        guard total.isFinite && total > 0 else { throw EngineError("Empty speculative distribution") }
-        return masses.map { $0 / total }
-    }
-    package static func acceptance(token: Int, target: [Double], draft: [Double]) throws -> Double {
-        guard target.count == draft.count, target.indices.contains(token) else { throw EngineError("Mismatched speculative distributions") }
-        let p = try normalized(target)
-        let q = try normalized(draft)
-        guard q[token] > 0 else { throw EngineError("Draft proposed a zero-probability token") }
-        return min(1, p[token] / q[token])
-    }
-    package static func residual(target: [Double], draft: [Double]) throws -> [Double] {
-        guard target.count == draft.count else { throw EngineError("Mismatched speculative distributions") }
-        let p = try normalized(target)
-        let q = try normalized(draft)
-        return try normalized(zip(p, q).map { max($0 - $1, 0) })
     }
 }

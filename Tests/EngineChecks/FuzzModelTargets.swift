@@ -247,7 +247,7 @@ private func ggufMutate(_ rng: inout FuzzRNG, _ input: Data, _ corpus: [Data]) -
 }
 
 /// What a model-file reader does with a header before any weight is read: compatibility, geometry, sampling defaults,
-/// conversion and resident-pack plans; with a tokenizer, the support files and the tokenizer itself.
+/// Qwen's shape; with a tokenizer, the support files and the tokenizer itself.
 private func ggufRun(_ input: Data) throws {
     guard input.count >= 8 else { return }
     let tail = fuzzU64(input, 0) % (1 << 32)
@@ -260,8 +260,7 @@ private func ggufRun(_ input: Data) throws {
     _ = ModelCompatibility.check(gguf: gguf, source: "fuzz")
     _ = FamilySupport.stopTokens(gguf)
     _ = SamplingDefaults.recommended(gguf.metadata, splitModes: true)
-    _ = CheckpointConverter.ggufProblem(gguf)
-    _ = CheckpointConverter.keepsExpertsNative(gguf)
+    _ = try? QwenShape(gguf: gguf)
     if let geometry = try? ModelGeometry(gguf: gguf) {
         for table in gguf.tensors.values where table.name.contains("engram") {
             _ = DeepSeekModel.engramRowBytes(table, dim: geometry.int("engram_head_dim") ?? 0)
@@ -369,8 +368,6 @@ private func safetensorsRun(_ input: Data) throws {
         throw FuzzFinding(description: "a tensor starts at \(span.offset), inside the \(length)-byte header")
     }
     try fuzzCheckSpans(headers.map { ($0.key, $0.value.file, $0.value.offset, $0.value.length) }, size: ["model.safetensors": source.size])
-    _ = try? ModelContract.validate(config: config)
-    _ = ModelContract.formats(config: config)
     guard let object = fuzzParseJSON(config) as? [String: Any] else { return }
     _ = ModelCompatibility.check(config: object, headers: headers, source: "fuzz")
     _ = try? ModelGeometry(config: object)

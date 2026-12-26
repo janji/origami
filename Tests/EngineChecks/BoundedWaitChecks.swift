@@ -13,12 +13,11 @@ func boundedWaitChecks() -> [(String, () throws -> Void)] {
         ("expert_read_stall_bounded", expertReadStallBounded),
         ("dead_model_process_restarts", deadModelProcessRestarts),
         ("prompt_cache_save_refused_after_lost_gpu", promptCacheSaveRefusedAfterLostGPU),
-        ("synthetic_gpu_hang_recovers", { for family in [ModelFamily.glm, .deepseek] { try syntheticGPUHang(family) } }),
+        ("synthetic_gpu_hang_recovers", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticGPUHang(family) } }),
         ("synthetic_read_stall_recovers", { try syntheticReadStall(.glm) }),
         ("synthetic_guess_stall_bounded", syntheticGuessStall),
         ("synthetic_background_read_stall_bounded", syntheticBackgroundReadStall),
-        ("qwen_row_prefetch_stall_bounded", qwenRowPrefetchStallBounded),
-        ("synthetic_time_limit_keeps_conversation", { for family in [ModelFamily.glm, .deepseek] { try syntheticTimeLimit(family) } }),
+        ("synthetic_time_limit_keeps_conversation", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticTimeLimit(family) } }),
     ]
 }
 
@@ -235,7 +234,7 @@ final class SyntheticServer {
     let backend: FamilyServingBackend
     init(_ weights: FamilyWeights, tokenizer: TokenizerStack, folder: URL) throws {
         let routed = weights.gguf.tensors.values.filter { $0.name.contains("_exps.") }.reduce(0) { $0 + Int($1.length) }
-        model = try makeFamilyModel(weights, expertBudget: UInt64(routed * 2 / 5), context: 8_192) { _ in }
+        model = try makeFamilyModel(weights, expertBudget: evictingBudget(weights.geometry.family, routed), context: 8_192) { _ in }
         runner = model as! FamilyRunner
         let ledger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)
         let cache = try PromptCache(
@@ -622,65 +621,4 @@ private func syntheticTimeLimit(_ family: ModelFamily) throws {
         return Turns(reply: reference.reply, next: next.outputTokens ?? [], reused: next.cachedTokens, state: sha256(server.model))
     }
     try require(resent == reference, "the follow-up after a timed-out prompt: \(resent) vs \(reference)")
-}
-
-/// Qwen's embedding and PLE-row prefetches whose drive stopped answering (one row read hangs): each wait fails with
-/// `drive_stalled` at the demand read bound, the PLE wait lets its token's prefetch hold go, and the next prefetch on the
-/// same ledger succeeds while the hung reads are still out.
-private func qwenRowPrefetchStallBounded() throws {
-    final class Gate: @unchecked Sendable {
-        let opened = DispatchSemaphore(value: 0)
-        let lock = NSLock()
-        var held = 0
-        func hang() {
-            lock.withLock { held += 1 }
-            opened.wait()
-        }
-    }
-    let ledger = try MemoryLedger(ceiling: 1_000_000_000, transientMargin: 1_000_000)
-    let layout = EmbeddingRowPrefetch.Layout(wordBytes: 1280, scaleBytes: 80, biasBytes: 80)
-    let limits = IOScheduler.Limits(
-        maximumConcurrent: 1, reservedDemandConcurrent: 1, maximumOutstanding: 4,
-        reservedDemandOutstanding: 4, maximumOutstandingBytes: 32_000_000, reservedDemandBytes: 32_000_000)
-    let scheduler = try IOScheduler(ledger: ledger, internalLimits: limits, externalLimits: limits, readHygiene: true)
-    defer { scheduler.shutdown() }
-    let gate = Gate()
-    defer { for _ in 0..<2 { gate.opened.signal() } }
-    try withShortBounds(read: 0.3) {
-        func stalls(_ what: String, _ wait: () throws -> Double) throws {
-            let started = Date()
-            // A Result, not do/catch: the debug build's module pass warns that this catch is unreachable.
-            switch Result(catching: wait) {
-            case .success: throw EngineError("bounded waits: a hung \(what) read was not bounded")
-            case .failure(let error): guard (error as? EngineError)?.code == "drive_stalled" else { throw error }
-            }
-            let seconds = Date().timeIntervalSince(started)
-            try require(seconds >= 0.3 && seconds < 5, "the \(what) stall took \(seconds) s")
-        }
-        let fill: @Sendable (Int, UnsafeMutableRawBufferPointer) throws -> Void = { id, buffer in
-            for i in buffer.indices { buffer[i] = UInt8(truncatingIfNeeded: id &+ i) }
-        }
-        let embedding = try EmbeddingRowPrefetch(ids: Array(0..<100), layout: layout, ledger: ledger) { id, buffer in
-            if id == 42 { gate.hang() }
-            try fill(id, buffer)
-        }
-        try stalls("embedding row") { try embedding.wait(shouldContinue: { true }) }
-        let next = try EmbeddingRowPrefetch(ids: Array(0..<100), layout: layout, ledger: ledger, read: fill)
-        _ = try next.wait(shouldContinue: { true })
-        try require(try next.embedding().count == 100 * 2560, "the embedding prefetch after a stall")
-
-        let hold = scheduler.holdPrefetch()
-        try require(scheduler.hygieneCounts()?.liveHolds == 1, "the fixture's prefetch hold")
-        let rows = (0..<8).map { token in (0..<PLERowPrefetch.rowsPerToken).map { token * 16 + $0 } }
-        let ple = try PLERowPrefetch(tokenRows: rows, ledger: ledger, hold: hold) { index, buffer in
-            if index == 70 { gate.hang() }
-            try fill(index, buffer)
-        }
-        try stalls("PLE row") { try ple.wait(shouldContinue: { true }) }
-        try require(scheduler.hygieneCounts()?.liveHolds == 0, "the stalled PLE wait kept its token's prefetch hold")
-        let again = try PLERowPrefetch(tokenRows: rows, ledger: ledger, read: fill)
-        _ = try again.wait(shouldContinue: { true })
-        try require(try again.packed(tokens: 0..<8).count == 8 * 16 * PLERowPrefetch.rowBytes, "the PLE prefetch after a stall")
-        try require(gate.lock.withLock { gate.held } == 2, "both hung reads are still out")
-    }
 }

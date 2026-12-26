@@ -4,9 +4,9 @@
 set -u
 bin=${1:-.build/release/origami}
 tmp=$(mktemp -d)
-# A saved-prompt folder's marker names this build by the canary's fields (`PromptCanary`): the arithmetic digest
-# (Qwen's: the fixtures are Qwen folders) and the executable on this macOS.
-mine="\"arithmetic\": \"$(sed -n 's/.*name: "qwen", value: "\([0-9a-f]*\)".*/\1/p' "$(dirname "$0")/../Sources/OrigamiEngine/Core/ArithmeticDigest.swift")\", \"builds\": [\"$(shasum -a 256 "$bin" | cut -d' ' -f1) Version $(sw_vers -productVersion) (Build $(sw_vers -buildVersion))\"]"
+# A saved-prompt folder's marker names this build by the canary's fields (`PromptCanary`): the arithmetic digest and the
+# executable on this macOS.
+mine="\"arithmetic\": \"$(sed -n 's/.*name: "family", value: "\([0-9a-f]*\)".*/\1/p' "$(dirname "$0")/../Sources/OrigamiEngine/Core/ArithmeticDigest.swift")\", \"builds\": [\"$(shasum -a 256 "$bin" | cut -d' ' -f1) Version $(sw_vers -productVersion) (Build $(sw_vers -buildVersion))\"]"
 trap 'hdiutil detach -quiet "$tmp/data/vol" 2>/dev/null; hdiutil detach -quiet "$tmp/fat" 2>/dev/null; hdiutil detach -quiet "$tmp/tiny" 2>/dev/null; rm -rf "$tmp"' EXIT
 export ORIGAMI_CONFIG="$tmp/data/config.json" ORIGAMI_DATA_DIR="$tmp/data" ORIGAMI_MODEL="$tmp/no-model" ORIGAMI_PORT=1
 # The update check asks a closed port, never GitHub (Tests/update-check-checks.py drives it with a stub feed).
@@ -23,46 +23,47 @@ check() { # check <expected exit> <text the output must contain> <command...>
     if [ "$status" -eq "$expected" ] && [ "$found" -eq 1 ]; then echo "ok    $*"
     else echo "FAIL  $* (exit $status, expected $expected; wanted \"$needle\"): $out"; failures=$((failures + 1)); fi
 }
-# The storage inventory identifies each Qwen header and its named payload, not the surrounding model folder.
-# These are minimal inventory fixtures (they are never loaded as inference weights).
+# What Origami 3.6 and earlier left for a Qwen folder (a pack or a mirror of its experts): the storage map lists it.
 store_fixture() { # store_fixture <folder> <pack|mirror>
     mkdir -p "$1"
     printf '{"format":"origami-store-v1","expert_file":"%s.bin"}\n' "$2" > "$1/$2.json"
     printf 'fixture expert bytes\n' > "$1/$2.bin"
 }
-qwen_fixture() { # qwen_fixture <folder> [banks]: a Qwen checkpoint by its config alone; with `banks`, also the header of
-    # its expert banks and PLE tables (a sparse file without weights), so the model opens.
-    python3 - "$1" "${2:-}" <<'PY'
-import json, os, struct, sys
-d = sys.argv[1]; os.makedirs(d)
-g = {"hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 248320, "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640,
-     "shared_expert_intermediate_size": 640, "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "full_attention_interval": 4,
-     "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-     "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4, "indexer_budget": 2048,
-     "hc_count": 4, "hc_lowrank": 320, "heads_per_ngram": 8}
-config = json.dumps(dict(g, model_type="qwen4_exp", quantization={"bits": 4, "group_size": 32})).encode()
-open(d + "/config.json", "wb").write(config)
-header, offset = {}, 0
-def tensor(name, dtype, shape, size):
-    global offset
-    n = size
-    for x in shape: n *= x
-    header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + n]}; offset += n
-if sys.argv[2] == "banks":
-    for layer in range(48):
-        for proj, out, width in [("gate", 640, 2560), ("up", 640, 2560), ("down", 2560, 640)]:
-            p = "language_model.model.layers.%d.mlp.switch_mlp.%s_proj." % (layer, proj)
-            tensor(p + "weight", "U32", [512, out, width // 8], 4)
-            tensor(p + "scales", "BF16", [512, out, width // 32], 2); tensor(p + "biases", "BF16", [512, out, width // 32], 2)
-    for shard in range(128):
-        p = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d." % shard
-        tensor(p + "weight", "U32", [2500012, 20], 4); tensor(p + "scales", "BF16", [2500012, 5], 2); tensor(p + "biases", "BF16", [2500012, 5], 2)
-blob = json.dumps(header).encode()
-with open(d + "/model.safetensors", "wb") as f:
-    f.write(struct.pack("<Q", len(blob)) + blob); f.truncate(8 + len(blob) + offset)
+qwen_fixture() { # qwen_fixture <file.gguf> [name [temperature]]: a Qwen3.8-Flash-Next GGUF by its header alone (a sparse file
+    # without weights); with a temperature, also the sampling its publisher recommends
+    python3 - "$1" "${2:-Qwen3.8-Flash-Next}" "${3:-}" <<'PY'
+import os, struct, sys
+path = sys.argv[1]; os.makedirs(os.path.dirname(path), exist_ok=True)
+s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
+text = lambda k, v: s(k) + struct.pack("<I", 8) + s(v)
+u = lambda k, v: s("qwen4exp." + k) + struct.pack("<II", 4, v)
+layers = 48
+keys = [text("general.architecture", "qwen4exp"), text("general.name", sys.argv[2])] + [u(k, v) for k, v in {
+    "block_count": layers + 1, "nextn_predict_layers": 1, "context_length": 262144, "embedding_length": 2560, "attention.head_count": 24,
+    "attention.head_count_kv": 2, "attention.key_length": 256, "expert_count": 512, "expert_used_count": 10, "expert_feed_forward_length": 640,
+    "expert_shared_feed_forward_length": 640, "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 16, "ssm.time_step_rank": 48,
+    "ssm.inner_size": 6144, "full_attention_interval": 4, "hyper_connection.count": 4, "hyper_connection.low_rank": 320,
+    "attention.indexer.head_count": 4, "attention.indexer.key_length": 128, "attention.indexer.top_k": 2048, "ple.heads_per_ngram": 8}.items()]
+keys.append(s("qwen4exp.attention.compress_ratios") + struct.pack("<IIQ", 9, 4, layers + 1)
+            + b"".join(struct.pack("<I", 4 if l % 4 == 3 or l == layers else 0) for l in range(layers + 1)))
+if sys.argv[3]: keys.append(s("general.sampling.temp") + struct.pack("<If", 6, float(sys.argv[3])))
+tensors = [("token_embd.weight", [248320, 2560], 8), ("output.weight", [248320, 2560], 8), ("per_layer_token_embd.weight", [320001536, 160], 8),
+           ("blk.3.indexer.k_proj.weight", [128, 2560], 30)]
+for l in range(layers):
+    tensors.append(("blk.%d.ffn_gate_inp.weight" % l, [512, 2560], 30))
+    tensors += [("blk.%d.ffn_%s_exps.weight" % (l, p), [512, 2560, 640] if p == "down" else [512, 640, 2560], 8) for p in ("gate", "up", "down")]
+infos, at = [], 0
+for name, dims, typ in tensors:
+    n = 1
+    for d in dims: n *= d
+    infos.append(s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in reversed(dims)) + struct.pack("<IQ", typ, at))
+    at += ((n // 32 * 34 if typ == 8 else n * 2) + 31) // 32 * 32
+head = b"GGUF" + struct.pack("<IQQ", 3, len(infos), len(keys)) + b"".join(keys) + b"".join(infos)
+head += b"\0" * (-len(head) % 32)
+with open(path, "wb") as f: f.write(head); f.truncate(len(head) + at)
 PY
 }
-for command in setup serve stop start status store model move relink service config verify refresh update uninstall cache dashboard doctor inspect bench report tune help version; do
+for command in setup serve stop start status model move relink service config verify refresh update uninstall cache dashboard doctor inspect bench report tune help version; do
     check 0 "Usage: origami $command" "$bin" "$command" --help
     check 0 "Usage: origami $command" "$bin" "$command" -h
 done
@@ -76,15 +77,15 @@ check 0 "tune                  Find this Mac's fastest memory limit" "$bin" --he
 check 0 "--answer <step>=<choice>" "$bin" setup --help
 check 0 "steps: mac, qwen, glm, deepseek, drive, hot_copy, prompts, request_log, context, memory, quality, updates, service, test" "$bin" setup --help
 check 2 "--answer takes step=choice" "$bin" setup --answer nothing=1
-check 0 '"id" : "qwen-mlx-4bit"' env ORIGAMI_TEST_HOST='{"memory_gb": 32, "drives": [{"id": "internal", "path": "/", "free_gb": 500}]}' "$bin" setup --json
+check 0 '"id" : "glm-ud-iq3xxs"' env ORIGAMI_TEST_HOST='{"memory_gb": 32, "drives": [{"id": "internal", "path": "/", "free_gb": 500}]}' "$bin" setup --json
 check 0 "--memory                    what tune does without --tradeoffs" "$bin" tune --help
 check 0 "origami model add <experts.gguf> --base <model> [--name <name>] [--yes]" "$bin" model --help
 check 0 "and every other setting as --<key> <value>" "$bin" status --help
 "$bin" status --help | grep -q -- "--tail-skip" && { echo "FAIL  status --help lists the quality knobs"; failures=$((failures + 1)); }
 check 0 "--tail-skip" "$bin" serve --help
 # What is wrong with a model that is not found: no such name, a drive not connected, a file not there.
-check 0 "no model named nope: \`origami model list\` shows the names" "$bin" status --model nope
-check 1 "model: no model at /Volumes/origami-check-absent/m: the drive origami-check-absent is not connected; connect it" "$bin" doctor --model /Volumes/origami-check-absent/m
+check 0 "No model named nope: \`origami model list\` shows the names" "$bin" status --model nope
+check 1 "model: No model at /Volumes/origami-check-absent/m: the drive origami-check-absent is not connected; connect it" "$bin" doctor --model /Volumes/origami-check-absent/m
 check 1 "No model file at $tmp/none.gguf: fix the path" "$bin" serve --single-model --model "$tmp/none.gguf"
 check 1 "No model to refresh at nope: check the name" "$bin" refresh --model nope --yes
 # config lists each setting as `key = value`, saying where a value that is not the default comes from.
@@ -111,8 +112,8 @@ check 2 "Unknown option -x" "$bin" status -x
 check 2 "Unknown command" "$bin" frobnicate
 check 2 "Unexpected argument" "$bin" serve now
 check 2 "Usage: origami config get" "$bin" config get nothing
-check 0 "no model at $tmp/no-model: fix the path" "$bin" status
-check 1 "model: no model at $tmp/no-model" "$bin" doctor
+check 0 "No model at $tmp/no-model: fix the path" "$bin" status
+check 1 "model: No model at $tmp/no-model" "$bin" doctor
 check 1 "disk:" "$bin" doctor
 check 1 "saved prompts: 8 at a 8k context" "$bin" doctor
 check 1 "saved prompts: 3 at a 32k context" "$bin" doctor --context 32k
@@ -120,11 +121,11 @@ check 1 "No model folder" "$bin" inspect "$tmp/no-model"
 check 1 "not a Hugging Face repo id" "$bin" inspect --family "$tmp/no-model"
 check 2 "inspect --family needs" "$bin" inspect --family
 check 0 "No models added" "$bin" model list
-check 1 "No model folder" "$bin" model add "$tmp/no-model"
+check 1 "No model at $tmp/no-model" "$bin" model add "$tmp/no-model"
 check 1 "No model named nothing" "$bin" model default nothing
 check 2 "Usage: origami model list" "$bin" model frobnicate
 check 2 "A model name is" "$bin" model add "$tmp/no-model" --name "../x"
-check 1 "owner/../x (it needs config.json): fix the path" "$bin" model add "owner/../x" --yes
+check 1 "owner/../x" "$bin" model add "owner/../x" --yes
 printf '{' > "$tmp/models.json"; mkdir -p "$tmp/data"; cp "$tmp/models.json" "$tmp/data/models.json"
 check 1 "is not valid JSON" "$bin" model list
 rm "$tmp/data/models.json"
@@ -181,15 +182,19 @@ check 0 "could not be held on this Mac (cut 3 times)" "$bin" status --json --mem
 memory_cuts $(seq 3600 10 6590)
 check 0 '"limit_advice" : null' "$bin" status --json --memory-limit 22.5GB
 rm -f "$tmp/data/memory-history.json"
-# What memory_auto_measure last did, for this model and context only.
-printf '{"entries":{"memory-auto@'"$tmp/no-model"'@8192":{"date":"%s","line":"memory: automatic measurement stopped: a request from an app arrived; will try again tomorrow","model_setting":"%s","context":8192}}}' "$now" "$tmp/no-model" > "$tmp/data/tuning.json"
-check 0 "Memory    automatic measurement stopped: a request from an app arrived; will try again tomorrow" "$bin" status
-check 0 '"auto_measure" : "memory: automatic measurement stopped' "$bin" status --json
-check 0 '"auto_measure" : null' "$bin" status --json --context 32k
-# Why it has not run, kept with its time; another model's record is its own.
-printf '{"entries":{"memory-auto@'"$tmp/no-model"'@8192":{"waiting":"the Mac is on battery","waiting_since":"%s","model_setting":"%s","context":8192},"memory-auto@other@8192":{"date":"%s","line":"memory: measured automatically while idle: 20.0 GB"}}}' "$now" "$tmp/no-model" "$now" > "$tmp/data/tuning.json"
-check 0 "Memory    not measured yet: the Mac is on battery since" "$bin" status
-check 0 '"auto_measure" : "memory: measured automatically while idle: 20.0 GB"' "$bin" status --json --model other
+# A limit an earlier version measured by itself while idle (`memory_auto_measure`, removed in 3.7.0) no longer counts: its
+# run began when that version noted its try. The user's own later measurement counts, whatever try came before it.
+by_itself() { # by_itself <when the noted try began>
+    memory_result "$tmp/no-model" "$(sysctl -n hw.memsize)" "$now"
+    python3 -c 'import json, sys; p, m, d = sys.argv[1:]; c = json.load(open(p)); c["entries"]["memory@x@8192"]["minutes"] = 10.2
+c["entries"]["memory-auto@" + m + "@8192"] = {"date": d, "line": "memory: measured automatically while idle: 22.5 GB", "model_setting": m, "context": 8192}
+json.dump(c, open(p, "w"))' "$tmp/data/tuning.json" "$tmp/no-model" "$1"
+}
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+by_itself "$(date -u -v-615S +%Y-%m-%dT%H:%M:%SZ)"
+check 0 "Memory    automatic (not measured" "$bin" status
+by_itself "$(date -u -v-1d +%Y-%m-%dT%H:%M:%SZ)"
+check 0 "Memory    automatic, using the measured 22.5 GB" "$bin" status
 rm -f "$tmp/data/tuning.json"
 check 0 '"tuning"' "$bin" status --json
 check 0 "Speed not measured" "$bin" report
@@ -203,157 +208,53 @@ case "$out" in
     *) echo "FAIL  status without a default model: $out"; failures=$((failures + 1)) ;;
 esac
 rm "$tmp/data/models.json"
-# A store row says what the folder holds on the drive now, the Qwen hot copy in its `hot` subfolder included, in the
-# hot copy line's words (it said "empty" beside "Hot copy 2889 experts").
+# A Qwen GGUF's hot copy, and the share of expert uses a copy would hold once counts are saved. A place the page removes
+# loses its copy only with delete_removed; one on the model's own drive is refused.
 if command -v python3 > /dev/null; then
-    qwen_fixture "$tmp/hq" banks
-    hot=$("$bin" status --model "$tmp/hq" --json | python3 -c 'import json, sys; r = json.load(sys.stdin); print(r["hot_copy"]["path"], "qwen %s %s" % (r["model"]["fingerprint"], r["model"]["quantization"]))')
-    mkdir -p "${hot%% *}"; head -c 32768 /dev/zero > "${hot%% *}/experts.bin"
-    printf '{"identity":"%s","keys":[3,9],"offsets":[0,16384]}' "${hot#* }" > "${hot%% *}/index.json"
-    check 0 "free: hot copy 2 experts (0.0 GB)" "$bin" status --model "$tmp/hq"
-    check 0 "Hot copy  2 experts (0.0 GB)" "$bin" status --model "$tmp/hq"
-    check 0 "hot copy 2 experts (0.0 GB)" env ORIGAMI_MODEL="$tmp/hq" "$bin" store list
-    # Saving the drives with `drive` on a place the same save removes (the data folder's store): that folder is now the
-    # first place's, so delete_removed keeps its copy.
-    ORIGAMI_STOPPED=true "$bin" serve --port $port_g --model "$tmp/hq" > "$tmp/serve-hq.log" 2>&1 & hqfront=$!
+    qwen_fixture "$tmp/hq/hq.gguf"
+    key=$("$bin" status --model "$tmp/hq/hq.gguf" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["key"])')
+    hot="$tmp/data/family/$key/hot"
+    mkdir -p "$hot"; head -c 32768 /dev/zero > "$hot/experts.bin"
+    echo "{\"identity\": \"$key|expert-source\", \"keys\": [3, 9], \"offsets\": [0, 16384]}" > "$hot/index.json"
+    check 0 "Hot copy  No copy is kept on the model's own drive." "$bin" status --model "$tmp/hq/hq.gguf"
+    echo '{"3": 3, "9": 1}' > "$tmp/data/family/$key/uses.json"
+    check 0 "would cover 100%" "$bin" status --model "$tmp/hq/hq.gguf"
+    mkdir -p "$tmp/data/hot-copy/family-$key"; mv "$hot" "$tmp/data/hot-copy/family-$key/hot"; hot="$tmp/data/hot-copy/family-$key/hot"
+    "$bin" config set hot_copy_more "$tmp/data/hot-copy=auto" > /dev/null
+    ORIGAMI_STOPPED=true "$bin" serve --port $port_g --model "$tmp/hq/hq.gguf" > "$tmp/serve-hq.log" 2>&1 & hqfront=$!
     for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_g/health > /dev/null 2>&1 && break; sleep 0.5; done
     hqsave() { curl -s -m 10 -X POST 127.0.0.1:$port_g/v1/hot-copy -H "Content-Type: application/json" -d "$1"; }
-    check 0 '"saved":["hot_copy_more"]' hqsave "{\"places\":[{\"folder\":\"$tmp/data/store\"}]}"
-    check 0 '"saved":["hot_copy_dir","hot_copy_more"]' hqsave "{\"drive\":\"$tmp\",\"places\":[],\"delete_removed\":true}"
-    case "$hot" in "$tmp/data/store/"*) [ -f "${hot%% *}/index.json" ] ;; *) false ;; esac \
-        && echo "ok    a removed place that becomes the first keeps its copy" \
-        || { echo "FAIL  delete_removed deleted the first place's copy (${hot%% *})"; failures=$((failures + 1)); }
+    check 0 "no hot copy is kept on the model's own drive" hqsave "{\"places\":[{\"folder\":\"$tmp/data/hot-copy\"}]}"
+    check 0 '"saved":["hot_copy_more"]' hqsave '{"places":[],"delete_removed":true}'
+    [ ! -e "$hot" ] && echo "ok    delete_removed deletes a removed place's copy" || { echo "FAIL  delete_removed left $hot"; failures=$((failures + 1)); }
     kill "$hqfront"; wait "$hqfront" 2>/dev/null
     "$bin" config unset hot_copy_dir > /dev/null; "$bin" config unset hot_copy_more > /dev/null
-    # With routing counts saved, the share of expert uses a copy of each size would hold (`HotCopyCurve`).
-    fp=${hot#* qwen }; fp=${fp%% *}
-    python3 -c 'import base64, json, struct, sys
-counts = [0] * (48 * 512); counts[3] = 3; counts[9] = 1
-raw = lambda v: base64.b64encode(struct.pack("<%dI" % len(v), *v)).decode()
-json.dump({"windows": 48, "counts": raw(counts), "missed": raw([0] * len(counts))}, open(sys.argv[1], "w"))' "$tmp/data/routing-${fp:0:12}.json"
-    check 0 "20.0 GB would cover 100%" "$bin" status --model "$tmp/hq"
-    rm -f "$tmp/data/routing-${fp:0:12}.json"
-    rm -rf "$tmp/hq" "$(dirname "${hot%% *}")"
-else echo "skip  a store row with a Qwen hot copy (no python3)"; fi
-# Low-bit experts on an exact model (`model add <experts.gguf> --base <model>`): a sparse 4-bit group-64 base and a sparse
-# GGUF transformer part of the same checkpoint (zero routers, the same two tokens) pair; a GGUF whose layer 0 router
-# differs, or whose header is cut short, is refused; removing the variant leaves the base's files and the GGUF.
-if command -v python3 > /dev/null; then
-    python3 - "$tmp" <<'PY'
-import json, os, struct, sys
-t = sys.argv[1]
-g = {"hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 248320, "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640,
-     "shared_expert_intermediate_size": 640, "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "full_attention_interval": 4,
-     "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-     "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4, "indexer_budget": 2048,
-     "hc_count": 4, "hc_lowrank": 320, "heads_per_ngram": 8}
-ple = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d"
-q = dict({"bits": 4, "group_size": 64}, **{ple % k: {"bits": 4, "group_size": 32} for k in range(128)})
-os.makedirs(t + "/vb")
-json.dump(dict(g, model_type="qwen4_exp", quantization=q, quantization_config=q), open(t + "/vb/config.json", "w"))
-json.dump({"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": []}, open(t + "/vb/tokenizer.json", "w"))
-header, offset = {}, 0
-def tensor(name, dtype, shape, size):
-    global offset
-    n = size
-    for x in shape: n *= x
-    header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + n]}; offset += n
-for layer in range(48):
-    for proj, out, width in [("gate", 640, 2560), ("up", 640, 2560), ("down", 2560, 640)]:
-        p = "language_model.model.layers.%d.mlp.switch_mlp.%s_proj." % (layer, proj)
-        tensor(p + "weight", "U32", [512, out, width // 8], 4)
-        tensor(p + "scales", "BF16", [512, out, width // 64], 2); tensor(p + "biases", "BF16", [512, out, width // 64], 2)
-for layer in [0, 11, 23, 35, 47]:
-    tensor("language_model.model.layers.%d.mlp.gate.weight" % layer, "BF16", [512, 2560], 2)
-    tensor("language_model.model.layers.%d.mlp.shared_expert_gate.weight" % layer, "BF16", [1, 2560], 2)
-for shard in range(128):
-    tensor(ple % shard + ".weight", "U32", [2500012, 20], 4); tensor(ple % shard + ".scales", "BF16", [2500012, 5], 2)
-    tensor(ple % shard + ".biases", "BF16", [2500012, 5], 2)
-blob = json.dumps(header).encode()
-with open(t + "/vb/model.safetensors", "wb") as f:
-    f.write(struct.pack("<Q", len(blob)) + blob); f.truncate(8 + len(blob) + offset)
-def gguf(path, wrong):
-    os.makedirs(os.path.dirname(path))
-    s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
-    u = lambda k, v: s(k) + struct.pack("<II", 4, v)
-    keys = [s("general.architecture") + struct.pack("<I", 8) + s("qwen4exp"), u("split.count", 2), u("qwen4exp.block_count", 48),
-            u("qwen4exp.embedding_length", 2560), u("qwen4exp.expert_count", 512), u("qwen4exp.expert_used_count", 10),
-            u("qwen4exp.expert_feed_forward_length", 640), u("qwen4exp.expert_shared_feed_forward_length", 640),
-            u("qwen4exp.attention.head_count", 24), u("qwen4exp.attention.head_count_kv", 2),
-            s("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2) + s("a") + s("b")]
-    infos, at = [], 0
-    def info(name, dims, typ, nbytes):
-        nonlocal at
-        infos.append(s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in reversed(dims)) + struct.pack("<IQ", typ, at))
-        at += (nbytes + 31) // 32 * 32
-    for layer in [0, 11, 23, 35, 47]:
-        info("blk.%d.ffn_gate_inp.weight" % layer, [512, 2560], 30, 512 * 2560 * 2)
-        info("blk.%d.ffn_gate_inp_shexp.weight" % layer, [2560], 30, 2560 * 2)
-    for layer in range(48):
-        for proj, shape in [("gate", [512, 640, 2560]), ("up", [512, 640, 2560]), ("down", [512, 2560, 640])]:
-            info("blk.%d.ffn_%s_exps.weight" % (layer, proj), shape, 42, shape[0] * shape[1] * shape[2] // 64 * 18)
-    head = b"GGUF" + struct.pack("<IQQ", 3, len(infos), len(keys)) + b"".join(keys) + b"".join(infos)
-    head += b"\0" * ((32 - len(head) % 32) % 32)
-    with open(path, "wb") as f:
-        f.write(head + (b"\x40" if wrong else b"")); f.truncate(len(head) + at)
-gguf(t + "/vx/x-00001-of-00002.gguf", False)
-gguf(t + "/vw/w-00001-of-00002.gguf", True)
-PY
-    mkdir -p "$tmp/vt"; head -c 200 "$tmp/vx/x-00001-of-00002.gguf" > "$tmp/vt/t-00001-of-00002.gguf"
-    check 0 "Added vbase" "$bin" model add "$tmp/vb" --name vbase
-    qfp() { "$bin" status --model "$1" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["fingerprint"][:12])'; }
-    echo '{"windows": 1, "counts": "", "missed": ""}' > "$tmp/data/routing-$(qfp vbase).json"
-    check 0 "with low-bit experts from x-00001-of-00002.gguf (Q2_0 ×144; 2.25 bits per weight)" "$bin" model add "$tmp/vx/x-00001-of-00002.gguf" --base vbase --name vq
-    cmp -s "$tmp/data/routing-$(qfp vbase).json" "$tmp/data/routing-$(qfp vq).json" \
-        && [ "$(stat -f %i "$tmp/data/routing-$(qfp vbase).json")" != "$(stat -f %i "$tmp/data/routing-$(qfp vq).json")" ] \
-        && echo "ok    a new Qwen variant's routing counts are copied from its base's" \
-        || { echo "FAIL  a new Qwen variant's routing counts"; failures=$((failures + 1)); }
-    rm -f "$tmp/data"/routing-*.json
-    [ -L "$tmp/data/variants/vq/model.safetensors" ] && grep -q '"expert_format" : "gguf"' "$tmp/data/variants/vq/config.json" \
-        && python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["files"][0]["path"] != sys.argv[2])' \
-            "$tmp/data/variants/vq/gguf-experts.json" "$tmp/vx/x-00001-of-00002.gguf" \
-        && echo "ok    the variant's folder links the base and points into the GGUF" \
-        || { echo "FAIL  the variant's folder"; failures=$((failures + 1)); }
-    check 0 "vbase with low-bit experts" "$bin" model list
-    check 0 "experts file $tmp/vx/x-00001-of-00002.gguf on " "$bin" model list
-    check 0 "low-bit experts file)" "$bin" status --model vq
-    check 0 "experts file: $tmp/vx/x-00001-of-00002.gguf on " "$bin" status --model vq
-    check 0 "low-bit experts from x-00001-of-00002.gguf" "$bin" status --model vq
-    check 0 "\"quantization\" : \"affine-4bit-g64\"" "$bin" status --model vbase --json
-    check 1 "layer 0's router differs from the base's" "$bin" model add "$tmp/vw/w-00001-of-00002.gguf" --base vbase --name vw
-    check 1 "Nothing was added: these experts need the exact model" "$bin" model add "$tmp/vw/w-00001-of-00002.gguf" --base vbase --name vw
-    check 1 "Cannot read t-00001-of-00002.gguf as a GGUF" "$bin" model add "$tmp/vt/t-00001-of-00002.gguf" --base vbase --name vt
-    check 1 "vbase already names a model" "$bin" model add "$tmp/vx/x-00001-of-00002.gguf" --base vbase --name vbase
-    # `model standalone`: the variant gets its own copy of its base's files, compared byte for byte, so the base can go;
-    # refused with nothing written on a drive without the room, and for a model that is no variant.
-    check 1 "is not a low-bit variant" "$bin" model standalone vbase
-    if mkdir -p "$tmp/tiny" && hdiutil create -quiet -size 16m -fs ExFAT -volname OrigamiTiny "$tmp/tiny.dmg" \
-       && hdiutil attach -quiet -nobrowse -mountpoint "$tmp/tiny" "$tmp/tiny.dmg"; then
-        check 1 "Nothing was copied; pass --to with a folder on a bigger drive" "$bin" model standalone vq --to "$tmp/tiny"
-        [ -z "$(ls "$tmp/tiny")" ] && echo "ok    a refused standalone writes nothing" || { echo "FAIL  a refused standalone left $(ls "$tmp/tiny")"; failures=$((failures + 1)); }
-        hdiutil detach -quiet "$tmp/tiny"
-    else echo "skip  standalone without room (no disk image)"; fi
-    check 0 "copying done" "$bin" model standalone vq --to "$tmp/sa"
-    [ -f "$tmp/sa/vq/model.safetensors" ] && [ ! -L "$tmp/sa/vq/model.safetensors" ] && [ ! -e "$tmp/data/variants/vq" ] \
-        && cmp -s "$tmp/vb/tokenizer.json" "$tmp/sa/vq/tokenizer.json" \
-        && echo "ok    the standalone variant holds its own files and its folder of links is gone" || { echo "FAIL  the standalone variant's folder"; failures=$((failures + 1)); }
-    "$bin" model remove vbase > /dev/null; mv "$tmp/vb" "$tmp/vb-gone"
-    check 0 "low-bit experts from x-00001-of-00002.gguf" "$bin" status --model vq
-    mv "$tmp/vb-gone" "$tmp/vb"; "$bin" model remove vq > /dev/null; rm -rf "$tmp/sa"
-    "$bin" model add "$tmp/vb" --name vbase > /dev/null
-    check 0 "Added vq" "$bin" model add "$tmp/vx/x-00001-of-00002.gguf" --base vbase --name vq
-    check 0 "untouched" "$bin" model remove vq
-    [ ! -e "$tmp/data/variants/vq" ] && [ -f "$tmp/vb/model.safetensors" ] && [ -f "$tmp/vx/x-00001-of-00002.gguf" ] \
-        && echo "ok    removing the variant keeps the base and the GGUF" \
-        || { echo "FAIL  removing the variant"; failures=$((failures + 1)); }
-    "$bin" model remove vbase > /dev/null; rm -rf "$tmp/vb" "$tmp/vx" "$tmp/vw" "$tmp/vt"
-else echo "skip  low-bit experts on an exact model (no python3)"; fi
+    rm -rf "$tmp/hq" "$tmp/data/hot-copy" "$tmp/data/family/$key"
+else echo "skip  a Qwen model's hot copy (no python3)"; fi
+# What 3.7.0 removed is refused saying why and what replaces it: MLX folders, `store`, `model standalone`, the settings
+# `stores` and `speculation`. A settings file, variable or service that still has one works, and says it is ignored.
+mkdir -p "$tmp/mlx"; echo '{"model_type": "qwen4_exp", "quantization": {"bits": 4, "group_size": 32}}' > "$tmp/mlx/config.json"; printf '\002\0\0\0\0\0\0\0{}' > "$tmp/mlx/model.safetensors"
+check 1 "mlx is not a GGUF: since 3.7.0 Origami runs Qwen from whole GGUFs only" "$bin" model add "$tmp/mlx"
+check 1 "is not a GGUF: since 3.7.0 Origami runs Qwen from whole GGUFs only" "$bin" serve --single-model --model "$tmp/mlx"
+check 1 "\`origami store\` was removed in 3.7.0" "$bin" store list
+check 1 "\`origami model standalone\` was removed in 3.7.0" "$bin" model standalone anything
+for key in stores speculation; do
+    check 1 "$key was removed in 3.7.0" "$bin" config set $key "$tmp/anything"
+    check 0 "ORIGAMI_$(echo $key | tr a-z A-Z) is ignored: $key was removed in 3.7.0" env "ORIGAMI_$(echo $key | tr a-z A-Z)=$tmp/anything" "$bin" status
+done
+check 0 "speculation is ignored: speculation was removed in 3.7.0" "$bin" status --speculation "$tmp/mtp.safetensors"
+check 0 "store is ignored: stores was removed in 3.7.0" "$bin" status --store "$tmp/s"
+python3 -c 'import json, os, sys; p = sys.argv[1]; c = json.load(open(p)) if os.path.exists(p) else {}; c.update(stores=[{"path": sys.argv[2]}], speculation="off"); json.dump(c, open(p, "w"))' "$tmp/data/config.json" "$tmp/old"
+check 0 "Memory    automatic" "$bin" status
+check 0 "stores was removed in 3.7.0" "$bin" config
+check 0 "speculation was removed in 3.7.0" "$bin" config
+check 0 "speculation reset to its default" "$bin" config unset speculation
+check 0 "stores reset to its default" "$bin" config unset stores
+"$bin" config 2>&1 | grep -q "removed in 3.7.0" && { echo "FAIL  config still names a removed setting once unset"; failures=$((failures + 1)); }
+rm -rf "$tmp/mlx"
 check 0 "\"version\"" "$bin" status --json
 check 0 "\"source\"" "$bin" config --json
 # Memory and drive settings, as `config set` and the dashboard's Apply take them.
-check 0 "memory_auto_measure = true" "$bin" config set memory_auto_measure true
-check 1 "is true or false" "$bin" config set memory_auto_measure sometimes
-check 0 "memory_auto_measure = false" "$bin" config set memory_auto_measure false
 check 0 "idle_refresh = true" "$bin" config set idle_refresh true
 check 1 "is true or false" "$bin" config set idle_refresh sometimes
 check 0 "idle_refresh = false" "$bin" config set idle_refresh false
@@ -363,29 +264,29 @@ check 1 "idle_unload_minutes is a number of minutes up to 10080 (7 days)" "$bin"
 race=0
 for trial in $(seq 20); do
     rm -f "$tmp/race-config.json"
-    for kv in "memory_auto_measure true" "hot_copy_keep true" "expert_memory 12GB" "temperature 0.5" "hot_copy off" \
+    for kv in "idle_refresh true" "hot_copy_keep true" "expert_memory 12GB" "temperature 0.5" "hot_copy off" \
         "quality fastest" "context_dir $tmp/race-context" "sampling custom"; do
         ORIGAMI_CONFIG="$tmp/race-config.json" "$bin" config set $kv > /dev/null 2>&1 &
     done
     wait
-    python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); sys.exit(len({"memory_auto_measure", "hot_copy_keep", "expert_memory", "temperature", "hot_copy", "quality", "context_dir", "sampling"} - set(c)))' \
+    python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); sys.exit(len({"idle_refresh", "hot_copy_keep", "expert_memory", "temperature", "hot_copy", "quality", "context_dir", "sampling"} - set(c)))' \
         "$tmp/race-config.json" || race=$((race + 1))
 done
 [ "$race" -eq 0 ] && echo "ok    eight concurrent config set keep every key (20 trials)" \
     || { echo "FAIL  concurrent config set lost keys in $race of 20 trials"; failures=$((failures + 1)); }
-qwen_fixture "$tmp/race-m1" banks; qwen_fixture "$tmp/race-m2" banks
+qwen_fixture "$tmp/race/m1.gguf"; qwen_fixture "$tmp/race/m2.gguf"
 race=0
 for trial in 1 2 3; do
-    for m in m1 m2; do ORIGAMI_DATA_DIR="$tmp/race-data$trial" ORIGAMI_CONFIG="$tmp/race-data$trial/config.json" "$bin" model add "$tmp/race-$m" --name "$m" > /dev/null 2>&1 & done
+    for m in m1 m2; do ORIGAMI_DATA_DIR="$tmp/race-data$trial" ORIGAMI_CONFIG="$tmp/race-data$trial/config.json" "$bin" model add "$tmp/race/$m.gguf" --name "$m" > /dev/null 2>&1 & done
     wait
     python3 -c 'import json, sys; sys.exit(sorted(m["name"] for m in json.load(open(sys.argv[1]))["models"]) != ["m1", "m2"])' \
         "$tmp/race-data$trial/models.json" 2>/dev/null || race=$((race + 1))
 done
 [ "$race" -eq 0 ] && echo "ok    two concurrent model add keep both entries (3 trials)" \
     || { echo "FAIL  concurrent model add lost an entry in $race of 3 trials"; failures=$((failures + 1)); }
-rm -rf "$tmp/race-config.json" "$tmp/.race-config.json.lock" "$tmp/race-context" "$tmp/race-m1" "$tmp/race-m2" "$tmp"/race-data*
+rm -rf "$tmp/race-config.json" "$tmp/.race-config.json.lock" "$tmp/race-context" "$tmp/race" "$tmp"/race-data*
 # `config set` says when a change applies, and what overrides it.
-check 0 "Applies now." "$bin" config set memory_auto_measure false
+check 0 "Applies now." "$bin" config set start_on_request false
 check 0 "Applies when the model next loads" "$bin" config set reasoning_effort low
 check 0 'Applies when `origami serve` starts again' "$bin" config set listen local
 check 0 "--reasoning-effort given here overrides it" "$bin" config set reasoning_effort low --reasoning-effort high
@@ -399,25 +300,36 @@ check 1 "warn  expert_bits 3 (settings file) is no longer an option" "$bin" doct
 check 0 "expert_bits 3 (ORIGAMI_EXPERT_BITS) is no longer an option" env ORIGAMI_EXPERT_BITS=3 "$bin" status
 check 0 "expert_bits reset to its default" "$bin" config unset expert_bits
 "$bin" status 2>&1 | grep -q "expert_bits" && { echo "FAIL  status still names expert_bits once unset"; failures=$((failures + 1)); }
+# memory_auto_measure is gone: refused when set, with why; a settings file that still has it loads, says why, and unset removes it.
+check 1 "memory_auto_measure was removed in 3.7.0" "$bin" config set memory_auto_measure true
+for value in true false; do
+    python3 -c 'import json, os, sys; p = sys.argv[1]; c = json.load(open(p)) if os.path.exists(p) else {}; c["memory_auto_measure"] = sys.argv[2] == "true"; json.dump(c, open(p, "w"))' "$tmp/data/config.json" "$value"
+    check 0 "Memory    automatic" "$bin" status
+    check 0 "memory_auto_measure was removed in 3.7.0" "$bin" config
+    check 0 "memory_auto_measure reset to its default" "$bin" config unset memory_auto_measure
+done
+check 0 "memory_auto_measure reset to its default" "$bin" config unset memory_auto_measure
+"$bin" config 2>&1 | grep -q "memory_auto_measure" && { echo "FAIL  config still names memory_auto_measure once unset"; failures=$((failures + 1)); }
 check 2 "serve does not take --expert-bits" "$bin" serve --expert-bits 3
-qwen_fixture "$tmp/qbits"
-check 1 "--expert-bits is for converting a GLM-5.3-Flash checkpoint" "$bin" model add "$tmp/qbits" --expert-bits 3
+qwen_fixture "$tmp/qbits/q.gguf"
+check 1 "--expert-bits is for converting a GLM-5.3-Flash checkpoint" "$bin" model add "$tmp/qbits/q.gguf" --expert-bits 3
 rm -rf "$tmp/qbits"
 # 3- and 2-bit packs and converted GLM experts an earlier version made: listed as unused with their size and the command
 # that deletes them, never read and never deleted here.
+python3 -c 'import json, os, sys; p = sys.argv[1]; c = json.load(open(p)) if os.path.exists(p) else {}; c["stores"] = [{"path": sys.argv[2]}]; json.dump(c, open(p, "w"))' "$tmp/data/config.json" "$tmp/old"
 mkdir -p "$tmp/old/m-0123456789ab" "$tmp/old/family-0123456789abcdef/pack-Q4_K" "$tmp/old/family-0123456789abcdef/hot-12"
 printf '{"format":"origami-store-v1","expert_file":"experts-3bit.bin"}' > "$tmp/old/m-0123456789ab/pack-3bit.json"
 head -c 4096 /dev/zero > "$tmp/old/m-0123456789ab/experts-3bit.bin"
 echo '{}' > "$tmp/old/family-0123456789abcdef/pack-Q4_K/pack.json"
-check 0 "/old/m-0123456789ab/pack-3bit.json (0.0 GB): smaller experts an earlier Origami made" env ORIGAMI_STORES="$tmp/old" "$bin" status
-check 0 "/old/m-0123456789ab/experts-3bit.bin'   (or in the dashboard's Models view)" env ORIGAMI_STORES="$tmp/old" "$bin" status
-check 0 "delete: rm -r '$tmp/old/family-0123456789abcdef/pack-Q4_K'" env ORIGAMI_STORES="$tmp/old" "$bin" status
-check 0 "delete: rm -r '$tmp/old/family-0123456789abcdef/hot-12'" env ORIGAMI_STORES="$tmp/old" "$bin" status
-check 1 "warn  unused: $tmp/old/family-0123456789abcdef/pack-Q4_K" env ORIGAMI_STORES="$tmp/old" "$bin" doctor
-check 0 '"unused_expert_files"' env ORIGAMI_STORES="$tmp/old" "$bin" status --json
+check 0 "/old/m-0123456789ab/pack-3bit.json (0.0 GB): smaller experts an earlier Origami made" "$bin" status
+check 0 "/old/m-0123456789ab/experts-3bit.bin'   (or in the dashboard's Models view)" "$bin" status
+check 0 "delete: rm -r '$tmp/old/family-0123456789abcdef/pack-Q4_K'" "$bin" status
+check 0 "delete: rm -r '$tmp/old/family-0123456789abcdef/hot-12'" "$bin" status
+check 1 "warn  unused: $tmp/old/family-0123456789abcdef/pack-Q4_K" "$bin" doctor
+check 0 '"unused_expert_files"' "$bin" status --json
 [ -e "$tmp/old/m-0123456789ab/experts-3bit.bin" ] && [ -e "$tmp/old/family-0123456789abcdef/pack-Q4_K/pack.json" ] \
     && echo "ok    unused smaller experts are listed, not deleted" || { echo "FAIL  unused smaller experts were deleted"; failures=$((failures + 1)); }
-rm -rf "$tmp/old"
+rm -rf "$tmp/old"; "$bin" config unset stores > /dev/null
 check 0 "hot_copy = off" "$bin" config set hot_copy off
 check 0 "off" "$bin" config get hot_copy
 # More hot copy places (`hot_copy_more`): folder=size pairs, stored as a JSON list in bytes; one place per drive.
@@ -511,25 +423,22 @@ check 0 "Left in $tmp/olddata: models.json" env ORIGAMI_DATA_DIR="$tmp/olddata" 
 check 0 "data_dir reset to its default" "$bin" config unset data_dir
 # The front starts its model in a child; a model that cannot start leaves `serve` up, saying why (the dashboard fixes it),
 # and the front itself answers the page, the model search and the jobs.
-store_fixture "$tmp/data/store/p-0123456789ab" pack
+mkdir -p "$tmp/data/family/0123456789abcdef" && echo x > "$tmp/data/family/0123456789abcdef/e"
 "$bin" serve --port $port_a --model "$tmp/no-model" > "$tmp/serve.log" 2>&1 &
 front=$!
 for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_a/health 2>/dev/null | grep -q '"failed"' && break; sleep 0.5; done
 check 0 "No model at" curl -s -m 5 127.0.0.1:$port_a/health
 # A running server keeps commands that rewrite its files out, saying how to quit it (`origami stop` is not enough).
 check 1 "Run \`origami stop\` (no model loads until \`origami start\`)" "$bin" cache prune --all --port $port_a
-"$bin" store add "$tmp/sr" > /dev/null 2>&1
-check 1 "Quit it (Ctrl-C where \`origami serve\` runs" "$bin" store remove "$tmp/sr" --port $port_a
-"$bin" config unset stores > /dev/null
 # A second server on a port in use says so and names the way out.
 check 1 "Port $port_a is already in use" "$bin" serve --port $port_a --model "$tmp/no-model"
-# Until the front's first search for models on this Mac ends, a pack of a model not registered may be that model's:
+# Until the front's first search for models on this Mac ends, a hot copy of a model not registered may be that model's:
 # its removal is refused (the first ask starts that search, without waiting for it).
-out=$(curl -s -m 20 -w ' %{http_code}' -X POST 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/store/p-0123456789ab/pack.json\"}")
+out=$(curl -s -m 20 -w ' %{http_code}' -X POST 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/family/0123456789abcdef\"}")
 case "$out" in *"may be on this Mac: the search for models on this Mac has not finished"*" 409") echo "ok    a removal before the model search ends is refused" ;;
     *) echo "FAIL  a removal before the model search ends: $out"; failures=$((failures + 1)) ;; esac
-[ -f "$tmp/data/store/p-0123456789ab/pack.json" ] || { echo "FAIL  a pack was removed before the model search ended"; failures=$((failures + 1)); }
-rm -rf "$tmp/data/store"
+[ -f "$tmp/data/family/0123456789abcdef/e" ] || { echo "FAIL  a hot copy was removed before the model search ended"; failures=$((failures + 1)); }
+rm -rf "$tmp/data/family/0123456789abcdef"
 check 0 '<title>Origami</title>' curl -s -m 5 127.0.0.1:$port_a/dashboard
 check 0 "image/svg+xml" curl -s -m 5 -D - -o /dev/null 127.0.0.1:$port_a/favicon.ico
 # Added to a home screen: the manifest and the icons, without the key, cached; the PNGs opaque at their sizes.
@@ -553,21 +462,21 @@ check 0 '"reset":true' curl -s -m 5 -X POST 127.0.0.1:$port_a/v1/memory/learned 
 check 0 '"status":403' curl -s -m 5 -w '"status":%{http_code}' -X POST 127.0.0.1:$port_a/v1/memory/learned -H "Content-Type: application/json" -H "Origin: http://evil.example" -d '{}'
 # What harnesses read to offer a thinking-effort menu: each model's distinct efforts (Qwen's here), parameters, context and capabilities.
 check 0 '"reasoning_efforts":["none","low","medium","high"]' curl -s -m 5 127.0.0.1:$port_a/v1/models
-check 0 '"capabilities":["completion","tools","thinking","vision"],"context_length":8192' curl -s -m 5 127.0.0.1:$port_a/v1/models
+check 0 '"capabilities":["completion","tools","thinking"],"context_length":8192' curl -s -m 5 127.0.0.1:$port_a/v1/models
 check 0 '"supported_parameters":["reasoning","reasoning_effort","include_reasoning","tools"' curl -s -m 5 127.0.0.1:$port_a/v1/models
 check 0 '"id":"origami"' curl -s -m 5 127.0.0.1:$port_a/v1/models/origami
-# Each model's sampling defaults per mode in the front's listing: a folder's generation_config.json (thinking alone, as
-# Qwen's), the custom temperature over every mode, and the override. Its config.json is empty, so no model loads.
-mkdir -p "$tmp/gc"; echo '{}' > "$tmp/gc/config.json"; echo '{"temperature": 0.6, "top_p": 0.95, "top_k": 20}' > "$tmp/gc/generation_config.json"
-"$bin" serve --port $port_b --model "$tmp/gc" > "$tmp/serve-gc.log" 2>&1 & gc=$!
+# Each model's sampling defaults per mode in the front's listing: a GGUF's own (`general.sampling.*`), the custom temperature
+# over every mode, and the override. The server is stopped, so no model loads.
+qwen_fixture "$tmp/gc.gguf" gc 0.6
+ORIGAMI_STOPPED=true "$bin" serve --port $port_b --model "$tmp/gc.gguf" > "$tmp/serve-gc.log" 2>&1 & gc=$!
 for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_b/v1/models 2>/dev/null | grep -q '"sampling"' && break; sleep 0.5; done
-check 0 '"recommended":{"non_thinking":{"min_p":0,"presence_penalty":1.5,"temperature":0.7,"top_k":20,"top_p":0.8},"source":"generation_config.json","thinking":{"min_p":0,"presence_penalty":0,"temperature":0.6' curl -s -m 5 127.0.0.1:$port_b/v1/models
+check 0 '"recommended":{"non_thinking":{"min_p":0,"presence_penalty":1.5,"temperature":0.7,"top_k":20,"top_p":0.8},"source":"GGUF metadata","thinking":{"min_p":0,"presence_penalty":0,"temperature":0.6' curl -s -m 5 127.0.0.1:$port_b/v1/models
 check 0 '"defaults":{"non_thinking":{"min_p":0,"presence_penalty":1.5,"temperature":0.5,"top_k":20,"top_p":0.8},"source":"custom","thinking":{"min_p":0,"presence_penalty":0,"temperature":0.5' curl -s -m 5 127.0.0.1:$port_b/v1/models
 check 0 '"override":true' curl -s -m 5 127.0.0.1:$port_b/v1/models
 kill "$gc"; wait "$gc" 2>/dev/null
 for key in sampling temperature sampling_override; do "$bin" config unset "$key" > /dev/null; done
 check 0 '"model_not_found"' curl -s -m 5 127.0.0.1:$port_a/v1/models/nothing
-check 0 '"capabilities":["completion","tools","thinking","vision"]' curl -s -m 5 127.0.0.1:$port_a/api/tags
+check 0 '"capabilities":["completion","tools","thinking"]' curl -s -m 5 127.0.0.1:$port_a/api/tags
 check 0 '"unreadable"' curl -s -m 30 127.0.0.1:$port_a/v1/models/found
 check 0 '"refused"' curl -s -m 10 -G 127.0.0.1:$port_a/v1/models/check --data-urlencode "source=$tmp/nothing-here"
 # A conversion is judged by what it writes and 10 GB to spare, by the page's check as by `model add`: a GLM checkpoint
@@ -673,7 +582,7 @@ check 0 "own page" curl -s -m 5 -X POST 127.0.0.1:$port_a/v1/fs/mkdir -d "{\"pat
 check 0 '"saved":["models_dirs"]' curl -s -m 5 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d "{\"models_dirs\":\"$tmp/data/tree\"}"
 check 0 '"folders":["' curl -s -m 30 "127.0.0.1:$port_a/v1/models/found?fresh"
 check 0 '"Model search"' fs
-check 0 "needs full paths" curl -s -m 5 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d '{"stores":"relative/store"}'
+check 0 "needs full paths" curl -s -m 5 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d '{"models_dirs":"relative/models"}'
 check 0 '"destination"' curl -s -m 10 -G 127.0.0.1:$port_a/v1/models/check --data-urlencode "source=$tmp/nothing-here" --data-urlencode "to=$tmp/data"
 check 0 "to must be a full folder path" curl -s -m 5 -X POST 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d '{"kind":"add","source":"a/b","to":"rel"}'
 "$bin" config unset models_dirs > /dev/null
@@ -814,7 +723,12 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' $por
     check 0 "Removes bbbbbbbbbbbbbbbb" "$bin" cache prune
     [ -e "$tmp/context/bbbbbbbbbbbbbbbb" ] || [ ! -e "$tmp/context/aaaaaaaaaaaaaaaa" ] || [ -e "$tmp/context/cccccccccccccccc" ] \
         && { echo "FAIL  cache prune removed a current epoch or kept another model's or an earlier build's"; failures=$((failures + 1)); }
-    # `setup --model <file>.gguf` makes it the model, as for a Qwen folder: `status` then names it.
+    # Another build's folder with this arithmetic and no canary yet is kept, and said to wait for its canary.
+    mkdir -p "$tmp/context/dddddddddddddddd"
+    echo "{\"family_key\": \"$key\", \"context\": 8192, ${mine%%, \"builds\"*}, \"builds\": [\"another build\"]}" > "$tmp/context/dddddddddddddddd/origami-epoch.json"
+    check 0 "not checked yet: the build that saved these has not written their canary" "$bin" cache
+    rm -rf "$tmp/context/dddddddddddddddd"
+    # `setup --model <file>.gguf` makes it the model: `status` then names it.
     rm -f "$tmp/data/models.json"
     "$bin" setup --model "$tmp/fm/glm.gguf" > /dev/null 2>&1
     check 0 "GLM-5.3-Flash (GGUF" env -u ORIGAMI_MODEL "$bin" status
@@ -862,6 +776,9 @@ PY
     check 0 "(saved for this model (models.json))" env ORIGAMI_MODEL=glmbase "$bin" config
     check 0 "were for $tmp/lb/base.gguf and are not kept" "$bin" model add "$tmp/lx/wide.gguf" --name glmbase
     "$bin" model add "$tmp/lb/base.gguf" --name glmbase > /dev/null
+    head -c 200 "$tmp/lx/lo.gguf" > "$tmp/lx/cut.gguf"
+    check 1 "Cannot read cut.gguf as a GGUF" "$bin" model add "$tmp/lx/cut.gguf" --base glmbase --name glmcut --yes
+    check 1 "glmbase already names a model" "$bin" model add "$tmp/lx/lo.gguf" --base glmbase --name glmbase --yes
     check 1 "pass --yes once you know lo.gguf holds glmbase's experts" "$bin" model add "$tmp/lx/lo.gguf" --base glmbase --name glmlo
     bkey=$(ORIGAMI_MODEL=glmbase "$bin" status --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["key"])')
     mkdir -p "$tmp/data/family/$bkey"; echo '{"4":9}' > "$tmp/data/family/$bkey/uses.json"; echo '{"4":2}' > "$tmp/data/family/$bkey/misses.json"
@@ -910,19 +827,12 @@ PY
         || { echo "FAIL  removing the GLM variant"; failures=$((failures + 1)); }
     "$bin" model remove glmbase > /dev/null; rm -rf "$tmp/lb" "$tmp/lx"
 else echo "skip  low-bit experts on a GLM GGUF (no python3)"; fi
-# The data folder's own store is always used: saving stores drops it, and repeats.
-check 0 "stores = " "$bin" config set stores "$tmp/data/store,$tmp/s7,$tmp/s7"
-check 0 "$tmp/s7; $tmp/data/store (always used)" "$bin" config get stores
-"$bin" config unset stores > /dev/null
 # The Experts card's hot copy with no model running: a size or drive is saved, a drive that is not one refused.
 hotcopy() { curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/hot-copy -H "Content-Type: application/json" "$@"; }
 check 0 '"saved":["hot_copy"]' hotcopy -d '{"size":"off"}'
 check 0 "off" "$bin" config get hot_copy
 check 0 '"saved":["hot_copy_dir"]' hotcopy -d '{"drive":"auto"}'
 check 0 "connected drive" hotcopy -d '{"drive":"/Volumes/origami-check-absent"}'
-# A further copy of a Qwen model's experts goes on another drive; the data folder's is always used, a drive not there refused.
-check 0 "always uses its data folder's drive" hotcopy -d '{"copy":"/"}'
-check 0 "copy must be the full path of a connected drive" hotcopy -d '{"copy":"/Volumes/origami-check-absent"}'
 check 0 "own dashboard" hotcopy -H "Origin: http://example.com" -d '{"build":true}'
 "$bin" config unset hot_copy > /dev/null
 # The model menu's states, checked by the front off the request path: a missing file, a folder without permission, a
@@ -948,49 +858,31 @@ if command -v python3 > /dev/null; then
     state slow slow; sleep 1; state slow available
 else echo "skip  the model menu's states (no python3)"; fi
 chmod 755 "$tmp/locked"; rm -f "$tmp/data/models.json"
-# The storage map lists Origami's items where Origami keeps them: a registered model, its pack, a pack whose model is
-# gone and a move left half done. Only those move or go, only from the page, and only into the folder browser's places.
-mkdir -p "$tmp/data/models/m1" "$tmp/data/store/m1-abcdef012345" "$tmp/data/store/x-0123456789ab" "$tmp/data/models/.origami-moving-old" "$tmp/data/s9"
-echo '{}' > "$tmp/data/models/m1/config.json"; head -c 3000000 /dev/urandom > "$tmp/data/models/m1/model.safetensors"; echo '{}' > "$tmp/data/models/m1/tokenizer.json"
+# The storage map lists Origami's items where Origami keeps them: a registered model, a pack and a mirror an earlier version
+# made and a move left half done. Only those move or go, only from the page, and only into the folder browser's places.
+mkdir -p "$tmp/data/models/m1" "$tmp/data/models/.origami-moving-old" "$tmp/data/s9"
+fam_gguf "$tmp/data/models/m1/m1.gguf"
 store_fixture "$tmp/data/store/m1-abcdef012345" pack
 store_fixture "$tmp/data/store/x-0123456789ab" mirror
-echo "{\"models\": [{\"name\": \"m1\", \"path\": \"$tmp/data/models/m1\", \"manifest\": {\"fingerprint\": \"abcdef0123456789\"}}]}" > "$tmp/data/models.json"
+echo "{\"models\": [{\"name\": \"m1\", \"family\": \"glm\", \"path\": \"$tmp/data/models/m1/m1.gguf\"}]}" > "$tmp/data/models.json"
 echo "[\"$tmp/data/models/.origami-moving-old\"]" > "$tmp/data/moving.json"
-# A pack with no model anywhere is removable once the model search (with this registry) is complete.
 curl -s -m 30 "127.0.0.1:$port_a/v1/models/found?fresh" > /dev/null
 job() { curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" "$@"; }
 ended() { for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_a/v1/jobs | grep -q '"running"' || break; sleep 0.5; done; curl -s -m 5 127.0.0.1:$port_a/v1/jobs; }
 check 0 '"name":"m1","path"' curl -s -m 20 127.0.0.1:$port_a/v1/storage
-check 0 '"its model is not registered"' curl -s -m 20 127.0.0.1:$port_a/v1/storage
+check 0 '"note":"made by an earlier Origami version for m1; not used by this version; safe to delete (frees ' curl -s -m 20 127.0.0.1:$port_a/v1/storage
 check 0 '"an interrupted move' curl -s -m 20 127.0.0.1:$port_a/v1/storage
-# A further copy in the hot-copy format (`copy/index.json`, what setup now writes on another drive) is an item of its own.
-mkdir -p "$tmp/data/store/m1-abcdef012345/copy" && echo '{"identity":"fixture","keys":[0],"offsets":[0]}' > "$tmp/data/store/m1-abcdef012345/copy/index.json"
-check 0 '"note":"further copy"' curl -s -m 20 127.0.0.1:$port_a/v1/storage
-rm -rf "$tmp/data/store/m1-abcdef012345/copy"
-# Saved prompts of a model file no model has (another fingerprint) are an unused item of their own; m1's stay in the shared one.
+# Saved prompts of the Qwen engine 3.7.0 replaced are an unused item of their own; no build reads them.
 if command -v python3 > /dev/null; then
-    mkdir -p "$tmp/context/0123456789ab-8192/0123456789abcdef" "$tmp/context/abcdef012345-8192/0123456789abcdef"
-    echo "{\"build\": \"$(shasum -a 256 "$bin" | cut -c1-16)\", $mine}" > "$tmp/context/abcdef012345-8192/0123456789abcdef/origami-epoch.json"
+    mkdir -p "$tmp/context/0123456789ab-8192/0123456789abcdef"
     prompts() { curl -s -m 20 127.0.0.1:$port_a/v1/storage | python3 -c 'import json, sys; print(sorted((i["name"], i.get("note"), "remove" in i["actions"]) for d in json.load(sys.stdin)["drives"] for i in d["items"] if i["role"] == "prompts"))'; }
-    check 0 "[('0123456789ab-8192', 'saved prompts no build can read (a model file no model uses); safe to delete', True), ('context', 'saved prompts and long contexts', False)]" prompts
-    check 0 "0123456789ab-8192/0123456789abcdef  0.0 GB  unusable: a model file no model uses" "$bin" cache
-    check 0 "abcdef012345-8192/0123456789abcdef  0.0 GB  usable by this build" "$bin" cache
-    # Another build's folder with this arithmetic and no canary yet is kept, and said to wait for its canary.
-    mkdir -p "$tmp/context/abcdef012345-8192/fedcba9876543210"
-    echo "{${mine%%, \"builds\"*}, \"builds\": [\"another build\"]}" > "$tmp/context/abcdef012345-8192/fedcba9876543210/origami-epoch.json"
-    check 0 "abcdef012345-8192/fedcba9876543210  0.0 GB  not checked yet: the build that saved these has not written their canary" "$bin" cache
-    rm -rf "$tmp/context/0123456789ab-8192" "$tmp/context/abcdef012345-8192"
-else echo "skip  saved prompts of another model file (no python3)"; fi
-# A copy Origami 2.x made for m1 is named by that version's fingerprint (config, index and shard sizes): it is said to be so.
-if command -v python3 > /dev/null; then
-    efp=$(python3 -c 'import hashlib, os, sys; d = sys.argv[1]; print(hashlib.sha256(open(d + "/config.json", "rb").read() + ("model.safetensors:%d\n" % os.stat(d + "/model.safetensors").st_size).encode()).hexdigest()[:12])' "$tmp/data/models/m1")
-    store_fixture "$tmp/data/store/m1-$efp" mirror
-    check 0 '"note":"made by an earlier Origami version for m1; not used by this version; safe to delete (frees ' curl -s -m 20 127.0.0.1:$port_a/v1/storage
-    rm -rf "$tmp/data/store/m1-$efp"
-else echo "skip  a copy an earlier version made (no python3)"; fi
+    check 0 "('0123456789ab-8192', 'saved prompts no build can read (saved by the Qwen engine of Origami 3.6 and earlier, which 3.7.0 replaced); safe to delete', True)" prompts
+    check 0 "0123456789ab-8192/0123456789abcdef  0.0 GB  unusable: saved by the Qwen engine of Origami 3.6 and earlier, which 3.7.0 replaced" "$bin" cache
+    rm -rf "$tmp/context/0123456789ab-8192"
+else echo "skip  saved prompts of the engine 3.7.0 replaced (no python3)"; fi
 check 0 "storage map lists" job -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/models.json\"}"
-check 0 "Only an item nothing uses" job -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/models/m1\"}"
-check 0 "your home folder or Origami's folders only" job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m1\",\"to\":\"$tmp/outside\"}"
+check 0 "Only an item nothing uses" job -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/models/m1/m1.gguf\"}"
+check 0 "your home folder or Origami's folders only" job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m1/m1.gguf\",\"to\":\"$tmp/outside\"}"
 check 0 "own page" job -H "Origin: http://example.com" -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/store/x-0123456789ab/mirror.json\"}"
 check 0 '"state":"running"' job -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/store/x-0123456789ab/mirror.json\"}"
 check 0 '"Removed mirror.json' ended
@@ -1006,63 +898,40 @@ check 0 '"state":"running"' job -d "{\"kind\":\"remove\",\"path\":\"$fam/hot\"}"
 check 0 '"done"' ended
 [ -f "$fam/pack-Q4_K/pack.json" ] && [ ! -e "$fam/hot" ] || { echo "FAIL  removing a family hot copy took its pack"; failures=$((failures + 1)); }
 "$bin" config unset hot_copy_dir > /dev/null; rm -rf "$fam"
-# A pack whose model is on this Mac but not added (a Qwen folder in a Model search folder, matched by its fingerprint)
-# is listed for that model, without Remove, and its removal is refused.
+# A hot copy whose model is on this Mac but not added (a Qwen GGUF in a Model search folder, matched by its key) is listed
+# for that model, without Remove, and its removal is refused.
 if command -v python3 > /dev/null; then
-    qwen_fixture "$tmp/found/qm"
+    qwen_fixture "$tmp/found/qm.gguf"
     "$bin" config set models_dirs "$tmp/found" > /dev/null
-    # The fingerprint covers each file's identity on disk (inode, times), so it is the search's, not one computed here.
-    fp=$(curl -s -m 30 "127.0.0.1:$port_a/v1/models/found?fresh" | python3 -c 'import json, sys; print(next((m["fingerprint"][:12] for m in json.load(sys.stdin)["models"] if m["name"] == "qm"), "none"))')
-    store_fixture "$tmp/data/store/qm-$fp" pack
-    check 0 '"note":"for qm, found on this Mac, not added"' curl -s -m 20 127.0.0.1:$port_a/v1/storage
-    acts=$(curl -s -m 20 127.0.0.1:$port_a/v1/storage | python3 -c 'import json, sys; print([i["actions"] for d in json.load(sys.stdin)["drives"] for i in d["items"] if i["path"].endswith("/" + sys.argv[1])])' "qm-$fp/pack.json")
-    [ "$acts" = "[[]]" ] && echo "ok    a found model's pack has no actions" || { echo "FAIL  a found model's pack offers $acts"; failures=$((failures + 1)); }
-    check 0 " 409" curl -s -m 10 -w ' %{http_code}' -X POST 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/store/qm-$fp/pack.json\"}"
-    [ -f "$tmp/data/store/qm-$fp/pack.json" ] || { echo "FAIL  a found model's pack was removed"; failures=$((failures + 1)); }
-    "$bin" config unset models_dirs > /dev/null; rm -rf "$tmp/found" "$tmp/data/store/qm-$fp"
-else echo "skip  a found model's pack (no python3)"; fi
-# A registered Qwen folder whose recorded fingerprint went stale (a file's identity changed since it was added): its
-# copies are keyed by the fingerprint it has now, and the storage map counts them as its own, in use.
+    fkey=$("$bin" status --model "$tmp/found/qm.gguf" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["key"])')
+    mkdir -p "$tmp/data/family/$fkey"; echo x > "$tmp/data/family/$fkey/e"
+    curl -s -m 30 "127.0.0.1:$port_a/v1/models/found?fresh" > /dev/null
+    check 0 "found on this Mac, not added" curl -s -m 20 127.0.0.1:$port_a/v1/storage
+    acts=$(curl -s -m 20 127.0.0.1:$port_a/v1/storage | python3 -c 'import json, sys; print([i["actions"] for d in json.load(sys.stdin)["drives"] for i in d["items"] if i["path"].endswith("/family/" + sys.argv[1])])' "$fkey")
+    [ "$acts" = "[[]]" ] && echo "ok    a found model's hot copy has no actions" || { echo "FAIL  a found model's hot copy offers $acts"; failures=$((failures + 1)); }
+    check 0 " 409" curl -s -m 10 -w ' %{http_code}' -X POST 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/family/$fkey\"}"
+    [ -f "$tmp/data/family/$fkey/e" ] || { echo "FAIL  a found model's hot copy was removed"; failures=$((failures + 1)); }
+    "$bin" config unset models_dirs > /dev/null; rm -rf "$tmp/found" "$tmp/data/family/$fkey"
+else echo "skip  a found model's hot copy (no python3)"; fi
+# Locate… on a Qwen model moved by hand: its entry names the new place.
 if command -v python3 > /dev/null; then
-    qwen_fixture "$tmp/data/models/sq" banks
-    "$bin" model add "$tmp/data/models/sq" > /dev/null 2>&1
-    sfp=$(python3 -c 'import json, sys; print(next(m["manifest"]["fingerprint"][:12] for m in json.load(open(sys.argv[1]))["models"] if m["name"] == "sq"))' "$tmp/data/models.json")
-    store_fixture "$tmp/data/store/sq-$sfp" pack
-    python3 -c 'import json, sys
-r = json.load(open(sys.argv[1]))
-for m in r["models"]:
-    if m["name"] == "sq": m["manifest"]["fingerprint"] = "0" * 64
-json.dump(r, open(sys.argv[1], "w"))' "$tmp/data/models.json"
-    owner=$(curl -s -m 20 127.0.0.1:$port_a/v1/storage | python3 -c 'import json, sys; print([(i.get("model"), i.get("unused")) for d in json.load(sys.stdin)["drives"] for i in d["items"] if i["path"].endswith("/" + sys.argv[1])])' "sq-$sfp/pack.json")
-    [ "$owner" = "[('sq', False)]" ] && echo "ok    a copy keyed by a model's present fingerprint is its own" || { echo "FAIL  a stale recorded fingerprint orphans the model's copy: $owner"; failures=$((failures + 1)); }
-    "$bin" model remove sq > /dev/null 2>&1; rm -rf "$tmp/data/models/sq" "$tmp/data/store/sq-$sfp"
-else echo "skip  a stale recorded fingerprint (no python3)"; fi
-# Locate… on a Qwen model moved by hand: the same model (its path-free identity) is accepted, and its copy follows it to
-# the fingerprint it has there.
-if command -v python3 > /dev/null; then
-    qwen_fixture "$tmp/data/models/lq" banks
-    "$bin" model add "$tmp/data/models/lq" > /dev/null 2>&1
-    lfp=$(python3 -c 'import json, sys; print(next(m["manifest"]["fingerprint"][:12] for m in json.load(open(sys.argv[1]))["models"] if m["name"] == "lq"))' "$tmp/data/models.json")
-    store_fixture "$tmp/data/store/lq-$lfp" pack
+    qwen_fixture "$tmp/data/models/lq/lq.gguf"
+    "$bin" model add "$tmp/data/models/lq/lq.gguf" > /dev/null 2>&1
     mv "$tmp/data/models/lq" "$tmp/data/models/lq-moved"
-    check 0 '"state":"running"' job -d "{\"kind\":\"relink\",\"path\":\"$tmp/data/models/lq\",\"to\":\"$tmp/data/models/lq-moved\"}"
+    check 0 '"state":"running"' job -d "{\"kind\":\"relink\",\"path\":\"$tmp/data/models/lq/lq.gguf\",\"to\":\"$tmp/data/models/lq-moved/lq.gguf\"}"
     check 0 '"Location updated' ended
-    nfp=$(python3 -c 'import json, sys; print(next(m["manifest"]["fingerprint"][:12] for m in json.load(open(sys.argv[1]))["models"] if m["name"] == "lq"))' "$tmp/data/models.json")
-    [ "$nfp" != "$lfp" ] && [ -f "$tmp/data/store/lq-$nfp/pack.json" ] && [ ! -e "$tmp/data/store/lq-$lfp" ] \
-        && echo "ok    Locate accepts a moved Qwen model and its copy follows its fingerprint" \
-        || { echo "FAIL  Locate of a moved Qwen model ($lfp -> $nfp)"; ls "$tmp/data/store"; failures=$((failures + 1)); }
-    # Another copy under the name it would derive again is refused without --name (the first stays registered).
-    qwen_fixture "$tmp/other/lq" banks
-    check 1 "pass --name <another name>" "$bin" model add "$tmp/other/lq"
-    check 0 "$tmp/data/models/lq-moved" "$bin" model list
-    "$bin" model remove lq > /dev/null 2>&1; rm -rf "$tmp/data/models/lq-moved" "$tmp/data/store/lq-$nfp" "$tmp/other"
+    # Another file under the name it would derive again is refused without --name (the first stays registered).
+    qwen_fixture "$tmp/other/lq.gguf"
+    check 1 "pass --name <another name>" "$bin" model add "$tmp/other/lq.gguf"
+    check 0 "$tmp/data/models/lq-moved/lq.gguf" "$bin" model list
+    "$bin" model remove lq > /dev/null 2>&1; rm -rf "$tmp/data/models/lq-moved" "$tmp/other"
 else echo "skip  Locate of a moved Qwen model (no python3)"; fi
-# Delete on a model removes only its own files: a folder that also holds the user's files stays with them (and says
+# Delete on a model (an MLX folder an earlier version registered) removes only its own files: a folder that also holds the user's files stays with them (and says
 # so); a folder left empty goes.
 if command -v python3 > /dev/null; then
-    qwen_fixture "$tmp/data/models/dq" banks; qwen_fixture "$tmp/data/models/dr" banks
+    for m in dq dr; do mkdir -p "$tmp/data/models/$m"; echo '{}' > "$tmp/data/models/$m/config.json"; echo x > "$tmp/data/models/$m/model.safetensors"; done
     echo "mine" > "$tmp/data/models/dq/notes.txt"
-    "$bin" model add "$tmp/data/models/dq" > /dev/null 2>&1; "$bin" model add "$tmp/data/models/dr" > /dev/null 2>&1
+    python3 -c 'import json, sys; p, d = sys.argv[1:]; m = json.load(open(p)); m["models"] += [{"name": n, "path": d + "/" + n} for n in ("dq", "dr")]; json.dump(m, open(p, "w"))' "$tmp/data/models.json" "$tmp/data/models"
     check 0 '"state":"running"' job -d "{\"kind\":\"delete\",\"path\":\"$tmp/data/models/dq\"}"
     check 0 '"Deleted dq; kept its folder for the other files in it' ended
     [ -f "$tmp/data/models/dq/notes.txt" ] && [ ! -e "$tmp/data/models/dq/config.json" ] && [ ! -e "$tmp/data/models/dq/model.safetensors" ] \
@@ -1097,34 +966,30 @@ acts=$(curl -s -m 20 127.0.0.1:$port_a/v1/storage | python3 -c 'import json, sys
 [ -f "$tmp/data/family/0123456789abcdef/e" ] || { echo "FAIL  an unknown model's hot copy was removed"; failures=$((failures + 1)); }
 chmod 755 "$tmp/locked-dir"; "$bin" config unset models_dirs > /dev/null; rm -rf "$tmp/locked-dir" "$tmp/data/family/0123456789abcdef"
 curl -s -m 30 "127.0.0.1:$port_a/v1/models/found?fresh" > /dev/null
-# A pack moved on its own drive is renamed, and its new folder joins the stores.
-check 0 '"state":"running"' job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/store/m1-abcdef012345/pack.json\",\"to\":\"$tmp/data/s9\"}"
-check 0 "now one of the stores" ended
-[ -f "$tmp/data/s9/m1-abcdef012345/pack.json" ] && [ ! -e "$tmp/data/store/m1-abcdef012345" ] || { echo "FAIL  the pack did not move"; failures=$((failures + 1)); }
-check 0 "$tmp/data/s9" "$bin" config get stores
-"$bin" config unset stores > /dev/null
+# What an earlier version left is only deleted, never moved.
+check 0 "pack.json is not moved: nothing uses it" job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/store/m1-abcdef012345/pack.json\",\"to\":\"$tmp/data/s9\"}"
 # Across drives (a disk image) a model is copied, read back and compared, then the registry names its new place and the
 # original goes; a file that cannot be read stops the move with the original and the registry as they were.
 if mkdir -p "$tmp/data/vol" && hdiutil create -quiet -size 20g -type SPARSE -fs APFS -volname OrigamiCheck "$tmp/vol" \
    && hdiutil attach -quiet -nobrowse -mountpoint "$tmp/data/vol" "$tmp/vol.sparseimage"; then
-    check 0 '"state":"running"' job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m1\",\"to\":\"$tmp/data/vol\"}"
+    check 0 '"state":"running"' job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m1/m1.gguf\",\"to\":\"$tmp/data/vol\"}"
     check 0 '"Moved m1 to' ended
-    cmp -s "$tmp/data/vol/m1/model.safetensors" /dev/null && { echo "FAIL  the moved model is empty"; failures=$((failures + 1)); }
-    [ ! -e "$tmp/data/models/m1" ] || { echo "FAIL  the original is still there"; failures=$((failures + 1)); }
-    check 0 "data/vol/m1" "$bin" model list
-    chmod 000 "$tmp/data/vol/m1/tokenizer.json"
-    check 0 '"state":"running"' job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/vol/m1\",\"to\":\"$tmp/data/models\"}"
+    cmp -s "$tmp/data/vol/m1.gguf" /dev/null && { echo "FAIL  the moved model is empty"; failures=$((failures + 1)); }
+    [ ! -e "$tmp/data/models/m1/m1.gguf" ] || { echo "FAIL  the original is still there"; failures=$((failures + 1)); }
+    check 0 "data/vol/m1.gguf" "$bin" model list
+    chmod 000 "$tmp/data/vol/m1.gguf"
+    check 0 '"state":"running"' job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/vol/m1.gguf\",\"to\":\"$tmp/data/models\"}"
     check 0 '"failed"' ended
-    chmod 644 "$tmp/data/vol/m1/tokenizer.json"
-    [ -f "$tmp/data/vol/m1/model.safetensors" ] && [ ! -e "$tmp/data/models/m1" ] && [ -z "$(ls -A "$tmp/data/models")" ] \
+    chmod 644 "$tmp/data/vol/m1.gguf"
+    [ -f "$tmp/data/vol/m1.gguf" ] && [ ! -e "$tmp/data/models/m1.gguf" ] && [ -z "$(find "$tmp/data/models" -type f)" ] \
         || { echo "FAIL  a failed move changed the original or left its copy"; failures=$((failures + 1)); }
-    check 0 "data/vol/m1" "$bin" model list
+    check 0 "data/vol/m1.gguf" "$bin" model list
     # A copy whose drive goes away mid-copy stays listed, to be removed once the drive is back (skipped when the copy
     # was done before the drive went).
-    mkdir -p "$tmp/data/models/m3"; echo '{}' > "$tmp/data/models/m3/config.json"; mkfile -n 2000m "$tmp/data/models/m3/model.safetensors"
-    echo "{\"models\": [{\"name\": \"m1\", \"path\": \"$tmp/data/vol/m1\"}, {\"name\": \"m3\", \"path\": \"$tmp/data/models/m3\"}]}" > "$tmp/data/models.json"
+    mkfile -n 2000m "$tmp/data/models/m3.gguf"
+    echo "{\"models\": [{\"name\": \"m1\", \"family\": \"glm\", \"path\": \"$tmp/data/vol/m1.gguf\"}, {\"name\": \"m3\", \"family\": \"glm\", \"path\": \"$tmp/data/models/m3.gguf\"}]}" > "$tmp/data/models.json"
     curl -s -m 5 -X DELETE 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d '{}' > /dev/null
-    job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m3\",\"to\":\"$tmp/data/vol\"}" > /dev/null
+    job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m3.gguf\",\"to\":\"$tmp/data/vol\"}" > /dev/null
     for _ in $(seq 100); do curl -s -m 2 127.0.0.1:$port_a/v1/jobs | grep -q '"Copying and checking"' && break; sleep 0.05; done
     # Meanwhile the move's own copy is a move under way, not an interrupted one to remove.
     curl -s -m 5 127.0.0.1:$port_a/v1/storage | grep -q '"an interrupted move' && curl -s -m 2 127.0.0.1:$port_a/v1/jobs | grep -q '"running"' \
@@ -1133,12 +998,12 @@ if mkdir -p "$tmp/data/vol" && hdiutil create -quiet -size 20g -type SPARSE -fs 
     if ended | grep -q '"failed"'; then
         hdiutil attach -quiet -nobrowse -mountpoint "$tmp/data/vol" "$tmp/vol.sparseimage"
         check 0 '"an interrupted move' curl -s -m 20 127.0.0.1:$port_a/v1/storage
-        check 0 '"state":"running"' job -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/vol/.origami-moving-m3\"}"
+        check 0 '"state":"running"' job -d "{\"kind\":\"remove\",\"path\":\"$tmp/data/vol/.origami-moving-m3.gguf\"}"
         check 0 '"done"' ended
-        [ -e "$tmp/data/vol/.origami-moving-m3" ] && { echo "FAIL  the interrupted copy was not removed"; failures=$((failures + 1)); }
-        [ -f "$tmp/data/models/m3/model.safetensors" ] || { echo "FAIL  the original went with its drive's copy"; failures=$((failures + 1)); }
+        [ -e "$tmp/data/vol/.origami-moving-m3.gguf" ] && { echo "FAIL  the interrupted copy was not removed"; failures=$((failures + 1)); }
+        [ -f "$tmp/data/models/m3.gguf" ] || { echo "FAIL  the original went with its drive's copy"; failures=$((failures + 1)); }
     else echo "skip  a drive gone mid-copy (the copy was done first)"; fi
-    rm -rf "$tmp/data/models/m3"
+    rm -rf "$tmp/data/models/m3.gguf"
     hdiutil detach -quiet "$tmp/data/vol"
 else echo "skip  a move across drives (no disk image)"; fi
 # A data folder on a drive without file ownership (an exFAT image): saved prompts cannot be kept private or reused
@@ -1197,12 +1062,8 @@ check 0 "Only an item nothing uses" job -d "{\"kind\":\"remove\",\"path\":\"$tmp
 check 0 '"state":"running"' job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m4\",\"to\":\"$tmp/data/s9\"}"
 check 0 '"Moved m4 to' ended
 [ "$(grep -o 's9\\/m4"' "$tmp/data/models.json" | wc -l)" -eq 2 ] || { echo "FAIL  a second name for a moved model names its old folder"; failures=$((failures + 1)); }
-"$bin" config set stores "$tmp/data/models/m5/st" > /dev/null
-check 0 "which Origami uses; move that out first" job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/m5\",\"to\":\"$tmp/data/s9\"}"
 ln -s "$tmp/data/hot" "$tmp/data/hotlink"; "$bin" config set hot_copy_dir "$tmp/data/hotlink" > /dev/null
-check 0 "holds the hot copy alone" job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/store/m4-abcdef012345/pack.json\",\"to\":\"$tmp/data/hot\"}"
-check 0 "c2 reads its experts from it" job -d "{\"kind\":\"move\",\"path\":\"$tmp/data/models/gq/q.gguf\",\"to\":\"$tmp/data/s9\"}"
-"$bin" config unset stores > /dev/null; "$bin" config unset hot_copy_dir > /dev/null; "$bin" config unset context_dir > /dev/null
+"$bin" config unset hot_copy_dir > /dev/null; "$bin" config unset context_dir > /dev/null
 curl -s -m 5 -X DELETE 127.0.0.1:$port_a/v1/jobs -H "Content-Type: application/json" -d '{}' > /dev/null
 rm -rf "$tmp/data/models.json" "$tmp/data/models" "$tmp/data/s9" "$tmp/data/PC" "$tmp/data/store" "$tmp/data/hot" "$tmp/data/hotlink"
 # Saved prompts are the running model's: with none running the front says so, and a save starts no model.
@@ -1307,15 +1168,6 @@ check 0 "list_models = true" "$bin" config set list_models true
 check 0 "true" "$bin" config get list_models
 check 1 "list_models" "$bin" config set list_models maybe
 check 0 "list_models = false" "$bin" config set list_models false
-check 0 "Added store" "$bin" store add "$tmp/s1" --size 50GB
-check 0 "stores = $tmp/s1" "$bin" config set stores "$tmp/s1"
-check 0 "up to" "$bin" config get stores
-# `store add` with --store adds to the configured stores rather than to the flag's.
-check 0 "Added store" "$bin" store add "$tmp/s2" --store "$tmp/s3"
-check 0 "$tmp/s1 up to 50.0 GB, $tmp/s2" "$bin" config get stores
-check 0 "Contents not checked" "$bin" store list
-check 0 "Removed store $tmp/s2" "$bin" store remove "$tmp/s2/"
-check 0 "$tmp/s2" python3 -c 'import json, sys; print(json.load(open(sys.argv[1])))' "$tmp/data/former-folders.json"
 # Folders for the hot copy, the model search and a model's download or conversion.
 check 0 "hot_copy_dir = $tmp/hot" "$bin" config set hot_copy_dir "$tmp/hot"
 check 0 "$tmp/hot" "$bin" config get hot_copy_dir
@@ -1328,31 +1180,23 @@ check 0 "models_dirs = " "$bin" config set models_dirs "$tmp/m1, $tmp/m2"
 check 0 "$tmp/m1,$tmp/m2" "$bin" config get models_dirs
 check 0 "models_dirs reset" "$bin" config unset models_dirs
 check 0 "--to <folder>" "$bin" model --help
-check 1 "No model folder" "$bin" model add "$tmp/no-model" --to "$tmp/dest"
+check 1 "No model at $tmp/no-model" "$bin" model add "$tmp/no-model" --to "$tmp/dest"
 check 1 "is not connected" "$bin" model add "$tmp/no-model" --to /Volumes/origami-check-no-such-drive/models
-# `setup --store` keeps the folder in the stores even when setup stops (here: no model).
-"$bin" setup --store "$tmp/s5" > /dev/null 2>&1
-check 0 "$tmp/s5" "$bin" config get stores
 # Sizes and lengths that would overflow or trap are refused with exit 1.
 check 1 "is not a size" "$bin" status --memory-limit -5GB
 check 1 "is not a size" env ORIGAMI_MEMORY_LIMIT=nan "$bin" status
 check 1 "is a size" "$bin" config set memory_limit nan
 check 1 "is a size" "$bin" config set memory_limit inf
 check 1 "is a size" "$bin" config set expert_memory 1e11GB
-check 1 "is not a size" "$bin" store add "$tmp/s4" --size -1GB
 check 1 "token count" "$bin" config set context 9007199254740993k
 check 1 "token count" "$bin" status --context -5k
 check 0 "context = 100000" "$bin" config set context 100000
-# Paths: standardized, and empty refused; speculation, prompt_reader and request_log take off.
+# Paths: standardized, and empty refused; prompt_reader and request_log take off.
 check 0 "context_dir = $tmp/a/../context" "$bin" config set context_dir "$tmp/a/../context"
 check 0 "$tmp/context" "$bin" config get context_dir
 check 1 "needs a folder" "$bin" config set context_dir ""
-check 0 "speculation = $tmp/mtp.safetensors" "$bin" config set speculation "$tmp/mtp.safetensors"
-check 0 "$tmp/mtp.safetensors" "$bin" config get speculation
-check 0 "speculation = off" "$bin" config set speculation off
 check 0 "prompt_reader = $tmp/reader.gguf" "$bin" config set prompt_reader "$tmp/reader.gguf"
 check 0 "prompt_reader = off" "$bin" config set prompt_reader off
-check 0 "off" "$bin" config get speculation
 check 0 "request_log = off" "$bin" config set request_log off
 check 0 "(off)" "$bin" config get request_log
 # Stop and unload, and Start: the front stays up without a model, saves `stopped` (a restart stays stopped), refuses
@@ -1450,9 +1294,7 @@ check 0 "12.0 GB" "$bin" config get expert_memory --expert-memory 12GB
 check 0 "20.0 GB" "$bin" config get hot_copy --hot-copy 20GB
 check 0 "false" "$bin" config get commands --commands false
 check 0 "true" "$bin" config get status_messages --status-messages true
-check 0 "$tmp/mtp.safetensors" "$bin" config get speculation --speculation "$tmp/mtp.safetensors"
 check 0 "$tmp/requests" "$bin" config get request_log --request-log "$tmp/requests"
-check 0 "replaces the configured ones for this run" "$bin" serve --help
 check 0 "any up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most)" "$bin" serve --help
 check 0 "xhigh" "$bin" serve --help
 # Storage from the command line, in a data folder of its own: a model moved and moved back as the dashboard moves it; a
@@ -1501,26 +1343,23 @@ check 1 "m1: not recovered: m1's files at $sxd/models/m1 cannot be read now" sx 
 [ -e "$sxd/moves/22222222-2222-3333-4444-555555555555.json" ] || fail "a move whose carry-over failed lost its journal"
 rm "$sxd/moves/22222222-2222-3333-4444-555555555555.json"
 # A drive renamed: its folders are found by the volume UUID noted while it was there (stand-in folders for volumes).
-mkdir -p "$sxd/volA/store/p-0123456789ab" "$sxd/volC/old-store"; mv "$sxd/models/m1" "$sxd/volA/m1"
-store_fixture "$sxd/volA/store/p-0123456789ab" pack; store_fixture "$sxd/volC/old-store/p-0123456789ab" pack
+mkdir -p "$sxd/volA/copies/family-0123456789abcdef/hot" "$sxd/volC/old-copies/family-0123456789abcdef/hot"; mv "$sxd/models/m1" "$sxd/volA/m1"
+for v in volA/copies volC/old-copies; do echo '{"identity": "x", "keys": [], "offsets": []}' > "$sxd/$v/family-0123456789abcdef/hot/index.json"; done
 printf '{"models":[{"name":"m1","path":"%s"}]}' "$sxd/volA/m1" > "$sxd/models.json"
-printf '{"stores":[{"path":"%s"},{"path":"/Volumes/origami-check-absent/old-store"}]}' "$sxd/volA/store" > "$sxd/config.json"
+printf '{"hot_copy_dir":"%s"}' "$sxd/volA/copies" > "$sxd/config.json"
 vols="$sxd/volA=UUID-A"; check 0 "Nothing to relink" sx relink
 mv "$sxd/volA" "$sxd/volB"; vols="$sxd/volB=UUID-A,$sxd/volC=UUID-C"
 check 0 "(missing; at $sxd/volB/m1 on a renamed or remounted drive: \`origami relink\`)" sx model list
-check 1 "fix   stores: $sxd/volA/store is missing; it is at $sxd/volB/store (the same drive by its volume UUID" sx doctor
+check 1 "hot_copy_dir: $sxd/volA/copies is missing; it is at $sxd/volB/copies (the same drive by its volume UUID" sx doctor
 check 1 "Nothing was changed (not confirmed)." sx relink
-tr -d "\\" < "$sxd/config.json" | grep -q "$sxd/volA/store" || fail "relink changed a setting without being confirmed"
-check 0 "stores: /Volumes/origami-check-absent/old-store → $sxd/volC/old-store" sx relink --yes
-tr -d "\\" < "$sxd/config.json" | grep -q "$sxd/volB/store" && tr -d "\\" < "$sxd/models.json" | grep -q "$sxd/volB/m1" || fail "relink did not use the renamed drive's folders"
+tr -d "\\" < "$sxd/config.json" | grep -q "$sxd/volA/copies" || fail "relink changed a setting without being confirmed"
+check 0 "hot_copy_dir: $sxd/volA/copies → $sxd/volB/copies" sx relink --yes
+tr -d "\\" < "$sxd/config.json" | grep -q "$sxd/volB/copies" && tr -d "\\" < "$sxd/models.json" | grep -q "$sxd/volB/m1" || fail "relink did not use the renamed drive's folders"
 check 0 "Nothing to relink" sx relink
-# Conversions stopped part way are listed with what to do; a model whose drive is not connected says so.
-mkdir -p "$sxd/models/q-4bit.partial"; head -c 4096 /dev/zero > "$sxd/models/q-4bit.partial/model-00001.safetensors"; touch "$sxd/models/g-q2_k.gguf.partial"
-check 0 "q-4bit.partial  0.0 GB  unfinished conversion (resume with the same \`origami model add\`, or delete)" sx store list
-check 0 "g-q2_k.gguf.partial  0.0 GB  unfinished conversion (start again with the same \`origami model add\`, or delete)" sx store list
-printf '{"models":[{"name":"ext","path":"/Volumes/origami-check-absent/ext"}]}' > "$sxd/models.json"
-check 0 "ext  /Volumes/origami-check-absent/ext  (drive origami-check-absent not connected)" sx model list
-check 1 "No model at /Volumes/origami-check-absent/ext: the drive origami-check-absent is not connected" sx setup --model ext
+# A model whose drive is not connected says so.
+printf '{"models":[{"name":"ext","path":"/Volumes/origami-check-absent/ext.gguf"}]}' > "$sxd/models.json"
+check 0 "ext  /Volumes/origami-check-absent/ext.gguf  (drive origami-check-absent not connected)" sx model list
+check 1 "No model at /Volumes/origami-check-absent/ext.gguf: the drive origami-check-absent is not connected" sx setup --model ext
 check 1 "No model file at $sxd/typo.gguf: fix the path" sx model add "$sxd/typo.gguf"
 check 1 "models/typo may also mean the Hugging Face repo models/typo, not downloaded because ./models is a folder here" sh -c "cd '$sxd' && ORIGAMI_DATA_DIR='$sxd' ORIGAMI_CONFIG='$sxd/config.json' '$(cd "$(dirname "$bin")" && pwd)/origami' model add models/typo"
 # cache prune lists what it removes with sizes, and keeps a build with a named conversation unless --yes. With a model
@@ -1531,26 +1370,26 @@ echo '{"entries": {"0": {"name": "chat-1", "tokens": 9}}}' > "$sxd/prompt-cache/
 echo "{\"entries\": {}}" > "$sxd/prompt-cache/0123456789ab-8192/bbbbbbbbbbbbbbbb/index.json"; touch -t 202001010000 "$sxd/prompt-cache/0123456789ab-8192/aaaaaaaaaaaaaaaa/index.json" "$sxd/prompt-cache/0123456789ab-8192/bbbbbbbbbbbbbbbb/index.json"
 mkdir -p "$sxd/prompt-cache/0123456789ab-8192/cccccccccccccccc"; echo "{\"entries\": {}}" > "$sxd/prompt-cache/0123456789ab-8192/cccccccccccccccc/index.json"
 # This build's (dddd, its marker) and one a running server holds (eeee: another build's, its .lock held) stay while serving.
-for e in dddd eeee; do mkdir -p "$sxd/prompt-cache/0123456789ab-8192/$e$e$e$e"; done
-echo "{\"build\": \"$(shasum -a 256 "$bin" | cut -c1-16)\", $mine}" > "$sxd/prompt-cache/0123456789ab-8192/dddddddddddddddd/origami-epoch.json"
+for e in dddd eeee; do mkdir -p "$sxd/prompt-cache/$e$e$e$e"; done
+echo "{\"model\": \"ext\", \"family_key\": \"0123456789abcdef\", \"context\": 8192, \"version\": \"x\", \"build\": \"$(shasum -a 256 "$bin" | cut -c1-16)\", $mine}" > "$sxd/prompt-cache/dddddddddddddddd/origami-epoch.json"
 python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "w"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(120)' \
-    "$sxd/prompt-cache/0123456789ab-8192/eeeeeeeeeeeeeeee/.lock" "$tmp/held" & holder=$!
+    "$sxd/prompt-cache/eeeeeeeeeeeeeeee/.lock" "$tmp/held" & holder=$!
 for _ in $(seq 50); do [ -e "$tmp/held" ] && break; sleep 0.1; done
 echo '{"status": "ready"}' > "$tmp/fake-health.json"
 check 0 "Keeps 0123456789ab-8192/aaaaaaaaaaaaaaaa  0.0 GB: it holds chat-1; \`origami cache prune --yes\` removes it too" sx cache prune --port $port_g
-check 0 "unusable: made by an earlier Origami build" sx cache
+check 0 "unusable: saved by the Qwen engine of Origami 3.6 and earlier, which 3.7.0 replaced" sx cache
 check 0 "0123456789ab-8192/aaaaaaaaaaaaaaaa  0.0 GB  last used " sx cache
-check 0 "0123456789ab-8192/eeeeeeeeeeeeeeee  0.0 GB  in use" sx cache
+check 0 "eeeeeeeeeeeeeeee  0.0 GB  in use" sx cache
 [ -e "$sxd/prompt-cache/0123456789ab-8192/aaaaaaaaaaaaaaaa" ] && [ ! -e "$sxd/prompt-cache/0123456789ab-8192/bbbbbbbbbbbbbbbb" ] && [ ! -e "$sxd/prompt-cache/0123456789ab-8192/cccccccccccccccc" ] \
-    && [ ! -e "$sxd/prompt-cache/family-context/state-999999-left" ] && [ -e "$sxd/prompt-cache/0123456789ab-8192/dddddddddddddddd" ] && [ -e "$sxd/prompt-cache/0123456789ab-8192/eeeeeeeeeeeeeeee" ] \
+    && [ ! -e "$sxd/prompt-cache/family-context/state-999999-left" ] && [ -e "$sxd/prompt-cache/dddddddddddddddd" ] && [ -e "$sxd/prompt-cache/eeeeeeeeeeeeeeee" ] \
     || fail "cache prune with a model loaded removed a named conversation without --yes, this build's or a held folder, or kept an earlier build's or a context left on disk"
-check 0 "Keeps 0123456789ab-8192/eeeeeeeeeeeeeeee  0.0 GB: a running server holds it" sx cache prune --port $port_g
-check 0 "Keeps 0123456789ab-8192/dddddddddddddddd  0.0 GB: usable by this build" sx cache prune --port $port_g
+check 0 "Keeps eeeeeeeeeeeeeeee  0.0 GB: a running server holds it" sx cache prune --port $port_g
+check 0 "Keeps dddddddddddddddd (ext, 8192 context, version x)  0.0 GB: usable by this build" sx cache prune --port $port_g
 check 1 "Run \`origami stop\`" sx cache prune --all --yes --port $port_g
 kill "$holder"; wait "$holder" 2> /dev/null; rm -f "$tmp/held"
 echo '{"status": "stopped"}' > "$tmp/fake-health.json"
 check 0 "Removes 0123456789ab-8192/aaaaaaaaaaaaaaaa" sx cache prune --yes --port $port_g
-check 0 "Removes 0123456789ab-8192/dddddddddddddddd" sx cache prune --all --port $port_g
+check 0 "Removes dddddddddddddddd" sx cache prune --all --port $port_g
 kill "$fake"; wait "$fake" 2> /dev/null
 rm -rf "$tmp/sx" "$tmp/fake-health.json"
 # cache and uninstall touch only Origami's folders in a shared context_dir and store.
@@ -1565,8 +1404,9 @@ check 0 "Keeps 0123456789ab-8192/0123456789abcdef  0.0 GB: its index could not b
 [ -e "$tmp/context/0123456789ab-8192/0123456789abcdef/index.json" ] || fail "cache prune removed a build whose index could not be read without --yes"
 check 0 "Removes 0123456789ab-8192/0123456789abcdef  0.0 GB  (its index could not be read" "$bin" cache prune --all --yes
 [ -e "$tmp/context/website/index.json" ] || { echo "FAIL  cache prune --all deleted a file of the user's"; failures=$((failures + 1)); }
-# A hot_copy_dir that is also a store lists its folders once (unconfirmed, nothing is deleted): a second delete would fail.
-[ "$(ORIGAMI_STORES="$tmp/s1" ORIGAMI_HOT_COPY_DIR="$tmp/s1" "$bin" uninstall < /dev/null 2>&1 | grep -c "/s1/m-0123456789ab$")" -eq 1 ] \
+# A hot_copy_dir an earlier version also listed under `stores` lists its folders once (unconfirmed, nothing is deleted): a second delete would fail.
+python3 -c 'import json, sys; p = sys.argv[1]; c = json.load(open(p)); c["stores"] = [{"path": sys.argv[2]}]; json.dump(c, open(p, "w"))' "$tmp/data/config.json" "$tmp/s1"
+[ "$(ORIGAMI_HOT_COPY_DIR="$tmp/s1" "$bin" uninstall < /dev/null 2>&1 | grep -c "/s1/m-0123456789ab$")" -eq 1 ] \
     || { echo "FAIL  uninstall lists a folder twice"; failures=$((failures + 1)); }
 # A model's own further copy place and a folder named before (`former-folders.json`) are walked too.
 mkdir -p "$tmp/hm/family-0123456789abcdef/hot" "$tmp/fm/x-0123456789ab/hot"; touch "$tmp/hm/family-0123456789abcdef/hot/experts.bin"
@@ -1612,15 +1452,16 @@ for gone in "$tmp/context/0123456789ab-8192" "$tmp/data/store/m-0123456789ab" "$
     [ -e "$gone" ] && { echo "FAIL  uninstall left $gone"; failures=$((failures + 1)); }
 done
 fi
-# A config file that is a link stays one, and stores added at once by several processes are all kept.
+# A config file that is a link stays one, and settings saved through it at once by several processes are all kept.
 mkdir -p "$tmp/dot" "$tmp/linked"; echo '{}' > "$tmp/dot/real.json"; ln -s "$tmp/dot/real.json" "$tmp/linked/config.json"
 linked() { ORIGAMI_CONFIG="$tmp/linked/config.json" ORIGAMI_DATA_DIR="$tmp/linked" "$bin" "$@"; }
 check 0 "" linked config set api_key 0123456789abcdef0123
 [ -L "$tmp/linked/config.json" ] && grep -q 0123456789abcdef0123 "$tmp/dot/real.json" && [ "$(stat -f %Lp "$tmp/dot/real.json")" = 600 ] \
     && echo "ok    a linked config file is written through its link, 0600" || fail "a linked config file was replaced or left readable"
-adds=; for i in 1 2 3 4 5 6 7 8; do linked store add "$tmp/linked/s$i" --no-pack > /dev/null 2>&1 & adds="$adds $!"; done; wait $adds
-n=$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["stores"]))' "$tmp/dot/real.json")
-[ "$n" = 8 ] && echo "ok    eight stores added at once are all kept" || fail "eight stores added at once left $n"
+adds=; for kv in "idle_refresh true" "hot_copy_keep true" "expert_memory 12GB" "temperature 0.5" "hot_copy off" "quality fastest" "top_k 20" "sampling custom"; do
+    linked config set $kv > /dev/null 2>&1 & adds="$adds $!"; done; wait $adds
+n=$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$tmp/dot/real.json")
+[ "$n" = 9 ] && echo "ok    eight settings saved at once through a link are all kept" || fail "eight settings saved at once through a link left $n of 9"
 # The model process and a dashboard job stop when the server that started them is killed, also while they read a file
 # (a GGUF header of many empty strings, a sparse file, stands in for a model still loading; no weights).
 python3 - "$tmp/loading.gguf" <<'PY'
@@ -1727,9 +1568,9 @@ else echo "skip  service install (no login session for launchd, or the test labe
 # one added last, and still after the model behind it is replaced. A stub worker (ORIGAMI_TEST_WORKER) stands in for each
 # model process and answers with the model it was started for and that model's folder in models.json.
 ad="$tmp/alias-data"; mkdir -p "$ad"
-for m in qa qb ga; do mkdir -p "$ad/models/$m"; printf '{}' > "$ad/models/$m/config.json"; done
+mkdir -p "$ad/models"; for m in qa qb ga; do printf GGUF > "$ad/models/$m.gguf"; done
 printf '{"models":[{"name":"qa","path":"%s","added":"2026-01-01T00:00:00Z"},{"name":"qb","path":"%s","added":"2026-02-01T00:00:00Z"},{"name":"ga","path":"%s","family":"glm-5.3-flash","added":"2026-01-01T00:00:00Z"}]}' \
-    "$ad/models/qa" "$ad/models/qb" "$ad/models/ga" > "$ad/models.json"
+    "$ad/models/qa.gguf" "$ad/models/qb.gguf" "$ad/models/ga.gguf" > "$ad/models.json"
 cat > "$ad/worker.py" <<'PY'
 #!/usr/bin/env python3
 import http.server, json, os, sys
@@ -1752,43 +1593,42 @@ aenv() { env ORIGAMI_DATA_DIR="$ad" ORIGAMI_CONFIG="$ad/config.json" ORIGAMI_MOD
 ask() { curl -s -m 30 127.0.0.1:$port_alias/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"$1\",\"messages\":[]}"; }
 aenv "$bin" serve > "$tmp/serve-alias.log" 2>&1 & aliasfront=$!
 for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_alias/health > /dev/null 2>&1 && break; sleep 0.5; done
-check 0 "{\"model\": \"qb\", \"path\": \"$ad/models/qb\"}" ask qwen
+check 0 "{\"model\": \"qb\", \"path\": \"$ad/models/qb.gguf\"}" ask qwen
 check 0 '{"model": "ga"' ask glm
 check 0 '{"model": "qa"' ask qa
 check 0 '"model_not_found"' ask deepseek
 check 0 '"alias":"qwen","availability"' curl -s -m 5 "127.0.0.1:$port_alias/v1/models?all"
 check 0 '"id":"qb"' curl -s -m 5 127.0.0.1:$port_alias/v1/models/qwen
-check 0 "qb  $ad/models/qb  (alias qwen)" aenv "$bin" model list
-check 0 "ga  $ad/models/ga  (alias glm)" aenv "$bin" model list
+check 0 "qb  $ad/models/qb.gguf  (alias qwen)" aenv "$bin" model list
+check 0 "ga  $ad/models/ga.gguf  (alias glm)" aenv "$bin" model list
 # The model behind `qwen` replaced (qb removed, qc added): the same request is served by the new one.
-qwen_fixture "$ad/models/qc" banks
+qwen_fixture "$ad/models/qc.gguf"
 printf '{"models":[{"name":"qa","path":"%s","added":"2026-01-01T00:00:00Z"},{"name":"ga","path":"%s","family":"glm-5.3-flash","added":"2026-01-01T00:00:00Z"}]}' \
-    "$ad/models/qa" "$ad/models/ga" > "$ad/models.json"
-check 0 "Added qc" aenv "$bin" model add "$ad/models/qc" --name qc
-check 0 "{\"model\": \"qc\", \"path\": \"$ad/models/qc\"}" ask qwen
+    "$ad/models/qa.gguf" "$ad/models/ga.gguf" > "$ad/models.json"
+check 0 "Added qc" aenv "$bin" model add "$ad/models/qc.gguf" --name qc
+check 0 "{\"model\": \"qc\", \"path\": \"$ad/models/qc.gguf\"}" ask qwen
 # `model replace` while qc runs: its settings stay, the server keeps answering and loads the new build, and what was
 # kept for the old files (a hot copy, usage counts) is named with how to remove it.
 check 0 "context = 64k" aenv "$bin" config set context 64k --model qc
-qfp=$(aenv "$bin" status --model qc --json | python3 -c 'import json, sys; r = json.load(sys.stdin); print(r["hot_copy"]["path"], r["model"]["fingerprint"])')
-mkdir -p "${qfp%% *}"; printf '{"identity":"%s","keys":[],"offsets":[]}' "${qfp#* }" > "${qfp%% *}/index.json"
-fp=${qfp#* }; echo '{}' > "$ad/routing-${fp:0:12}.json"
-qwen_fixture "$ad/models/qd" banks
-check 0 "Kept the settings saved for qc: context." aenv "$bin" model replace qc "$ad/models/qd"
-case "$out" in *"hot copy "*"/qc-${fp:0:12}/hot (0.0 GB): delete it in the dashboard's Models view"*"usage counts $ad/routing-${fp:0:12}.json: delete the file"*"loads the new files of qc after its current reply"*)
+qkey=$(aenv "$bin" status --model qc --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["key"])')
+mkdir -p "$ad/family/$qkey/hot"; echo "{\"identity\":\"$qkey|expert-source\",\"keys\":[],\"offsets\":[]}" > "$ad/family/$qkey/hot/index.json"; echo '{}' > "$ad/family/$qkey/uses.json"
+qwen_fixture "$ad/models/qd.gguf"
+check 0 "Kept the settings saved for qc: context." aenv "$bin" model replace qc "$ad/models/qd.gguf"
+case "$out" in *"/family/$qkey/hot (0.0 GB)"*"usage counts "*"/family/$qkey"*"loads the new files of qc after its current reply"*)
     echo "ok    model replace names the old files' hot copy and counts, and the running server reloads" ;;
     *) fail "model replace did not name what it left or reload the server: $out" ;; esac
-check 0 "{\"model\": \"qc\", \"path\": \"$ad/models/qd\"}" ask qwen
+check 0 "{\"model\": \"qc\", \"path\": \"$ad/models/qd.gguf\"}" ask qwen
 python3 -c 'import json, sys; e = [m for m in json.load(open(sys.argv[1]))["models"] if m["name"] == "qc"]; sys.exit(not (len(e) == 1 and e[0]["context"] == "64k" and e[0]["path"] == sys.argv[2]))' \
-    "$ad/models.json" "$ad/models/qd" 2>/dev/null && echo "ok    the replaced entry keeps its name and context" || fail "the replaced entry: $(cat "$ad/models.json")"
-check 1 "is qc's own files already" aenv "$bin" model replace qc "$ad/models/qd"
-check 1 "No model named nope" aenv "$bin" model replace nope "$ad/models/qd"
-check 2 "Usage: origami model" aenv "$bin" model replace qc "$ad/models/qd" --name other
+    "$ad/models.json" "$ad/models/qd.gguf" 2>/dev/null && echo "ok    the replaced entry keeps its name and context" || fail "the replaced entry: $(cat "$ad/models.json")"
+check 1 "is qc's own files already" aenv "$bin" model replace qc "$ad/models/qd.gguf"
+check 1 "No model named nope" aenv "$bin" model replace nope "$ad/models/qd.gguf"
+check 2 "Usage: origami model" aenv "$bin" model replace qc "$ad/models/qd.gguf" --name other
 # The default model wins for its family, and an exact name over an alias.
 check 0 '"default" : "qa"' env ORIGAMI_MODEL=qa ORIGAMI_DATA_DIR="$ad" ORIGAMI_CONFIG="$ad/config.json" "$bin" model list --json
 case "$out" in *'"qwen" : "qa"'*) echo "ok    the default model is its family's alias" ;; *) fail "the default model is not qwen's alias: $out" ;; esac
 check 0 '"aliases"' env ORIGAMI_MODEL=ga ORIGAMI_DATA_DIR="$ad" ORIGAMI_CONFIG="$ad/config.json" "$bin" model list --json
-printf '{"models":[{"name":"qwen","path":"%s"},{"name":"qc","path":"%s","added":"2026-03-01T00:00:00Z"}]}' "$ad/models/qa" "$ad/models/qd" > "$ad/models.json"
-check 0 "{\"model\": \"qwen\", \"path\": \"$ad/models/qa\"}" ask qwen
+printf '{"models":[{"name":"qwen","path":"%s"},{"name":"qc","path":"%s","added":"2026-03-01T00:00:00Z"}]}' "$ad/models/qa.gguf" "$ad/models/qd.gguf" > "$ad/models.json"
+check 0 "{\"model\": \"qwen\", \"path\": \"$ad/models/qa.gguf\"}" ask qwen
 # `aenv … &` backgrounds a subshell: the server is its child, and outlived every run until 3.3.3.1.
 pkill -P "$aliasfront"; kill "$aliasfront"; wait "$aliasfront" 2>/dev/null
 [ "$failures" -eq 0 ] && echo "cli-checks: all passed" || { echo "cli-checks: $failures failed"; exit 1; }

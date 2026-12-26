@@ -172,7 +172,7 @@ public struct CompatibilityReport: Codable, Sendable {
 public enum ModelCompatibility {
     /// ggml types the family engines read for matrices (dense and experts) on the GPU.
     package static let matrixTypes = GGMLMatrixKernels.types
-    /// Families with a serving engine in this build (GLM, DeepSeek and NemoChonk through the family engines, from GGUF files).
+    /// Families with a serving engine in this build (all from GGUF files).
     package static let servedFamilies: Set<ModelFamily> = [.qwen, .glm, .deepseek, .nemochonk]
 
     /// A GGUF model (all its parts), local or remote.
@@ -205,28 +205,32 @@ public enum ModelCompatibility {
         do { geometry = try ModelGeometry(gguf: gguf) } catch {
             return report(ModelFamily.detect(gguf: gguf.metadata), nil, .refused, "\(error)")
         }
-        if geometry.family == .qwen {
-            if let problem = CheckpointConverter.ggufProblem(gguf) { return report(.qwen, geometry, .refused, problem) }
-            // `ggufProblem` has checked the shape.
-            let shape = (try? QwenShape(gguf: gguf)) ?? .flash
-            var converts = report(
-                .qwen, geometry, .converts, "converts once into the 4-bit layout (origami model add)",
-                lossy: CheckpointConverter.ggufLoss(gguf, experts: shape.experts))
-            if case .string(let name)? = gguf.metadata["general.name"], shape.difference(from: .flash) != nil { converts.modelName = name }
-            return converts
-        }
         if let problem = familyProblem(gguf, geometry) { return report(geometry.family, geometry, .refused, problem) }
         guard servedFamilies.contains(geometry.family) else {
             return report(
                 geometry.family, geometry, .refused,
                 "every tensor has a kernel, but this build has no \(geometry.family.displayName) engine yet")
         }
-        return report(geometry.family, geometry, .runs, "runs as stored")
+        var runs = report(geometry.family, geometry, .runs, "runs as stored")
+        if geometry.family == .qwen, case .string(let name)? = gguf.metadata["general.name"],
+            (try? QwenShape(gguf: gguf))?.isFlash == false
+        {
+            runs.modelName = name
+        }
+        return runs
     }
 
-    /// What stops a GLM, DeepSeek or NemoChonk GGUF: a missing part of the model, or a matrix type no kernel reads.
+    /// What stops a GGUF: a missing part of the model, a matrix type no kernel reads, or a Qwen shape no kernel is checked for.
     package static func familyProblem(_ gguf: GGUFSource, _ geometry: ModelGeometry) -> String? {
         let names = Set(gguf.tensors.keys)
+        if geometry.family == .qwen {
+            if gguf.metadata.keys.contains(where: { $0.hasPrefix("prism.hadamard.") }) {
+                return "Hadamard rotations are folded into its weights, which Origami does not undo"
+            }
+            do { _ = try QwenShape(gguf: gguf) } catch {
+                return "its \((error as? EngineError)?.description ?? "\(error)"), a shape Origami's kernels are not checked for"
+            }
+        }
         // Types first: a file in a format no kernel reads is refused for that, not for a tensor its format names otherwise.
         // Integer tensors are data (hash tables, Engram metadata, FP8 bytes of a lookup table); as a matrix they are not.
         let integers: Set<Int> = [24, 25, 26, 27]
@@ -264,6 +268,9 @@ public enum ModelCompatibility {
         }
         if !names.contains("token_embd.weight") { return "it has no token embeddings" }
         if !names.contains("output.weight") { return "it has no output head" }
+        if geometry.family == .qwen, !names.contains("per_layer_token_embd.weight") {
+            return "it has no n-gram table (per_layer_token_embd.weight)"
+        }
         // One Engram table for every engram layer (Unsloth's) or one per layer (vcruz305's ggml rows, DwarfStar's I8 rows).
         if geometry.family == .deepseek, !names.contains("per_layer_token_embd.weight"),
             let layer = geometry.lists["engram_layer_ids"]?.first(where: { !names.contains("blk.\($0).engram_embd.weight") })
@@ -272,6 +279,10 @@ public enum ModelCompatibility {
         }
         return nil
     }
+
+    /// Why a Qwen folder of safetensors (MLX, FP8, NVFP4 or unquantized) is refused.
+    package static let qwenNeedsGGUF =
+        "Origami runs Qwen from GGUF files only: download the IQ3_S files of ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF instead of this safetensors folder"
 
     /// A safetensors checkpoint from its config.json and headers (`headers` maps tensor names to spans).
     package static func check(config: [String: Any], headers: [String: TensorSpan], source: String) -> CompatibilityReport {
@@ -299,25 +310,7 @@ public enum ModelCompatibility {
             return report(ModelFamily.detect(config: config), nil, .refused, "\(error)")
         }
         let quantization = (config["quantization_config"] ?? config["quantization"]) as? [String: Any]
-        if geometry.family == .qwen {
-            // The converter reads MLX affine, FP8 and NVIDIA's ModelOpt release; any other method (AutoRound's GPTQ
-            // packing, compressed-tensors, MXFP4) it refuses, whatever bits and group the block names.
-            if let method = (quantization?["quant_method"] as? String)?.lowercased(), !["fp8", "modelopt"].contains(method) {
-                let format = describe(quantization: quantization, headers: headers)
-                return report(.qwen, geometry, .refused, format.refusal ?? "\(format.name): no Qwen3.8-Flash-Next converter reads it yet")
-            }
-            do {
-                _ = try ModelContract.validate(config: ModelSource.configJSON(config))
-                return report(.qwen, geometry, .runs, "runs as stored (MLX 4-bit)")
-            } catch {
-                let text = "\(error)"
-                guard text.contains("origami model add") else { return report(.qwen, geometry, .refused, text) }
-                do {
-                    let lossy = try CheckpointConverter.loss(quantization: quantization, headers: headers)
-                    return report(.qwen, geometry, .converts, text, lossy: lossy)
-                } catch { return report(.qwen, geometry, .refused, "\(error)") }
-            }
-        }
+        if geometry.family == .qwen { return report(.qwen, geometry, .refused, qwenNeedsGGUF) }
         // A new family's safetensors: what its quantization is, and whether a reader for it exists.
         let format = describe(quantization: quantization, headers: headers)
         if let refusal = format.refusal { return report(geometry.family, geometry, .refused, refusal) }
@@ -373,18 +366,10 @@ public enum ModelCompatibility {
     }
 
     /// The one line `model add` prints and the dashboard's Add check shows before a conversion that quantizes weights a
-    /// second time: what it re-quantizes and its measured cost; nil for any other report.
+    /// second time; nil for any other report.
     package static func lossLine(_ report: CompatibilityReport) -> String? {
         guard report.verdict == .converts, let lossy = report.lossy else { return nil }
-        return "Lossy: it \(lossy). Measured cost: \(lossCost(report))."
-    }
-
-    /// What a re-quantization costs where it was measured (docs/models.md), else "not measured".
-    static func lossCost(_ report: CompatibilityReport) -> String {
-        // ROADMAP D4's offline measure on ISTA's Qwen IQ3_XXS GGUF: per tensor, against the GGUF's own values.
-        guard report.family == .qwen, report.format == "gguf" else { return "not measured" }
-        return "each re-quantized tensor moves 9–16% (relative RMS) from the GGUF's own values, measured on one GSQ-RCO build "
-            + "(docs/models.md); its effect on answers is not measured"
+        return "Lossy: it \(lossy). Measured cost: not measured."
     }
 
     // MARK: where the headers come from
@@ -493,79 +478,5 @@ public enum ModelCompatibility {
             return check(config: json, headers: headers, source: url.path)
         }
         return check(gguf: try GGUFSource(url), source: url.path)
-    }
-}
-
-/// What `model add` would quantize a second time, judged from headers (`CompatibilityReport.lossy`). Kept here, beside
-/// the verdicts and outside the arithmetic digest: it reads the conversion's rules, it never changes what is written.
-extension CheckpointConverter {
-    /// Whether `init(gguf:support:)` quantizes this GGUF tensor into the 4-bit layout, told by name alone (no support
-    /// files): every matrix but those it keeps in floats, the routed experts only when they are not kept native, never the
-    /// MTP head. `converter_gguf` checks it on every tensor of its fixture.
-    package static func ggufQuantizes(_ name: String, nativeExperts: Bool) -> Bool {
-        if name.contains("nextn") { return false }
-        if name.hasSuffix("_exps.weight") { return !nativeExperts }
-        let local = name.hasPrefix("blk.") ? String(name.split(separator: ".", maxSplits: 2).last ?? "") : name
-        if local.hasSuffix("_down_inject.weight") { return true }  // its low-rank rows are quantized, its inject rows not
-        let floats =
-            (local.hasPrefix("ssm_") && local != "ssm_out.weight") || local.hasSuffix("_norm.weight") || local.hasSuffix("_inject.weight")
-            || local.hasPrefix("ffn_gate_inp") || local.hasPrefix("indexer.") || local.hasPrefix("ple_conv1d")
-            || local.hasPrefix("ple_norm_")
-        return !floats
-    }
-
-    /// What converting this GGUF quantizes a second time: the tensors `ggufQuantizes` names whose stored type is itself
-    /// quantized (Q8_0 included), by type and role, onto the 4-bit affine grid. Nil when there are none (F32, F16 and
-    /// BF16 matrices are quantized once).
-    package static func ggufLoss(_ gguf: GGUFSource, experts total: Int = ModelContract.experts) -> String? {
-        let native = keepsExpertsNative(gguf, experts: total)
-        var types: [String: Int] = [:]
-        var roles = Set<String>()
-        for t in gguf.tensors.values where (GGUFQuant.sizes[t.type]?.block ?? 1) > 1 && ggufQuantizes(t.name, nativeExperts: native) {
-            types[GGUFQuant.name(t.type), default: 0] += 1
-            roles.insert(TensorRole.of(t.name).rawValue)
-        }
-        guard !types.isEmpty else { return nil }
-        return "re-quantizes \(types.values.reduce(0, +)) tensors stored as "
-            + types.sorted { $0.key < $1.key }.map { "\($0.key) ×\($0.value)" }.joined(separator: ", ")
-            + " (\(roles.sorted().joined(separator: ", "))) onto 4-bit affine group 64"
-            + (native ? "; the routed experts stay as stored" : "")
-    }
-
-    /// What converting a Qwen safetensors checkpoint quantizes a second time, from its config's quantization block and
-    /// headers: FP8 weights (the official FP8 release; NVIDIA's n-gram table), and MLX codes of another width or group
-    /// than the one each tensor gets (4-bit group 64, the n-gram tables group 32), as `planAffine` and `plan` treat them.
-    /// Nil for an unquantized checkpoint: quantized once, as MLX's conversion does. Throws, as `planAffine` would, for a
-    /// module of a width the converter does not read.
-    package static func loss(quantization: [String: Any]?, headers: [String: TensorSpan]) throws -> String? {
-        var stored: [String: Int] = [:]
-        let fp8 = headers.filter { $0.value.dtype == "F8_E4M3" && !$0.key.hasPrefix("mtp.") && mlxName($0.key) != nil }.count
-        if fp8 > 0 { stored["FP8 E4M3", default: 0] += fp8 }
-        if let quantization, quantization["quant_method"] == nil, (quantization["mode"] as? String ?? "affine") == "affine",
-            let bits = quantization["bits"] as? Int, let group = quantization["group_size"] as? Int
-        {
-            for (name, span) in headers where name.hasSuffix(".weight") && span.dtype == "U32" {
-                let base = String(name.dropLast(".weight".count))
-                guard headers[base + ".scales"] != nil, let out = mlxName(name), !out.hasPrefix("vision_tower."), !out.contains(".conv1d."),
-                    !ModelContract.floatModules.contains(where: { out.contains($0 + ".") })
-                else { continue }  // decoded into floats, not quantized again
-                // The module's own width in the config, else the checkpoint's, looked up as `planAffine` does.
-                let module = (quantization[base] ?? quantization[String(base.drop { $0 != "." }.dropFirst())]) as? [String: Any]
-                let width = (bits: module?["bits"] as? Int ?? bits, group: module?["group_size"] as? Int ?? group)
-                guard [2, 4, 8].contains(width.bits) else {
-                    throw EngineError(
-                        "Origami cannot convert \(name): its \(width.bits)-bit codes are packed in a layout it does not read yet",
-                        code: "model_incompatible")
-                }
-                if width != (4, out.contains(".ple.ple_embedding.ngram_embedding.") ? 32 : 64) {
-                    stored["MLX \(width.bits)-bit group \(width.group)", default: 0] += 1
-                }
-            }
-        }
-        guard !stored.isEmpty else { return nil }
-        return "re-quantizes \(stored.values.reduce(0, +)) tensors stored as "
-            + stored.sorted { $0.key < $1.key }.map { "\($0.key) ×\($0.value)" }.joined(separator: ", ")
-            + " onto 4-bit affine group 64 (the n-gram tables group 32)"
-            + (quantization?["quant_method"] as? String == "modelopt" ? "; the NVFP4 routed experts stay as stored" : "")
     }
 }

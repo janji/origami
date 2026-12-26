@@ -1,112 +1,70 @@
 import Foundation
 import OrigamiEngine
 
-/// One simulated drive: up to four reads run at once and share its true rate equally; the rest wait in order.
-private struct SimulatedDrive {
-    var rate: Double
-    var running: [(bytes: Double, left: Double, started: Double, depth: Int)] = []
-    var queued: [Double] = []
-    var outstanding: Int { running.count + queued.count }
-    var outstandingBytes: UInt64 { UInt64((running.map(\.left) + queued).reduce(0, +)) }
-    mutating func admit(now: Double) {
-        while running.count < 4, !queued.isEmpty {
-            let bytes = queued.removeFirst()
-            running.append((bytes, bytes, now, running.count + 1))
-        }
-    }
-    var nextEnd: Double { running.isEmpty ? .infinity : running.map(\.left).min()! * Double(running.count) / rate }
-    /// Advances `seconds` (at most `nextEnd`): the finished reads as (bytes, service seconds, depth at start).
-    mutating func advance(_ seconds: Double, now: Double) -> [(Double, Double, Int)] {
-        guard !running.isEmpty else { return [] }
-        let each = seconds * rate / Double(running.count)
-        for i in running.indices { running[i].left -= each }
-        let done = running.filter { $0.left <= 1e-3 }.map { ($0.bytes, now - $0.started, $0.depth) }
-        running.removeAll { $0.left <= 1e-3 }
-        admit(now: now)
-        return done
-    }
-}
-
 private final class SimulatedClock: @unchecked Sendable { var now = 0.0 }
 
-/// Qwen's source rule (`ExpertSourceOnlineEstimator` + `IOScheduler.earliestSource`, the release bounds) against two
-/// simulated drives holding the same records, `inFlight` reads kept outstanding: the model's drive runs at its measured
-/// rate, then 20x slower, then at its measured rate again. Returns the model drive's share of reads per phase window.
-private func slowdownShares(inFlight: Int, perPhase: Int, window: Int) throws -> [[Double]] {
-    let clock = SimulatedClock()
-    let record = 2_764_800.0
-    let calibration = ExpertSourceCalibration(
-        model: DriveSpeed(
-            queueDepths: [1, 4, 8], bytesPerSecond: [2.38e9, 3.06e9, 3.07e9], recordBytes: 2_764_800, measuredAt: 0, name: "model"),
-        pack: DriveSpeed(
-            queueDepths: [1, 4, 8], bytesPerSecond: [2.72e9, 3.44e9, 3.44e9], recordBytes: 2_764_800, measuredAt: 0, name: "copy"),
-        recordBytes: 2_764_800)
-    let estimator = try ExpertSourceOnlineEstimator(
-        calibration: calibration,
-        settings: ExpertSourceOnlineCalibration(
-            floorMultiple: 0.25, ceilingMultiple: 4, smoothing: 0.02, warmupObservations: 32, delayCeilingMultiple: 1),
-        maximumConcurrent: 4, clock: { [clock] in clock.now })
-    let ledger = try MemoryLedger(ceiling: 64_000_000, transientMargin: 1_000_000)
-    let limits = IOScheduler.Limits(maximumOutstanding: 64, reservedDemandOutstanding: 16, reservedDemandBytes: 64 * 1_048_576)
-    let scheduler = try IOScheduler(ledger: ledger, internalLimits: limits, externalLimits: limits)
-    // `.internalSSD` is the model's drive in Qwen's naming, `.externalSSD` the pack (the hot copy).
-    var drives: [IOSource: SimulatedDrive] = [.internalSSD: .init(rate: 3.06e9), .externalSSD: .init(rate: 3.44e9)]
-    var shares: [[Double]] = [[], [], []]
-    var placed: [IOSource] = []
-    for phase in 0..<3 {
-        drives[.internalSSD]!.rate = phase == 1 ? 3.06e9 / 20 : 3.06e9
-        for _ in 0..<perPhase {
-            while drives.values.map(\.outstanding).reduce(0, +) >= inFlight {
-                let step = drives.values.map(\.nextEnd).min()!
-                clock.now += step
-                for source in IOSource.allCases {
-                    for (bytes, seconds, depth) in drives[source]!.advance(step, now: clock.now) {
-                        estimator.observe(source: source, bytes: Int(bytes), seconds: seconds, concurrency: depth)
-                    }
-                }
-            }
-            let placement = estimator.placementCalibration(hotInternal: false)
-            let source =
-                try scheduler.earliestSource(
-                    availableSources: [.externalSSD, .internalSSD], estimate: placement.estimatedSeconds,
-                    idleProbeSource: estimator.idleProbeSource(hotInternal: false), priority: .demand, byteCount: Int(record),
-                    pendingBytes: drives.mapValues(\.outstandingBytes), pendingJobs: drives.mapValues(\.outstanding)) ?? .externalSSD
-            drives[source]!.queued.append(record)
-            drives[source]!.admit(now: clock.now)
-            placed.append(source)
-            if placed.count == window {
-                shares[phase].append(Double(placed.filter { $0 == .internalSSD }.count) / Double(window))
-                placed = []
-            }
-        }
-    }
-    return shares
+/// An idle drive's estimate settles back to its measurement; a rare read counts for the time since the previous one.
+func driveEstimateSettling() throws {
+    let settled = [0, 0.25, 1.25, 20].map { DriveEstimate.settled(20, stored: 1, idleSeconds: $0) }
+    guard settled[0] == 20, settled[1] == 20, abs(settled[2] - (1 + 19 / M_E)) < 1e-9, settled[3] < 1.001,
+        DriveEstimate.weight(0.02, gapSeconds: 0) == 0.02,
+        abs(DriveEstimate.weight(0.02, gapSeconds: 0.5) - (1 - 1 / M_E)) < 1e-9
+    else { throw EngineError("Live drive estimate settling: \(settled)") }
 }
 
-/// A drive that falls to a twentieth of its speed mid-run gets fewer reads within a bounded number of reads, and its
-/// share comes back once it is fast again (every drive holds the same bytes: placement cannot change output). Lone reads
-/// go to the faster copy throughout; with 4 or 8 in flight the model drive's share falls from about half to at most
-/// twice its fair 4% within 100 reads, and is back above 40% within 700 reads of the drive's recovery (about 2,000
-/// before an avoided drive's rare reads counted for the time they stand for, `LiveDriveEstimate.weight`).
-func driveSlowdownShiftsReads() throws {
-    for inFlight in [1, 4, 8] {
-        let shares = try slowdownShares(inFlight: inFlight, perPhase: 3_000, window: 100)
-        let shown = shares.map { $0.map { String(format: "%.2f", $0) }.joined(separator: " ") }.joined(separator: " | ")
-        func require(_ condition: Bool, _ what: String) throws {
-            if !condition { throw EngineError("\(what) with \(inFlight) reads in flight: \(shown)") }
-        }
-        if inFlight == 1 {
-            try require(shares.joined().allSatisfy { $0 <= 0.05 }, "Lone reads left the faster drive")
-            continue
-        }
-        try require(shares[0].allSatisfy { $0 >= 0.4 }, "Two healthy drives did not share the reads")
-        try require(shares[1].allSatisfy { $0 <= 0.09 }, "The slowed drive kept its share")
-        try require(shares[2].dropFirst(7).allSatisfy { $0 >= 0.4 }, "The recovered drive did not get its share back")
+/// The family engine's drive estimates (`FamilyDriveRates`). Fetches a few milliseconds apart are averaged by 1/8, with the
+/// current rate in place of the average while a drive is stalled: 5,000 synthetic fetches, one in ten of them in a stall,
+/// give the numbers of the rule before the estimate was shared with Qwen, replayed beside it. A drive then avoided is judged by
+/// its few reads and the time between them: its latency is forgotten and its speed followed back within three reads.
+func familyDriveRatesRule() throws {
+    let clock = SimulatedClock()
+    let rates = FamilyDriveRates(clock: { [clock] in clock.now })
+    rates.start(.internalSSD, rate: 3e9)
+    var (average, latency) = (3e9, 0.0)
+    var current = (bytes: 0.0, seconds: 0.0, at: 0.0)
+    var healthy: (rate: Double, at: Double)?
+    var random: UInt64 = 1
+    func next() -> Double {
+        random = random &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Double(random >> 40) / Double(1 << 24)
     }
-    // An idle drive's estimate settles back to its measurement; a rare read counts for the time since the previous one.
-    let settled = [0, 0.25, 1.25, 20].map { LiveDriveEstimate.settled(20, stored: 1, idleSeconds: $0) }
-    guard settled[0] == 20, settled[1] == 20, abs(settled[2] - (1 + 19 / M_E)) < 1e-9, settled[3] < 1.001,
-        LiveDriveEstimate.weight(0.02, gapSeconds: 0) == 0.02,
-        abs(LiveDriveEstimate.weight(0.02, gapSeconds: 0.5) - (1 - 1 / M_E)) < 1e-9
-    else { throw EngineError("Live drive estimate settling: \(settled)") }
+    for batch in 0..<5_000 {
+        clock.now += 0.001 + 0.004 * next()
+        let bytes = 3_342_336 * (1 + (4 * next()).rounded(.down))
+        let speed = (batch % 1_000 >= 900 ? 0.05 : 1) * 3e9 * (0.8 + 0.4 * next())
+        let seconds = 0.0005 * next() + bytes / speed
+        rates.learn(.internalSSD, bytes: bytes, seconds: seconds)
+        let observed = min(0.05, max(0, seconds - bytes / average))
+        let sample = min(average * 4, max(average / 4, bytes / seconds))
+        let keep = exp(-(clock.now - current.at))
+        current = (current.bytes * keep + bytes, current.seconds * keep + seconds, clock.now)
+        average += (sample - average) / 8
+        latency += (observed - latency) / 8
+        let old = healthy ?? (average, clock.now)
+        healthy = (max(average, average + (old.rate - average) * exp(-(clock.now - old.at) / 60)), clock.now)
+        let live = current.bytes / current.seconds
+        let want = live < healthy!.rate / 3 ? max(1, live) : average
+        let planned = rates.planned(.internalSSD)
+        guard abs(planned.rate / want - 1) < 1e-9, abs(planned.latency - latency) < 1e-12 else {
+            throw EngineError("fetch \(batch): planned \(planned), the rule gives \(want), \(latency)")
+        }
+    }
+    rates.start(.internalSSD, rate: 3e9)
+    // Forty records at once at the drive's rate are no latency; one read of 51 ms is.
+    rates.learn(.internalSSD, bytes: 1.2e8, seconds: 0.04)
+    guard rates.planned(.internalSSD).latency < 1e-6 else { throw EngineError("a batch's own queue counted as latency") }
+    rates.learn(.internalSSD, bytes: 3e6, seconds: 0.051)
+    guard rates.planned(.internalSSD).latency > 0.006 else { throw EngineError("a late read taught no latency") }
+    clock.now += 4
+    guard rates.planned(.internalSSD).latency < 0.0005 else {
+        throw EngineError("an idle drive kept its latency: \(rates.planned(.internalSSD))")
+    }
+    for _ in 0..<60 { rates.learn(.internalSSD, bytes: 1.5e8 * 0.002, seconds: 0.002) }
+    for _ in 0..<3 {
+        clock.now += 0.5
+        rates.learn(.internalSSD, bytes: 3e6, seconds: 0.001)
+    }
+    guard rates.average(.internalSSD).rate > 1.5e9 else {
+        throw EngineError("three reads at full speed left the drive at \(rates.average(.internalSSD))")
+    }
 }

@@ -4,6 +4,48 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.0 (2026-12-27)
+
+Qwen runs on another engine, so its replies at temperature 0 may change once. GLM's, DeepSeek's and Mistral 5's are unchanged. The
+arithmetic digest changed (files it covers were edited): every model's saved prompts are read again once.
+
+**Breaking.** Qwen runs from whole GGUF files only. MLX folders, NVFP4 builds and folders an earlier version converted no longer
+run: they stay in `origami model list`, and starting one says which GGUF to download (`origami model replace <name> <file.gguf>`
+keeps the name and its settings). `origami store`, the `stores` setting and the packs of experts they made are gone; use
+`hot_copy_dir` and `hot_copy_more` for more drives. So are `speculation` (the MTP head) and `origami model standalone`. A settings
+file, variable or LaunchAgent that still names them works: the value is ignored with a sentence that says so. Nothing is deleted on
+its own: the dashboard's Drives and files and `origami uninstall` delete the old packs. Saved prompts are read again once.
+[How to move over](docs/models.md#coming-from-an-mlx-or-nvfp4-build).
+
+- **One engine for every model.** Qwen now runs on the one that GLM, DeepSeek and Mistral 5 use, from its GGUF as published, nothing
+  converted: the n-gram table is read from the file, and images through the build's vision projector (`mmproj-….gguf`) beside it.
+  `hot_copy`, `context_on_disk`, saved prompts and the quality levels mean the same for all of them.
+- **`origami setup` recommends Qwen's GSQ-RCO IQ3_S build** (ISTA-DASLab, 84.5 GB with its vision projector). It solved 11 of 12
+  checkable tasks with a larger n-gram table than the download's; it is not scored yet with its own, and the wizard says so.
+- **Moving or deleting a hot copy on the dashboard changes its setting** when the copy is in the default place too: a moved copy
+  sets `hot_copy_dir`, and a deleted one turns `hot_copy` off instead of being built again.
+- **`origami uninstall` no longer deletes the logs in `~/Library/Logs/Origami` when `data_dir` is not the default folder**: another
+  Origami on the same Mac may be writing them.
+- **Automatic memory leaves macOS a little less**: 3.2 GB on a 32 GB Mac instead of 4.3, 2.4 on 16 GB instead of 3.2. A
+  `memory_limit` and a measured limit keep the old share. On eight days of recorded memory it holds another 0.8 GB.
+- **Qwen's conversation is wired too**, like the other models' since 3.6.0.2: each part once it is full, while the context is
+  in memory (not when it is kept in a file, and not on Macs too small to wire the model).
+
+- **Every model chooses a drive by the same rule.** How a drive's speed is learned and forgotten, and when a drive that was
+  avoided is tried again, is now one piece of code for every model. GLM, DeepSeek and Mistral 5
+  could stay away from a drive too long after a slow moment.
+- **`ORIGAMI_EXECUTION` and `ORIGAMI_NO_BFLOAT_MATRICES` do nothing any more**: they chose between kernels of Qwen's earlier engine.
+- **`memory_auto_measure` is removed.** Automatic memory already follows what your other apps leave; a limit measured while
+  idle only held it to one level, and such a limit measured by an earlier version no longer counts. A settings file that
+  still has the key works; `origami config unset memory_auto_measure` removes it. `origami tune --memory` stays.
+
+- **`idle_refresh` finds the slow parts and rewrites only those.** Some SSDs read data slowly once it was read very often. On
+  the one this was measured on, much-read parts of a model gave 660 MB/s and an unread file beside them 2,580; rewriting
+  one part brought back that part alone (3,216). The idle server now times every 256 MB of the model's most-read files
+  against data just written to the same drive, after about 25 full readings or when it sees slow reads, at most once a day,
+  and rewrites the parts under 70% of that. Before, it rewrote everything after 15 TB. If rewriting does not help a drive,
+  it stops and says so. `origami refresh` still rewrites everything.
+
 ## 3.6.0.2 (2026-12-26)
 
 Replies at temperature 0 are unchanged. The family engines' arithmetic digest changed (a file it covers was edited): GLM's,

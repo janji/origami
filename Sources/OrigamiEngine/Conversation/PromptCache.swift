@@ -3,7 +3,7 @@ import Foundation
 
 /// Saved prompts and conversations on disk, so a repeated prompt or a follow-up starts
 /// from its saved state even after a restart. Each entry is one verified checkpoint
-/// (`PersistentCheckpointStore`, paged format) in its own slot folder; a small index maps
+/// (`FamilyStateFile`) in its own slot folder; a small index maps
 /// slots to their token prefix. Lookup takes the longest saved prefix of a new request;
 /// saving replaces the same prompt's entry, a free slot, or the least recently used one.
 /// Entries from another epoch (another arithmetic, model or settings) are deleted at start. Builds of one arithmetic
@@ -70,15 +70,13 @@ public final class PromptCache {
     private var index: Index
     private let minimumFreeBytes: UInt64
     private let sameModel: ((URL) -> Bool?)?
-    private let epoch: String, arithmetic: String, entryBytes: UInt64, ledger: MemoryLedger, capacity: Int
+    private let epoch: String, arithmetic: String
     /// This executable's SHA-256 when the folder is shared by builds of one arithmetic (`PromptCanary`); nil: not shared.
     private let build: String?
     /// The folder is held closed until `settle` ran this build's canary against it: nothing read, written or removed.
     private var pending: (savesOff: String?, savesNote: String?)?
     /// Entries of sibling folders this build cannot read (`PromptCanary.whyUnreadable`), with why, for `explainRestore`.
     private var unreadable: [(tokens: Int, prefix: String, why: String)] = []
-    /// The slot of the last image written, the clone base of the next save.
-    private var lastWritten: Int?
     /// Why saving is off (a data folder that cannot be kept private, such as one on exFAT); nil when saves work. The
     /// server still serves, without reuse across restarts; the runtime says so once at start.
     package private(set) var savesOff: String?
@@ -140,7 +138,7 @@ public final class PromptCache {
 
     /// - Parameters:
     ///   - epoch: hash of everything a saved state depends on (engine build, model, settings).
-    ///   - entryBytes: per-entry quota (old plus staged image while it is replaced).
+    ///   - entryBytes, ledger, capacity: not used any more; callers still pass them.
     ///   - minimumFreeBytes: a save that would leave less free disk than this evicts old entries first, or is skipped.
     ///   - sameModel: whether a sibling epoch folder is another build of this model (true), another model's (false), or
     ///     cannot say (nil: an older build's folder without a marker). Without it every sibling is this model's, as in
@@ -151,7 +149,7 @@ public final class PromptCache {
     public init(
         root: URL, epoch: String, entries: Int, systemEntries: Int = PromptCache.systemSlots, entryBytes: UInt64, ledger: MemoryLedger,
         capacity: Int, minimumFreeBytes: UInt64 = 10_000_000_000, sameModel: ((URL) -> Bool?)? = nil, build: String? = nil,
-        arithmetic: String = ArithmeticDigest.qwen.value
+        arithmetic: String = ArithmeticDigest.family.value
     ) throws {
         if let drive = Self.missingDrive(root) {
             throw EngineError(
@@ -165,12 +163,12 @@ public final class PromptCache {
         frontierParent = shared || !Self.keepsUnlinkedFiles(self.root) ? try Self.temporaryFolder() : self.root
         self.minimumFreeBytes = minimumFreeBytes
         self.sameModel = sameModel
-        (self.epoch, self.entryBytes, self.ledger, self.capacity, self.build) = (epoch, entryBytes, ledger, capacity, build)
+        (self.epoch, self.build) = (epoch, build)
         self.arithmetic = arithmetic
         regular = max(1, entries)
         index = Index(epoch: epoch, entries: [:])
         systemBlocks = []
-        slots = try Self.slots(in: root, count: regular + max(0, systemEntries), entryBytes: entryBytes, ledger: ledger, capacity: capacity)
+        slots = try Self.slots(in: root, count: regular + max(0, systemEntries))
         var folder = stat()
         var volume = statfs()
         let looked = stat(slots[0].directory.path, &folder) == 0 && statfs(slots[0].directory.path, &volume) == 0
@@ -229,21 +227,15 @@ public final class PromptCache {
     package private(set) var canaryNote: String?
 
     /// The slot stores of a folder.
-    private static func slots(in root: URL, count: Int, entryBytes: UInt64, ledger: MemoryLedger, capacity: Int) throws
-        -> [PersistentCheckpointStore]
-    {
-        try (0..<count).map { slot in
-            try PersistentCheckpointStore(
-                directory: root.appendingPathComponent("entry-\(slot)", isDirectory: true),
-                maximumBytes: entryBytes, ledger: ledger, capacity: capacity)
-        }
+    private static func slots(in root: URL, count: Int) throws -> [PersistentCheckpointStore] {
+        try (0..<count).map { try PersistentCheckpointStore(directory: root.appendingPathComponent("entry-\($0)", isDirectory: true)) }
     }
 
     /// Moves to this build's own folder `folder` (the epoch's refused its canary) before anything is read there.
     private func use(_ folder: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         root = folder.standardizedFileURL.resolvingSymlinksInPath()
-        slots = try Self.slots(in: root, count: slots.count, entryBytes: entryBytes, ledger: ledger, capacity: capacity)
+        slots = try Self.slots(in: root, count: slots.count)
         if !Self.hold(root) {
             shared = true
             savesOff =
@@ -394,7 +386,7 @@ public final class PromptCache {
                 let header = (try? Data(contentsOf: FamilyStateFile.headerURL(store.directory))).flatMap {
                     try? JSONDecoder().decode(FamilyStateFile.Header.self, from: $0)
                 }
-                let tokens = header.map { $0.epoch == epoch ? $0.tokens : [] } ?? (try? store.savedIDs())?.map(Int.init) ?? []
+                let tokens = header.map { $0.epoch == epoch ? $0.tokens : [] } ?? []
                 guard !tokens.isEmpty else { continue }
                 index.entries[String(slot)] = Entry(
                     tokens: tokens.count, prefix: Self.prefixHash(tokens.map(Int64.init)[...]), used: 0,
@@ -573,9 +565,9 @@ public final class PromptCache {
         Self.removeSaved(slots[slot])
         saveIndex()
     }
-    /// A slot's saved state of either kind: Qwen's checkpoint, or a family engine's state (`FamilyStateFile`).
+    /// A slot's saved state (`FamilyStateFile`).
     private static func removeSaved(_ store: PersistentCheckpointStore) {
-        for url in [store.checkpointURL, FamilyStateFile.headerURL(store.directory), FamilyStateFile.dataURL(store.directory)] {
+        for url in [FamilyStateFile.headerURL(store.directory), FamilyStateFile.dataURL(store.directory)] {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -595,7 +587,7 @@ public final class PromptCache {
         }.max { $0.tokens < $1.tokens }
     }
 
-    /// Saves a family engine's state for `tokens` as `kind` (as `write` saves a checkpoint): the same slot policy, or
+    /// Saves a family engine's state for `tokens` as `kind` by the slot policy (`slot`), or
     /// `replacing`'s slot while it is still regular and unpinned, room made for `bytes` first, then `write` fills the
     /// slot's folder.
     package func writeState(tokens: [Int], kind: String? = nil, replacing: Int? = nil, bytes: UInt64, write: (URL) throws -> Void) throws {
@@ -679,7 +671,6 @@ public final class PromptCache {
             }
             throw error
         }
-        try? FileManager.default.removeItem(at: slots[slot].checkpointURL)
         let same = previous?.prefix == hash
         lock.lock()
         let read = index.read ?? 0
@@ -702,10 +693,10 @@ public final class PromptCache {
     package static let previousEndIdle = 3_600.0
     /// Regular slots for a tier: 8K keeps eight (its images are small), larger contexts `entries`.
     package static func regularEntries(context: Int, entries: Int = defaultEntries) -> Int { context <= 8192 ? 8 : entries }
-    /// The most disk one saved image takes at `context` (a full context's prompt and logits).
-    public static func entryDiskBytes(context: Int) -> UInt64 {
-        (try? PagedCheckpointFormat.layout(capacity: context, tokens: context, hasLogits: true).bytes) ?? 0
-    }
+    /// The disk a saved state of Qwen3.8-Flash-Next takes at `context`, about: its 12 attention layers' keys, values and
+    /// pooled index rows (`QwenFamilyModel.positionStateBytes`) plus 200 MB of running state and logits, as a guide for the
+    /// settings. Other models differ.
+    public static func entryDiskBytes(context: Int) -> UInt64 { UInt64(max(0, context)) * 12 * 2_176 + 200_000_000 }
 
     /// The slot a new entry of `kind` takes: the same tokens' entry, else a free slot of its pool, else the
     /// pool's unpinned entry with the most prompt tokens read since its last use per token of its own,
@@ -724,69 +715,6 @@ public final class PromptCache {
         func staleness(_ entry: Entry) -> Double { Double(read - (entry.mark ?? 0)) / Double(max(1, entry.tokens)) }
         return entries.filter { pool.contains(Int($0.key) ?? -1) && $0.value.pinned != true }
             .max { (staleness($0.value), -$0.value.used) < (staleness($1.value), -$1.value.used) }.flatMap { Int($0.key) }
-    }
-
-    /// Saves `image` as `kind` ("system" for a system-prompt snapshot; nil for prompt and conversation images).
-    /// `shouldContinue` false stops the save at its next page (`IOOperationCancelled`), the slot's old image kept.
-    package func write(_ image: ModelCheckpoint, kind: String? = nil, shouldContinue: () -> Bool = { true }) throws {
-        guard savesOff == nil else { return }
-        try Self.refuseAfterLostGPU()
-        let ids = image.consumedIDs[...]
-        let hash = Self.prefixHash(ids)
-        let images = Self.digest(image.images)
-        lock.lock()
-        guard
-            let slot = Self.slot(
-                for: hash, tokens: ids.count, images: images, kind: kind, entries: index.entries, regular: regular,
-                total: slots.count, read: index.read ?? 0)
-        else {
-            lock.unlock()
-            throw EngineError(
-                "Every \(kind == "system" ? "system-prompt" : "prompt-cache") slot is pinned, so this state was not saved; `origami forget <name>` releases one"
-            )
-        }
-        // The entry is hidden while its slot is rewritten; the old image stays on disk until the staged one publishes,
-        // so a failed or cancelled save keeps the state it would have replaced (and a same-slot save clones its pages).
-        let attempt = attemptLocked(ids, slot: slot)
-        let previous = index.entries.removeValue(forKey: String(slot))
-        lock.unlock()
-        func headIdentity() -> [Int] {
-            var info = stat()
-            return lstat(slots[slot].checkpointURL.path, &info) == 0 ? [Int(info.st_dev), Int(info.st_ino)] : []
-        }
-        let head = headIdentity()
-        do {
-            try makeRoom(
-                for: PagedCheckpointFormat.diskBytes(
-                    PagedCheckpointFormat.layout(
-                        capacity: slots[slot].capacity,
-                        tokens: image.frontier.consumedTokenCount, hasLogits: image.nextLogits != nil), at: slots[slot].directory),
-                excluding: slot)
-            // Clone the image this cache wrote last (usually the same conversation's), so only its changed pages are written.
-            lock.lock()
-            let base = lastWritten.flatMap { $0 != slot ? slots[$0] : nil }
-            lock.unlock()
-            try slots[slot].writePaged(image, base: base, shouldContinue: shouldContinue)
-            pause(nil)
-            settle(attempt, slot: slot, nil)
-        } catch {
-            settle(attempt, slot: slot, error)
-            if let previous, !head.isEmpty, headIdentity() == head {
-                lock.lock()
-                index.entries[String(slot)] = previous
-                lock.unlock()
-            }
-            throw error
-        }
-        let same = previous?.prefix == hash
-        lock.lock()
-        let read = index.read ?? 0
-        index.entries[String(slot)] = Entry(
-            tokens: ids.count, prefix: hash, used: Date().timeIntervalSince1970, kind: same ? previous?.kind : kind,
-            name: same ? previous?.name : nil, pinned: same ? previous?.pinned : nil, mark: read, images: images)
-        lastWritten = slot
-        lock.unlock()
-        saveIndex()
     }
 
     /// A state read after the GPU was taken for lost (`GPUWait`) may hold what a stuck command wrote: it is not saved.
@@ -935,9 +863,6 @@ public final class PromptCache {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
-    /// A conversation save that failed on the file system (a folder gone, a drive error): shown as saves paused in the
-    /// status and said once in the log until a save works again, not only in a line of its own each time.
-    package func saveFailed(_ what: String) { pause("conversation saves are failing: " + what) }
     private func pause(_ note: String?) {
         let changed = lock.withLock {
             defer { paused = note }
@@ -969,7 +894,7 @@ public final class PromptCache {
         let data = try? JSONEncoder().encode(index)
         lock.unlock()
         guard let data else { return }
-        // As durable as the checkpoints (PagedCheckpointStore): staged, flushed to the drive, renamed over the old index,
+        // As durable as the saved states: staged, flushed to the drive, renamed over the old index,
         // then the folder flushed, so a crash or power loss leaves the old index or the new one, whole.
         let staging = root.appendingPathComponent(".index.json.staging")
         let fd = Darwin.open(staging.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -1241,7 +1166,7 @@ public final class PromptCache {
         }
         return (slot, entry)
     }
-    /// The entry `id` names and its tokens, read from its slot (a family engine's state header, else Qwen's checkpoint)
+    /// The entry `id` names and its tokens, read from its slot (its state header)
     /// and checked against the entry's hash, so a save into the slot meanwhile is never shown as this entry.
     package func saved(_ id: String) throws -> (item: Item, tokens: [Int]) {
         lock.lock()
@@ -1249,11 +1174,9 @@ public final class PromptCache {
         lock.unlock()
         let (slot, saved) = try found.get()
         let folder = slots[slot].directory
-        let tokens =
-            try (try? Data(contentsOf: FamilyStateFile.headerURL(folder))).map {
-                try JSONDecoder().decode(FamilyStateFile.Header.self, from: $0).tokens
-            }
-            ?? slots[slot].savedIDs().map(Int.init)
+        let tokens = try JSONDecoder().decode(
+            FamilyStateFile.Header.self, from: Data(contentsOf: FamilyStateFile.headerURL(folder))
+        ).tokens
         guard Self.prefixHash(tokens.map(Int64.init)[...]) == saved.prefix else {
             throw ServingFailure("This saved prompt changed while it was read; reload the list", status: 409)
         }
@@ -1318,8 +1241,7 @@ public final class PromptCache {
     }
     /// Disk an entry takes: its allocated blocks, not the sparse file's capacity-sized length.
     private func diskBytes(_ slot: Int) -> UInt64 {
-        [slots[slot].checkpointURL, FamilyStateFile.dataURL(slots[slot].directory)].reduce(UInt64(0)) { sum, url in
-            sum + UInt64((try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize ?? 0) ?? 0)
-        }
+        let data = FamilyStateFile.dataURL(slots[slot].directory)
+        return UInt64((try? data.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize ?? 0) ?? 0)
     }
 }

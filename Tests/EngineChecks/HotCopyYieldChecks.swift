@@ -66,23 +66,6 @@ private func keeperYields(
     try require(reads() == 200 && keeper.records == 200, "resumed build: \(reads()) reads, \(keeper.records) records")
 }
 
-/// Qwen's backend gate and admission, as `NativeServingBackend` admits a request.
-func hotCopyKeeperYieldsToArrivingRequest() throws {
-    final class Backend: @unchecked Sendable {
-        let gate = ServingGate()
-        var admission = ServingAdmission()
-    }
-    let backend = Backend()
-    let gate = backend.gate
-    try keeperYields(
-        "Qwen", idle: { gate.idle { backend.admission.isIdle } },
-        withIdle: { work in try gate.whileIdle({ backend.admission.isIdle }, work) }
-    ) {
-        let request = try gate.arrive { try gate.lock.withLock { try backend.admission.begin() } }
-        return { gate.lock.withLock { backend.admission.retire(request) {} } }
-    }
-}
-
 /// GLM's and DeepSeek's backend, a real `FamilyServingBackend` over a stub model: its `prepare` and the keeper's hooks
 /// as `origami serve` wires them.
 func familyHotCopyKeeperYieldsToArrivingRequest() throws {

@@ -191,7 +191,7 @@ public struct LocalHTTPConfiguration: Sendable {
             nil
     public init() {}
     public mutating func applyContextLimits(_ context: Int) {
-        if context >= ConversationGeometry.minimumFileContext {
+        if context >= 262_144 {
             bufferedRequests = 2
             budgetBodyBytes = 4 * 1024 * 1024
             maximumStructureBytes = 1024 * 1024
@@ -683,7 +683,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let name = family == .qwen ? "qwen4_exp" : family.rawValue
         return (
             [
-                "format": family == .qwen ? "mlx" : "gguf", "family": name, "families": [name], "parameter_size": "",
+                "format": "gguf", "family": name, "families": [name], "parameter_size": "",
                 "quantization_level": quantization,
             ],
             ["completion", "tools", "thinking"] + (vision ? ["vision"] : [])
@@ -1677,7 +1677,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         let status = servedStatus()
         let report = configuration.statusReport?() ?? [:]
         let model = report["model"] as? [String: Any]
-        // The checkpoint's scheme (affine-4bit-g64, nvfp4-experts, ...) and size, from the status report when there is one.
+        // The checkpoint's scheme (IQ3_S, UD-Q4_K_XL, ...) and size, from the status report when there is one.
         let (details, abilities) = Self.ollamaDescription(
             configuration.family, quantization: model?["quantization"] as? String ?? "unknown", vision: status.vision)
         let names = modelIDs(status)

@@ -71,32 +71,36 @@ def glm_fp8(d):
         f.write(struct.pack("<Q", len(blob)) + blob); f.truncate(8 + len(blob) + offset)
 
 
-def qwen_fixture(d):
-    """A Qwen 4-bit MLX checkpoint by its config and the header of its expert banks and PLE tables (a sparse file)."""
-    os.makedirs(d)
-    g = {"hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 248320, "num_experts": 512, "num_experts_per_tok": 10, "moe_intermediate_size": 640,
-         "shared_expert_intermediate_size": 640, "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256, "full_attention_interval": 4,
-         "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-         "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128, "indexer_compress_ratio": 4, "indexer_budget": 2048,
-         "hc_count": 4, "hc_lowrank": 320, "heads_per_ngram": 8}
-    json.dump(dict(g, model_type="qwen4_exp", quantization={"bits": 4, "group_size": 32}), open(d + "/config.json", "w"))
-    header, offset = {}, 0
-    def tensor(name, dtype, shape, size):
-        nonlocal offset
-        n = size
-        for x in shape: n *= x
-        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + n]}; offset += n
-    for layer in range(48):
-        for proj, out, width in [("gate", 640, 2560), ("up", 640, 2560), ("down", 2560, 640)]:
-            p = "language_model.model.layers.%d.mlp.switch_mlp.%s_proj." % (layer, proj)
-            tensor(p + "weight", "U32", [512, out, width // 8], 4)
-            tensor(p + "scales", "BF16", [512, out, width // 32], 2); tensor(p + "biases", "BF16", [512, out, width // 32], 2)
-    for shard in range(128):
-        p = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shard_%d." % shard
-        tensor(p + "weight", "U32", [2500012, 20], 4); tensor(p + "scales", "BF16", [2500012, 5], 2); tensor(p + "biases", "BF16", [2500012, 5], 2)
-    blob = json.dumps(header).encode()
-    with open(d + "/model.safetensors", "wb") as f:
-        f.write(struct.pack("<Q", len(blob)) + blob); f.truncate(8 + len(blob) + offset)
+def qwen_fixture(path):
+    """A Qwen3.8-Flash-Next GGUF by its header alone (cli-checks' `qwen_fixture`): a sparse file without weights."""
+    
+    os.makedirs(os.path.dirname(path))
+    s = lambda x: struct.pack("<Q", len(x.encode())) + x.encode()
+    text = lambda k, v: s(k) + struct.pack("<I", 8) + s(v)
+    u = lambda k, v: s("qwen4exp." + k) + struct.pack("<II", 4, v)
+    layers = 48
+    keys = [text("general.architecture", "qwen4exp"), text("general.name", "Qwen3.8-Flash-Next")] + [u(k, v) for k, v in {
+        "block_count": layers + 1, "nextn_predict_layers": 1, "context_length": 262144, "embedding_length": 2560, "attention.head_count": 24,
+        "attention.head_count_kv": 2, "attention.key_length": 256, "expert_count": 512, "expert_used_count": 10, "expert_feed_forward_length": 640,
+        "expert_shared_feed_forward_length": 640, "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 16, "ssm.time_step_rank": 48,
+        "ssm.inner_size": 6144, "full_attention_interval": 4, "hyper_connection.count": 4, "hyper_connection.low_rank": 320,
+        "attention.indexer.head_count": 4, "attention.indexer.key_length": 128, "attention.indexer.top_k": 2048, "ple.heads_per_ngram": 8}.items()]
+    keys.append(s("qwen4exp.attention.compress_ratios") + struct.pack("<IIQ", 9, 4, layers + 1)
+                + b"".join(struct.pack("<I", 4 if l % 4 == 3 or l == layers else 0) for l in range(layers + 1)))
+    tensors = [("token_embd.weight", [248320, 2560], 8), ("output.weight", [248320, 2560], 8), ("per_layer_token_embd.weight", [320001536, 160], 8),
+               ("blk.3.indexer.k_proj.weight", [128, 2560], 30)]
+    for l in range(layers):
+        tensors.append(("blk.%d.ffn_gate_inp.weight" % l, [512, 2560], 30))
+        tensors += [("blk.%d.ffn_%s_exps.weight" % (l, p), [512, 2560, 640] if p == "down" else [512, 640, 2560], 8) for p in ("gate", "up", "down")]
+    infos, at = [], 0
+    for name, dims, typ in tensors:
+        n = 1
+        for d in dims: n *= d
+        infos.append(s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in reversed(dims)) + struct.pack("<IQ", typ, at))
+        at += ((n // 32 * 34 if typ == 8 else n * 2) + 31) // 32 * 32
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(infos), len(keys)) + b"".join(keys) + b"".join(infos)
+    head += b"\0" * (-len(head) % 32)
+    with open(path, "wb") as f: f.write(head); f.truncate(len(head) + at)
 
 
 # A stub of the Hub's API and files for the repos in `REPOS`: the revision and tree listings and ranged downloads.
@@ -220,26 +224,45 @@ def choice(step, id):
     return next((c for c in step.get("choices", []) if c["id"] == id), {})
 
 
-# A small Mac (16 GB) with only its own drive: Qwen's 4-bit build is the default, GLM and DeepSeek are offered, not
-# recommended; an 8K context; no second drive for the hot copy; starting at login asked, from Terminal only.
-small = host(16, [drive("internal", internal, "internal", 300)])
-steps = plan(os.path.join(tmp, "small"), small)
+# The shipped list (Sources/origami/VettedBuilds.swift), with a score where a build has none yet: such a build is not
+# offered, and the steps below must not depend on when its score arrives.
+source = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../Sources/origami/VettedBuilds.swift")).read()
+listed = json.loads(source.split('#"""', 1)[1].split('"""#', 1)[0])
+unscored = {b["id"] for m in listed["models"].values() for b in m["builds"] if not b["scores"]}
+for model in listed["models"].values():
+    for build in model["builds"]:
+        build["scores"] = build["scores"] or [{"tasks": "no tasks", "passed": 1, "total": 1, "origami": "test", "settings": "exact"}]
+scored = {"ORIGAMI_TEST_BUILDS": os.path.join(tmp, "scored.json")}
+json.dump(listed, open(scored["ORIGAMI_TEST_BUILDS"], "w"))
+model_steps = ("qwen", "glm", "deepseek")
+# As shipped: a build without a score is not offered.
+small, middle = (host(memory, [drive("internal", internal, "internal", 300)]) for memory in (16, 32))
+steps = plan(os.path.join(tmp, "shipped"), middle)
 if steps:
-    check(steps["qwen"]["default"] == "qwen-mlx-4bit" and choice(steps["qwen"], "qwen-mlx-4bit").get("recommended"), "small Mac: Qwen's MLX 4-bit build is recommended and the default")
-    check("solved 12 of 14 checkable tasks (Origami 3.1 (development build, 2026-11-14), exact)" in choice(steps["qwen"], "qwen-mlx-4bit").get("detail", ""), "a vetted build's line names its score and the version that scored it")
-    details = " ".join(c.get("detail") or "" for k in ("qwen", "glm", "deepseek") for c in steps[k]["choices"])
-    check("tok/s" not in details and "expect" not in details and "measured on" not in details, "no speed is listed")
-    check({c["id"] for k in ("qwen", "glm", "deepseek") for c in steps[k]["choices"]} >= {"qwen-iq3xxs-experts", "glm-ud-q4kxl"}
-          and not any(c["id"] in ("qwen-nvfp4", "deepseek-ud-q4kxl") or "group" in c for k in ("qwen", "glm", "deepseek") for c in steps[k]["choices"]),
-          "only scored builds are listed, with no group")
-    check("memory it needs: not measured" in choice(steps["qwen"], "qwen-q2-experts").get("detail", ""), "a memory figure never measured says so")
-    check(steps["glm"]["default"] == "skip" and not any(c.get("recommended") for c in steps["glm"]["choices"]), "small Mac: GLM is offered, not recommended or downloaded")
-    check("never run on a Mac with less than 32 GB" in choice(steps["deepseek"], "deepseek-iq2xxs").get("detail", ""), "small Mac: where a build has run is said")
+    offered = [c["id"] for k in model_steps for c in steps[k]["choices"]]
+    check(not unscored & set(offered) and not any("group" in c for k in model_steps for c in steps[k]["choices"]), "only scored builds are listed, with no group")
+    check(steps["qwen"]["default"] == "qwen-iq3s", "as shipped, Return alone sets up a model on a 32 GB Mac")
+    check("solved 11 of B2's 12 tasks" in choice(steps["qwen"], "qwen-iq3s").get("detail", "") and "with a larger n-gram table than this download's" in choice(steps["qwen"], "qwen-iq3s").get("detail", ""), "as shipped, Qwen's line says what its score was measured with")
+# A small Mac (16 GB), where no listed build has run: all are offered, none recommended or downloaded; an 8K context.
+steps = plan(os.path.join(tmp, "small"), small, scored)
+if steps:
+    check(all(steps[k]["default"] == "skip" and not any(c.get("recommended") for c in steps[k]["choices"]) for k in model_steps), "small Mac: every model is offered, none recommended or downloaded")
+    check(all("never run on a Mac with less than 32 GB" in choice(steps[k], id).get("detail", "") for k, id in (("qwen", "qwen-iq3s"), ("deepseek", "deepseek-iq2xxs"))), "small Mac: where a build has run is said")
     check(steps["context"]["default"] == "8k", "small Mac: an 8K context")
-    check(steps["drive"]["default"] == "internal", "small Mac: the models go on its own drive")
-    check(choice(steps["qwen"], "qwen-mlx-4bit").get("detail", "").startswith("about 105.3 GB download"), "a build's size is the real total, said as about")
+# A 32 GB Mac with only its own drive: Qwen's build is the default, GLM and DeepSeek are offered, not downloaded; no
+# second drive for the hot copy; starting at login asked, from Terminal only.
+steps = plan(os.path.join(tmp, "middle"), middle, scored)
+if steps:
+    check(steps["qwen"]["default"] == "qwen-iq3s" and choice(steps["qwen"], "qwen-iq3s").get("recommended"), "32 GB: Qwen's IQ3_S build is recommended and the default")
+    check("solved 10 of 14 checkable tasks (Origami 3.1 (development build, 2026-11-15), exact)" in choice(steps["glm"], "glm-ud-q4kxl").get("detail", ""), "a vetted build's line names its score and the version that scored it")
+    details = " ".join(c.get("detail") or "" for k in model_steps for c in steps[k]["choices"])
+    check("tok/s" not in details and "expect" not in details and "measured on" not in details, "no speed is listed")
+    check("memory it needs: not measured" in choice(steps["glm"], "glm-ud-iq3xxs").get("detail", ""), "a memory figure never measured says so")
+    check(steps["glm"]["default"] == "skip" and steps["deepseek"]["default"] == "skip", "32 GB: GLM and DeepSeek are offered, not downloaded")
+    check(steps["drive"]["default"] == "internal", "one drive: the models go on it")
+    check(choice(steps["qwen"], "qwen-iq3s").get("detail", "").startswith("about 84.5 GB download"), "a build's size is the real total, said as about")
     check("full" not in [c["id"] for c in steps["hot_copy"]["choices"]] and "20-40 GB to start" in choice(steps["hot_copy"], "auto").get("detail", "")
-          and any("Nothing else is copied unless you choose a full copy" in l for l in steps["hot_copy"]["lines"]),
+          and any("Nothing else is copied" in l for l in steps["hot_copy"]["lines"]),
           "no model yet: the hot copy is named with its size, and no full copy is offered")
     check("give nothing" in " ".join(steps["hot_copy"]["lines"]) and steps["hot_copy"]["default"] == "off", "no second drive: no hot copy on the models' own drive")
     check(steps["service"]["default"] == "yes" and steps["service"]["terminal_only"], "a new Mac: start at login, from Terminal")
@@ -248,7 +271,7 @@ if steps:
 
 # A large Mac (128 GB) with a Thunderbolt drive: more memory than where it was measured, the hot copy on the other drive.
 large = host(128, [drive("internal", internal, "internal", 2000), drive("Fast", fast, "thunderbolt", 4000)])
-steps = plan(os.path.join(tmp, "large"), large)
+steps = plan(os.path.join(tmp, "large"), large, scored)
 if steps:
     check(choice(steps["glm"], "glm-ud-iq3xxs").get("recommended") and steps["glm"]["default"] == "skip", "large Mac: GLM's UD-IQ3_XXS recommended, still not downloaded by default")
     check(choice(steps["deepseek"], "deepseek-iq2xxs").get("recommended") and choice(steps["deepseek"], "deepseek-1214-iq2xxs").get("recommended")
@@ -260,13 +283,13 @@ if steps:
 # Drives without room: nothing is proposed, nothing downloaded; a drive given anyway is refused before a byte is fetched.
 tight = host(32, [drive("internal", internal, "internal", 50), drive("T7", fast, "usb", 60, ownership=False)])
 data = os.path.join(tmp, "tight")
-steps = plan(data, tight)
+steps = plan(data, tight, scored)
 if steps:
     check(steps["drive"]["default"] == "skip" and any("No drive has that much room" in l for l in steps["drive"]["lines"]), "no room: no drive proposed, and said why")
     check("cannot keep saved prompts private" in " ".join(steps["mac"]["lines"]), "an exFAT drive's limit for saved prompts is said")
-status, out = origami(["--yes"], data, tight)
+status, out = origami(["--yes"], data, tight, scored)
 check(status == 0 and "Nothing downloaded" in out and not os.path.exists(data + "/models"), "no room, --yes: nothing downloaded (exit %d)" % status)
-status, out = origami(["--yes", "--answer", "drive=T7"], data, tight)
+status, out = origami(["--yes", "--answer", "drive=T7"], data, tight, scored)
 check(status == 1 and "nothing was downloaded" in out, "no room on the chosen drive: refused before the download (exit %d)" % status)
 
 # A download interrupted and resumed: a listed build's file (pinned checksum) from the stub, cut halfway, then resumed by
@@ -354,38 +377,40 @@ if steps:
     offered = {c["id"] for k in ("drive", "hot_copy", "prompts") for c in steps[k]["choices"]}
     check("macmini" not in offered and any("macmini: a network share" in l for l in steps["mac"]["lines"]), "a network share is named in This Mac and offered for nothing")
 
-# A listed build already on a connected drive (where the drive step puts downloads) is used, not downloaded again; with
-# the hot copy automatic, nothing but the hot copy is copied (the data folder is on a 64 MB volume, so a full copy could
-# never be built even if it were tried); a full copy is its own choice, with its size.
-t7 = os.path.join(tmp, "T7"); found = os.path.join(t7, "Origami", "models", "carloslfu--Qwen3.8-Flash-Next-MLX-4bit"); qwen_fixture(found)
+# A listed build already on a connected drive (where the drive step puts downloads) is used, not downloaded again, and
+# nothing of it is copied (the data folder is on a 64 MB volume).
+t7 = os.path.join(tmp, "T7"); found = os.path.join(t7, "Origami", "models", "stub--qwen-GGUF", "qwen.gguf"); qwen_fixture(found)
+here = {"ORIGAMI_TEST_BUILDS": os.path.join(tmp, "here.json")}
+json.dump({"models": {"glm": {"name": "GLM-5.3-Flash", "builds": []}, "deepseek": {"name": "DeepSeek-V4.1-Flash", "builds": []},
+    "qwen": {"name": "Qwen3.8-Flash-Next", "builds": [
+        {"id": "qwen-stub", "label": "A stub Qwen", "repo": "stub/qwen-GGUF", "format": "GGUF Q8_0", "class": "native", "exact": True, "files": {"qwen.gguf": None},
+         "bytes": os.path.getsize(found), "min_memory_gb": 16, "recommended": True,
+         "scores": [{"tasks": "no tasks", "passed": 1, "total": 1, "origami": "test", "settings": "exact"}]}]}}}, open(here["ORIGAMI_TEST_BUILDS"], "w"))
 small_volume = os.path.join(tmp, "smallvol"); os.makedirs(small_volume)
 mounted = subprocess.run(["hdiutil", "create", "-quiet", "-size", "64m", "-fs", "APFS", "-volname", "OrigamiWizard", os.path.join(tmp, "small.dmg")]).returncode == 0 \
     and subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", small_volume, os.path.join(tmp, "small.dmg")]).returncode == 0
 with_t7 = host(32, [drive("internal", internal, "internal", 500), drive("T7", t7, "usb", 300, ownership=False)])
 data = os.path.join(small_volume, "data") if mounted else os.path.join(tmp, "found")
-steps = plan(data, with_t7)
+steps = plan(data, with_t7, here)
 if steps:
-    check(steps["qwen"]["default"] == "qwen-mlx-4bit" and choice(steps["qwen"], "qwen-mlx-4bit").get("detail", "").startswith("already on T7 (" + found + "): use it"),
-          "a listed build already on a drive is offered as already there, and is the default")
+    detail = choice(steps["qwen"], "qwen-stub").get("detail", "")
+    check(steps["qwen"]["default"] == "qwen-stub" and detail.startswith("already on T7 (" + found + "): use it"),
+          "a listed build already on a drive is offered as already there, and is the default: " + detail)
     check(steps["drive"]["default"] == "skip" and "Nothing to download." in steps["drive"]["lines"], "nothing to download for it")
     default = steps["hot_copy"]["default"]
     check(default not in ("T7",) and "T7" not in [c["id"] for c in steps["hot_copy"]["choices"]] and choice(steps["hot_copy"], default).get("recommended"),
           "the model is on T7: the hot copy is proposed elsewhere (%s), and the default is the recommended choice" % default)
-    check("download" not in choice(steps["qwen"], "qwen-mlx-4bit").get("detail", "").split("nothing to download; ", 1)[-1], "a build already here gives no download size")
-    full = choice(steps["hot_copy"], "full")
-    check(full.get("label", "").startswith("All experts, ") and full.get("label", "").endswith(" GB, on internal drive") and steps["hot_copy"]["default"] != "full",
-          "a full copy is its own choice, named with its size and drive, never the default (%s)" % full.get("label"))
+    check("download" not in detail.split("nothing to download; ", 1)[-1], "a build already here gives no download size")
 if mounted:
-    status, out = origami(["--answer", "hot_copy=auto", "--answer", "service=no", "--answer", "test=no", "--answer", "glm=skip", "--answer", "deepseek=skip"], data, with_t7)
+    status, out = origami(["--answer", "hot_copy=auto", "--answer", "service=no", "--answer", "test=no", "--answer", "glm=skip", "--answer", "deepseek=skip"], data, with_t7, here)
     registry = json.load(open(data + "/models.json")) if os.path.exists(data + "/models.json") else {"models": []}
-    check("using the copy in " + found in out and "downloading" not in out and any(m.get("path") == found and m.get("build") == "qwen-mlx-4bit" for m in registry["models"]),
+    check("using the copy in " in out and found in out and "downloading" not in out and any(m.get("path") == found and m.get("build") == "qwen-stub" for m in registry["models"]),
           "it is added from where it is, without a download (exit %d): %s" % (status, out[-400:]))
-    check("Copies: only the hot copy" in out and "Pack " not in out, "hot_copy=auto copies nothing but the hot copy: no full pack")
     subprocess.run(["hdiutil", "detach", "-quiet", small_volume])
 else:
-    print("skip  hot_copy=auto against a full pack (hdiutil could not make a small volume)")
-status, out = origami(["--answer", "qwen=custom:" + found, "--answer", "hot_copy=off", "--answer", "service=no", "--answer", "test=no"], os.path.join(tmp, "listed"), roomy)
-check("is the listed build MLX 4-bit (carloslfu)" in out and "Not vetted" not in out, "a folder given as another build that is a listed build is shown as that build (exit %d)" % status)
+    print("skip  a listed build already on a drive, added (hdiutil could not make a small volume)")
+status, out = origami(["--answer", "qwen=custom:" + found, "--answer", "hot_copy=off", "--answer", "service=no", "--answer", "test=no"], os.path.join(tmp, "listed"), roomy, here)
+check("is the listed build A stub Qwen" in out and "Not vetted" not in out, "a file given as another build that is a listed build is shown as that build (exit %d): %s" % (status, out[-400:]))
 
 # The first test request goes to the server on the settings' port.
 port = free_port()
@@ -401,7 +426,7 @@ check(status == 2 and "--answer takes step=choice" in out, "an unknown step is a
 status, out = origami(["--answer", "qwen=nope"], os.path.join(tmp, "bad"), roomy)
 check(status == 2 and "is not a choice at qwen" in out, "an unknown choice is a usage error")
 status, out = origami([], os.path.join(tmp, "classic"), roomy)
-check(status == 1 and "pass --yes to confirm" in out and "Return takes" not in out, "a script without --yes or --answer gets the classic setup")
+check(status == 1 and "add --yes to take every default" in out and "Return takes" not in out, "a script without --yes or --answer is told what to pass")
 
 subprocess.run(["rm", "-rf", tmp])
 print("%d failure(s)" % failures)

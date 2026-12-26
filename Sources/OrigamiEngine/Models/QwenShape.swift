@@ -2,7 +2,7 @@ import CoreFoundation
 import Foundation
 
 /// The dimensions of one `qwen4exp` checkpoint, read from its config.json. The Qwen engine sizes every buffer, loop
-/// and kernel from the shape in use (`ModelLayout.shape`); `flash` is Qwen3.8-Flash-Next's, and with it every kernel
+/// and kernel from the shape in use (its model's `QwenShape`); `flash` is Qwen3.8-Flash-Next's, and with it every kernel
 /// compiles to the text and the constants it had when they were literals.
 /// `ModelContract.layers` and `ModelContract.experts` stay the key space (expert keys are `layer * 512 + expert`, in
 /// caches, counts, hot copies and packs): a shape has at most that many layers and experts.
@@ -79,7 +79,21 @@ public struct QwenShape: Sendable, Equatable {
     /// expert ranking) goes by this.
     public var isFlash: Bool { difference(from: .flash) == nil }
     /// The shapes whose kernels are checked against the host reference. Another shape is refused, not guessed at.
-    public static let verified: [QwenShape] = [.flash, .a3b35]
+    public static var verified: [QwenShape] { [.flash, .a3b35] + (bench.map { [$0] } ?? []) }
+    /// Experiment (Qwen on the family engine): Flash's widths with fewer layers, vocabulary and n-gram rows, for the
+    /// model-free comparison of the two engines (`engine-checks --bench-qwen-family`); nil outside it.
+    nonisolated(unsafe) package static var bench: QwenShape?
+    package static func reduced(layers: Int, vocab: Int, pleRows: Int) -> QwenShape {
+        let f = flash
+        return QwenShape(
+            hidden: f.hidden, layers: layers, vocab: vocab, experts: f.experts, expertsPerToken: f.expertsPerToken,
+            expertWidth: f.expertWidth, sharedWidth: f.sharedWidth, heads: f.heads, kvHeads: f.kvHeads, headDim: f.headDim,
+            fullAttentionInterval: f.fullAttentionInterval, gdnKeyHeads: f.gdnKeyHeads, gdnValueHeads: f.gdnValueHeads,
+            gdnKeyDim: f.gdnKeyDim, gdnValueDim: f.gdnValueDim, convKernel: f.convKernel, indexerHeads: f.indexerHeads,
+            indexerKVHeads: f.indexerKVHeads, indexerHeadDim: f.indexerHeadDim, indexerCompressRatio: f.indexerCompressRatio,
+            indexerBudget: f.indexerBudget, streams: f.streams, lowRank: f.lowRank, headsPerNgram: f.headsPerNgram,
+            pleRows: pleRows, pleShards: f.pleShards, maximumContext: f.maximumContext)
+    }
 
     /// The config.json key of each field `init(config:)` requires.
     static var keys: [(String, KeyPath<QwenShape, Int>)] {
@@ -186,21 +200,5 @@ public struct QwenShape: Sendable, Equatable {
         }
         if pleRows != other.pleRows { return "ple_rows is \(pleRows), expected \(other.pleRows)" }
         return pleShards != other.pleShards ? "split_ngram_parts is \(pleShards), expected \(other.pleShards)" : nil
-    }
-
-    /// Prepended to the Metal sources whose kernels are sized by the shape: each name expands to the integer the kernel
-    /// had as a literal.
-    public var metalDefines: String {
-        [
-            ("SHAPE_HIDDEN", hidden), ("SHAPE_WIDE", wide), ("SHAPE_LAYERS", layers), ("SHAPE_EXPERTS", experts),
-            ("SHAPE_TOPK", expertsPerToken), ("SHAPE_EXPERT_WIDTH", expertWidth), ("SHAPE_SHARED_WIDTH", sharedWidth),
-            ("SHAPE_HEADS", heads), ("SHAPE_KV_HEADS", kvHeads), ("SHAPE_HEAD_DIM", headDim),
-            ("SHAPE_HEADS_PER_KV", headsPerKV), ("SHAPE_ATTENTION_WIDTH", attentionWidth), ("SHAPE_KV_WIDTH", kvWidth),
-            ("SHAPE_GDN_KEY_HEADS", gdnKeyHeads), ("SHAPE_GDN_VALUE_HEADS", gdnValueHeads), ("SHAPE_GDN_KEY_DIM", gdnKeyDim),
-            ("SHAPE_GDN_VALUE_DIM", gdnValueDim), ("SHAPE_GDN_KEY_WIDTH", gdnKeyWidth), ("SHAPE_GDN_INNER", gdnInner),
-            ("SHAPE_GDN_VALUES_PER_KEY", gdnValuesPerKey), ("SHAPE_GDN_CONV", gdnConv), ("SHAPE_STREAMS", streams),
-            ("SHAPE_LOW_RANK", lowRank), ("SHAPE_PLE_HEADS", pleHeads), ("SHAPE_PLE_ROW_VALUES", pleRowValues),
-            ("SHAPE_PLE_ROW_BYTES", pleRowBytes),
-        ].map { "#define \($0.0) \($0.1)\n" }.joined()
     }
 }

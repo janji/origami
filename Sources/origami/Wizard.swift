@@ -6,7 +6,7 @@ import OrigamiEngine
 /// what this Mac has (memory, drives), what is already set up and the vetted builds (`VettedBuilds`). The terminal asks
 /// them in turn, the dashboard shows the same list (`plan`, `GET v1/setup`) and runs the answers as a job. Every step can
 /// be skipped; on a Mac already set up every default keeps what is there. The work is done by the existing commands:
-/// `Models.download`, `model add`, `config set`, the classic setup (`Commands.prepare`), `service install`.
+/// `Models.download`, `model add`, `config set`, the setup of one model (`Commands.prepare`), `service install`.
 enum Wizard {
     // MARK: the vetted builds
 
@@ -159,20 +159,19 @@ enum Wizard {
         /// The model of each family already set up: its name (or path) and, where the wizard added it, its build.
         let present: [String: (name: String, build: String?)]
         let serviceInstalled: Bool
-        /// Listed builds already on this Mac (a folder, or a GGUF's first file), by build id: used, not downloaded.
+        /// An MLX folder added before 3.7.0, which no longer runs: the Qwen step says so.
+        var refused: String?
+        /// Listed builds already on this Mac (a GGUF's first file), by build id: used, not downloaded.
         var found: [String: URL] = [:]
         var setUp: Bool { !present.isEmpty }
     }
 
     /// Where a listed build is already, complete: in a place an earlier setup or download put it (`<models_dir>`, each
-    /// drive's `Origami/models`, the places `Models.find` searches), as its repo's folder; nil when it is not.
+    /// drive's `Origami/models`), as its repo's folder; nil when it is not.
     static func locate(_ build: Build, drives: [Drive], settings: Settings) -> URL? {
         let folder = build.repo.replacingOccurrences(of: "/", with: "--")
         let places = [settings.modelsDir] + drives.map { URL(fileURLWithPath: $0.path).appendingPathComponent("Origami/models") }
-        guard let files = build.files else {
-            return places.lazy.map { $0.appendingPathComponent(folder, isDirectory: true) }
-                .first { (try? ModelSource(directory: $0)) != nil } ?? Models.find(repo: build.repo, settings: settings)
-        }
+        guard let files = build.files else { return nil }
         let names = files.keys.map { String($0.split(separator: "/").last!) }.sorted()
         for place in places {
             let dir = place.appendingPathComponent(folder, isDirectory: true)
@@ -182,24 +181,27 @@ enum Wizard {
         }
         return nil
     }
-    /// The listed build a folder or file given as another build is (its repo's folder name, or one of its files' names).
+    /// The listed build a file given as another build is (one of its files' names).
     static func listed(_ url: URL, catalog: Catalog, family: String) -> Build? {
         catalog.models[family]?.builds.first { build in
-            build.files == nil
-                ? url.lastPathComponent == build.repo.replacingOccurrences(of: "/", with: "--")
-                    && FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path)
-                : build.files!.keys.contains { $0.split(separator: "/").last.map(String.init) == url.lastPathComponent }
+            (build.files ?? [:]).keys.contains { $0.split(separator: "/").last.map(String.init) == url.lastPathComponent }
         }
     }
 
     static func context(_ settings: Settings) throws -> Context {
         var present: [String: (name: String, build: String?)] = [:]
+        var refused: String?
         let entries = (try? ModelRegistry.entries(settings)) ?? []
         // The default model first, so a family shows the one that serves.
         for entry in entries.sorted(by: { a, _ in a["name"] as? String == settings.model }) {
             guard let name = entry["name"] as? String else { continue }
             let family = (entry["family"] as? String).flatMap(ModelFamily.init(rawValue:)) ?? .qwen
-            let key = families.first { $0.family == family }!.key
+            if ModelRegistry.refusal(entry) != nil {
+                refused = refused ?? name
+                continue
+            }
+            // A family without a step (NemoChonk) is added by hand.
+            guard let key = families.first(where: { $0.family == family })?.key else { continue }
             if present[key] == nil { present[key] = (name, entry["build"] as? String) }
         }
         if ModelRegistry.entry(settings.model, settings: settings) == nil {
@@ -208,16 +210,14 @@ enum Wizard {
                 present[key] == nil
             {
                 present[key] = (gguf.path, nil)
-            } else if present["qwen"] == nil, let url = Models.locate(settings.model, settings: settings),
-                FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path)
-            {
-                present["qwen"] = (url.path, nil)
+            } else if let url = Models.locate(settings.model, settings: settings), !Models.isGGUF(url.path) {
+                refused = refused ?? url.path
             }
         }
         let plist = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/com.origami.serve.plist")
         var context = Context(
             settings: settings, host: try host(settings), catalog: try catalog(), present: present,
-            serviceInstalled: FileManager.default.fileExists(atPath: plist.path))
+            serviceInstalled: FileManager.default.fileExists(atPath: plist.path), refused: refused)
         for (key, model) in context.catalog.models where present[key] == nil {
             for build in model.builds where build.scored {
                 if let url = locate(build, drives: context.host.drives, settings: settings) { context.found[build.id] = url }
@@ -295,7 +295,8 @@ enum Wizard {
             if host.memoryGB < 16 {
                 step.lines.append("Origami needs 16 GB or more (24 GB or more for more than an 8K context); it cannot run here.")
             } else if host.memoryGB < 24 {
-                step.lines.append("16 GB runs Qwen with an 8K context only, and slowly; 24 GB or more is recommended.")
+                step.lines.append(
+                    "\(host.memoryGB) GB leaves room for an 8K context only, and replies are slow; 24 GB or more is recommended.")
             }
             for drive in host.drives {
                 let kind =
@@ -322,6 +323,11 @@ enum Wizard {
             let name = model?.name ?? id
             var step = Step(id: id, title: name, default: "skip")
             step.custom = true
+            if id == "qwen", let refused = context.refused {
+                step.lines.append(
+                    "\(refused) is an MLX folder, which Origami no longer runs since 3.7.0: choose a GGUF here. Its files stay until you delete them."
+                )
+            }
             let builds = model?.builds ?? []
             let fits = { (build: Build) in host.memoryGB >= (build.minMemoryGb ?? 16) }
             if let present = context.present[id] {
@@ -403,7 +409,7 @@ enum Wizard {
             let others = host.drives.filter { !models.contains($0.id) && $0.free >= 40_000_000_000 }.sorted { $0.rank > $1.rank }
             step.lines.append(
                 "The hot copy holds the experts used most: 20-40 GB to start, grown while it pays and while the drive keeps "
-                    + "20 GB free, built while serving. Nothing else is copied unless you choose a full copy.")
+                    + "20 GB free, built while serving. Nothing else is copied.")
             var proposal = "off"
             if let best = others.first {
                 proposal = best.id == data ? "auto" : best.id
@@ -424,16 +430,6 @@ enum Wizard {
             for drive in host.drives where drive.id != "internal" && drive.id != data && !models.contains(drive.id) {
                 step.choices.append(
                     Choice(id: drive.id, label: "A hot copy on \(drive.name)", detail: "20-40 GB to start; \(gb(drive.free)) free there"))
-            }
-            if let full = fullCopy(context, answers) {
-                step.choices.append(
-                    Choice(
-                        id: "full", label: "All experts, \(gb(full.bytes)), on \(full.drive.name)",
-                        detail: "a full copy, read alongside the model's drive; it leaves \(gb(full.drive.free - full.bytes)) free there"))
-            } else {
-                step.lines.append(
-                    "A full copy of all experts can be chosen once a Qwen MLX model is on this Mac and another drive has room for it with 20 GB to spare."
-                )
             }
             step.choices.append(Choice(id: "off", label: "No copies"))
             step.default = proposal
@@ -481,7 +477,7 @@ enum Wizard {
                 Choice(
                     id: "auto", label: "What this Mac keeps in memory",
                     detail:
-                        "Qwen: the largest of 32K to 128K the memory plan keeps in memory, chosen once the model is here; GLM and DeepSeek keep 8K",
+                        "Qwen: the largest of 32K to 128K that stays in memory; GLM and DeepSeek keep 8K",
                     recommended: step.default == "auto"))
             for size in ["8k", "32k", "64k", "128k", "256k"] { step.choices.append(Choice(id: size, label: size.uppercased())) }
             return step
@@ -572,18 +568,6 @@ enum Wizard {
         }
         return total
     }
-    /// A copy of all of a Qwen MLX model's experts (`StoreBuilder.packBytes`), offered only for a model on this Mac
-    /// (set up or found) and on another drive that keeps 20 GB free after it (the hot copy's reserve): its size and drive.
-    static func fullCopy(_ context: Context, _ answers: [String: String]) -> (bytes: UInt64, drive: Drive)? {
-        let chosen = answers["qwen"].flatMap { context.found[$0] }
-        let path = chosen?.path ?? (context.present["qwen"].map { Models.locate($0.name, settings: context.settings)?.path } ?? nil)
-        guard let path, let model = try? ModelSource(directory: URL(fileURLWithPath: path)), model.ggufExperts == nil else { return nil }
-        let bytes = StoreBuilder.packBytes(model)
-        let here = where_(URL(fileURLWithPath: path), context.host)
-        return context.host.drives.filter { $0.shown != here && $0.free >= bytes + 20_000_000_000 }.max { $0.rank < $1.rank }
-            .map { (bytes, $0) }
-    }
-
     /// The external drives the answers put Origami's files on.
     static func externalPlaces(_ context: Context, _ answers: [String: String]) -> [Drive] {
         let ids = ["drive", "hot_copy", "prompts"].compactMap { answers[$0] }
@@ -613,11 +597,11 @@ enum Wizard {
 
     // MARK: running it
 
-    /// Whether `origami setup` is this wizard: answers, `--json`, or a person (or `--yes`) with no model or store given;
-    /// a dashboard job's `setup --yes` (copies of the experts) and `setup --model …` stay the classic setup.
+    /// Whether `origami setup` is this wizard: answers, `--json`, or a person (or `--yes`) with no model given;
+    /// `setup --model …` sets up that one model.
     static func applies(flags: [String: [String]], switches: Set<String>) -> Bool {
         if flags["answer"] != nil || switches.contains("json") { return true }
-        guard flags["model"] == nil, flags["store"] == nil, ProcessInfo.processInfo.environment["ORIGAMI_JOB"] == nil else { return false }
+        guard flags["model"] == nil, ProcessInfo.processInfo.environment["ORIGAMI_JOB"] == nil else { return false }
         return Terminal.interactive || switches.contains("yes")
     }
 
@@ -668,7 +652,7 @@ enum Wizard {
             if ask, answers[id] == nil { answers[id] = try prompt(step) }
             if answers[id] == "custom" {
                 guard ask else { throw CLIError.usage("At \(id), give the build as --answer \(id)=custom:<owner/name, file or folder>") }
-                print("   Hugging Face repo (owner/name), or a .gguf file or model folder on this Mac: ", terminator: "")
+                print("   Hugging Face repo (owner/name), or a .gguf file or GLM checkpoint folder on this Mac: ", terminator: "")
                 answers[id] = "custom:" + (readLine() ?? "").trimmingCharacters(in: .whitespaces)
             }
             if let answer = answers[id], answer.hasPrefix("custom:"), isLocal(String(answer.dropFirst(7))),
@@ -847,18 +831,7 @@ enum Wizard {
             }
         }
         try await finish(context, answers: answers, flags: flags, installed: installed)
-        // Copies are what the hot-copy step said: a full copy only when it was chosen, on the drive it named.
-        let full = answers["hot_copy"] == "full" ? fullCopy(context, answers) : nil
-        if !installed.isEmpty || full != nil {
-            var prepareFlags = flags
-            if let full, full.drive.id != "internal" { prepareFlags["store"] = [full.drive.path + "/Origami"] }
-            print(
-                full.map { "Copies: all experts (\(gb($0.bytes))) on \($0.drive.name), then the hot copy while serving." }
-                    ?? "Copies: only the hot copy, built while serving; no full copy.")
-            try await Commands.prepare(
-                flags: prepareFlags, switches: switches.subtracting(["yes", "full-pack"]).union(full == nil ? ["no-pack"] : []), quiet: true
-            )
-        }
+        for one in installed { try Commands.prepare(flags: flags.merging(["model": [one.name]]) { $1 }) }
         try service(context, answers: answers, flags: flags)
         try await test(context, answers: answers, flags: flags)
     }
@@ -957,7 +930,6 @@ enum Wizard {
         case "keep": break
         case "auto": if settings.hotCopyDir != nil { try set("hot_copy_dir", "auto") }
         case "off": try set("hot_copy", "off")
-        case "full": break  // the copy itself is built by `prepare`
         case let id:
             if let place = drive(id) {
                 try set("hot_copy_dir", place.path + "/Origami/hot-copy")
@@ -981,14 +953,11 @@ enum Wizard {
         switch answers["context"] ?? "keep" {
         case "keep": break
         case "auto":
-            // Qwen: the largest tier the memory plan keeps in memory here, 32K to 128K (8K below that).
-            guard !context.host.test, FamilySetup.gguf(fresh) == nil, let url = Models.locate(fresh.model, settings: fresh),
-                let model = try? ModelSource(directory: url)
+            // Qwen: the largest size whose state stays in memory (`context_on_disk` auto), 32K to 128K, 8K below that.
+            guard !context.host.test, let gguf = FamilySetup.gguf(fresh), let source = try? GGUFSource(gguf),
+                ModelFamily.detect(gguf: source.metadata) == .qwen
             else { break }
-            let plan = OrigamiPlan.contextPlan(
-                model: model, host: try OrigamiHost.current(), context: 131_072, memoryLimit: fresh.memoryLimit,
-                expertMemory: fresh.expertMemory, promptCache: fresh.promptCacheRoot)
-            let size = [131_072, 65_536, 32_768].first { $0 <= plan.inMemory } ?? 8192
+            let size = [131_072, 65_536, 32_768].first { !FamilyStatus.contextOnDisk(PromptCache.entryDiskBytes(context: $0)) } ?? 8192
             try set("context", "\(size / 1024)k")
         case let size: try set("context", size)
         }

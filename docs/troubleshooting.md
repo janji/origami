@@ -4,13 +4,13 @@
 
 | Command | What it does |
 |---|---|
-| `origami status` | the model, the Mac, the memory plan, every store, the hot copy (and the share of expert uses other sizes would hold) and the server |
-| `origami doctor` | checks settings, model, stores, hot copy, drive speeds, memory and disk without loading the model, and says what to fix; lines from a running server only when it serves the model asked about |
+| `origami status` | the model, the Mac, the memory plan, the hot copy (and the share of expert uses other sizes would hold) and the server |
+| `origami doctor` | checks settings, model, hot copy, drive speeds, memory and disk without loading the model, and says what to fix; lines from a running server only when it serves the model asked about |
 | `origami inspect <folder or file>` | what a model folder or GGUF holds (weights, sizes, quantization) and whether Origami runs it; `--family` for GLM and DeepSeek |
 | `origami bench` | times a short question, a story and a long document against the running server |
 | `origami verify` | re-reads the expert copies and checks every expert's checksum (`--deep` also compares them with the model) |
 | `origami refresh` | rewrites the model's files in place when their drive reads them far below its own speed (below); `--copy` does the same for its hot copy |
-| `origami report` | prints the Mac, the memory plan, the stores and a short benchmark, ready to paste into a GitHub issue (home-folder paths shortened to `~`) |
+| `origami report` | prints the Mac, the memory plan and a short benchmark, ready to paste into a GitHub issue (home-folder paths shortened to `~`) |
 
 The server's log goes to the terminal or launcher that runs `origami serve`; the last 50 lines are also in
 `/v1/status` (`events`).
@@ -31,7 +31,7 @@ for that request alone.
 
 | Symptom | What to do |
 |---|---|
-| The server hangs at start when run from launchd, llama-swap or another app | macOS is asking, invisibly, for permission to read a removable volume. The dashboard says which drive. Allow **Removable Volumes** for `origami` (or for your launcher) in System Settings → Privacy & Security → Files & Folders, or run `origami setup` once in Terminal and allow access. Origami gives up on a store after 10 s and serves without it, and does not start a model on a drive it cannot read (it gives a sleeping drive 30 s to wake). A grant given while `origami` runs in Terminal covers only Terminal runs. For launchd or another launcher, allow `origami` itself, and again after replacing or rebuilding the binary. |
+| The server hangs at start when run from launchd, llama-swap or another app | macOS is asking, invisibly, for permission to read a removable volume. The dashboard says which drive. Allow **Removable Volumes** for `origami` (or for your launcher) in System Settings → Privacy & Security → Files & Folders, or run `origami setup` once in Terminal and allow access. Origami gives up on a hot copy's drive after 10 s and serves without it, and does not start a model on a drive it cannot read (it gives a sleeping drive 30 s to wake). A grant given while `origami` runs in Terminal covers only Terminal runs. For launchd or another launcher, allow `origami` itself, and again after replacing or rebuilding the binary. |
 | The first answer to a long prompt takes a minute or more | Normal when experts are read from the drive. Later turns reuse saved prompts; a second drive and the hot copy help most. `origami bench` shows this Mac's speed. |
 | GLM or DeepSeek are very slow | On a 32 GB Mac most of their experts come from the drive: 1 to 2 tokens a second on the tested Mac (the page [What to expect](performance.md#what-to-expect)). Much less means the drive is slow or has slowed down on the model's files ([below](#the-model-drive-got-slow)); a faster drive for the model or its hot copy helps. |
 | A client gives up while Origami is still reading | Use streaming and set the client's timeout to 10 minutes or more; streams send a keepalive every 10 s, and a non-streamed request whose client closes its sending side is treated as gone. At 256K a cold prompt can take an hour: set the timeout to match. A request queued behind it can hit the 3,600 s queue limit. |
@@ -50,14 +50,14 @@ for that request alone.
 | The dashboard says "The model will reload after the current reply" | A reload (new settings or a new hot copy) waits for the reply being written; the model keeps serving until then. |
 | "too little memory" | Close large apps, lower `context` to 8k, or set `memory_limit`. |
 | "the model does not fit in the memory limit" | The limit leaves too little for the model to start (GLM needs about 21 GB). Raise it up to the maximum the message names for this Mac, or unset it and let `origami tune --memory` measure one. |
-| "this model does not fit this Mac at this context" | Even the largest limit this Mac allows is less than the model needs at this context. Use a smaller `context`, a model that needs less memory (Qwen needs the least), or a Mac with more memory. Qwen says the same when even this Mac's largest limit cannot start it. |
+| "this model does not fit this Mac at this context" | Even the largest limit this Mac allows is less than the model needs at this context. Use a smaller `context`, a model that needs less memory (Qwen needs the least), or a Mac with more memory. |
 | "Port 11439 is already in use" | Another program, often another `origami serve`, listens there. `origami status` shows whether it is Origami; quit that one, or start this one with `--port`. |
 | The model folder is refused | `origami inspect <folder>` shows what it holds; see [models.md](models.md). |
 | "the drive … is not connected" (`model list`, `setup`, `serve`) | The model's drive is unplugged or asleep. Connect it. A server whose model's drive was not mounted when it started (after a power cut, say) waits for it (its status says "waiting for …") and loads the model as soon as the drive mounts; Stop ends the wait. If it is connected under another name (renamed, or `/Volumes/<name> 1`), `origami doctor` names the new place and `origami relink` uses it. |
 | The model's drive dropped off while serving (status `degraded`, requests fail with `drive_stalled` "The model drive is not connected") | Requests fail at once while it is gone; what is already in memory and the hot copy stay. Reconnect the drive: within about 5 s Origami opens the model's files again, checks they are the same files (size, modification time, inode, and 64 KiB of content), and reads continue with no reload (the log says "the model drive returned after N s"). If another drive or another model is now at that path, it stays `degraded` and says "A different file is at …": reconnect the right drive, or Reload to load what is there. The dashboard may still offer Reload after the drive is back; it is not needed once requests answer again. |
 | "… is shorter than its header says: the download is incomplete" | A GGUF was cut short (an interrupted download). Download it again. |
 | A move stopped part way (a crash, a sleep, a closed browser) | `origami move list` shows it; with the server quit, `origami move recover` finishes it (the copy was checked) or puts the original back, as the dashboard's **Recover…** does. A hot copy listed as "belongs to <model> before its move" waits for its model's files to be readable; `origami move recover` then carries it over. |
-| A `.partial` file or folder in the models folder | An unfinished conversion, listed with its size by `origami store list`. Run the same `origami model add` again (a Qwen conversion resumes), or delete it. |
+| A `.partial` file or folder in the models folder | An unfinished conversion, listed with its size in the dashboard's **Models** tab. A GLM conversion cannot resume: delete it, then run the same `origami model add` again. One of Qwen is from 3.6 or earlier and of no use any more. |
 | `origami cache prune` keeps a build "it holds chat-1" | That build has pinned or named conversations; `origami cache prune --yes` removes it too (on the dashboard: tick it in **Remove unusable…**). "a running server holds it": a server has that folder open; it can be removed once that server has stopped. |
 | An expert copy may be damaged | `origami verify`. A record that fails its checksum while serving is no longer read from that copy. GLM and DeepSeek check each hot-copy record on its first read and read a bad one from the model file instead; `/v1/status` counts them as `rejected_records`. The log has one line per rejected record and one when it is repaired. |
 | Apps get a 503 with `"code": "stopped"` | Origami was stopped with `origami stop` or the dashboard. Run `origami start` or press **Start**. |
@@ -124,7 +124,7 @@ reads (25 to 60 passes over the most-read data); in normal use it took weeks. A 
 
 So Origami counts, per set of files, what it read since they were last written, in `drive-reads.json` in the data
 folder. The dashboard's Drive line shows that number (for example "4.2 TB read") and a sentence under it: "4.2 TB
-read since its files were last rewritten on 2026-11-15; slow 3% of the reading time. Last time the slowdown began
+read since its files were last refreshed on 2026-11-15; slow 3% of the reading time. Last time the slowdown began
 after about 6.1 TB." "Slow" is the share of reading time spent below a third of the drive's own recent speed, as
 above. Once a slowdown has been seen and the files refreshed, the line turns to a warning with the command to copy
 when 80% of that amount has been read again ("A slowdown is likely soon"), so you can refresh at a quiet moment
@@ -133,16 +133,36 @@ row's `since_rewrite`. `origami refresh` starts the count again.
 
 ### Rewriting while idle
 
-`origami config set idle_refresh true` (off by default) lets the server do this by itself: once the drive reads the model's files
-slowly (with at least 1 TB read since they were last rewritten), or 15 TB were read, and at most once a day, it rewrites
-them 8 MB at a time while no request runs and the Mac is not busy (on battery, short of memory, hot, or with other programs reading the
-drive it waits). A request that comes in waits at most for the 8 MB being written. It goes on where it stopped, also after a
-restart. Only the files with the model's experts are rewritten, not the hot copy or DeepSeek's Engram files, which are
-hardly read. It writes about twice their size to the drive each time (each part is first kept in a file beside the model
-until it has read back the same, so a crash or power cut cannot lose it), which uses the drive's write life. The first time,
-it reads the files once for their checksums.
+`origami config set idle_refresh true` (off by default) lets the server take care of this by itself, and more precisely
+than `origami refresh`: it times the files part by part (256 MiB each) and rewrites only the parts that are slow.
 
-The Drive line and `origami doctor` say when it last ran, or why it stopped. It stops by itself, and does not try again,
+That is enough because the slowness belongs to parts of a file. On the external SSD it was measured on, the 512 MiB parts of a
+much-read file read at 440 to 1,700 MB/s, each at the same speed again minutes later, while a file of the same model that
+had hardly been read gave 2,580 MB/s. Thirteen idle hours and writing other files changed nothing; rewriting one
+6 GiB region brought exactly that region to 3,200 MB/s and left its neighbour at 660.
+
+- **When.** After the files were read in full about 25 times since the last look (700 GB for a 27 GB model, 6 TB for a
+  250 GB one), or sooner if serving notices slow reads, and at most once a day. It works while no request runs and the Mac is
+  not busy (on battery, short of memory, hot, or with other programs reading the drive it waits), and goes on where it
+  stopped, also after a restart.
+- **What is slow.** The yardstick is the drive itself: 256 MB of fresh data, written beside the model for the time of the
+  check. A part that reads below 70% of that speed is slow. A drive that is slow with everything has no slow parts, so
+  nothing is rewritten on it.
+- **Not a slow moment.** The same SSD also drops to about 130 MB/s as a whole for some seconds during long reading. So a
+  part counts as slow only after three slow timings, with the fresh data read at full speed between the last two. While the
+  whole drive is slow, the check waits, and after half an hour of that it leaves the rest for another day.
+- **What it costs.** With no slow part: the files read once, and 256 MB written. A slow part is written twice (first kept in
+  a file beside the model until it has read back the same, so a crash or power cut cannot lose it), which uses the drive's
+  write life, and read six more times to judge, compare and check it. The first slow part found in a file has the file read once more for its checksums.
+- **What a request notices.** It waits at most for the 8 MB being written, or shares the drive with up to 64 MB of reads
+  still under way.
+- **When it does not help.** Each part is timed again after its rewrite. A part still slow after two rewrites is left as it
+  is; if the first two parts it ever rewrote both stay slow, the refresh stops and says that rewriting does not cure this drive.
+
+Only the files with the model's experts are looked after, not the hot copy or DeepSeek's Engram files, which are hardly read.
+
+The Drive line and `origami doctor` say when it last timed the files, how many parts were slow and how much it rewrote, or
+why it stopped. It stops by itself, and does not try again,
 when a part no longer matches its checksum, a read or write fails, the drive leaves or a file was replaced. Check the drive
 then (Disk Utility's First Aid); `origami refresh`, once it succeeds, starts it again.
 
@@ -168,14 +188,6 @@ made (a Qwen mirror in `store/<model>-<fingerprint>`, a GLM or DeepSeek hot copy
 The dashboard's **Models** tab lists them as "made by an earlier Origami version for <model>"; delete them there to get the
 space back. The hot copy is built again while the model serves. Saved prompts from 2.x are not reused either.
 
-## After upgrading from 3.0 (Qwen)
-
-Qwen's hot copy is no longer built by `origami setup`: the server builds it while serving, after the first reply (until
-then the dashboard says it is learning). The 3.0 copy (`mirror.json` and
-`mirror.bin` in the hot copy's store) is not read any more; it is removed when the new one is first built, and until
-then the dashboard's **Models** tab lists it as an offline mirror of an earlier version. Further copies an earlier version made on other
-drives are still read as they are; new ones are written in the hot copy's format (`copy/` in the store's model folder).
-
 ## After upgrading from 3.1
 
 Saved prompts are now kept across updates that do not change the engine's arithmetic. Those 3.1 saved were keyed on its
@@ -184,9 +196,18 @@ older folder exists, and a request that would have used one says why in its `pro
 They go after 14 days unused, or sooner when a save is short of disk; pinned or named ones stay until `origami cache
 prune`.
 
+## After upgrading from 3.6 (Qwen)
+
+- "… is not a GGUF: since 3.7.0 Origami runs Qwen from whole GGUFs only": the model is an MLX or NVFP4 folder, or one an
+  earlier version converted. Get a GGUF and put it under the same name: [Coming from an MLX or NVFP4 build](models.md#coming-from-an-mlx-or-nvfp4-build).
+- "`stores` … is ignored" or "`speculation` … is ignored": those settings are gone. The server starts as before; `origami config
+  unset <name>` removes the line. A LaunchAgent that passes `--store` still starts too.
+- The packs of experts on other drives are not used any more. The dashboard's **Models** tab lists and deletes them, and
+  `origami uninstall` does too. Set `hot_copy_dir` or `hot_copy_more` to keep the most-used experts on those drives instead.
+
 ## What Origami is not
 
-- A general model runner: it runs Qwen3.8-Flash-Next, GLM-5.3-Flash and DeepSeek-V4.1-Flash, in the formats listed
+- A general model runner: it runs Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk, in the formats listed
   in [models.md](models.md).
 - A multi-user server: one request runs at a time and the others wait.
 - For video or audio input. GLM and DeepSeek read text only.

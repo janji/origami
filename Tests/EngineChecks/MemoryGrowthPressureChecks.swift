@@ -52,61 +52,6 @@ func memoryGrowthPressureRecovery() throws {
     try growthPressureRequire(automatic.optionalGrowthInhibited, "Automatic host headroom no longer inhibits growth")
 }
 
-/// Exercise real cache/Metal ownership without running a GPU kernel. Blocking optional
-/// preparation must preserve compulsory demand, and an escaped raw buffer keeps its charge.
-func memoryGrowthPressureOwners() throws {
-    guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("No Metal device") }
-    let slab = UInt64(8 * PackStore.expertBytes)
-    // Physical admission counts the whole process, which the checks before this one can leave above 2 GB: 2 GB on top.
-    let ceiling = origami_physical_footprint() + 2_000_000_000
-    let ledger = try MemoryLedger(ceiling: ceiling, transientMargin: 1, availableFloor: 0, budgetMode: .explicit)
-    let cache = try ExpertCache(device: device, ledger: ledger, byteLimit: 2 * slab, maximumByteLimit: 4 * slab)
-    cache.setGrowthCeiling(4 * slab)
-    ledger.setOptionalGrowthAllowed(false)
-    try growthPressureRequire(
-        try cache.prepareGrowth(minimumAvailableBytes: 0, wire: false) == 0,
-        "Pressure allowed optional preparation")
-    var escaped: MTLBuffer?
-    try autoreleasepool {
-        let acquisition = try cache.acquire(ExpertKey(layer: 0, expert: 0))
-        let record = try cache.beginRead(acquisition.ticket)
-        record.bytes[0] = 0x5a
-        try growthPressureRequire(cache.completeRead(acquisition.ticket, verified: true), "Compulsory demand failed under pressure")
-        let held = try cache.pin(acquisition.ticket)
-        escaped = held.buffer
-        try cache.unpinAfterGPUCompletion(acquisition.ticket)
-        ledger.recordCacheReliefRequest(targetBytes: 1)
-        try cache.resize(to: 0)
-    }
-    var relief = ledger.cacheReliefSnapshot
-    try growthPressureRequire(
-        relief.requestCount == 1 && relief.cacheBytesAtLastRequest == slab
-            && relief.cacheBytesReleasedSinceLastRequest == 0 && relief.cacheOwnedBytes == slab,
-        "Cache detachment was reported as completed owner retirement")
-    try autoreleasepool {
-        try growthPressureRequire(escaped?.contents().load(as: UInt8.self) == 0x5a, "Escaped resource became invalid")
-        escaped = nil
-    }
-    relief = ledger.cacheReliefSnapshot
-    try growthPressureRequire(
-        relief.cacheBytesReleasedSinceLastRequest == slab && relief.cacheOwnedBytes == 0
-            && ledger.reservedBytes == 0, "Last resource retirement did not complete the cache charge")
-    let unrelated = try ledger.reserve(bytes: 123, category: "unrelated-workspace")
-    try ledger.release(unrelated)
-    try growthPressureRequire(ledger.cacheReliefSnapshot == relief, "Unrelated workspace retirement counted as expert relief")
-    cache.restoreGrowthLimit()
-    try growthPressureRequire(cache.snapshot().byteLimit == 0, "Pressure restored a lazy growth allowance")
-    ledger.setOptionalGrowthAllowed(true)
-    cache.restoreGrowthLimit()
-    try growthPressureRequire(
-        cache.snapshot().byteLimit == 4 * slab && ledger.maximumUsableBytes == ceiling - 1,
-        "Recovery failed to restore the original growth target")
-    let snapshot = ledger.snapshot()
-    try growthPressureRequire(
-        snapshot.optionalGrowthAllowed == true && snapshot.cacheRelief == relief,
-        "Boundary diagnostics differ from actual admission/ownership state")
-}
-
 /// Qwen's prompt read-ahead follows live pressure, not the recovery: a cut pauses it for its settle window only, while
 /// cache growth stays latched for the quiet interval; live pressure pauses it; a second cut pauses it at once. (The
 /// family engines' guesses and read-ahead do not read this flag: they only fill slots the pool has, and a refusal of a

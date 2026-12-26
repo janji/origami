@@ -1,31 +1,25 @@
 import Foundation
 import OrigamiEngine
 
-/// The family engines' (GLM-5.3-Flash, DeepSeek-V4.1-Flash) setup, drives, hot copy folder and `doctor` rows. They
+/// A GGUF model's setup, drives, hot copy folder and `doctor` rows. They
 /// serve their GGUF's own experts (or a low-bit variant's, `model add --base`).
 enum FamilySetup {
-    /// The configured model when it is a GLM or DeepSeek GGUF.
+    /// The configured model when it is a GGUF of a family Origami runs.
     static func gguf(_ settings: Settings) -> URL? {
         guard let spec = settings.model else { return nil }
         let path = ModelRegistry.entry(spec, settings: settings)?["path"] as? String ?? Settings.expand(spec)
         guard Models.isGGUF(path), let source = try? GGUFSource(URL(fileURLWithPath: path)),
-            let family = ModelFamily.detect(gguf: source.metadata), family != .qwen
+            ModelFamily.detect(gguf: source.metadata) != nil
         else { return nil }
         return URL(fileURLWithPath: path)
     }
-    /// The GGUF the `model` setting names (a registered name or a path), as `serve` finds it, unless it is a Qwen one: by
+    /// The GGUF the `model` setting names (a registered name or a path), as `serve` finds it: by
     /// its path alone, so a GGUF that does not open (a part missing) is still found and its problem told (`doctor`, `status`).
     static func named(_ settings: Settings) -> URL? {
         guard let spec = settings.model else { return nil }
         let path = ModelRegistry.entry(spec, settings: settings)?["path"] as? String ?? Settings.expand(spec)
         guard path.lowercased().hasSuffix(".gguf") || Models.isGGUF(path) else { return nil }
-        if let source = try? GGUFSource(URL(fileURLWithPath: path)), ModelFamily.detect(gguf: source.metadata) == .qwen { return nil }
         return URL(fileURLWithPath: path)
-    }
-    static func stores(_ settings: Settings) -> [URL] {
-        var stores = settings.stores.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-        if !stores.contains(settings.homeStore) { stores.append(settings.homeStore) }
-        return stores
     }
     /// The hot copy's folder for the GGUF keyed `key`: `<hot_copy_dir>/family-<key>/hot`, else `<data>/family/<key>/hot`.
     /// Only this `hot` folder is replaced or removed: `family-<key>` may also hold what an earlier Origami made.
@@ -137,7 +131,7 @@ extension FamilySetup {
         }
     }
 
-    /// What `doctor` and `status` say of the GLM or DeepSeek GGUF at `url`, from its headers and Origami's files (no
+    /// What `doctor` and `status` say of the GGUF at `url`, from its headers and Origami's files (no
     /// weights loaded): the model and its files, the experts it reads, the hot copy with the share of expert uses it and
     /// other sizes would hold (from the counts serving saved), and the memory it may use.
     static func rows(_ url: URL, settings: Settings, host: OrigamiHost?) -> (rows: [Row], report: [String: Any]) {
@@ -190,7 +184,12 @@ extension FamilySetup {
         let ceiling = min(
             settings.memoryLimit ?? host.map(OrigamiPlan.automaticMemory(host:)) ?? .max,
             host.map(OrigamiPlan.memoryCeiling(host:)) ?? physical)
-        let dense = UInt64(gguf.tensors.values.filter { !$0.name.contains("_exps.") }.reduce(Int64(0)) { $0 + $1.length })
+        // The n-gram table (Qwen's, DeepSeek's Engram) is not loaded either: its rows are read from the file as tokens need them.
+        let dense = UInt64(
+            gguf.tensors.values.filter {
+                !$0.name.contains("_exps.") && $0.name != "per_layer_token_embd.weight" && !$0.name.contains(".engram_embd.")
+            }
+            .reduce(Int64(0)) { $0 + $1.length })
         // Every routed expert fits in expert memory (`expert_memory`, else what the limit leaves past the other weights): as
         // serving decides it, no automatic copy. Serving also counts its working buffers and conversation state, a few
         // hundred MB, so within that of the line the two may differ.
@@ -250,15 +249,18 @@ extension FamilySetup {
             placeReports.append(["path": folder.path, "records": copy?.keys.count ?? 0, "bytes": copy?.bytes ?? 0])
         }
         report["hot_copies"] = placeReports
-        let floor = physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
+        let floor =
+            settings.memoryLimit == nil
+            ? WiredMemoryPolicy.automaticFloor(physicalMemoryBytes: physical)
+            : physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
         rows.append(
             Row(
                 ok: dense < ceiling, label: "memory",
                 text: dense < ceiling
                     ? "up to \(Commands.gigabytes(ceiling)) (\(settings.memoryLimit == nil ? "automatic" : "memory_limit")), "
-                        + "\(Commands.gigabytes(dense)) of it for the weights other than the routed experts, the rest for the context "
+                        + "\(Commands.gigabytes(dense)) of it for the weights kept in memory, the rest for the context "
                         + "and cached experts; \(Commands.gigabytes(floor)) always left for other apps"
-                    : "the weights other than the routed experts take \(Commands.gigabytes(dense)), more than the "
+                    : "the weights kept in memory take \(Commands.gigabytes(dense)), more than the "
                         + "\(Commands.gigabytes(ceiling)) Origami may use here: raise memory_limit, or use a smaller model"))
         report["memory"] = ["cap": ceiling, "dense": dense, "floor": floor]
         return (rows, report)

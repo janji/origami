@@ -49,13 +49,14 @@ least 60 s of reading). While `high`, the row's `detail` says to run `origami re
 `since_rewrite` once anything was read from them: what Origami read from those files since they were last written,
 kept across restarts in `<data_dir>/drive-reads.json` (`bytes`, `busy_seconds`, `slow_seconds`, `share`, `since`,
 `rewritten`), `last_slow_after_bytes` (how much had been read when the slowdown began last time, or null), `high`,
-`due` (80% of that read again, and not slow yet) and `text`, one sentence that says it.
+`due` (80% of that read again, and not slow yet), `incurable` (true, only where the idle refresh found that rewriting
+does not help) and `text`, one sentence that says it.
 
 The hot copy's row (`"role": "hot"`) carries `budget_bytes` (its size limit), `coverage` (once replies are counted: a
 list of `{"bytes", "share"}`, the share of counted expert uses a copy of that size holds, for the size limit and each
 size the drives offer), `size_limit` (what set an automatic size: `free_space`, `flat`, `whole_set` or `no_counts`;
 null for a size set by you) and `size_note` (the same in words). `/v1/plan?hot_copy=` gives the share for the size asked
-(GLM and DeepSeek: `hot_copy.coverage`; Qwen: `experts.hot_copy_coverage`), null before replies are counted.
+(`hot_copy.coverage`), null before replies are counted.
 
 Each `/v1/models` entry (and `/api/tags`, `/api/show`) carries what apps look for: `reasoning_efforts`,
 OpenRouter's `supported_parameters`, `context_length`, and Ollama's `capabilities` (`thinking`, `tools`, and `vision`
@@ -77,7 +78,7 @@ Responses' `custom` tools (free-form input; refused with a 400 that names the to
 Responses `reasoning` input item is the next assistant turn's reasoning, as `reasoning_content` is on the chat wire.
 An Anthropic `tool_result` with images passes them to a model that reads images (as a user turn right after the
 results); for one that does not, the result says an image was left out. On every wire, a model that reads text only
-(GLM, a DeepSeek build without its vision projector, a Qwen build without a vision tower) gets the line `[an image was left out: this model reads text
+(GLM, or another model without its vision projector beside it) gets the line `[an image was left out: this model reads text
 only]` in each image's place, so the request is answered rather than refused. A reply ended by a `stop` string says so on
 the Anthropic wire (`stop_reason` `stop_sequence`, with the string); the other wires say `stop`. A model name selects
 a quality level only as this model's id (or `origami`) and `-<level>`, such as `qwen3.8-flash-next-fast`.
@@ -124,7 +125,7 @@ a quality level only as this model's id (or `origami`) and `-<level>`, such as `
 
 ### Images
 
-Qwen reads images; GLM and DeepSeek refuse requests with images.
+Qwen, DeepSeek and NemoChonk read images when the build's vision projector is beside the model ([models.md](models.md#serving)); GLM reads text only.
 
 - Send OpenAI `image_url` parts in user messages, as base64 `data:` URLs or http(s) links. PNG, JPEG, HEIC, GIF,
   WebP or TIFF, up to 24 MB and about 67 megapixels.
@@ -226,7 +227,7 @@ drops earlier commands and their answers from what the model sees.
 | Command | What it does |
 |---|---|
 | `origami help` | lists the commands |
-| `origami status` | version, model, memory, stores, saved prompts |
+| `origami status` | version, model, memory, hot copy, saved prompts |
 | `origami save [name]` | keeps this chat's system prompt cached, pinned under a name (letters, digits, `.`, `_`, `-`; not `all`) |
 | `origami prompts` | the saved system prompts and kept sessions |
 | `origami forget <name\|all>` | removes saved system prompts and kept sessions |
@@ -364,7 +365,7 @@ Stop it (until the next login or `bootstrap`) with `launchctl bootout gui/$(id -
 a long conversation's save time to finish at logout (launchd's default is 20 s). In Terminal, Ctrl-C waits for saves;
 a second Ctrl-C quits at once.
 
-If the model or a store is on an external drive, macOS may need to allow **Removable Volumes** for `origami` (or
+If the model or a hot copy is on an external drive, macOS may need to allow **Removable Volumes** for `origami` (or
 your launcher); see [troubleshooting.md](troubleshooting.md).
 
 **Keeping that permission across upgrades.** macOS stores the permission for the service's own program, tied to that

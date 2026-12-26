@@ -6,7 +6,20 @@ failed gate closes its item in one line. With agents in parallel the plan takes 
 gates fall as the audit expects, and up to about 31 if every gate passes. The owner allows more than 24 hours when it
 pays (2026-12-16).
 
-**First in the queue since 2026-12-18, on the owner's order: NemoChonk** (Mistral 5 Nano and Flash), the section
+**3.7.0, one engine for every model, is done (2026-12-27).** First in the queue now: **3.7.1**, its leftovers.
+
+- New abilities: drafting for GLM, experts queued before routing, rewinding inside a conversation.
+- Qwen's `dynamic` and `fast` levels have not been measured on the family engine; only `exact` has.
+- Score Qwen's vetted build with its own n-gram table (B2's 12 tasks; about 30 GB to download): setup offers it on the score
+  taken with a larger table. Then put the new score in `VettedBuilds.swift` and docs/models.md.
+- Locate… on the dashboard for a GGUF moved by hand.
+- A setting saved while a reload waits for a reply: the reload loads the right model, but `/health` keeps the name the
+  model setting had when the reload was asked for (`ModelFront.reload` fixes the id too early).
+- `ORIGAMI_EXECUTION` and `ORIGAMI_NO_BFLOAT_MATRICES`: remove them if nothing uses them any more.
+- `docs/settings.md`: check the `context`, `memory_limit` and `context_on_disk` rows against Qwen on this engine.
+- Setup's advice for Macs with 16 GB.
+
+**Second, since 2026-12-18, on the owner's order: NemoChonk** (Mistral 5 Nano and Flash), the section
 after the rules. What is still open in sections 2 and 3 waits behind it: W14's scripts, W16b's rerun, W21's rest and
 the overdue switches. W19's poll keeps running beside production.
 
@@ -155,8 +168,7 @@ Every number below comes from there.
      - a purgeable expert tier;
      - a full drive refresh as a speed item. It stays maintenance: −6 to −9 ms for about an hour. Shipped in 3.6.0.1 in
        another form, on the owner's word: `idle_refresh` (off by default) rewrites 8 MiB at a time while nothing runs, once
-       the drive reads the files slowly. Whether a rewrite cures one file or wakes the whole drive is still open: the drive
-       test of 2026-12-22 was inconclusive (the file that was not rewritten came back as well);
+       the drive reads the files slowly. Settled on 2026-12-26: a rewrite cures exactly the data it touches (660 to 3,216 MB/s), and 3.7.0 rewrites only the slow parts;
    - **Family kernels:**
      - the values and indexer parts of F-kernels;
      - the single-row cleanups and the guess moved off the router wait (*contested*), unless W3 reopens them.
@@ -1036,7 +1048,7 @@ needs W1i)
   `OrigamiPlan.swift`, then the same two-day comparison.
 - **Expected,** for automatic users at +1 GB: Qwen 2–4%, the Coder about 7%, the 1214 1–2.5%. Nothing for this Mac
   while its limit is hand-set.
-- **State:** running from 2026-12-18 08:12: production (3.4.0) serves the 1214 in automatic mode (the owner allowed it for less than two days); the poll is `~/origami-335-kit/tools/memory_poll.py`, writing to `~/origami-335-kit/w19/`. Compare against the explicit 25 GB days once there is enough traffic. Used on 2026-12-26 for 3.6.0.2: automatic mode follows free memory (`MemoryGovernorPolicy.automatic`), replayed on the poll's eight days (13.6 → 19.5 GB held). The floor itself was not lowered: free memory sat at 2.5–3.5 GB for about half of the loaded time with macOS warning in under 1% of it, so 1 GB less is the next thing to try, after a few days on the new rules.
+- **State:** running from 2026-12-18 08:12: production (3.4.0) serves the 1214 in automatic mode (the owner allowed it for less than two days); the poll is `~/origami-335-kit/tools/memory_poll.py`, writing to `~/origami-335-kit/w19/`. Compare against the explicit 25 GB days once there is enough traffic. Used on 2026-12-26 for 3.6.0.2: automatic mode follows free memory (`MemoryGovernorPolicy.automatic`), replayed on the poll's eight days (13.6 → 19.5 GB held). The floor itself was not lowered: free memory sat at 2.5–3.5 GB for about half of the loaded time with macOS warning in under 1% of it, so 3.7.0 lowered automatic mode's floor to three quarters of it (3.2 GB here); real swapping starts under 1.5 GB, so no lower.
 
 **W20 · The release steps** (~1 h after the last build)
 

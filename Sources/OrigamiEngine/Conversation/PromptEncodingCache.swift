@@ -18,7 +18,7 @@ final class PromptEncodingCache: @unchecked Sendable {
     private let template: Jinja.Template
     private let specials: [String: Jinja.Value]
     private let boundaries: NSRegularExpression?
-    private var memory: CheckpointMemoryLease?
+    private var memory: (ledger: MemoryLedger, reservation: MemoryLedger.Reservation)?
     private var messages: [Message] = []
     private var pieces: [Data: Piece] = [:]
     private var pieceBytes = 0, clock: UInt64 = 0
@@ -54,8 +54,9 @@ final class PromptEncodingCache: @unchecked Sendable {
         guard memory == nil else { return }
         // Payload limits include conservative per-entry object/collection costs;
         // the remaining 8 MiB covers cache tables and transient replacement keys.
-        memory = try? CheckpointMemoryLease(ledger: ledger, bytes: 24 << 20, category: "prompt_encoding_cache")
+        memory = (try? ledger.reserve(bytes: 24 << 20, category: "prompt_encoding_cache")).map { (ledger, $0) }
     }
+    deinit { if let memory { try? memory.ledger.release(memory.reservation) } }
 
     func encode(
         _ normalized: [[String: TemplateValue]], tools: [Jinja.Value],

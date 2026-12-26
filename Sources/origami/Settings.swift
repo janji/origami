@@ -5,19 +5,10 @@ import Security
 /// User settings. Each one comes from, in order: a command-line flag, an `ORIGAMI_*`
 /// environment variable, the config file, or an automatic default. A plain run needs none.
 struct Settings {
-    /// One store folder from `stores`, with the most bytes Origami may write there.
-    struct Store: Codable, Equatable {
-        var path: String
-        /// Most bytes Origami may write there; nil means "what fits".
-        var size: UInt64?
-    }
     /// A local folder or a Hugging Face repo id (`org/name`).
     var model: String?
-    var stores: [Store] = []
     var dataDir: URL
     var memoryLimit: UInt64?
-    /// Without memory_limit: an idle server measures the fastest memory limit itself when none is current (`AutoMeasure`).
-    var memoryAutoMeasure = false
     var idleRefresh = false
     /// After `origami stop` (or an idle unload), a request starts the model instead of getting 503 `stopped`.
     var startOnRequest = false
@@ -45,7 +36,7 @@ struct Settings {
     static func hotCopyName(_ bytes: UInt64) -> String {
         bytes == 0 ? "off" : bytes == hotCopyFastest ? "fastest" : OrigamiPlan.gigabytes(bytes)
     }
-    /// Folder for that copy (either engine's hot copy); nil: next to the model (Qwen), or the data folder.
+    /// Folder for that copy; nil: the data folder.
     var hotCopyDir: URL?
     /// A further place for the hot copy (`hot_copy_more`): a folder on another drive and its size there (nil automatic,
     /// 0 off, else bytes; `hotCopyFastest` as much as the drive holds above its reserve).
@@ -82,7 +73,7 @@ struct Settings {
     /// Stopped and unloaded (`origami stop`, the dashboard's Stop and unload): the front serves the dashboard and loads
     /// no model until `origami start`.
     var stopped = false
-    /// GLM and DeepSeek: their context's per-position state in files on the context drive (true), in memory (false), or
+    /// The context's per-position state in files on the context drive (true), in memory (false), or
     /// as its size decides (nil, `auto`).
     var contextOnDisk: Bool?
     /// `state_precision f16`: NemoChonk keeps its per-position state (keys, values, indexer keys) in half; false (f32,
@@ -92,12 +83,10 @@ struct Settings {
     var statusMessages = false
     /// Look on GitHub for a newer release (`UpdateCheck`), at most once a day.
     var updateCheck = true
-    /// Qwen: the GPU keep-alive spin while a reply is made, on (true), off (false), or as the plan decides (nil, `auto`).
+    /// The GPU keep-alive spin while a reply is made, on (true), off (false), or as the plan decides (nil, `auto`).
     var gpuKeepAlive: Bool?
     /// The small model that shortens long texts for requests with `origami_shorten`: a Qwen3.5 GGUF, or nil for off.
     var promptReader: URL?
-    /// Opt-in MTP speculation: the safetensors file with the model's `language_model.mtp.*` head, or nil for off.
-    var mtpWeights: URL?
     /// Request records: a folder for one JSON line per request, or nil for none.
     var requestLog: URL?
     /// `request_texts`: request records also keep each request's whole body, system prompt and tools, once by hash.
@@ -145,8 +134,7 @@ struct Settings {
     /// compares every `needsReload` key the loaded model runs with): read afresh (`appliesNow`), read once as the server
     /// starts (`appliesAtRestart`), every other key when the model next loads. `model` is told apart by the front itself.
     static let appliesNow: Set<String> = [
-        "memory_auto_measure", "lan_key", "models_dirs", "hot_copy_keep", "stopped", "start_on_request", "idle_unload_minutes",
-        "update_check",
+        "lan_key", "models_dirs", "hot_copy_keep", "stopped", "start_on_request", "idle_unload_minutes", "update_check",
     ]
     static let appliesAtRestart: Set<String> = ["port", "listen", "data_dir", "trusted_proxy"]
     static var needsReload: [String] {
@@ -156,6 +144,33 @@ struct Settings {
     static let expertBitsRetired =
         "is no longer an option: Origami runs the model's own experts. For smaller, faster experts add a published "
         + "low-bit experts file: `origami model add <experts.gguf> --base <model>` (see docs/models.md)"
+    /// Settings that are gone, with why: `config set` says it, and `config unset` still removes them.
+    static let retired = [
+        "expert_bits": expertBitsRetired,
+        "memory_auto_measure":
+            "was removed in 3.7.0: automatic memory now follows what your other apps leave, and a limit measured while idle only held "
+            + "it to one level. `origami tune --memory` still measures a limit when you ask",
+        "stores":
+            "was removed in 3.7.0: Origami no longer writes packs of the experts to other drives. hot_copy_dir and hot_copy_more put "
+            + "copies of the most-used experts there; `origami uninstall` or the dashboard's Drives and files deletes the old packs",
+        "speculation":
+            "was removed in 3.7.0: Origami no longer drafts tokens with a model's MTP head, which never paid while experts are read "
+            + "from a drive",
+    ]
+    /// The options and variables of settings that are gone, still accepted and ignored: a LaunchAgent an earlier version
+    /// installed must still start.
+    static let retiredOptions = ["store": "stores", "speculation": "speculation", "size": "stores"]
+    static let retiredSwitches: Set<String> = ["no-pack", "full-pack"]
+    /// One line per retired option or variable given, for stderr.
+    static func retiredGiven(
+        _ flags: [String: [String]], switches: Set<String> = [], environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String] {
+        let given =
+            retiredOptions.filter { flags[$0.key] != nil }.map { ("--" + $0.key, $0.value) }
+            + retiredSwitches.intersection(switches).map { ("--" + $0, "stores") }
+            + ["stores", "speculation"].map { ("ORIGAMI_" + $0.uppercased(), $0) }.filter { environment[$0.0] != nil }
+        return given.sorted { $0.0 < $1.0 }.map { "\($0.0) is ignored: \($0.1) \(retired[$0.1]!)" }
+    }
     /// The line start, `status`, `doctor` and `setup` show while `expert_bits` is still set, or nil.
     var expertBitsNote: String? {
         retiredExpertBits.map {
@@ -172,6 +187,7 @@ struct Settings {
             ? nil
             : "\(configFile.path) holds \(unknownKeys.joined(separator: ", ")), which no setting reads: check the spelling "
                 + "(`origami config` lists the settings), or `origami config unset <key>` to remove it"
+                + unknownKeys.compactMap { key in Self.retired[key].map { "; \(key) \($0)" } }.joined()
     }
     /// Where the config file lives (`ORIGAMI_CONFIG` or `--config` select another, e.g. one per port).
     let configFile: URL
@@ -183,21 +199,13 @@ struct Settings {
     static let keys: [(String, String)] = [
         ("model", "model folder, Hugging Face repo id, or a name from `origami model list`"),
         (
-            "stores",
-            "folders where packed experts may be written, comma-separated (see `origami store`); the data folder is always used"
-        ),
-        (
             "data_dir",
             "Origami's settings, usage counts, hot copy, saved prompts and downloads (default ~/Library/Application Support/Origami)"
         ),
         ("memory_limit", "memory ceiling, e.g. 20GB; lowered while the Mac cannot keep it (default: automatic)"),
         (
-            "memory_auto_measure",
-            "without memory_limit: the server finds the fastest memory limit by itself (as `origami tune --memory` does) when none is measured for this model and context or it went stale, after half an hour without requests, on power, at most once a day; a request stops it: true or false (default false)"
-        ),
-        (
             "idle_refresh",
-            "rewrite the model's most-read files in place, piece by piece while the server is idle, when the drive got slow at reading them or 15 TB were read from them, at most once a day; uses the drive's write life: true or false (default false)"
+            "while the server is idle, time the parts of the model's most-read files and rewrite in place those the drive reads slowly, at most once a day; uses the drive's write life: true or false (default false)"
         ),
         (
             "start_on_request",
@@ -209,7 +217,7 @@ struct Settings {
         ),
         (
             "context",
-            "context length in tokens, up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 for Qwen4-35B-A3B): 8k, 32k, 100000, 256k, 1024k… (default 8k). Above what this Mac keeps in memory (`origami setup` shows it), and always above 256k, the key/value cache is kept in a file on disk: slower, and it needs 32 GB of RAM and about 37 GB of free disk at 256k (more past it: `origami setup` shows how much)"
+            "context length in tokens, up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most): 8k, 32k, 100000, 256k, 1024k… (default 8k). A context that would take more than a quarter of what Origami may use is kept in files on disk, which is slower (context_on_disk)"
         ),
         ("port", "HTTP port (default 11439), on 127.0.0.1, or on every interface with listen lan"),
         (
@@ -251,7 +259,7 @@ struct Settings {
         ("max_thinking_tokens", "close the think block after this many tokens when a request sets no budget (default: none)"),
         (
             "sampling",
-            "how replies are sampled when an app sends no values of its own: recommended (the model's own recommendation, from its generation_config.json or GGUF, else Qwen's; the default) or custom (the five values below over it). Kept per model"
+            "how replies are sampled when an app sends no values of its own: recommended (the model's own recommendation, from its GGUF, else Origami's; the default) or custom (the five values below over it). Kept per model"
         ),
         (
             "temperature",
@@ -268,7 +276,7 @@ struct Settings {
         ("commands", "answer `origami <verb>` chat messages: true or false (default true)"),
         (
             "context_on_disk",
-            "GLM-5.3 and DeepSeek-V4.1: keep the context in files on the context drive (true), in memory (false), or auto (the default: on disk when it would take more than a quarter of what Origami may use)"
+            "keep the context in files on the context drive (true), in memory (false), or auto (the default: on disk when it would take more than a quarter of what Origami may use). The same for every model"
         ),
         (
             "state_precision",
@@ -289,15 +297,11 @@ struct Settings {
         ),
         (
             "gpu_keepalive",
-            "keep the GPU busy with a tiny spin command while a reply is made, so its clock does not drop between Origami's short commands or while experts are read: true, false or auto (the default: on, except GLM and DeepSeek in Low Power Mode). Replies are the same either way; if replies are unusually slow on this Mac, try false (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max)"
+            "keep the GPU busy with a tiny spin command while a reply is made, so its clock does not drop between Origami's short commands or while experts are read: true, false or auto (the default: on, except in Low Power Mode). Replies are the same either way; if replies are unusually slow on this Mac, try false (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max)"
         ),
         (
             "prompt_reader",
             "off, or a small Qwen3.5 GGUF (the 2B: 1.3 GB) that shortens the long texts of requests with `origami_shorten` before the model reads them: a sooner first word, but the model does not see what was left out (default off)"
-        ),
-        (
-            "speculation",
-            "MTP speculative decoding: off, or a safetensors file with the model's multi-token-prediction head (`language_model.mtp.*`, MLX 4-bit; ARC4NUM's MLX-Serve build ships it). A potential speed upgrade for Macs that hold every expert in memory (96 GB or more); Origami measures each reply and decodes plainly where it does not pay (default off)"
         ),
         (
             "request_log",
@@ -328,11 +332,11 @@ struct Settings {
         ),
         (
             "hot_copy",
-            "disk space for a copy of the most-used experts, which reads faster than the model's files: a size such as 20GB, or off; presets: save-space (off), balanced (automatic), fastest (as large as the drive allows) (default: automatic). automatic grows it while the usage counts show it pays, always leaving hot_copy_free of the drive free. Qwen: `origami setup` builds it; GLM and DeepSeek: built while serving, after the first reply, on a drive other than the model's"
+            "disk space for a copy of the most-used experts, which reads faster than the model's files: a size such as 20GB, or off; presets: save-space (off), balanced (automatic), fastest (as large as the drive allows) (default: automatic). automatic grows it while the usage counts show it pays, always leaving hot_copy_free of the drive free. Built while serving, after the first reply, on a drive other than the model's. The same for every model"
         ),
         (
             "hot_copy_dir",
-            "folder for that copy, on the fastest drive other than the pack's (default: a store on the model's drive for Qwen, the data folder for GLM and DeepSeek)"
+            "folder for that copy, on the fastest drive other than the model's (default: the data folder)"
         ),
         (
             "hot_copy_more",
@@ -368,14 +372,8 @@ struct Settings {
     func display(_ key: String) -> String {
         switch key {
         case "model": return model ?? "(automatic)"
-        case "stores":
-            return
-                (stores.isEmpty
-                ? "(none)" : stores.map { $0.path + ($0.size.map { " up to \(OrigamiPlan.gigabytes($0))" } ?? "") }.joined(separator: ", "))
-                + "; \(homeStore.path) (always used)"
         case "data_dir": return dataDir.path
         case "memory_limit": return memoryLimit.map(OrigamiPlan.gigabytes) ?? "(fitted to this Mac)"
-        case "memory_auto_measure": return "\(memoryAutoMeasure)"
         case "idle_refresh": return "\(idleRefresh)"
         case "start_on_request": return "\(startOnRequest)"
         case "idle_unload_minutes": return idleUnloadMinutes.map { Int(exactly: $0).map { "\($0)" } ?? "\($0)" } ?? "off"
@@ -391,7 +389,6 @@ struct Settings {
         case "status_messages": return "\(statusMessages)"
         case "update_check": return "\(updateCheck)"
         case "gpu_keepalive": return gpuKeepAlive.map { "\($0)" } ?? "auto"
-        case "speculation": return mtpWeights?.path ?? "off"
         case "prompt_reader": return promptReader?.path ?? "off"
         case "request_log": return requestLog?.path ?? "(off)"
         case "request_texts": return "\(requestTexts)"
@@ -429,26 +426,19 @@ struct Settings {
         contextDir ?? (promptsBesideData ? dataDir : Self.defaultDataDir).appendingPathComponent("prompt-cache", isDirectory: true)
     }
     var modelsDir: URL { dataDir.appendingPathComponent("models", isDirectory: true) }
-    /// The model's routing counts, which rank its hot copy and further copies.
-    func routingFile(_ model: ModelSource) -> URL { dataDir.appendingPathComponent("routing-\(model.fingerprint.prefix(12)).json") }
-    /// The store every install has: the data folder, normally on the internal drive.
-    var homeStore: URL { dataDir.appendingPathComponent("store", isDirectory: true) }
     var calibrationFile: URL { dataDir.appendingPathComponent("calibration.json") }
     var driveSpeedsFile: URL { dataDir.appendingPathComponent("drive-speeds.json") }
-    /// Where expert copies may go, in the order they are tried: the stores, the hot copy's folders, the data folder's store.
+    /// Where Origami's copies of experts are or were: the hot copy's folders, the data folder's `store` and the folders the
+    /// settings file still lists under `stores` (removed in 3.7.0), so what earlier versions left there can be shown and deleted.
     var storeFolders: [URL] {
-        var folders = stores.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-        for folder in [hotCopyDir].compactMap({ $0 }) + hotCopyMore.map(\.folder) + [homeStore] where !folders.contains(folder) {
+        let old = ((try? Self.readConfig(configFile))?["stores"] as? [[String: Any]] ?? []).compactMap { $0["path"] as? String }
+        var folders: [URL] = []
+        for folder in old.map({ URL(fileURLWithPath: Self.expand($0), isDirectory: true) }) + [hotCopyDir].compactMap({ $0 })
+            + hotCopyMore.map(\.folder) + [dataDir.appendingPathComponent("store", isDirectory: true)] where !folders.contains(folder)
+        {
             folders.append(folder)
         }
         return folders
-    }
-    /// Whether a pack may be built in `store`: any of `storeFolders` but a hot copy's folder (`hot_copy_dir`,
-    /// `hot_copy_more`) that is not also a store, which holds the hot copy alone (a pack there would also share its drive
-    /// with the copy).
-    func holdsPacks(_ store: URL) -> Bool {
-        !([hotCopyDir].compactMap { $0 } + hotCopyMore.map(\.folder)).contains(store) || store == homeStore
-            || stores.contains { $0.path == store.path }
     }
 
     /// The settings file a command reads: `--config`, else `ORIGAMI_CONFIG`, else the default data folder's.
@@ -476,7 +466,7 @@ struct Settings {
         let file = try readConfig(configFile)
         var sources: [String: String] = [:]
         var profile: [String: Any] = [:]
-        var asked: Set<String> = ["stores"]
+        var asked = Set<String>()
         var registryFile: String?
         func value(_ key: String) -> String? {
             asked.insert(key)
@@ -508,16 +498,6 @@ struct Settings {
         settings.model = value("model")
         profile = ModelRegistry.entry(settings.model, settings: settings) ?? [:]
         registryFile = "\(settings.model ?? "the model")'s entry in \(ModelRegistry.file(settings).path)"
-        if let flag = flags["store"] {
-            settings.stores = flag.map { Store(path: expand($0)) }
-            sources["stores"] = "flag"
-        } else if let env = environment["ORIGAMI_STORES"] {
-            settings.stores = env.split(separator: ",").map { Store(path: expand(String($0))) }
-            sources["stores"] = "env"
-        } else if file["stores"] is [[String: Any]] {
-            settings.stores = stores(in: file)
-            sources["stores"] = "file"
-        }
         if let text = value("memory_limit"), text != "auto" {
             guard let bytes = parseBytes(text) else { throw CLIError("memory_limit \"\(text)\" is not a size such as 20GB") }
             settings.memoryLimit = bytes
@@ -572,7 +552,6 @@ struct Settings {
             settings.maxThinkingTokens = tokens
         }
         if let text = value("prompt_reader") { settings.promptReader = isOff(text) ? nil : URL(fileURLWithPath: expand(text)) }
-        if let text = value("speculation") { settings.mtpWeights = isOff(text) ? nil : URL(fileURLWithPath: expand(text)) }
         if let text = value("request_log") {
             settings.requestLog = isOff(text) ? nil : URL(fileURLWithPath: expand(text), isDirectory: true)
         }
@@ -610,10 +589,6 @@ struct Settings {
         if let text = value("trusted_proxy") {
             guard isOff(text) || text.lowercased() == "loopback" else { throw CLIError("trusted_proxy \"\(text)\" is off or loopback") }
             settings.trustedProxy = !isOff(text)
-        }
-        if let text = value("memory_auto_measure") {
-            guard let flag = parseBool(text) else { throw CLIError("memory_auto_measure \"\(text)\" is not true or false") }
-            settings.memoryAutoMeasure = flag
         }
         if let text = value("idle_refresh") {
             guard let flag = parseBool(text) else { throw CLIError("idle_refresh \"\(text)\" is not true or false") }
@@ -811,33 +786,6 @@ struct Settings {
             try StateFile.replacePrivate(url, with: JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]))
         }
     }
-    private static func stores(in file: [String: Any]) -> [Store] {
-        (file["stores"] as? [[String: Any]] ?? []).compactMap { entry in
-            (entry["path"] as? String).map { Store(path: expand($0), size: (entry["size"] as? NSNumber)?.uint64Value) }
-        }
-    }
-    /// `paths` without the data folder's own store (always used) and without repeats.
-    static func deduplicated(_ paths: [String], current: Settings) -> [String] {
-        var seen: Set<String> = [current.homeStore.standardizedFileURL.path]
-        return paths.filter { seen.insert(URL(fileURLWithPath: $0).standardizedFileURL.path).inserted }
-    }
-    /// Applies `change` to these stores and to the list the config file holds by then, read under its lock: another
-    /// process's store is never dropped.
-    mutating func changeStores(_ change: (inout [Store]) -> Void) throws {
-        change(&stores)
-        try Self.update(configFile) { file in
-            var listed = Self.stores(in: file)
-            change(&listed)
-            var seen: Set<String> = [homeStore.standardizedFileURL.path]
-            file["stores"] = listed.filter { seen.insert(URL(fileURLWithPath: $0.path).standardizedFileURL.path).inserted }.map {
-                store -> [String: Any] in
-                var entry: [String: Any] = ["path": store.path]
-                if let size = store.size { entry["size"] = size }
-                return entry
-            }
-        }
-    }
-
     /// A setting's value to store from text, as `origami config set` and the dashboard take it; nil resets it.
     static func storedValue(_ key: String, _ text: String, current: Settings) throws -> Any? {
         switch key {
@@ -845,13 +793,6 @@ struct Settings {
             if text == "auto" { return nil }
             guard let flag = parseBool(text) else { throw CLIError("\(key) is true, false or auto") }
             return flag
-        case "stores":
-            // Keep each listed folder's size limit; the data folder's store (always used) and repeats are dropped.
-            return deduplicated(list(text), current: current).map { path -> [String: Any] in
-                var entry: [String: Any] = ["path": path]
-                if let size = current.stores.first(where: { $0.path == path })?.size { entry["size"] = size }
-                return entry
-            }
         case "model":
             return ModelRegistry.entry(text, settings: current) != nil || (text.contains("/") && !"/~.".contains(text.first!))
                 ? text : expand(text)
@@ -861,7 +802,7 @@ struct Settings {
             }
             return expand(text)
         // Off (the default) is stored as no value; anything else is a path.
-        case "speculation", "prompt_reader", "request_log": return isOff(text) ? nil : expand(text)
+        case "prompt_reader", "request_log": return isOff(text) ? nil : expand(text)
         case "hot_copy_dir":
             guard !isOff(text) else { throw CLIError(hotCopyDirOff) }
             return text == "auto" ? nil : expand(text)

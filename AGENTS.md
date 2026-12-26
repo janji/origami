@@ -12,11 +12,10 @@ Silicon Mac, not just the development one, and it is a public GitHub project.
 Sources/origami/                 the command-line tool: settings, setup, the server front, dashboard state, tuning
 Sources/OrigamiEngine/Core/      small shared basics: exact file reads, bfloat16, GPU retry
 Sources/OrigamiEngine/Models/    model identity, compatibility, layout and tokenizer
-Sources/OrigamiEngine/Formats/   MLX, safetensors and GGUF reading, conversion, expert packs
+Sources/OrigamiEngine/Formats/   MLX, safetensors and GGUF reading, conversion
 Sources/OrigamiEngine/Memory/    the memory ledger, budget and governor
 Sources/OrigamiEngine/Streaming/ expert read and cache code shared by all models, the quality dial
-Sources/OrigamiEngine/Qwen/      the Qwen3.8-Flash-Next engine
-Sources/OrigamiEngine/Family/    the GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk engine
+Sources/OrigamiEngine/Family/    the one engine: Qwen, GLM-5.3-Flash, DeepSeek-V4.1-Flash and NemoChonk
 Sources/OrigamiEngine/Reader/   the small model that shortens long texts (`origami_shorten`), for every model
 Sources/OrigamiEngine/{Conversation,Serving,Planning}/   saved prompts; HTTP, APIs, dashboard; the memory plan
 Sources/OrigamiEngine/SelfChecks/   the fixtures the engine's own self-checks share
@@ -51,7 +50,7 @@ The checks are a plain executable printing JSON (no XCTest), so they build with 
 - **Exact by default.** Anything that changes output is opt-in, and needs its quality measured on checkable tasks
   (answers that can be scored right or wrong), not only its speed.
 - **All four models advance together.** Shared read and cache code belongs in `Sources/OrigamiEngine/Streaming/`,
-  not copied into `Qwen/` or `Family/`.
+  not copied into `Family/`.
 - **Smallest complete change.** Match the surrounding code. Add one focused check per non-trivial change. Run the
   relevant checks with `--only`, and the full suite once before a release build.
 - **Experiment switches are temporary.** Every experiment switch either becomes the default or is deleted within

@@ -1825,9 +1825,6 @@ public struct ServingRequest: Sendable {
         let decoder = JSONDecoder()
         let resolvedQuality = named ?? defaults.quality
         let tuning = try tune(body["origami_tune"], quality: resolvedQuality)
-        if tuning?.qwenPairProbe == true, (teacher?.count ?? 0) < 2 {
-            throw ServingFailure("qwen_pair_probe requires at least two origami_teacher_tokens")
-        }
         var request = try Self(
             model: requestedModel,
             messages: decoder.decode([[String: TemplateValue]].self, from: JSONSerialization.data(withJSONObject: messages)),

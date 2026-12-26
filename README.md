@@ -9,7 +9,7 @@
 </p>
 
 **Run AI models that are far bigger than your Mac's memory.** Origami keeps the busy part of a model in memory and reads
-the rest from the SSD as it is needed. A 105 GB model runs on a 32 GB Mac.
+the rest from the SSD as it is needed. A 224 GB model runs on a 32 GB Mac.
 
 Everything stays on your Mac. The apps you already use connect to it as they would to OpenAI, Anthropic or Ollama.
 
@@ -28,7 +28,7 @@ You need:
 
 - **Apple Silicon** (M1 or later) with **macOS 15** or later;
 - **32 GB of memory** recommended, 24 GB at least. 16 GB starts, but is very slow;
-- **a fast SSD** with room for the model: about 140 GB free for the default one.
+- **a fast SSD** with room for the model: about 120 GB free for the default one.
 
 Tested on an M2 Pro (32 GB), an M4 Max (128 GB, by a user) and an M1 MacBook Air (16 GB). Other Macs should work;
 if you try one, please [tell us how it went](https://github.com/janji/origami/issues) with the output of `origami report`.
@@ -77,8 +77,8 @@ devices on your network and more: [Connecting apps](docs/integration.md).
 
 | Model | Good to know | Download | Tokens a second, M2 Pro 32 GB |
 |---|---|---|---|
-| **Qwen3.8-Flash-Next** | The default and best tested. Text and images. | 105 GB | 9 to 10, with the smaller experts file (47 GB more) |
-| **Mistral 5 Nano** (NemoChonk 95B) | Text and images. | 55 GB | 7 to 12 |
+| **Qwen3.8-Flash-Next** | The one to start with. Text and images. | 85 GB | about 9 (without a hot copy) |
+| **Mistral 5 Nano** (NemoChonk 95B) | Text and images. | 43 GB, or 55 GB (the one measured) | 7 to 12 |
 | **DeepSeek-V4.1-Flash** | Text and images. | 224 GB | about 4 |
 | **GLM-5.3-Flash** | Text only. | 120 GB | about 2 |
 
@@ -90,8 +90,8 @@ the 2- and 3-bit builds that setup recommends.
 
 ## How fast is it?
 
-How long Qwen takes to start answering, on an M2 Pro with 32 GB (typical times from everyday use in December 2026, with the
-smaller experts file):
+How long Qwen takes to start answering, on an M2 Pro with 32 GB (typical times from everyday use in December 2026, with
+Origami 3.3 to 3.6 and a similar build):
 
 | New text to read | Wait for the first word |
 |---|---|

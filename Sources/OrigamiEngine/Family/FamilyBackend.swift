@@ -165,6 +165,7 @@ extension FamilyRunner {
 extension GLMModel: FamilyModel {}
 extension DeepSeekModel: FamilyModel {}
 extension NemoChonkModel: FamilyModel {}
+extension QwenFamilyModel: FamilyModel {}
 
 /// The family engine for a GGUF of a served family; `ledger` (the memory governor's) holds the expert slots to its budget.
 /// `halfState`: NemoChonk's per-position state in half (`state_precision f16`); the other families keep f32.
@@ -185,16 +186,18 @@ package func makeFamilyModel(
         return try NemoChonkModel(
             weights: weights, expertBudget: expertBudget, memoryLimit: memoryLimit, context: context, contextFile: contextFile,
             ledger: ledger, halfState: halfState, log: log)
-    case .qwen: throw EngineError("Qwen3.8-Flash-Next runs on Origami's own engine, not a family engine")
+    case .qwen:
+        return try QwenFamilyModel(
+            weights: weights, expertBudget: expertBudget, memoryLimit: memoryLimit, context: context, contextFile: contextFile,
+            ledger: ledger, log: log)
     }
 }
 
-/// Serves a family engine (GLM-5.3-Flash, DeepSeek-V4.1-Flash) through the same server, wires, think and tool
-/// splitting as Qwen. One conversation state: a prompt that extends what the model has read continues from it; any
-/// other starts from the longest saved prompt it begins with (`promptCache`, Qwen's own: the end of a system prompt,
-/// and of each whole prompt with its logits), else from nothing (recurrent layers cannot rewind). The quality dial acts
-/// on decode rows only, as for Qwen: a prompt is read exactly, and a conversation continues, live or from a save (which
-/// records its level), only from rows of the same level (or from an exact one).
+/// Serves every model through one server, wires, think and tool splitting. One conversation state: a prompt that extends
+/// what the model has read continues from it; any other starts from the longest saved prompt it begins with
+/// (`promptCache`: the end of a system prompt, and of each whole prompt with its logits), else from nothing (recurrent
+/// layers cannot rewind). The quality dial acts on decode rows only: a prompt is read exactly, and a conversation
+/// continues, live or from a save (which records its level), only from rows of the same level (or from an exact one).
 /// Value-only telemetry captured while the backend exclusively owns an idle model. The dictionary contains
 /// scalar/String/Array/Dictionary values, never live cache owners. Copy-on-write preserves each published value.
 package struct FamilyServingStatusSnapshot: @unchecked Sendable {
@@ -279,7 +282,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     package var earlierUses: [Int: Int] = [:], earlierMisses: [Int: Int] = [:]
     /// The model's own counts when the merged counts last halved (`HotCopy.halved`): only those since then are added.
     fileprivate var halvedAt: (uses: [Int: Int], misses: [Int: Int]) = ([:], [:])
-    /// Saved prompts, in the prompt cache Qwen uses; `epoch` binds them to this build, model, tokenizer and context.
+    /// Saved prompts; `epoch` binds them to this build, model, tokenizer and context.
     package var promptCache: PromptCache?
     package var epoch = ""
     /// The GPU keep-alive each reply's decode runs under (`gpu_keepalive`), so the GPU keeps its clock across expert-read
@@ -342,11 +345,11 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             : ProcessInfo.processInfo.environment["ORIGAMI_DEEPSEEK_DRAFTS"].flatMap { Int($0) } ?? 1
         return FamilySpeculation(model: model, drafts: drafts, maximum: most, stops: stops)
     }
-    /// DeepSeek's or NemoChonk's vision projector (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`); nil: the
-    /// model reads text only.
+    /// The model's vision projector (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`, `QwenVisionEncoder.find`);
+    /// nil: the model reads text only.
     package var vision: GGUFSource?
     /// One image of a prompt: where its span of tokens starts, how many, the picture and its canvas (`DeepSeekImage`,
-    /// `NemoChonkImage`).
+    /// `NemoChonkImage`; Qwen's is the picture's patch grid).
     fileprivate struct ImageSpan {
         let start, count: Int
         let image: PromptImage
@@ -393,7 +396,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     public func status() -> ServingStatus {
         var status = ServingStatus(version: version, contextTier: model.contextLimit, ready: true)
         status.fastOptIn = fastAllowed
-        status.vision = vision != nil && tokenizer.imageToken != nil && (model is DeepSeekModel || model is NemoChonkModel)
+        status.vision =
+            vision != nil
+            && (model is QwenFamilyModel
+                ? tokenizer.imagePad != nil : tokenizer.imageToken != nil && (model is DeepSeekModel || model is NemoChonkModel))
         return status
     }
 
@@ -412,16 +418,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         if let teacher = request.teacherTokens, teacher.contains(where: { !(0..<model.vocabulary).contains($0) }) {
             throw ServingFailure("origami_teacher_tokens holds an ID outside the vocabulary")
         }
-        if request.tune?.qwenPairProbe == true {
-            throw ServingFailure("qwen_pair_probe is supported only by the Qwen backend")
-        }
         var prompt: [Int]
         var images: [String] = []
         var spans: [ImageSpan] = []
+        var positions: RoPEPositionMap?
         let encodingStarted = ProcessInfo.processInfo.systemUptime
         do {
             prompt = try ServingPrompt.encode(request, tokenizer: tokenizer, images: &images)
-            if !images.isEmpty { (prompt, spans) = try expandImages(prompt, urls: images, cancellation: cancellation) }
+            if !images.isEmpty { (prompt, spans, positions) = try expandImages(prompt, urls: images, cancellation: cancellation) }
         } catch {
             throw ServingFailure.promptEncoding(error)
         }
@@ -435,23 +439,26 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         busy = true
         tuning = request.tune != nil
         return Prepared(
-            owner: self, prompt: prompt, spans: spans, request: request, cancellation: cancellation, systemEnd: system,
+            owner: self, prompt: prompt, spans: spans, positions: positions, request: request, cancellation: cancellation,
+            systemEnd: system,
             encodingSeconds: encodingSeconds)
     }
 
     /// Each image token of `prompt` becomes its image's span: as many tokens as the model reads for it, all the
-    /// image's own id (`DeepSeekImage.token`), and NemoChonk's then [IMG_END]. The pictures are fetched and their headers
-    /// read; the pixels wait for `encodeImages`.
-    private func expandImages(_ prompt: [Int], urls: [String], cancellation: GenerationControl) throws -> ([Int], [ImageSpan]) {
-        guard status().vision, let vision, let marker = tokenizer.imageToken else {
+    /// image's own id (`DeepSeekImage.token`), and NemoChonk's then [IMG_END]; Qwen's tokens also take the positions of the
+    /// returned map. The pictures are fetched and their headers read; the pixels wait for `encodeImages`.
+    private func expandImages(_ prompt: [Int], urls: [String], cancellation: GenerationControl) throws -> (
+        [Int], [ImageSpan], RoPEPositionMap?
+    ) {
+        guard status().vision, let vision, let marker = tokenizer.imageToken ?? tokenizer.imagePad else {
             throw ServingFailure("This model reads text only; the request holds images", code: "images_unsupported")
         }
         let nemoChonk = model is NemoChonkModel
-        let shape = nemoChonk ? nil : try DeepSeekVisionEncoder.shape(of: vision)
+        let shape = model is DeepSeekModel ? try DeepSeekVisionEncoder.shape(of: vision) : nil
         let nemoShape = nemoChonk ? try NemoChonkVisionEncoder.shape(of: vision) : nil
         let end = tokenizer.encode(NemoChonkImage.end)
         guard !nemoChonk || end.count == 1 else { throw EngineError("The vocabulary has no \(NemoChonkImage.end) token") }
-        // As Qwen's admission: a link may take a minute, and the files wait in memory, bounded like 32 of the largest.
+        // A link may take a minute, and the files wait in memory, bounded like 32 of the largest.
         var bytes = 0
         let pictures = try urls.map { url -> PromptImage in
             try cancellation.check()
@@ -463,6 +470,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     code: "too_many_images")
             }
             return image
+        }
+        if model is QwenFamilyModel {
+            let (tokens, map) = try PromptImage.expand(prompt, pad: marker, images: pictures, vocabulary: model.vocabulary)
+            let patch = QwenVisionEncoder.patch
+            let spans = zip(map.images, pictures).map {
+                ImageSpan(start: $0.start, count: $0.count, image: $1, canvas: ($1.rows * patch, $1.columns * patch))
+            }
+            return (tokens, spans, map)
         }
         var expanded: [Int] = []
         var spans: [ImageSpan] = []
@@ -486,19 +501,19 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             if nemoChonk { expanded += end }
         }
         guard spans.count == pictures.count else { throw EngineError("The prompt has fewer image markers than images") }
-        return (expanded, spans)
+        return (expanded, spans, nil)
     }
 
     /// Runs the vision tower on `spans` (the images the prompt still reads; those within restored rows need none) and
     /// returns their rows for the model. The tower and its working memory are borrowed from the expert slots for the
-    /// encode, as Qwen's (`NativeServingBackend.withImageRoom`).
+    /// encode (`withImageRoom`).
     fileprivate func encodeImages(_ spans: [ImageSpan], of total: Int) throws -> [(start: Int, rows: [Float])] {
         guard let vision, !spans.isEmpty else {
             if total > 0 { log?("images: \(total) restored with the prompt, none encoded") }
             return []
         }
         try PromptImage.checkDecoding(spans.count, of: total)
-        let patch = DeepSeekImage.patch
+        let patch = model is QwenFamilyModel ? QwenVisionEncoder.patch : DeepSeekImage.patch
         let working = spans.map { DeepSeekVisionEncoder.workingBytes(patches: ($0.canvas.height / patch) * ($0.canvas.width / patch)) }
             .max()!
         let runner = model as? FamilyRunner
@@ -519,6 +534,11 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                             rows: $0.canvas.height / patch,
                             columns: $0.canvas.width / patch)
                     }, encoder.shape.output
+                )
+            } else if model is QwenFamilyModel {
+                let encoder = try QwenVisionEncoder(source: vision, ledger: ledger)
+                (tower, width) = (
+                    { try encoder.encode(patches: $0.image.patches(), rows: $0.image.rows, columns: $0.image.columns) }, encoder.output
                 )
             } else {
                 let encoder = try DeepSeekVisionEncoder(source: vision, ledger: ledger)
@@ -746,11 +766,12 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     }
 
     /// Where the system prompt ends in `prompt`: the tokens it shares with the same chat rendered with its system
-    /// messages and a placeholder user turn, so the boundary is found under any chat template; nil without one.
+    /// messages (or its tools alone, which the template puts there) and a placeholder user turn, so the boundary is found
+    /// under any chat template; nil without either.
     private func systemEnd(_ request: ServingRequest, prompt: [Int]) -> Int? {
         var probe = request
         probe.messages = request.messages.filter { $0["role"] == .string("system") || $0["role"] == .string("developer") }
-        guard !probe.messages.isEmpty else { return nil }
+        guard !probe.messages.isEmpty || !request.tools.isEmpty else { return nil }
         probe.messages.append(["role": .string("user"), "content": .string("\u{1}")])
         guard let tokens = try? ServingPrompt.encode(probe, tokenizer: tokenizer) else { return nil }
         let shared = TokenizerStack.commonTokenPrefix(tokens, prompt)
@@ -915,7 +936,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         return result
     }
 
-    /// Saved prompts for `/v1/status`, as Qwen's server reports them.
+    /// Saved prompts for `/v1/status`.
     package func promptCacheReport() -> [String: Any]? { promptCache?.report }
 
     /// Debug (`ORIGAMI_FAMILY_PHASE_TIMING`): the first 12 hex digits of the SHA-256 of `bytes`, to compare runs in the log.
@@ -939,17 +960,18 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     /// a stream that failed to start) releases it too.
     private final class Prepared: PreparedGeneration, @unchecked Sendable {
         let owner: FamilyServingBackend, prompt: [Int], request: ServingRequest, cancellation: GenerationControl, systemEnd: Int?
-        private let spans: [ImageSpan]
+        private let spans: [ImageSpan], positions: RoPEPositionMap?
         private let lock = NSLock()
         private var consumed = false
         private let encodingSeconds: Double
         init(
-            owner: FamilyServingBackend, prompt: [Int], spans: [ImageSpan], request: ServingRequest, cancellation: GenerationControl,
-            systemEnd: Int?, encodingSeconds: Double
+            owner: FamilyServingBackend, prompt: [Int], spans: [ImageSpan], positions: RoPEPositionMap?, request: ServingRequest,
+            cancellation: GenerationControl, systemEnd: Int?, encodingSeconds: Double
         ) {
             self.owner = owner
             self.prompt = prompt
             self.spans = spans
+            self.positions = positions
             self.request = request
             self.cancellation = cancellation
             self.systemEnd = systemEnd
@@ -1099,10 +1121,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 let rows = try owner.encodeImages(spans.filter { $0.start + $0.count > reused }, of: spans.count)
                 (model as? DeepSeekModel)?.imageSpans = rows
                 (model as? NemoChonkModel)?.imageSpans = rows
+                (model as? QwenFamilyModel)?.imageSpans = rows
             }
+            // Text after an image takes the map's positions too, the reply's included, whether the image was restored or read.
+            (model as? QwenFamilyModel)?.positionMap = positions
             defer {
                 (model as? DeepSeekModel)?.imageSpans = []
                 (model as? NemoChonkModel)?.imageSpans = []
+                (model as? QwenFamilyModel)?.imageSpans = []
+                (model as? QwenFamilyModel)?.positionMap = nil
             }
             let setupEnded = ProcessInfo.processInfo.systemUptime
             let beforePrefillIO = (model as? FamilyRunner)?.experts.counters
@@ -1286,14 +1313,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             // forced/replayed) counts rather than rebuilding them from the whole reply at every sample.
             var generated: [Int: Int] = [:]
             let thinking = !opensOwnBlock && !["none", "minimal"].contains(request.reasoningEffort)
-            // As Qwen's: the think block closes at the budget, or where only the answer room is left, so a reply that
-            // runs out of tokens while thinking still answers. This family's own control token closes it.
+            // The think block closes at the budget, or where only the answer room is left, so a reply that runs out of
+            // tokens while thinking still answers. The family's own control token closes it, Qwen's after its sentence.
             let closer =
                 (thinking || opensOwnBlock) && request.teacherTokens == nil
                 ? tokenizer.thinkEnd.map {
                     ThinkCloser(
                         open: !opensOwnBlock, maximumTokens: request.maximumTokens, budget: request.thinkingBudget,
-                        end: $0, closing: [$0] + tokenizer.encode("\n\n"), opener: opensOwnBlock ? tokenizer.thinkStart : nil)
+                        end: $0, closing: model is QwenFamilyModel ? tokenizer.thinkClosing : [$0] + tokenizer.encode("\n\n"),
+                        opener: opensOwnBlock ? tokenizer.thinkStart : nil)
                 } : nil
             let constraint = request.decodeGrammar.map {
                 JSONConstraint(

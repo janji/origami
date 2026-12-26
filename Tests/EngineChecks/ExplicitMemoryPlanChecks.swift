@@ -1,63 +1,29 @@
 import Foundation
 import OrigamiEngine
 
-/// Explicit targets ignore free-page estimates, include transient overhead, and start small only on real pressure.
-/// Simulated host and pressure snapshots keep this check independent of the test machine's load; no Metal is used.
+/// An explicit memory target ignores free-page estimates and includes the transient overhead; the physical guard of the
+/// next allocation holds at equality and overflow, and only for an explicit target. No Metal, no sampling of this process.
 func planExplicitMemoryTarget() throws {
     func require(_ condition: Bool, _ what: String) throws { if !condition { throw EngineError("Explicit memory plan: " + what) } }
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-explicit-plan-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: folder) }
-    let model = try ModelSource(fixture: folder, spans: [:])
     let gib: UInt64 = 1 << 30
-    let host = OrigamiHost(physicalMemory: 32 * gib, workingSet: 28 * gib, gpuName: "simulated", bfloatMatrices: true)
-    func plan(_ limit: UInt64?, pressure: MemoryPressureLevel? = .normal, experts: UInt64? = nil) throws -> OrigamiPlan {
-        try OrigamiPlan.make(
-            model: model, host: host, context: 8192, memoryLimit: limit, expertMemory: experts,
-            promptCache: folder, availableNow: 1, footprintNow: 0, pressureNow: pressure)
+    func ledger(_ mode: MemoryBudgetMode) throws -> MemoryLedger {
+        try MemoryLedger(ceiling: 28 * gib, transientMargin: gib, availableFloor: 2 * gib, budgetMode: mode)
     }
-    let explicit = try plan(28 * gib)
-    let ledger = try explicit.configuration.makeLedger()
+    let (explicit, automatic) = (try ledger(.explicit), try ledger(.automatic))
     try require(
-        explicit.memory.cap == 28 * gib && ledger.ceiling == explicit.memory.cap,
-        "chosen process bound excludes its transient margin")
-    try require(
-        ledger.budgetMode == .explicit && !ledger.usesAvailableMemoryFloor
-            && ledger.usableBytes == ledger.maximumUsableBytes && explicit.memory.start == ledger.maximumUsableBytes,
+        explicit.budgetMode == .explicit && !explicit.usesAvailableMemoryFloor && explicit.usableBytes == explicit.maximumUsableBytes,
         "low free-memory estimate reduced the explicit target")
+    try require(explicit.maximumUsableBytes + explicit.transientMargin == 28 * gib, "transient allocations exceed the explicit bound")
+    try require(automatic.budgetMode == .automatic && automatic.usesAvailableMemoryFloor, "the automatic target ignores free memory")
     try require(
-        ledger.maximumUsableBytes + ledger.transientMargin == explicit.memory.cap,
-        "owner and transient allocations exceed the explicit process bound")
-    for pressure in [MemoryPressureLevel.warning, .critical] {
-        let pressured = try plan(28 * gib, pressure: pressure)
-        try require(
-            pressured.memory.start == pressured.memory.minimum && pressured.memory.start < ledger.maximumUsableBytes,
-            "already elevated pressure did not start at the compulsory minimum")
-    }
-    let unknown = try plan(28 * gib, pressure: nil)
-    try require(unknown.memory.start == explicit.memory.start, "unsupported pressure query reduced the target")
-    let automatic = try plan(nil)
-    let automaticLedger = try automatic.configuration.makeLedger()
-    try require(
-        automaticLedger.budgetMode == .automatic && automaticLedger.usesAvailableMemoryFloor
-            && automatic.memory.start == automatic.memory.minimum && automatic.memory.start < automatic.memory.cap,
-        "automatic busy-host fit changed")
-    let capped = try plan(28 * gib, experts: 1_000_000_000)
-    let cappedLedger = try capped.configuration.makeLedger()
-    try require(
-        cappedLedger.ceiling <= explicit.memory.cap && cappedLedger.maximumUsableBytes >= capped.memory.minimum
-            && capped.configuration.experts.cacheSlots < explicit.configuration.experts.cacheSlots,
-        "explicit expert cap or compulsory cache floor lost")
-    // Test the physical next-allocation guard, including exact equality and overflow, without sampling this process.
-    try require(
-        ledger.physicalAllocationShortfall(bytes: 16, footprint: ledger.ceiling - 16) == 0
-            && ledger.physicalAllocationShortfall(bytes: 17, footprint: ledger.ceiling - 16) == 1
-            && ledger.physicalAllocationShortfall(bytes: .max, footprint: 1) == .max
-            && automaticLedger.physicalAllocationShortfall(bytes: .max, footprint: .max) == 0,
+        explicit.physicalAllocationShortfall(bytes: 16, footprint: explicit.ceiling - 16) == 0
+            && explicit.physicalAllocationShortfall(bytes: 17, footprint: explicit.ceiling - 16) == 1
+            && explicit.physicalAllocationShortfall(bytes: .max, footprint: 1) == .max
+            && automatic.physicalAllocationShortfall(bytes: .max, footprint: .max) == 0,
         "physical allocation bounds or automatic compatibility")
 }
 
-/// The shared reclamation wait (family scratch and Qwen image admission): stops at the first satisfied re-probe,
+/// The shared reclamation wait (family scratch and image admission): stops at the first satisfied re-probe,
 /// gives up after the bounded schedule and throws on cancellation before probing again.
 func reclamationWaitIsBoundedAndCancellable() throws {
     func require(_ ok: Bool, _ message: String) throws { if !ok { throw EngineError("Reclamation wait: " + message) } }

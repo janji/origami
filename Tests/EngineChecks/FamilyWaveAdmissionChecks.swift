@@ -14,11 +14,11 @@ private func familyPhysicalWaveAdmission() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-family-wave-admission-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: folder) }
     let weights = try FamilyWeights(gguf: GGUFSource(try expertFixtureGGUF(in: folder)), device: device)
-    let saved = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
+    let saved = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
     FamilyExperts.slabBytes = 1
-    FamilySlabStorage.wire = { _, _ in false }
-    FamilySlabStorage.unwire = { _, _ in true }
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = saved }
+    ExpertSlabStorage.wire = { _, _ in false }
+    ExpertSlabStorage.unwire = { _, _ in true }
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = saved }
     let budget = UInt64(8 * (212_992 + 114_688))
     let recordPart = GGUFQuantize.bytes(8, count: 256 * 256)
     func verify(_ slots: [FamilyExperts.Slot], _ experts: [Int]) throws {
@@ -85,11 +85,11 @@ private func familyPhysicalWaveOutputParity() throws {
     let gguf = try expertFixtureGGUF(in: folder)
     let hidden = 256
     let rows = 8
-    let saved = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
+    let saved = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
     FamilyExperts.slabBytes = 1
-    FamilySlabStorage.wire = { _, _ in false }
-    FamilySlabStorage.unwire = { _, _ in true }
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = saved }
+    ExpertSlabStorage.wire = { _, _ in false }
+    ExpertSlabStorage.unwire = { _, _ in true }
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = saved }
     func q8(_ outputs: Int, _ code: (Int, Int) -> UInt8) -> MTLBuffer {
         let bytes = (0..<outputs).flatMap { output in
             (0..<(hidden / 32)).flatMap { block in

@@ -12,8 +12,9 @@ func familyLazyStartupWorkspace() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-lazy-startup-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let cap: UInt64 = 128 << 20
-    for family in [ModelFamily.deepseek, .glm] {
+    for family in [ModelFamily.deepseek, .glm, .qwen] {
+        // Qwen's fixture has five whole layers, the others one of a few units.
+        let cap: UInt64 = (family == .qwen ? 512 : 128) << 20
         try autoreleasepool {
             let url = try poolModelFixture(family, in: folder)
             let reference = try makeFamilyModel(

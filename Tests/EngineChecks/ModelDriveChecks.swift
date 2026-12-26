@@ -5,8 +5,7 @@ import OrigamiEngine
 
 func modelDriveChecks() -> [(String, () throws -> Void)] {
     [
-        ("model_drive_returns_family", { for family in [ModelFamily.glm, .deepseek] { try familyDriveReturns(family) } }),
-        ("model_drive_returns_qwen", qwenDriveReturns),
+        ("model_drive_returns_family", { for family in [ModelFamily.glm, .deepseek, .qwen] { try familyDriveReturns(family) } }),
         ("model_drive_swap_never_mixes", modelDriveSwapNeverMixes),
         ("model_drive_device_error_is_away", modelDriveDeviceErrorIsAway),
     ]
@@ -116,47 +115,6 @@ private func familyDriveReturns(_ family: ModelFamily) throws {
                 "the request after the return differs from a clean run")
             try require(drive.openDescriptors == open, "old descriptors left open: \(drive.openDescriptors) of \(open)")
         }
-    }
-}
-
-/// Qwen's reads (`PackStore`) on a span checkpoint with a hot copy holding one record: while the drive is gone the
-/// copy serves its record and every other record fails at once with the drive error; a different file is refused;
-/// once the file is back every record reads its exact bytes from the same store.
-private func qwenDriveReturns() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-drive-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: root) }
-    let model = try qwenSpanModel(root.appendingPathComponent("model"))
-    let copy = try HotCopy.write(source: try PackStore(model: model), keys: [1], folder: root.appendingPathComponent("hot"), identity: "q")
-    let store = try PackStore(model: model, log: { _ in })
-    store.attachHotCopy(copy)
-    func read(_ expert: Int) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
-        try bytes.withUnsafeMutableBytes { try store.readInternalExpert(ExpertKey(layer: 0, expert: expert), into: $0) }
-        return bytes
-    }
-    func failsAtOnce(_ what: String) throws {
-        let started = Date()
-        do {
-            _ = try read(2)
-            throw EngineError("model drive: Qwen read a gone drive (\(what))")
-        } catch  where ServingFailure.from(error).code == "drive_stalled" && ServingFailure.from(error).description == store.drive.note {}
-        try require(Date().timeIntervalSince(started) < 1, "\(what): Qwen's failure took \(Date().timeIntervalSince(started)) s")
-        try require(ModelDrive.away === store.drive, "\(what): Qwen's drive is not shown away")
-    }
-    try withRetry(0.05) {
-        for expert in 0..<4 { try require(try read(expert) == qwenRecord(expert), "Qwen record \(expert)") }
-        store.drive.unplug()
-        try failsAtOnce("gone")
-        try require(try read(1) == qwenRecord(1), "the hot copy stopped serving while the drive was gone")
-        try failsAtOnce("after a hot read")
-        let undo = try swapContent(model.directory.appendingPathComponent("model.bin"))
-        store.drive.plug()
-        try waitFor("Qwen: a different file was not refused") { store.drive.note?.contains("A different file") == true }
-        try failsAtOnce("a different file")
-        try undo()
-        try waitFor("Qwen: the drive did not come back") { !store.drive.isAway }
-        for expert in 0..<4 { try require(try read(expert) == qwenRecord(expert), "Qwen record \(expert) after the return") }
-        try require(store.drive.openDescriptors == 1, "Qwen: old descriptors left open: \(store.drive.openDescriptors)")
     }
 }
 

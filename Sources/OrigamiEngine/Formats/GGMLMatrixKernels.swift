@@ -38,11 +38,11 @@ package final class GGMLMatrixKernels {
     package init(device: MTLDevice) throws {
         self.device = device
         // Safe math, unlike ggml-metal's default fast math: on GLM-5.3 it is as fast (the same GPU time for a 316-token
-        // prompt and 16 decoded tokens) and closer to the reference implementation. Qwen's kernels do not use this library.
+        // prompt and 16 decoded tokens) and closer to the reference implementation.
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1  // bfloat
         options.mathMode = .safe
-        library = try device.makeLibrary(source: Self.header + Self.tables() + Self.source + Self.tileSource, options: options)
+        library = try device.makeLibrary(source: Self.header + Self.tables() + Self.source, options: options)
     }
 
     /// output[r][o] = sum_i W[o][i] * input[r][i] for r in 0..<rows (input rows `width` f32 apart, output rows
@@ -282,12 +282,13 @@ package final class GGMLMatrixKernels {
             threadsPerThreadgroup: MTLSize(width: 32, height: simdgroups, depth: 1))
     }
 
+    private static let gatheredMatrices = 10
     /// `encodeBatch` of one input row for up to ten matrices that are not known when it is encoded (queued decode): matrix z
     /// is at the GPU address `records[z]` (ten u64s, written before the dispatch runs) plus `part`, its input at `inputOffset
     /// + ranks[z] * inputStride` of `input` and its output at `outputOffset + ranks[z] * outputStride` of `output` (`ranks`:
     /// ten UInt32s). The grid is read when it runs: three UInt32s at `grid`, any width, the number of matrices (at most ten)
     /// and 1. The same bits as `encode` per matrix. The caller makes the matrices' buffers resident and keeps the outputs of
-    /// different ranks apart. The spans checked are those of the experts a token uses (`QwenShape.expertsPerToken`).
+    /// different ranks apart. The spans checked are those of ten.
     package func encodeGathered(
         _ encoder: MTLComputeCommandEncoder, type: Int, part: Int, width: Int, outputs: Int, records: MTLBuffer, ranks: MTLBuffer,
         grid: (buffer: MTLBuffer, offset: Int), input: MTLBuffer, inputOffset: Int, inputStride: Int,
@@ -295,12 +296,12 @@ package final class GGMLMatrixKernels {
     ) throws {
         let shape = try self.shape(type: type, width: width, outputs: outputs, rows: 1)
         guard batches(type: type), part >= 0, part % 16 == 0, inputStride >= 0, inputStride % 16 == 0, outputStride >= shape.outputBytes,
-            records.length >= 80, ranks.length >= ModelLayout.shape.expertsPerToken * 4, grid.offset >= 0, grid.offset % 4 == 0,
+            records.length >= 80, ranks.length >= Self.gatheredMatrices * 4, grid.offset >= 0, grid.offset % 4 == 0,
             grid.offset + 12 <= grid.buffer.length,
             inputOffset >= 0, inputOffset % 16 == 0,
-            inputOffset + (ModelLayout.shape.expertsPerToken - 1) * inputStride + shape.inputBytes <= input.length,
+            inputOffset + (Self.gatheredMatrices - 1) * inputStride + shape.inputBytes <= input.length,
             outputOffset >= 0, outputOffset % 16 == 0,
-            outputOffset + (ModelLayout.shape.expertsPerToken - 1) * outputStride + shape.outputBytes <= output.length,
+            outputOffset + (Self.gatheredMatrices - 1) * outputStride + shape.outputBytes <= output.length,
             [records, ranks, grid.buffer, input, output].allSatisfy({ $0.device.registryID == device.registryID }), input !== output
         else {
             throw EngineError("Invalid gathered \(GGUFQuant.name(type)) matrices of \(outputs) x \(width)")
@@ -332,6 +333,8 @@ package final class GGMLMatrixKernels {
     /// record's 640-wide down was 640 and 160 threadgroups of a few blocks each (`--bench-gather-tiles`: IQ4_NL about
     /// half the time, Q2_0 a tenth less); the IQ2/IQ3 types measured no faster in other tiles.
     nonisolated(unsafe) package static var gatherTiles: [Int: (simdgroups: Int, rows: Int)] = [20: (4, 8), 42: (4, 8)]
+    /// The family engine's batches take `gatherTiles`' IQ4_NL tile too (experiment); off to compare.
+    nonisolated(unsafe) package static var tilesBatches = true
     /// One row's mul_mv of a matrix of at least `wideOutputs` outputs (a vocabulary head) by ggml type: rows a threadgroup
     /// (the `_r<rows>` kernels; simdgroups as ggml's). A row computes the same bits in any tile.
     nonisolated(unsafe) package static var wideRows: [Int: Int] = [8: 8]
@@ -355,10 +358,10 @@ package final class GGMLMatrixKernels {
     ) throws {
         let shape = try self.shape(type: type, width: width, outputs: count, rows: 1)
         guard batches(type: type), parts.0 >= 0, parts.0 % 16 == 0, parts.1 >= 0, parts.1 % 16 == 0, outputStride >= shape.outputBytes,
-            records.length >= 80, ranks.length >= ModelLayout.shape.expertsPerToken * 4, grid.offset >= 0, grid.offset % 4 == 0,
+            records.length >= 80, ranks.length >= Self.gatheredMatrices * 4, grid.offset >= 0, grid.offset % 4 == 0,
             grid.offset + 12 <= grid.buffer.length,
             shape.inputBytes <= input.length,
-            (ModelLayout.shape.expertsPerToken - 1) * outputStride + shape.outputBytes <= min(outputs.0.length, outputs.1.length),
+            (Self.gatheredMatrices - 1) * outputStride + shape.outputBytes <= min(outputs.0.length, outputs.1.length),
             [records, ranks, grid.buffer, input, outputs.0, outputs.1].allSatisfy({ $0.device.registryID == device.registryID }),
             input !== outputs.0, input !== outputs.1, outputs.0 !== outputs.1
         else {
@@ -454,7 +457,7 @@ package final class GGMLMatrixKernels {
             smem = smem / nr0 * wide
             nr0 = wide
         }
-        if variant.hasPrefix("gather"), !split, let tile = Self.gatherTiles[type], tile.rows != nr0 || tile.simdgroups != sg {
+        if variant.hasPrefix("gather") || (variant == "batch_" && rows == 1 && type == 20 && Self.tilesBatches), !split, let tile = Self.gatherTiles[type], tile.rows != nr0 || tile.simdgroups != sg {
             if tile.rows != nr0 { name = "kernel_mul_mv_\(variant)\(shape.kernel.name)_r\(tile.rows)_f32" }
             (sg, nr0) = (tile.simdgroups, tile.rows)
         }
@@ -4205,6 +4208,7 @@ package final class GGMLMatrixKernels {
         ORIGAMI_MV_BATCH(iq1_s, kernel_mul_mv_iq1_s_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg))
         ORIGAMI_MV_BATCH(iq1_m, kernel_mul_mv_iq1_m_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg))
         ORIGAMI_MV_BATCH(iq4_nl, kernel_mul_mv_iq4_nl_f32_impl<N_R0_IQ4_NL, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
+        ORIGAMI_MV_BATCH(iq4_nl_r8, kernel_mul_mv_iq4_nl_f32_impl<8, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         ORIGAMI_MV_BATCH(iq4_xs, kernel_mul_mv_iq4_xs_f32_impl<N_R0_IQ4_XS, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         ORIGAMI_MV_BATCH(mxfp4, kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg))
         // Origami: as ORIGAMI_MV_BATCH, with each matrix's input and output at its own offset (a prompt's expert runs).

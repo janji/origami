@@ -6,40 +6,7 @@ import OrigamiEngineChecks
 private func multiRequire(_ value: Bool, _ message: @autoclosure () -> String) throws {
     if !value { throw EngineError("Multi-drive copies: " + message()) }
 }
-private func multiRecord(_ expert: Int) -> [UInt8] {
-    (0..<PackStore.expertBytes).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ expert &* 101 &+ 5) }
-}
-/// A checkpoint whose layer 0 holds experts 0 to 7 (`multiRecord`), in the spans `PackStore` reads them from.
-private func multiSpanModel(_ directory: URL) throws -> ModelSource {
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let file = directory.appendingPathComponent("model.bin")
-    FileManager.default.createFile(atPath: file.path, contents: nil)
-    let handle = try FileHandle(forWritingTo: file)
-    let records = (0..<8).map(multiRecord)
-    var spans: [String: Any] = [:]
-    var offset = 0
-    var recordOffset = 0
-    for projection in ExpertProjection.allCases {
-        let values = projection.outputs * projection.width
-        for (part, bytes, dtype, columns) in [
-            ("weight", values / 2, "U32", projection.width / 8), ("scales", values / 32, "BF16", projection.width / 64),
-            ("biases", values / 32, "BF16", projection.width / 64),
-        ] {
-            spans["language_model.model.layers.0.mlp.switch_mlp.\(projection)_proj.\(part)"] = [
-                "file": "model.bin", "dtype": dtype, "offset": offset, "length": bytes * 512, "shape": [512, projection.outputs, columns],
-            ]
-            for (expert, record) in records.enumerated() {
-                try handle.seek(toOffset: UInt64(offset + expert * bytes))
-                try handle.write(contentsOf: Data(record[recordOffset..<(recordOffset + bytes)]))
-            }
-            offset += bytes * 512
-            recordOffset += bytes
-        }
-    }
-    try handle.truncate(atOffset: UInt64(offset))
-    try handle.close()
-    return try ModelSource(fixture: directory, spans: spans, fingerprint: String(repeating: "d", count: 64))
-}
+private func multiRecord(_ expert: Int) -> [UInt8] { RecordSource.pattern(step: 13, first: expert &* 101 &+ 5) }
 private func multiRoot(_ name: String) throws -> URL {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-\(name)-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -80,8 +47,7 @@ func hotCopySetReadsSeveralStores() throws {
 
     let root = try multiRoot("hot-copy-set")
     defer { try? FileManager.default.removeItem(at: root) }
-    let model = try multiSpanModel(root.appendingPathComponent("model"))
-    let source = try PackStore(model: model)
+    let source = RecordSource((0..<8).map(multiRecord))
     // Three "drives": keys 0-3, 2-5 and 4-7 (each key on one or two of them).
     let stores = try (0..<3).map { n in
         try HotCopy.write(
@@ -94,7 +60,7 @@ func hotCopySetReadsSeveralStores() throws {
         Set(set.heldOffsets.keys) == Set(0..<8) && single.heldOffsets == one.offsets && (0..<8).allSatisfy(set.holds) && !set.holds(8),
         "membership")
     @Sendable func read(_ set: HotCopySet, _ key: Int) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
+        var bytes = [UInt8](repeating: 0, count: RecordSource.bytes)
         try bytes.withUnsafeMutableBytes { _ = try set.read(key, into: $0) }
         return bytes
     }
@@ -146,79 +112,15 @@ func hotCopySetReadsSeveralStores() throws {
     try multiRequire(try read(fresh, 2) == multiRecord(2) && fresh.reads[1] == before + 1, "the returned store \(fresh.reads)")
 }
 
-/// Qwen's further copies: an older-format mirror (`mirror.json`, read in place) beside new-format `HotCopy` stores
-/// (`copy/` in the store's model folder) on other "drives", read by `PackStore` with the shared choice. Every record
-/// comes back exact from whichever copy holds it, each copy serving; a record failing its CRC32 in a new store, a new
-/// store whose file goes away and a mirror whose file goes away all give way to another copy and finally to the model's
-/// spans, with the same bytes.
-func packStoreReadsMirrorBesideNewStores() throws {
-    let root = try multiRoot("mirror-beside-stores")
-    defer { try? FileManager.default.removeItem(at: root) }
-    let model = try multiSpanModel(root.appendingPathComponent("model"))
-    let source = try PackStore(model: model)
-    let identity = PackStore.hotCopyIdentity(model)
-    // Drive A: an older mirror of keys 0 and 1, written by the 3.0 builder (digests checked on every read here).
-    let mirror = root.appendingPathComponent("driveA/m")
-    try LegacyMirrorFixture.build(model: model, folder: mirror, records: 2, ranking: [0, 1])
-    // Drives B and C: new-format stores of keys 1-4 and 3-6.
-    let b = root.appendingPathComponent("driveB/m")
-    let c = root.appendingPathComponent("driveC/m")
-    let newB = try HotCopy.write(
-        source: source, keys: [1, 2, 3, 4], folder: b.appendingPathComponent(PackStore.furtherCopyFolder), identity: identity)
-    let newC = try HotCopy.write(
-        source: source, keys: [3, 4, 5, 6], folder: c.appendingPathComponent(PackStore.furtherCopyFolder), identity: identity)
-    // Another model's store is not opened.
-    let foreign = root.appendingPathComponent("driveD/m")
-    _ = try HotCopy.write(
-        source: source, keys: [7], folder: foreign.appendingPathComponent(PackStore.furtherCopyFolder), identity: "qwen other")
-    let store = try PackStore(model: model, copies: [mirror, b, c, foreign], integrity: .sha256, log: { _ in })
-    try multiRequire(
-        store.status().copies?.map(\.experts) == [2, 4, 4, 0] && store.status().copies?[3].problem != nil,
-        "opened \(String(describing: store.status().copies))")
-    func read(_ key: Int, _ from: ExpertReadSource = .packed) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
-        try bytes.withUnsafeMutableBytes { try store.readExpert(layer: 0, expert: key, into: $0, source: from) }
-        return bytes
-    }
-    for _ in 0..<3 { for key in 0..<7 { try multiRequire(try read(key) == multiRecord(key), "key \(key)") } }
-    let reads = store.status().copies!.map(\.reads)
-    try multiRequire(reads[0] > 0 && reads[1] > 0 && reads[2] > 0 && reads.reduce(0, +) == 21, "each copy serves: \(reads)")
-    var refused = false
-    do { _ = try read(7) } catch { refused = true }
-    let fromModel = try read(7, .automatic)
-    try multiRequire(refused && fromModel == multiRecord(7), "a key no copy holds reads from the model")
-    // Key 2 is only in store B: a bad record there reads from the model's spans, exact; B keeps serving its others.
-    try corrupt(newB, key: 2)
-    let restarted = try PackStore(model: model, copies: [mirror, b, c], integrity: .sha256, log: { _ in })
-    func readRestarted(_ key: Int, _ from: ExpertReadSource = .automatic) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
-        try bytes.withUnsafeMutableBytes { try restarted.readExpert(layer: 0, expert: key, into: $0, source: from) }
-        return bytes
-    }
-    try multiRequire(try readRestarted(2) == multiRecord(2), "a bad record in a new store")
-    refused = false
-    do { _ = try readRestarted(2, .packed) } catch { refused = true }
-    let other = try readRestarted(1, .packed)
-    try multiRequire(refused && other == multiRecord(1), "the bad record is dropped alone")
-    // Store C's file goes away: keys 3-6 come from B, then the model's spans; the mirror still serves 0 and 1.
-    try FileHandle(forWritingTo: newC.payload).truncate(atOffset: 0)
-    for _ in 0..<2 { for key in 3..<7 { try multiRequire(try readRestarted(key) == multiRecord(key), "key \(key) without C") } }
-    // The mirror's file goes away: keys 0 and 1 come from B or the spans.
-    try FileHandle(forWritingTo: mirror.appendingPathComponent("mirror.bin")).truncate(atOffset: 0)
-    for _ in 0..<2 { for key in 0..<2 { try multiRequire(try readRestarted(key) == multiRecord(key), "key \(key) without the mirror") } }
-    try multiRequire(restarted.status().copies?[0].problem != nil, "the cut mirror is dropped")
-}
-
 /// Two keepers keep one model's copies on two "drives": the second ranks only records the first does not hold. Each
 /// builds within its own size, the first then grows (a forced top-up) within its new size, never past it, and every
 /// record of both reads back exactly through one `HotCopySet`.
 func hotCopyKeepersBuildTwoStores() throws {
     let root = try multiRoot("two-keepers")
     defer { try? FileManager.default.removeItem(at: root) }
-    let model = try multiSpanModel(root.appendingPathComponent("model"))
-    let source = try PackStore(model: model, integrity: .sha256)
-    let identity = PackStore.hotCopyIdentity(model)
-    let padded = UInt64((PackStore.expertBytes + 16383) / 16384 * 16384)
+    let source = RecordSource((0..<8).map(multiRecord))
+    let identity = "two-keepers"
+    let padded = UInt64((RecordSource.bytes + 16383) / 16384 * 16384)
     final class Attached: @unchecked Sendable {
         let lock = NSLock()
         var copies: [HotCopy?] = [nil, nil]
@@ -272,7 +174,7 @@ func hotCopyKeepersBuildTwoStores() throws {
         "grown \(copies.map(\.keys)) \(copies.map(\.bytes))")
     let set = HotCopySet(copies)
     for key in 0..<5 {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
+        var bytes = [UInt8](repeating: 0, count: RecordSource.bytes)
         try bytes.withUnsafeMutableBytes { _ = try set.read(key, into: $0) }
         try multiRequire(bytes == multiRecord(key), "key \(key) from the two copies")
     }
@@ -379,7 +281,7 @@ func familyCopiesOnTwoDrives() throws {
     experts.seed(copy: 2e9, model: 1e9, places: [a.folder: 2e9, b.folder: 1e9])
     try require(experts.driveBandwidth.copy == 3e9, "seeded again after the attach: \(experts.driveBandwidth.copy)")
     do {
-        // Idle past `LiveDriveEstimate.graceSeconds` after a copy read, the pair's planned rate settles back to the sum,
+        // Idle past `DriveEstimate.graceSeconds` after a copy read, the pair's planned rate settles back to the sum,
         // not to one drive's seed.
         let settling = try FamilyExperts(weights: weights, budget: budget)
         settling.seed(copy: 2e9, model: 1e9, places: [a.folder: 2e9, b.folder: 1e9])

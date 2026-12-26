@@ -160,8 +160,8 @@ func familyScratchCompactionParity() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-compact-parity-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    for family in [ModelFamily.glm, .deepseek] {
-        let path = try compactTwoLayerFixture(family, in: folder)
+    for family in [ModelFamily.glm, .deepseek, .qwen] {
+        let path = try family == .qwen ? qwenFamilyFixture(in: folder, little: false) : compactTwoLayerFixture(family, in: folder)
         func run(_ compact: Bool) throws -> (logits: [[UInt32]], states: [[Data]], bytes: UInt64) {
             try autoreleasepool {
                 let weights = try FamilyWeights(gguf: GGUFSource(path), device: device)
@@ -202,5 +202,3 @@ func familyScratchCompactionParity() throws {
         try compactRequire(compact.bytes < baseline.bytes, "\(family) did not reduce physical scratch")
     }
 }
-
-func qwenScratchCompaction() throws { try ScratchCompactionSelfChecks.qwen() }

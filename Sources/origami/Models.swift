@@ -4,24 +4,32 @@ import OrigamiEngine
 
 /// Finding the model on disk, or fetching it from Hugging Face.
 enum Models {
-    /// Public builds known to run (4-bit group 64, the original architecture).
-    static let defaultRepo = "carloslfu/Qwen3.8-Flash-Next-MLX-4bit"
-    static let knownRepos = [defaultRepo]
+    /// The Qwen build `origami setup` offers, and every refusal of an MLX folder names.
+    static let ggufRepo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 
-    /// The folder for a model setting: a path, or a repo id found in a known download location.
+    /// Why `what` (a folder of safetensors: MLX, FP8, or a 4-bit layout an earlier Origami converted) no longer runs, and
+    /// what to download instead: the same sentence from `serve`, `model add`, `model list`, `status` and `doctor`.
+    static func notGGUF(_ what: String) -> String {
+        "\(what) is not a GGUF: since 3.7.0 Origami runs Qwen from whole GGUFs only. Download the IQ3_S files of "
+            + "huggingface.co/\(ggufRepo) and add the first one with `origami model add <file.gguf>`"
+    }
+
+    /// The file or folder for a model setting: a registered name, a path, or a repo id found in a known download location.
     static func locate(_ spec: String?, settings: Settings) -> URL? {
+        guard let spec else { return nil }
         if let path = ModelRegistry.entry(spec, settings: settings)?["path"] as? String {
-            return URL(fileURLWithPath: path, isDirectory: true)
+            return URL(fileURLWithPath: path, isDirectory: !path.lowercased().hasSuffix(".gguf"))
         }
-        guard let spec else { return knownRepos.lazy.compactMap { find(repo: $0, settings: settings) }.first }
         if spec.hasPrefix("/") || spec.hasPrefix("~") || spec.hasPrefix(".") {
-            let url = URL(fileURLWithPath: Settings.expand(spec), isDirectory: true)
+            let path = Settings.expand(spec)
+            if isGGUF(path) { return URL(fileURLWithPath: path) }
+            let url = URL(fileURLWithPath: path, isDirectory: true)
             return FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path) ? url : nil
         }
         return find(repo: spec, settings: settings)
     }
 
-    /// Looks where Origami, Hugging Face tools, SlotStream and LM Studio keep downloads.
+    /// The checkpoint folder of `repo` where Origami, Hugging Face tools and LM Studio keep downloads.
     static func find(repo: String, settings: Settings) -> URL? {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let hub =
@@ -31,11 +39,10 @@ enum Models {
             settings.modelsDir.appendingPathComponent(repo.replacingOccurrences(of: "/", with: "--")).path,
             home + "/.lmstudio/models/" + repo, home + "/.cache/lm-studio/models/" + repo,
         ]
-        if repo == defaultRepo { candidates.append(home + "/.slotstream/models/qwen38-flash-next-mlx-4bit") }
         let snapshots = hub + "/models--" + repo.replacingOccurrences(of: "/", with: "--") + "/snapshots"
         candidates += ((try? FileManager.default.contentsOfDirectory(atPath: snapshots)) ?? []).map { snapshots + "/" + $0 }
         return candidates.lazy.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            .first { (try? ModelSource(directory: $0)) != nil }
+            .first { isCheckpoint((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []) }
     }
 
     /// Downloads `repo` into the data folder. Resumes partial files and checks each file's SHA-256.
@@ -47,7 +54,7 @@ enum Models {
         repo: String, settings: Settings, include: ((String) -> Bool)? = nil, into folder: URL? = nil, files: [String: String?]? = nil
     ) async throws -> URL {
         guard repo.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else {
-            throw CLIError("\(repo) is not a Hugging Face repo id; give it as owner/name, such as \(defaultRepo)")
+            throw CLIError("\(repo) is not a Hugging Face repo id; give it as owner/name, such as \(ggufRepo)")
         }
         let destination =
             folder ?? settings.modelsDir.appendingPathComponent(repo.replacingOccurrences(of: "/", with: "--"), isDirectory: true)
@@ -156,11 +163,11 @@ enum Models {
         return destination
     }
 
-    /// What `model add` and `setup` know of `repo` before downloading it (as the dashboard checks it): refused, without a
+    /// What `model add` knows of `repo` before downloading it (as the dashboard checks it): refused, without a
     /// byte of weights fetched, when it is GGUF files or a model Origami cannot use; else its one report.
     static func checkRepo(_ repo: String) throws -> CompatibilityReport {
         guard repo.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else {
-            throw CLIError("\(repo) is not a Hugging Face repo id; give it as owner/name, such as \(defaultRepo)")
+            throw CLIError("\(repo) is not a Hugging Face repo id; give it as owner/name, such as \(ggufRepo)")
         }
         let reports: [CompatibilityReport]
         do { reports = try ModelCompatibility.check(hub: HubRepo(repo)) } catch {
@@ -172,28 +179,6 @@ enum Models {
         return reports[0]
     }
 
-    /// The official config and tokenizer files a GGUF conversion needs (a few MB), kept for later conversions.
-    static func ggufSupport(settings: Settings) async throws -> URL {
-        let folder = ggufSupportFolder(settings)
-        if ["config.json", "tokenizer.json", "tokenizer_config.json"].allSatisfy({
-            FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
-        }) {
-            return folder
-        }
-        print("Fetching the official config and tokenizer the conversion needs (a few MB).")
-        return try await download(
-            repo: "Qwen/Qwen3.8-Flash-Next", settings: settings,
-            include: { name in
-                name != "model.safetensors.index.json"
-                    && (name.hasSuffix(".json") || name.hasSuffix(".jinja") || ["merges.txt", "vocab.json", "LICENSE"].contains(name))
-            }, into: folder)
-    }
-
-    /// Where `ggufSupport` keeps them.
-    static func ggufSupportFolder(_ settings: Settings) -> URL {
-        settings.modelsDir.appendingPathComponent(".gguf-support", isDirectory: true)
-    }
-
     /// The converter `model add` runs on a GLM-5.3-Flash safetensors checkpoint: experts in Q2_K (`bits` "2", the
     /// default, as the dashboard adds it), Q4_K or Q8_0.
     static func familyConverter(_ url: URL, bits: String = "2") throws -> FamilyConverter {
@@ -203,26 +188,18 @@ enum Models {
         return try FamilyConverter(source: url, expertType: type)
     }
 
-    /// The bytes `model add` writes converting the model at `url` once (one the compatibility check says converts),
-    /// from its headers and with the converter `model add` runs: a GLM checkpoint's GGUF, else Qwen's 4-bit layout of a
-    /// checkpoint (unquantized, FP8, NVFP4 or MLX at another width) or a GGUF. The dashboard's check reads it, so the page
-    /// and `model add` judge the room by one number. Throws what `model add` would refuse with.
-    static func conversionBytes(_ url: URL, family: ModelFamily, settings: Settings) throws -> UInt64 {
-        if family == .glm { return UInt64(try familyConverter(url).outputBytes) }
-        guard isGGUF(url.path) else { return try CheckpointConverter(source: url).outputBytes }
-        let source = try GGUFSource(url)
-        let support = ggufSupportFolder(settings)
-        if let problem = CheckpointConverter.ggufProblem(source) { throw CLIError("Origami cannot convert this GGUF: \(problem)") }
-        // shortcut: until the first GGUF conversion fetches the support files, the GGUF's own size stands in, about an upper
-        // bound (4- to 8-bit weights become 4.5-bit, native experts stay in it); fetch them here if it ever refuses a fit.
-        guard FileManager.default.fileExists(atPath: support.appendingPathComponent("config.json").path) else { return source.bytes }
-        return try CheckpointConverter(gguf: source, support: support).outputBytes
+    /// The bytes `model add` writes converting the GLM checkpoint at `url` once, from its headers and with the converter
+    /// `model add` runs. The dashboard's check reads it, so the page and `model add` judge the room by one number. Throws
+    /// what `model add` would refuse with.
+    static func conversionBytes(_ url: URL, family: ModelFamily) throws -> UInt64 {
+        guard family == .glm else { throw CLIError(notGGUF(url.lastPathComponent)) }
+        return UInt64(try familyConverter(url).outputBytes)
     }
 
     /// `conversionBytes` of a Hugging Face checkpoint before it is downloaded (the folder `base` of `repo`, "" for its top):
     /// its config, index and template, and each shard's header in a sparse file of the shard's size, read by the same
-    /// converters in a temporary folder. No weight is fetched or stored; the headers are read once more by HTTP range.
-    static func conversionBytes(hub repo: HubRepo, base: String, family: ModelFamily, settings: Settings) throws -> UInt64 {
+    /// converter in a temporary folder. No weight is fetched or stored; the headers are read once more by HTTP range.
+    static func conversionBytes(hub repo: HubRepo, base: String, family: ModelFamily) throws -> UInt64 {
         let local = FileManager.default.temporaryDirectory.appendingPathComponent("origami-check-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: local) }
@@ -250,7 +227,7 @@ enum Models {
             defer { try? handle.close() }
             try handle.truncate(atOffset: file.size)
         }
-        return try conversionBytes(local, family: family, settings: settings)
+        return try conversionBytes(local, family: family)
     }
 
     /// The free space converting `bytes` once needs where it is written: the output and 10 GB kept free.
@@ -260,7 +237,7 @@ enum Models {
     /// config.json and safetensors, and GGUF files (a split one once, by its first part), under the usual download places
     /// (Origami's, Hugging Face's cache, LM Studio's, ~/Models), the `models_dirs` folders and the Models folder of each
     /// drive Origami already reads.
-    /// Each carries what its packs and copies are named by: `fingerprint` (Qwen) or `key` (a GGUF).
+    /// A GGUF carries what its copies are named by (`key`).
     /// `known`: paths already configured or registered, left out. Each drive is given 20 s to wake (the search runs off the
     /// request path); one not read is in `skipped` with why, and in `unreadable` when macOS may be waiting on permission.
     /// `partial`: why the search missed more (its folder or model limit reached, a search folder not readable).
@@ -277,9 +254,11 @@ enum Models {
                 home + "/models",
             ]
             + settings.modelsDirs.map(\.path)
-        // Drives are not searched whole: only the top-level Models folder of a drive a store or a model is on.
+        // Drives are not searched whole: only the top-level Models folder of a drive a copy or a model is on.
         let drives = Set(
-            (settings.stores.map(\.path) + Array(known)).filter { $0.hasPrefix("/Volumes/") }.map { "/Volumes/" + Stores.driveName($0) })
+            (settings.storeFolders.map(\.path) + Array(known)).filter { $0.hasPrefix("/Volumes/") }.map {
+                "/Volumes/" + Stores.driveName($0)
+            })
         for drive in drives.sorted() { roots += [drive + "/Models", drive + "/models"] }
         // Folders compare by file identity, not spelling: on a drive that ignores case ~/models is ~/Models, and a
         // symlink or a trailing slash names the same folder again.
@@ -334,18 +313,15 @@ enum Models {
         var models: [[String: Any]] = []
         for url in candidates {
             guard !known.contains(url.path), let id = identity(url.path), !knownIDs.contains(id), seen.insert(id).inserted else { continue }
-            guard let report = try? ModelCompatibility.check(local: url), let family = report.family, report.verdict != .refused else {
-                continue
-            }
+            guard let report = try? ModelCompatibility.check(local: url), let family = report.family, report.verdict != .refused,
+                family != .qwen || isGGUF(url.path)
+            else { continue }
             var model: [String: Any] = [
                 "path": url.path, "name": displayName(url), "family": report.familyName ?? family.displayName, "bytes": report.totalBytes,
                 "verdict": report.verdict.rawValue, "reason": report.reason, "drive": Stores.driveName(url.path),
             ]
-            // What its packs and copies are named by (`Storage`): a Qwen folder's fingerprint, a GGUF's key.
-            if isGGUF(url.path) {
-                if let parts = try? GGUFSource.parts(url) { model["key"] = FamilySupport.key(folder: parts.folder, files: parts.files) }
-            } else if family == .qwen, let fingerprint = try? ModelSource.fingerprint(directory: url) {
-                model["fingerprint"] = fingerprint
+            if isGGUF(url.path), let parts = try? GGUFSource.parts(url) {
+                model["key"] = FamilySupport.key(folder: parts.folder, files: parts.files)
             }
             models.append(model)
         }
@@ -376,18 +352,10 @@ enum Models {
         return ((try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []).contains { $0.lowercased().hasSuffix(".gguf") }
     }
 
-    /// The sampling a model's files recommend, read as its server reads them: a GGUF's metadata, else a checkpoint
-    /// folder's generation_config.json (or the GGUF its experts come from).
+    /// The sampling a GGUF recommends, read as its server reads it; Origami's defaults for anything else.
     static func recommendedSampling(_ path: String) -> SamplingDefaults {
-        if isGGUF(path), let gguf = try? GGUFSource(URL(fileURLWithPath: path)) {
-            return SamplingDefaults.recommended(gguf.metadata, splitModes: ModelFamily.detect(gguf: gguf.metadata) == .qwen)
-        }
-        let folder = URL(fileURLWithPath: path, isDirectory: true)
-        let shape = (try? Data(contentsOf: folder.appendingPathComponent("config.json"))).flatMap { try? ModelContract.shape(config: $0) }
-        let experts = (try? Data(contentsOf: folder.appendingPathComponent(GGUFExperts.file))).flatMap {
-            try? GGUFExperts(manifest: $0, shape: shape ?? .flash)
-        }
-        return SamplingDefaults.recommended(folder: folder, gguf: experts?.files.first?.path)
+        guard isGGUF(path), let gguf = try? GGUFSource(URL(fileURLWithPath: path)) else { return .fallback }
+        return SamplingDefaults.recommended(gguf.metadata, splitModes: ModelFamily.detect(gguf: gguf.metadata) == .qwen)
     }
 
     static func fileSize(_ url: URL) -> Int64? {
@@ -566,14 +534,24 @@ final class ChunkedFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     }
 }
 
-/// Named models (`origami model`), kept in `<data_dir>/models.json`. An entry is a folder with, optionally, its own
-/// expert width (a 3-bit preparation of a checkpoint is a model of its own) and a manifest: what the folder held when
-/// it was added (`origami inspect --json`), its fingerprint and its chat template's sha256.
+/// Named models (`origami model`), kept in `<data_dir>/models.json`. An entry names a GGUF and its family. One without a
+/// family is an MLX folder added before 3.7.0 (with a manifest of what it held): listed and removable, never run.
 enum ModelRegistry {
     static func file(_ settings: Settings) -> URL { settings.dataDir.appendingPathComponent("models.json") }
     /// Throws for a file that exists but cannot be read, so `model add` never overwrites it.
     static func entries(_ settings: Settings) throws -> [[String: Any]] {
-        try Settings.readConfig(file(settings))["models"] as? [[String: Any]] ?? []
+        try (Settings.readConfig(file(settings))["models"] as? [[String: Any]] ?? []).map { entry in
+            // A GGUF named without its family, or by the family's short name, is a Qwen one.
+            guard (entry["path"] as? String)?.lowercased().hasSuffix(".gguf") == true,
+                entry["family"] as? String == nil || entry["family"] as? String == "qwen"
+            else { return entry }
+            return entry.merging(["family": ModelFamily.qwen.rawValue]) { $1 }
+        }
+    }
+    /// Why the entry cannot run any more, nil for one that can.
+    static func refusal(_ entry: [String: Any]) -> String? {
+        guard entry["family"] as? String == nil, let path = entry["path"] as? String, !Models.isGGUF(path) else { return nil }
+        return Models.notGGUF(entry["name"] as? String ?? path)
     }
     static func entry(_ name: String?, settings: Settings) -> [String: Any]? {
         name.flatMap { name in (try? entries(settings))?.first { $0["name"] as? String == name } }
@@ -632,7 +610,7 @@ enum ModelRegistry {
     static func former(_ settings: Settings) -> [String: [String: String]] {
         ((try? Settings.readConfig(formerFile(settings))) ?? [:]).compactMapValues { $0 as? [String: String] }
     }
-    /// Keeps `entry`'s name for its identities (`ids`, else what it has now: its manifest's or its folder's fingerprint12,
+    /// Keeps `entry`'s name for its identities (`ids`, else what it has now: its manifest's fingerprint12,
     /// its GGUF key), with today's date and the model now in its place, if any. Called as a model leaves the list or its
     /// identity changes: `model remove`, the dashboard's Unlist and Delete, an add under its name, `origami refresh`, and
     /// a replace. A record whose identity is registered again is not shown, so calling it early is harmless.
@@ -656,10 +634,7 @@ enum ModelRegistry {
             guard let parts = try? GGUFSource.parts(URL(fileURLWithPath: path)) else { return [] }
             return [FamilySupport.key(folder: parts.folder, files: parts.files, experts: ExpertVariant.expertFiles(entry))]
         }
-        let fingerprint =
-            (entry["manifest"] as? [String: Any])?["fingerprint"] as? String
-            ?? (try? ModelSource.fingerprint(directory: URL(fileURLWithPath: path)))
-        return fingerprint.map { [String($0.prefix(12))] } ?? []
+        return ((entry["manifest"] as? [String: Any])?["fingerprint"] as? String).map { [String($0.prefix(12))] } ?? []
     }
     /// How the page names a former model: "<name> (removed 2026-11-26)", "(replaced by <name> …)" or "(refreshed …)".
     static func formerName(_ record: [String: String]) -> String {

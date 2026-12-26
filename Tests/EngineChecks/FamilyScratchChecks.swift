@@ -136,13 +136,14 @@ func familyScratchPlanBounds() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-scratch-plans-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    for family in [ModelFamily.deepseek, .glm] {
+    for family in [ModelFamily.deepseek, .glm, .qwen] {
         let weights = try FamilyWeights(gguf: GGUFSource(try poolModelFixture(family, in: folder)), device: device)
         let model = try makeFamilyModel(weights, expertBudget: 1 << 20, context: 8192) { _ in }
         let runner = model as! FamilyRunner
         let decode = runner.scratchPlan(rows: 1)
         let prompt = runner.scratchPlan(rows: 269)
-        try require(prompt["streams-a"] == 269 * decode["streams-a"]!, "\(family): streams do not use actual rows")
+        let streams = family == .qwen ? "streams" : "streams-a"
+        try require(prompt[streams] == 269 * decode[streams]!, "\(family): streams do not use actual rows")
         let indexName = family == .deepseek ? "ds-iscores" : "idx-scores"
         try require((decode[indexName] ?? Int.max) <= 256, "\(family): decode planned the full context")
         let small = try decode.values.reduce(UInt64(0)) { $0 + UInt64(try FamilyRunner.scratchLength($1)) }

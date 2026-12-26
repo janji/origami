@@ -1,135 +1,11 @@
 import Foundation
 import OrigamiEngine
 
-/// `origami model add <experts.gguf> --base <model>`: a Qwen model whose routed experts are read from a published low-bit
-/// GGUF and everything else (dense weights, router, PLE table, tokenizer) from an exact 4-bit model already added. Its
-/// folder is generated in `<data_dir>/variants/<name>`: links to the base's files, the base's config marked
-/// `expert_format: gguf`, and `gguf-experts.json` (`GGUFExperts.variant` checks the pairing). Nothing is copied or
-/// converted; removing the variant removes only that folder.
+/// `origami model add <experts.gguf> --base <model>`: a model whose routed experts are read from a published low-bit GGUF
+/// and everything else from an exact GGUF already added. Nothing is copied or converted.
 enum ExpertVariant {
+    /// Where 3.6 and earlier generated the folders of Qwen variants (links and two small files): Forget still removes them.
     static func folder(_ settings: Settings) -> URL { settings.dataDir.appendingPathComponent("variants", isDirectory: true) }
-
-    /// Checks `experts` against the base model `spec` and writes the variant's folder `name`; returns it.
-    static func make(experts: URL, base spec: String, name: String, settings: Settings) throws -> URL {
-        let (base, manifest) = try pairing(experts: experts, base: spec, settings: settings)
-        guard
-            var config = (try? JSONSerialization.jsonObject(with: Data(contentsOf: base.directory.appendingPathComponent("config.json"))))
-                as? [String: Any]
-        else { throw CLIError("The base's config.json cannot be read") }
-        for key in ["quantization", "quantization_config"] {
-            if var quantization = config[key] as? [String: Any] {
-                quantization["expert_format"] = "gguf"
-                config[key] = quantization
-            }
-        }
-        let manager = FileManager.default
-        let target = folder(settings).appendingPathComponent(name, isDirectory: true)
-        // Built beside it and swapped in, so a refusal leaves an earlier variant of that name as it was.
-        let staging = folder(settings).appendingPathComponent(".\(name)-\(UUID().uuidString)", isDirectory: true)
-        try manager.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: staging) }
-        for item in try manager.contentsOfDirectory(atPath: base.directory.path)
-        where !item.hasPrefix(".") && !["config.json", GGUFExperts.file].contains(item) {
-            try manager.createSymbolicLink(
-                at: staging.appendingPathComponent(item), withDestinationURL: base.directory.appendingPathComponent(item))
-        }
-        try ModelSource.configJSON(config, options: [.prettyPrinted, .sortedKeys]).write(to: staging.appendingPathComponent("config.json"))
-        try manifest.write(to: staging.appendingPathComponent(GGUFExperts.file))
-        _ = try ModelSource(directory: staging)
-        // Only links and two small files: removing it never touches the base's files or the GGUF.
-        if manager.fileExists(atPath: target.path) { try manager.removeItem(at: target) }
-        try manager.moveItem(at: staging, to: target)
-        return target
-    }
-
-    /// `origami model standalone <name>`: the Qwen variant `entry`'s folder made whole in `target` (a folder not there yet):
-    /// each base file it links copied and compared byte for byte with its source, its config and `gguf-experts.json`
-    /// copied too, so its base can be removed. Refused, with nothing written, when `target`'s drive lacks the room
-    /// (`Models.conversionNeeds`: 10 GB kept free). A copy that fails or differs is deleted.
-    static func standalone(_ entry: [String: Any], into target: URL, settings: Settings) throws {
-        let name = entry["name"] as? String ?? "?"
-        guard entry["family"] == nil, entry["base"] != nil, let path = entry["path"] as? String, owns(path, settings: settings) else {
-            throw CLIError(
-                entry["family"] != nil
-                    ? "\(name) reads its base's GGUF itself; only a Qwen variant (`model add <experts.gguf> --base <model>`) is made standalone"
-                    : "\(name) is not a low-bit variant made with `model add <experts.gguf> --base <model>`: it has no base to copy")
-        }
-        let manager = FileManager.default
-        let folder = URL(fileURLWithPath: path, isDirectory: true)
-        guard !manager.fileExists(atPath: target.path) else {
-            throw CLIError("\(target.path) is already there; pass --to <another folder>")
-        }
-        var files: [(name: String, from: URL)] = []
-        for item in try manager.contentsOfDirectory(atPath: folder.path).sorted() where !item.hasPrefix(".") {
-            let url = folder.appendingPathComponent(item)
-            let from = (try? manager.destinationOfSymbolicLink(atPath: url.path)).map { URL(fileURLWithPath: $0) } ?? url
-            var directory: ObjCBool = false
-            guard manager.fileExists(atPath: from.path, isDirectory: &directory) else {
-                throw CLIError("\(from.path), which \(name) reads, is not there: put the base's files back first")
-            }
-            guard !directory.boolValue else { throw CLIError("\(from.path) is a folder; only files are copied") }
-            files.append((item, from))
-        }
-        let bytes = files.reduce(UInt64(0)) { $0 + Storage.size($1.from.path).allocated }
-        let parent = target.deletingLastPathComponent()
-        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
-        let free = Stores.volume(parent).free
-        guard free >= Models.conversionNeeds(bytes) else {
-            throw CLIError(
-                "Making \(name) standalone copies \(OrigamiPlan.gigabytes(bytes)) of \(entry["base"]!)'s files into \(target.path) and needs "
-                    + "\(OrigamiPlan.gigabytes(Models.conversionNeeds(bytes))) free there, 10 GB to spare included "
-                    + "(\(OrigamiPlan.gigabytes(free)) now). Nothing was copied; pass --to with a folder on a bigger drive.")
-        }
-        print("Copying \(files.count) files (\(OrigamiPlan.gigabytes(bytes))) into \(target.path), each compared with its source.")
-        // Built beside it and renamed once every file matches, so a stop or a difference leaves no half model.
-        let staging = parent.appendingPathComponent(".\(target.lastPathComponent)-\(UUID().uuidString)", isDirectory: true)
-        try manager.createDirectory(at: staging, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: staging) }
-        let steps = Terminal.steps("copying")
-        for (index, file) in files.enumerated() {
-            let to = staging.appendingPathComponent(file.name)
-            try manager.copyItem(at: file.from, to: to)
-            guard try same(file.from, to) else {
-                throw CLIError("The copy of \(file.from.path) differs from it (a failing drive?); nothing was changed")
-            }
-            steps(index + 1, files.count)
-        }
-        try manager.moveItem(at: staging, to: target)
-    }
-
-    /// Whether two files hold the same bytes, read past the file cache (so the copy is read from its drive).
-    private static func same(_ a: URL, _ b: URL) throws -> Bool {
-        let one = try FileHandle(forReadingFrom: a)
-        let two = try FileHandle(forReadingFrom: b)
-        defer {
-            try? one.close()
-            try? two.close()
-        }
-        _ = fcntl(one.fileDescriptor, F_NOCACHE, 1)
-        _ = fcntl(two.fileDescriptor, F_NOCACHE, 1)
-        while true {
-            let x = try one.read(upToCount: 8 << 20) ?? Data()
-            let y = try two.read(upToCount: 8 << 20) ?? Data()
-            guard x == y else { return false }
-            if x.isEmpty { return true }
-        }
-    }
-
-    /// The Qwen pairing `make` checks: the base model and the variant's `gguf-experts.json`; throws a refusal.
-    private static func pairing(experts: URL, base spec: String, settings: Settings) throws -> (ModelSource, Data) {
-        guard experts.pathExtension.lowercased() == "gguf", FileManager.default.fileExists(atPath: experts.path) else {
-            throw CLIError("--base takes a .gguf file of experts; \(experts.path) is not one")
-        }
-        guard let url = Models.locate(spec, settings: settings), !Models.isGGUF(url.path) else {
-            throw CLIError("No exact model \(spec) to base it on; `origami model list` shows the added ones")
-        }
-        let base = try ModelSource(directory: url)
-        let gguf: GGUFSource
-        do { gguf = try GGUFSource(experts, tokenizer: true, partial: true) } catch {
-            throw CLIError("Cannot read \(experts.lastPathComponent) as a GGUF (\(error)); is the download complete?")
-        }
-        return (base, try refusal { try GGUFExperts.variant(gguf: gguf, base: base) })
-    }
 
     /// A pairing the engine refuses, with what to do about it.
     private static func refusal<T>(_ pair: () throws -> T) throws -> T {
@@ -142,9 +18,16 @@ enum ExpertVariant {
     /// asks it before its add job): throws a refusal; returns what an experts-only file cannot show, for the person to
     /// acknowledge, or nil when the file pairs fully.
     static func check(experts: URL, base spec: String, settings: Settings) throws -> String? {
-        if let family = try familyPairing(experts: experts, base: spec, settings: settings) { return family.unverified }
-        _ = try pairing(experts: experts, base: spec, settings: settings)
-        return nil
+        guard let family = try familyPairing(experts: experts, base: spec, settings: settings) else {
+            throw CLIError(notABase(spec, settings: settings))
+        }
+        return family.unverified
+    }
+
+    /// Why low-bit experts cannot be added on `spec`.
+    static func notABase(_ spec: String, settings: Settings) -> String {
+        Models.locate(spec, settings: settings) == nil
+            ? "No exact model \(spec) to base it on; `origami model list` shows the added ones" : Models.notGGUF(spec)
     }
 
     /// The family pairing `family` checks, nil when `spec` names no family GGUF: the base's GGUF, its family, and what an
@@ -154,7 +37,7 @@ enum ExpertVariant {
     )? {
         guard let url = Models.locate(spec, settings: settings) ?? URL?(URL(fileURLWithPath: Settings.expand(spec))),
             Models.isGGUF(url.path), let base = try? GGUFSource(url, tokenizer: true),
-            let family = ModelFamily.detect(gguf: base.metadata), family != .qwen
+            let family = ModelFamily.detect(gguf: base.metadata)
         else { return nil }
         guard experts.pathExtension.lowercased() == "gguf", FileManager.default.fileExists(atPath: experts.path) else {
             throw CLIError("--base takes a .gguf file of experts; \(experts.path) is not one")
@@ -193,9 +76,9 @@ enum ExpertVariant {
         return "Kept the settings saved for \(name): \(keys.joined(separator: ", "))."
     }
 
-    /// GLM-5.3-Flash and DeepSeek-V4.1-Flash: the models.json entry of a variant of the family GGUF `spec` names (its path
+    /// The models.json entry of a variant of the GGUF `spec` names (its path
     /// the base's GGUF, `experts` the file its routed experts are read from; nothing is written), or nil when `spec` names
-    /// no family GGUF. `FamilyExpertVariant.pair` checks the pairing; what an experts-only file cannot show is acknowledged.
+    /// no GGUF. `FamilyExpertVariant.pair` checks the pairing; what an experts-only file cannot show is acknowledged.
     static func family(experts: URL, base spec: String, name: String, settings: Settings, yes: Bool) throws -> [String: Any]? {
         guard let (url, family, unverified) = try familyPairing(experts: experts, base: spec, settings: settings) else { return nil }
         if let unverified {
@@ -233,8 +116,7 @@ enum ExpertVariant {
     }
 
     /// Seeds the usage counts of the variant `name` from its base's: its router is the base's, so they describe the same
-    /// routing, for every layer it has (Qwen: `routing-<fingerprint>.json`; GLM and DeepSeek: `family/<key>/uses.json`
-    /// and `misses.json`). Only when the variant has none and the base has some; copied, so each keeps its own from then
+    /// routing, for every layer it has (`family/<key>/uses.json` and `misses.json`). Only when the variant has none and the base has some; copied, so each keeps its own from then
     /// on. At `model add` and at the variant's first load; returns the line to say, nil when nothing was seeded.
     @discardableResult
     static func seedCounts(_ name: String?, settings: Settings) -> String? {
@@ -242,25 +124,11 @@ enum ExpertVariant {
             let path = entry["path"] as? String
         else { return nil }
         let data = settings.dataDir
-        let pairs: [(from: URL, to: URL)]
-        if entry["family"] != nil {
-            let experts = expertFiles(entry)
-            guard !experts.isEmpty, let parts = try? GGUFSource.parts(URL(fileURLWithPath: path)) else { return nil }
-            let from = data.appendingPathComponent("family/\(FamilySupport.key(folder: parts.folder, files: parts.files))")
-            let to = data.appendingPathComponent("family/\(FamilySupport.key(folder: parts.folder, files: parts.files, experts: experts))")
-            pairs = ["uses.json", "misses.json"].map { (from.appendingPathComponent($0), to.appendingPathComponent($0)) }
-        } else {
-            guard owns(path, settings: settings), let folder = Models.locate(base, settings: settings),
-                let from = try? ModelSource.fingerprint(directory: folder),
-                let to = try? ModelSource.fingerprint(directory: URL(fileURLWithPath: path))
-            else { return nil }
-            pairs = [
-                (
-                    data.appendingPathComponent("routing-\(from.prefix(12)).json"),
-                    data.appendingPathComponent("routing-\(to.prefix(12)).json")
-                )
-            ]
-        }
+        let experts = expertFiles(entry)
+        guard !experts.isEmpty, let parts = try? GGUFSource.parts(URL(fileURLWithPath: path)) else { return nil }
+        let from = data.appendingPathComponent("family/\(FamilySupport.key(folder: parts.folder, files: parts.files))")
+        let to = data.appendingPathComponent("family/\(FamilySupport.key(folder: parts.folder, files: parts.files, experts: experts))")
+        let pairs = ["uses.json", "misses.json"].map { (from: from.appendingPathComponent($0), to: to.appendingPathComponent($0)) }
         let manager = FileManager.default
         guard pairs.allSatisfy({ !manager.fileExists(atPath: $0.to.path) }),
             pairs.contains(where: { manager.fileExists(atPath: $0.from.path) })
@@ -273,18 +141,7 @@ enum ExpertVariant {
         return "usage counts of \(name!) seeded from \(base)'s (the same router), for its hot copy; each keeps its own from now on"
     }
 
-    /// The experts file parts a variant entry reads (a family entry's, or a Qwen variant folder's manifest's), for
-    /// `model list`; none for another entry.
-    static func readFiles(_ entry: [String: Any]) -> [String] {
-        guard entry["family"] == nil else { return expertFiles(entry) }
-        guard entry["base"] != nil, let path = entry["path"] as? String,
-            let data = try? Data(contentsOf: URL(fileURLWithPath: path).appendingPathComponent(GGUFExperts.file)),
-            let files = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["files"] as? [[String: Any]]
-        else { return [] }
-        return files.compactMap { $0["path"] as? String }
-    }
-
-    /// What a GLM or DeepSeek variant (`model add <experts.gguf> --base`) reads, for `model list` and the Models view: its
+    /// What a variant (`model add <experts.gguf> --base`) reads, for `model list` and the Models view: its
     /// base GGUF's weights other than the routed experts, and the routed experts of its experts file; nil for another entry.
     static func familyBytes(_ entry: [String: Any]) -> UInt64? {
         guard entry["family"] != nil, let path = entry["path"] as? String, let experts = entry["experts"] as? String,
@@ -324,16 +181,8 @@ enum ExpertVariant {
             + "): replies differ from the exact model"
     }
 
-    /// Whether `path` is a folder `make` wrote.
+    /// Whether `path` is a variant folder an earlier Origami generated.
     static func owns(_ path: String, settings: Settings) -> Bool {
         URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL.path == folder(settings).standardizedFileURL.path
-    }
-
-    /// What status, doctor, the dashboard, the server log and the request log say of a model whose experts are in a GGUF.
-    static func note(_ model: ModelSource) -> String? {
-        guard let gguf = model.ggufExperts else { return nil }
-        return "low-bit experts from \(gguf.files.map { URL(fileURLWithPath: $0.path).lastPathComponent }.joined(separator: ", ")) ("
-            + "\(gguf.typeSummary); \(String(format: "%.2f", gguf.bitsPerWeight)) bits per weight): replies differ from the exact model; "
-            + "no MTP in this mode"
     }
 }

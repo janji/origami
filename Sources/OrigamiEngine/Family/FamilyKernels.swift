@@ -22,7 +22,7 @@ package final class FamilyKernels {
         options.languageVersion = .version3_1
         options.mathMode = .safe
         options.mathFloatingPointFunctions = .precise
-        library = try device.makeLibrary(source: Self.source, options: options)
+        library = try device.makeLibrary(source: Self.source + (Self.qwenOverride ?? Self.qwenSource), options: options)
     }
 
     func pipeline(_ name: String) throws -> MTLComputePipelineState {

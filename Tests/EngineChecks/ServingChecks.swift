@@ -1081,8 +1081,7 @@ func servingStatusReport() throws {
         "Prompts route: \(calls) \(refusals)")
 }
 
-/// System-prompt snapshots: where the system block ends, which frontiers to keep, and slot pools
-/// that keep one-off chats from evicting a system prompt.
+/// System-prompt snapshots: where the system block ends, and slot pools that keep one-off chats from evicting a system prompt.
 func servingSystemPromptSnapshotPlanning() throws {
     let role = [7, 8]
     try servingAssert(
@@ -1090,15 +1089,6 @@ func servingSystemPromptSnapshotPlanning() throws {
             && TokenizerStack.systemBlockEnd([1, 9, 8, 5, 2], start: 1, end: 2, role: role) == nil
             && TokenizerStack.systemBlockEnd([3, 7, 8, 2], start: 1, end: 2, role: role) == nil
             && TokenizerStack.systemBlockEnd([1, 7, 8, 5, 5], start: 1, end: 2, role: role) == nil, "System block end differs")
-    let plans = [
-        GenerationDriver.systemSnapshotOffsets(start: 0, systemEnd: 9_000, shared: 0, promptTokens: 9_400),
-        GenerationDriver.systemSnapshotOffsets(start: 0, systemEnd: 9_000, shared: 6_100, promptTokens: 9_400),
-        GenerationDriver.systemSnapshotOffsets(start: 300, systemEnd: 1_000, shared: 9_000, promptTokens: 2_000),
-        GenerationDriver.systemSnapshotOffsets(start: 0, systemEnd: 600, shared: 0, promptTokens: 700),
-        GenerationDriver.systemSnapshotOffsets(start: 0, systemEnd: 4_000, shared: 0, promptTokens: 3_900),
-        GenerationDriver.systemSnapshotOffsets(start: 8_960, systemEnd: 9_000, shared: 0, promptTokens: 9_400),
-    ]
-    try servingAssert(plans == [[8_960], [8_960, 5_888], [812], [512], [3_840], []], "Snapshot offsets differ: \(plans)")
     typealias Entry = PromptCache.Entry
     var entries: [String: Entry] = [:]
     for slot in 0..<4 { entries[String(slot)] = Entry(tokens: 600, prefix: "p\(slot)", used: Double(10 + slot)) }
@@ -1992,22 +1982,29 @@ func servingKernelProfileRecord() throws {
     let dropLog = HTTPRequestMetrics.dropLog
     HTTPRequestMetrics.dropLog = { line in said.lock.withLock { said.lines.append(line) } }
     defer { HTTPRequestMetrics.dropLog = dropLog }
-    try KernelProfile.start()
+    // The GPU work runs before the request (an HTTP request in a check has a short timeout); the counters are its phases'
+    // real profile, reported as the backend reports them. The profile changes no bit of the logits.
+    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let weights = try FamilyWeights(gguf: GGUFSource(try syntheticFamilyGGUF(.glm, in: folder)), device: device)
+    let model = try makeFamilyModel(weights, expertBudget: 64 << 20, context: 2_048) { _ in }
+    func work(_ mark: () -> Void) throws -> [[UInt32]] {
+        try model.reset()
+        var logits = [try model.forward((0..<600).map { $0 * 37 % weights.geometry.vocab })]
+        mark()
+        (model as! FamilyRunner).beginDecode()
+        for token in 1...4 { logits.append(try model.forward([token])) }
+        return logits.map { $0.map(\.bitPattern) }
+    }
+    let plain = try work {}
+    let profile = try KernelProfile.start()
     defer { KernelProfile.stop() }
-    // Layers of several encodings, as a published low-bit file mixes them by layer.
-    let mixes = [[18, 18, 20], [16, 16, 42], [17, 17, 20], [21, 21, 20], [22, 22, 42], [18, 18, 42]]
-    let layout = GGUFExperts(experts: 512, types: (0..<ModelContract.layers).map { mixes[$0 % mixes.count] })
-    ModelLayout.use(.ggufExperts, gguf: layout)
-    defer { ModelLayout.use(.affine4Group64) }
-    // The GPU work runs before the request (an HTTP request in a check has a short timeout); the counters are the
-    // phases' real profile, reported as the Qwen backend reports them.
-    let profile = KernelProfile.shared!
     let started = profile.snapshot()
-    try profiledPromptRead()
-    let prefilled = profile.snapshot()
-    try profiledReply()
+    var prefilled = started
+    let profiled = try work { prefilled = profile.snapshot() }
     usleep(100_000)  // the last completed handlers
     let generated = profile.snapshot()
+    try servingAssert(profiled == plain, "The kernel profile changed the logits")
     var counters: [String: Double] = [:]
     for i in 0..<178 { counters["generation.ordinary_counter_\(i)_named_like_the_real_ones"] = Double(i) * 1.5 }
     counters.merge(KernelProfile.phase(prefilled, since: started, phase: "prefill_and_prepare")) { $1 }
@@ -2049,94 +2046,6 @@ func servingKernelProfileRecord() throws {
         "The profiled record lacks the profile: \(written.keys.filter { !$0.contains("ordinary") }.sorted())")
     // A wave encoder's name lists its kernels once each: before, a name per kernel sequence made keys of a kilobyte.
     try servingAssert(written.keys.allSatisfy { $0.count < 400 }, "A kernel name is \(written.keys.map(\.count).max() ?? 0) long")
-}
-
-/// A prompt read's expert layers as the Qwen prefill runs them (`FusedExpertExecution.evaluateDeviceLayer`, eight waves),
-/// GGUF records.
-private func profiledPromptRead() throws {
-    let ledger = try MemoryLedger(ceiling: 4_000_000_000, transientMargin: 1_000_000)
-    let kernels = try ReferenceKernels(
-        pinnedUnary: true, ledger: ledger, pinnedRMS: true, quantizedTiled: true, quantizedTiledBM32: true,
-        quantizedBM32MinRows: 256, quantizedTiledPrefetch: true, quantizedMMABF16: true, gdnExactKernels: true, hcExactFusion: true)
-    let fused = try FusedExpertExecution(
-        arithmetic: kernels.arithmetic, ledger: ledger, groupedTiled: true, groupedBM32: true, groupedBM32MinRows: 32,
-        scratchReuse: true, groupedPrefetch: true, groupedMMAMinRows: 192)
-    let records = try (0..<6).map { try profiledRecords(kernels.device, count: 32, layer: $0) }
-    let transfer = try PrefillMoETransfer()
-    // Slices of a long prompt: 2,048 rows routed at random to ten of 512 experts each, so most experts get tens of rows
-    // and some a few (those run on their own mul_mv kernels between the batched ones), as a prompt read's layers do.
-    var random = MatrixRandom(state: 0x9E37)
-    for slice in 0..<48 {
-        try autoreleasepool {
-            let tokens = 2_048
-            var selected: [Int: [(Int, Int)]] = [:]
-            for token in 0..<tokens {
-                var chosen: [Int] = []
-                while chosen.count < 10 {
-                    let e = Int(random.next() % 512)
-                    if !chosen.contains(e) { chosen.append(e) }
-                }
-                for (rank, e) in chosen.enumerated() { selected[e, default: []].append((token, rank)) }
-            }
-            let ids = selected.keys.sorted()
-            let input = (0..<(tokens * 2560)).map { Float(($0 * 103 % 991) - 495) / 4000 }
-            let budget = try PrefillMoEBudget(ledger: ledger, bytes: PrefillMoEBudget.bytesForScope(tokens: tokens))
-            let workspace = try PrefillMoEWorkspace(input: input, selectedRows: selected, budget: budget, transfer: transfer)
-            try fused.evaluateDeviceLayer(
-                experts: ids, buffers: ids.map { records[slice % 6][$0 % 32] }, selectedRows: selected, workspace: workspace,
-                simdMatrix: true, waves: 8)
-        }
-    }
-}
-
-/// A reply's tokens: ten GGUF experts and the reduction, 24 times.
-private func profiledReply() throws {
-    let ledger = try MemoryLedger(ceiling: 1_000_000_000, transientMargin: 1_000_000)
-    let kernels = try ReferenceKernels(pinnedUnary: true, ledger: ledger)
-    let reductions = try PinnedReductions(ledger: ledger)
-    let fused = try FusedExpertExecution(arithmetic: kernels.arithmetic, ledger: ledger, scratchReuse: true)
-    let gathered = try GatheredExpertDecode(ledger: ledger, fused: fused, reductions: reductions)
-    let device = kernels.device
-    let records = try profiledRecords(device, count: 10, layer: 0)
-    func zeroed(_ n: Int) throws -> MTLBuffer {
-        guard let b = device.makeBuffer(length: n, options: .storageModeShared) else { throw EngineError("No check buffer") }
-        memset(b.contents(), 0, n)
-        return b
-    }
-    let input = try zeroed(5120)
-    let weights = try zeroed(40)
-    let region = try GatheredExpertDecode.RegionBuffers(
-        gate: zeroed(10 * 640 * 4), up: zeroed(10 * 640 * 4), product: zeroed(10 * 2560 * 4), down: zeroed(10 * 2560 * 4),
-        descriptors: zeroed(gathered.regionArgumentBufferBytes), ranks: zeroed(40))
-    let output = try zeroed(2560 * 4)
-    guard let queue = device.makeCommandQueue() else { throw EngineError("No check queue") }
-    for _ in 0..<24 {
-        guard let command = queue.makeCommandBuffer() else { throw EngineError("No check command") }
-        command.label = "whole-decode-preencoded-experts"
-        try gathered.encodeRegion(
-            command, inputBF16: input, weights: weights,
-            records: records.map { GatheredExpertDecode.Record(buffer: $0.buffer, offset: $0.offset) }, canonicalRanks: Array(0..<10),
-            output: output, buffers: region)
-        command.commit()
-        command.waitUntilCompleted()
-    }
-    try gathered.trim()
-}
-
-private func profiledRecords(_ device: MTLDevice, count: Int, layer: Int) throws -> [ExpertBuffer] {
-    guard let layout = ModelLayout.ggufExperts else { throw EngineError("No GGUF layout") }
-    let bytes = PackStore.expertBytes
-    guard let buffer = device.makeBuffer(length: count * bytes, options: .storageModeShared) else { throw EngineError("No check buffer") }
-    var random = MatrixRandom(state: 0x5EC0)
-    for i in 0..<count {
-        let base = buffer.contents().advanced(by: i * bytes)
-        layout.prepare(UnsafeMutableRawBufferPointer(start: base, count: bytes), layer: layer, expert: i)
-        for part in layout.layers[layer].parts {
-            let raw = randomGGMLBlocks(part.type, values: part.outputs * part.width, &random)
-            raw.withUnsafeBytes { base.advanced(by: part.record).copyMemory(from: $0.baseAddress!, byteCount: part.bytes) }
-        }
-    }
-    return (0..<count).map { ExpertBuffer(replicaBuffer: buffer, offset: $0 * bytes) }
 }
 
 /// A raw loopback TCP connection, for requests URLSession would rewrite (Origin, HEAD, a connection held open).
@@ -2376,7 +2285,7 @@ func promptCacheUnreadableIndexAndSecondServer() throws {
     func cache(_ root: URL) throws -> PromptCache {
         try PromptCache(
             root: root, epoch: "fixture", entries: 1, systemEntries: 1,
-            entryBytes: PagedCheckpointFormat.layout(capacity: 8192, tokens: 8192, hasLogits: true).bytes * 2, ledger: ledger,
+            entryBytes: PromptCache.entryDiskBytes(context: 8192) * 2, ledger: ledger,
             capacity: 8192, minimumFreeBytes: 0)
     }
     let root = parent.appendingPathComponent("0123456789abcdef", isDirectory: true)
@@ -2820,7 +2729,7 @@ func promptCacheRemovesOtherModelFolders() throws {
     let fd = open(live.appendingPathComponent(".lock").path, O_RDWR | O_CREAT, 0o600)
     defer { close(fd) }
     try servingAssert(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0, "Lock fixture failed")
-    let entryBytes = try PagedCheckpointFormat.layout(capacity: 8192, tokens: 8192, hasLogits: true).bytes * 2
+    let entryBytes = PromptCache.entryDiskBytes(context: 8192) * 2
     _ = try PromptCache(
         root: parent.appendingPathComponent("aaaaaaaaaaaa-8192/0123456789abcdef", isDirectory: true), epoch: "fixture", entries: 1,
         systemEntries: 1, entryBytes: entryBytes, ledger: ledger, capacity: 8192, minimumFreeBytes: 0)

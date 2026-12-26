@@ -77,24 +77,6 @@ func samplerGreedyMatchesFullPath() throws {
     }
 }
 
-func speculativeCorrectionConservesTargetDistribution() throws {
-    let target = [0.1, 0.4, 0.5]
-    let draft = [0.6, 0.3, 0.1]
-    let accepted = try target.indices.map { draft[$0] * (try SpeculativeCorrection.acceptance(token: $0, target: target, draft: draft)) }
-    let rejectedMass = 1 - accepted.reduce(0, +)
-    let corrected = try SpeculativeCorrection.residual(target: target, draft: draft)
-    for i in target.indices {
-        guard abs(accepted[i] + rejectedMass * corrected[i] - target[i]) < 1e-14 else {
-            throw EngineError("Speculative correction changed the target distribution")
-        }
-    }
-    for i in target.indices {
-        guard try SpeculativeCorrection.acceptance(token: i, target: target, draft: target) == 1 else {
-            throw EngineError("Identical draft rejected")
-        }
-    }
-}
-
 /// The top-k and top-p cuts as 2.0.4 made them, by sorting the whole vocabulary (index order on ties); the fallback keeps
 /// the penalties. The served sampler, which finds the k-th value and orders only positive masses, must match it.
 private func fullSortMasses(_ logits: [Float], _ parameters: SamplingParameters, _ generated: [Int: Int]) -> [Float] {

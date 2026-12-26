@@ -16,23 +16,21 @@ A switch that is "on" with `1` is off for any other value unless the table says 
 |---|---|---|---|
 | `ORIGAMI_<SETTING>` | unset | Any setting that `origami config` lists, by its name in capitals: `ORIGAMI_CONTEXT=32k`, `ORIGAMI_PORT`, `ORIGAMI_MODEL`, `ORIGAMI_DATA_DIR`, `ORIGAMI_MEMORY_LIMIT`, `ORIGAMI_QUALITY`, `ORIGAMI_HOT_COPY_DIR`, `ORIGAMI_ALLOW_FAST`… A flag wins over it; it wins over a named model's own value and the settings file (`Sources/origami/Settings.swift`). See [settings.md](settings.md). | setting |
 | `ORIGAMI_CONFIG` | `~/Library/Application Support/Origami/config.json` | Which settings file to read and write (same as `--config`), for example one per llama-swap entry. | setting |
-| `ORIGAMI_STORES` | unset | Store folders, comma-separated; replaces the configured stores for that run (no size limits). | setting |
 | `ORIGAMI_API_KEY` | unset | The API key every request must carry (the `api_key` setting); keeps it off the command line. | setting |
+| `ORIGAMI_STORES`, `ORIGAMI_SPECULATION` | unset | Retired in 3.7.0 with their settings: ignored, and the start says so. Remove them. | retired |
 | `ORIGAMI_EXPERT_BITS` | unset | Retired (`expert_bits` is gone): the model's own experts run, and start, `status` and `doctor` say the variable is still set. Remove it. | retired |
 
 `HF_TOKEN` (not an Origami variable) is used for gated Hugging Face downloads.
 
-## Qwen and shared engine switches
+## Shared engine switches
 
 | Name | Default | What it does | Status |
 |---|---|---|---|
-| `ORIGAMI_EXECUTION` | unset | A JSON object of Qwen execution-plan overrides, such as `{"prefill_double_buffer":false}`. The text becomes part of the saved-prompt identity, so overridden runs never share saved prompts with plain ones. Keys it sets (such as `gpu_keepalive`, or `gguf_expert_fused_tile`, `fused_sparse_prefill_attention`, `gdn_staged_scan`, `quantized_mma_one_barrier`, `dense_splitk_registers` and `prefill_device_tail`, which turn off one of 3.3.1's prompt kernels) take precedence over the matching setting and over `origami tune` results. | debug |
-| `ORIGAMI_NO_BFLOAT_MATRICES` | unset | Any value: run the M1 kernels (no bfloat16 matrix units) on a newer Mac, to compare or to rule them out. Same replies on M1–M4; on M5 it also turns off the matrix-unit prompt kernel. | debug |
-| `ORIGAMI_MEMORY_CALIBRATION` | unset | Set by the server on a model it loads at a limit `origami tune --memory` measures (all three models): its memory history goes to a throwaway file, so the trial neither uses nor changes what this Mac learned. Not for users. | internal |
+| `ORIGAMI_MEMORY_CALIBRATION` | unset | Set by the server on a model it loads at a limit `origami tune --memory` measures (every model): its memory history goes to a throwaway file, so the trial neither uses nor changes what this Mac learned. Not for users. | internal |
 
-## GLM and DeepSeek switches
+## Model engine switches
 
-These are read by the engine for GLM-5.3-Flash and DeepSeek-V4.1-Flash (`Sources/OrigamiEngine/Family/`).
+These are read by the engine every model runs on (`Sources/OrigamiEngine/Family/`).
 
 | Name | Default | What it does | Status |
 |---|---|---|---|
@@ -41,7 +39,6 @@ These are read by the engine for GLM-5.3-Flash and DeepSeek-V4.1-Flash (`Sources
 | `ORIGAMI_NEMOCHONK_DRAFTS` | `2` | With `ORIGAMI_NEMOCHONK_DRAFTER`: most drafted tokens a round (1–7). Each verified row reads its own routed experts, so on a Mac that streams experts more drafts cost reads. Goes with that switch. | experiment |
 | `ORIGAMI_DEEPSEEK_DRAFTER` | unset | DeepSeek-V4.1-Flash only, exact replies only: `lookup` turns on speculative decode with drafts copied from earlier in the conversation (no weights; the GGUFs carry no MTP or DSpark tensors). The same verify blocks and pay-or-stop rounds as `ORIGAMI_NEMOCHONK_DRAFTER`, so replies are plain decode's token for token; a block reads every row's experts, so it pays only where drafts are mostly accepted (estimated from production's read-bound tokens: under +10% at prompt lookup's acceptance). Same status and counters. Decided by the real-model window (tok/s against plain decode on the 1214): the default or deleted by 3.6. GLM has no verify block. | experiment |
 | `ORIGAMI_DEEPSEEK_DRAFTS` | `1` | With `ORIGAMI_DEEPSEEK_DRAFTER`: most drafted tokens a round (1–7). Goes with that switch. | experiment |
-| `ORIGAMI_QWEN_DRAFTER` | unset | Qwen only, exact replies only: speculative decode with one draft a round. `mtp` (the head loaded by the `speculation` setting, which this replaces: no numeric pair step) or `lookup` (drafts copied from earlier in the conversation, no weights). The token and its draft are read in one verify step whose two rows each run the one-row decode kernels (plain decode's bits); the draft is kept only when the sampler, drawing from the first row's logits as plain decode does, picks it, else the step keeps its first row. So replies are plain decode's token for token, greedy or sampled; drafting pauses while it does not pay. Request counters `decode.speculation_*`. Decided by a real-model window (exactness and tok/s against plain decode): the default with a drafter setting, or deleted, by 3.6. | experiment |
 | `ORIGAMI_FAMILY_PHASE_TIMING` | off | `1`: time each host-side phase of a request and report it in the status; log the SHA-256 digests of the state and logits a reply starts from and of each decode step's logits and the state it ends at, to compare runs. | debug |
 | `ORIGAMI_FAMILY_ROUTE_TRACE` | off | `1`: record which experts each token was routed to (bounded), with their weights, the next layer's guess and which experts were in memory, and report it in the status. | debug |
 | `ORIGAMI_KERNEL_PROFILE` | off | `1`: GPU time per kernel (each compute encoder timed by counter samples at its start and end), its encoders, dispatches and the weight and state bytes it reads and writes, and GPU time per command-buffer label, in the request's phase counters (`kernel_seconds.<kernel>`, `kernel_bytes.<kernel>`, `command_seconds.<label>`, …). Output and arithmetic are unchanged; small kernels read a few microseconds slower each. | debug |
@@ -53,8 +50,8 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 
 | Name | What it does |
 |---|---|
-| `ORIGAMI_MODEL` | A model folder for the checks that can also run on a real model (tokenizer, quality dial, group-32 conversion, tool syntax, vision). In `Tests/cli-checks.sh` it is the `model` setting, like the other `ORIGAMI_<SETTING>` variables there. |
-| `ORIGAMI_VISION_REFERENCE` | With `ORIGAMI_MODEL`: a folder with a reference capture of the vision part, to compare against. |
+| `ORIGAMI_MODEL` | A model folder for the checks that can also run on a real model (tokenizer, quality dial, tool syntax). In `Tests/cli-checks.sh` it is the `model` setting, like the other `ORIGAMI_<SETTING>` variables there. |
+| `ORIGAMI_VISION_REFERENCE` | A folder with a reference capture of Qwen's image preparation (patches and positions of one image), to compare against. |
 | `ORIGAMI_DEEPSEEK_MMPROJ` | DeepSeek's vision projector (`mmproj-…gguf`), for the check of its vision tower against the reference. |
 | `ORIGAMI_DEEPSEEK_VISION_REFERENCE` | With `ORIGAMI_DEEPSEEK_MMPROJ`: a folder written by `scripts/deepseek-vision-reference.py` (the reference's patches and output for one image). |
 | `ORIGAMI_PROMPT_READER` | The small model's GGUF (the `prompt_reader` setting's), for `prompt_reader_keeps_evidence`. |
@@ -63,7 +60,7 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_READER_OUT` | A file where that check writes each shortened text and its timings. |
 | `ORIGAMI_READER_TOKENS` | With `ORIGAMI_PROMPT_READER`: a JSON list of texts and token ids; that check then compares only the tokenizer, without the GPU. |
 | `ORIGAMI_IMAGE_LINK` | An image URL, to check fetching a real image link. |
-| `ORIGAMI_FAMILY_GGUF` | A family GGUF (GLM, DeepSeek or NemoChonk) for `family_reference_logits`. |
+| `ORIGAMI_FAMILY_GGUF` | A GGUF (Qwen, GLM, DeepSeek or NemoChonk) for `family_reference_logits`. |
 | `ORIGAMI_BENCH_GGUF` | The real-width NemoChonk GGUF `--bench-family-prefill nemochonk` reads. |
 | `ORIGAMI_NEMOCHONK_TINY` | The tiny NemoChonk GGUF for `nemochonk_verify_matches_decode`, `nemochonk_speculation_matches_decode` and `nemochonk_half_state_close_to_f32` (default `~/nemochonk-work/fixture/tiny-nemochonk.gguf`). |
 | `ORIGAMI_NEMOCHONK_TINY_TOKENS` | The prompt for `nemochonk_half_state_close_to_f32`, a JSON array of token ids (default `~/nemochonk-work/fixture/seq40.tokens.json`). |
@@ -77,12 +74,10 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_NEMOCHONK_MMPROJ` | NemoChonk's vision projector (`mmproj-…gguf`), for `nemochonk_vision_matches_llama_cpp`. |
 | `ORIGAMI_NEMOCHONK_VISION_REFERENCE` | With `ORIGAMI_NEMOCHONK_MMPROJ`: a folder of llama.cpp's image tokens and embeddings for one picture (`image.png`, `nemochonk-vocab.gguf`, `layout.json`, `embeddings.f32`). |
 | `ORIGAMI_FAMILY_DECODE` | Tokens to decode after the first prompt in `family_reference_logits` (default 16). |
-| `ORIGAMI_MMA_TIMING_ROUNDS` | Timing rounds in `quantized_mma_variants_bits_bounds_timing` (default 5). |
 | `ORIGAMI_CONVERT_GLM` | A GLM-5.3-Flash safetensors folder, to check converting a few layers. |
 | `ORIGAMI_CONVERT_LAYERS` | Which layers that check converts (default `0,3`). |
-| `ORIGAMI_SYNTHETIC_WRITE_REFERENCE` | `1`: `synthetic_glm_end_to_end` and `synthetic_deepseek_end_to_end` write their reference (`Tests/Fixtures/synthetic/`) instead of comparing; only after a change meant to alter output. |
+| `ORIGAMI_SYNTHETIC_WRITE_REFERENCE` | `1`: `synthetic_glm_end_to_end`, `synthetic_deepseek_end_to_end` and `synthetic_qwen_end_to_end` write their reference (`Tests/Fixtures/synthetic/`) instead of comparing; only after a change meant to alter output. |
 | `ORIGAMI_TUNING_HOST` | Set by `Tests/tuning-flow-checks.py` and `Tests/tune-memory-checks.py` and read by `origami tune`: a JSON object of fixed host readings (`memory_bytes`, `swapout_bytes`, `memory_pressure`, `thermal_state`, `low_power`) in place of the Mac's, so the check does not depend on the swapping of the machine running it; `minute_seconds` shortens a minute of the tuning time limit, so the time-limit checks take seconds, and `reported_timing` makes it take each reply's first-token and writing seconds from the fixture (`usage.check_timing`) instead of the clock. |
-| `ORIGAMI_AUTO_MEASURE_IDLE` | Seconds without a request before `memory_auto_measure` measures (default 1800). A test aid, to see it start without waiting half an hour; `Tests/auto-measure-checks.py` sets it to 1. |
 | `ORIGAMI_TEST_WORKER` | A program `origami serve` starts in place of the model process, with the same arguments. `Tests/dashboard-control-checks.py` sets it to a stub that answers as a loaded model, to check what the dashboard says about a running model without one. |
 | `ORIGAMI_TEST_MOVE_PAUSE` | A file name: while that file exists, a move that copies stops after its copy (before the originals are compared) and creates `<file>.copied`, for at most 30 s. `Tests/dashboard-control-checks.py` sets it to write a source file during a move. |
 | `ORIGAMI_TEST_CANARY_AT_LOAD` | `1`: the saved prompts' canary probe runs at every load, also for a new or empty folder (whose canary is otherwise written while idle once something is saved), and a folder without a canary takes this build's at once. For the real-model check that two loads give the same canary; never for serving. |

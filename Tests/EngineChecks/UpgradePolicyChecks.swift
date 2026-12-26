@@ -44,32 +44,12 @@ func upgradePolicyChecks() -> [(String, () throws -> Void)] {
                         request.tune == TuneOverrides() && (mode == "exact" || request.quality == baseline),
                         "Retired admission field was not ignored")
                 }
-                try require(refuses(["origami_tune": ["qwen_pair_probe": true]]), "Pair probe without teacher tokens accepted")
-                let probe = try parse(["origami_tune": ["qwen_pair_probe": true], "origami_teacher_tokens": [1, 2, 3]])
-                try require(probe.tune?.qwenPairProbe == true && probe.noStore, "Diagnostic probe persisted teacher state")
                 try require(
                     refuses(["origami_teacher_tokens": [NSNumber(value: UInt64.max)]]),
                     "Out-of-range teacher ID wrapped to an integer")
                 try require(
                     refuses(["origami_teacher_tokens": [NSDecimalNumber(string: "184467440737095516160000")]]),
                     "Oversized decimal teacher ID accepted")
-            }
-        ),
-        (
-            "qwen_verifier_probe_economics",
-            {
-                let result = try QwenVerifierCostProbe.summarize(plainPairs: [2, 2], verifyPairs: [2.5, 2.5])
-                guard result["plain_step_seconds"] == 1, result["verify_to_plain_ratio"] == 2.5,
-                    result["ideal_drafter_minimum_acceptance"] == 1.25
-                else {
-                    throw EngineError("Verifier lower bound hides an uneconomic draft path")
-                }
-                for pair in [0.0, -.infinity, .nan] {
-                    do {
-                        _ = try QwenVerifierCostProbe.summarize(plainPairs: [2, 2], verifyPairs: [pair, 2])
-                    } catch { continue }
-                    throw EngineError("Invalid verifier timing accepted")
-                }
             }
         ),
     ]

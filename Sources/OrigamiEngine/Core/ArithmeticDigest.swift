@@ -1,41 +1,23 @@
 // Written by scripts/arithmetic-digest.py: do not edit by hand.
 
-/// Per engine, the SHA-256 over the sources that can change the bits of its saved state or of the logits computed from
-/// it: every .swift, .metal, .c and .h file under `included` and not under `excluded`, less those `only` gives to other
-/// engines (the script says why each is there). Saved prompts are keyed on their engine's (`PromptCanary`), not on the
-/// executable; `arithmetic_digest_current` checks they are up to date.
+/// The SHA-256 over the sources that can change the bits of a saved state or of the logits computed from it: every
+/// .swift, .metal, .c and .h file under `included` and not under `excluded` (the script says why each is there). Saved
+/// prompts are keyed on it (`PromptCanary`), not on the executable; `arithmetic_digest_current` checks it is up to date.
 public struct ArithmeticDigest: Sendable, Equatable {
-    /// "qwen", "qwen_gguf" or "family", as in `only`.
     public let name: String
     public let value: String
-    /// 3.1.8.3's single digest while this engine's files are as they were then: the folders it keyed are this engine's
-    /// (`PromptCanary.adopt`; their canary is still checked). nil once they changed.
-    public let before: String?
-    public static let qwen = ArithmeticDigest(
-        name: "qwen", value: "2dad4f3371508901ca5e81b511d95999df003d5b1538a2f7e3c1ade64fa0393c",
-        before: nil)
-    public static let qwenGGUF = ArithmeticDigest(
-        name: "qwen_gguf", value: "3312fafdc31192672e4cace37627aceebe34442eaee9ee953843a716e1e6d4b1",
-        before: nil)
     public static let family = ArithmeticDigest(
-        name: "family", value: "032fd51ed021c72c51c1673f6bd4898e27b227b081eb1dc9a15d0cd014285e30",
-        before: nil)
-    /// The engine that runs a model: Qwen's two by where its experts are read from, or GLM's and DeepSeek's.
-    public static func forQwen(ggufExperts: Bool) -> ArithmeticDigest { ggufExperts ? qwenGGUF : qwen }
-    public static let all = [qwen, qwenGGUF, family]
+        name: "family", value: "ceaa46734149058fc30a88466596994af83fb649edc133c0c4369f2fbaae014e")
+    public static let all = [family]
     package static let included = [
         "Sources/CExactIO/",
         "Sources/OrigamiEngine/Core/",
         "Sources/OrigamiEngine/Formats/",
         "Sources/OrigamiEngine/Models/",
         "Sources/OrigamiEngine/Conversation/",
-        "Sources/OrigamiEngine/Qwen/",
         "Sources/OrigamiEngine/Family/",
-        "Sources/OrigamiEngine/Serving/GenerationDriver.swift",
+        "Sources/OrigamiEngine/Streaming/PLEHash.swift",
         "Sources/OrigamiEngine/Streaming/QualityDial.swift",
-        "Sources/OrigamiEngine/Streaming/FastLateMissSkip.swift",
-        "Sources/OrigamiEngine/Planning/RuntimeConfiguration.swift",
-        "Sources/OrigamiEngine/Planning/ReleaseExecution.swift",
     ]
     package static let excluded = [
         "Sources/OrigamiEngine/Core/ArithmeticDigest.swift",
@@ -52,23 +34,7 @@ public struct ArithmeticDigest: Sendable, Equatable {
         "Sources/OrigamiEngine/Models/TokenizerStack.swift",
         "Sources/OrigamiEngine/Conversation/PromptCache.swift",
         "Sources/OrigamiEngine/Conversation/PromptEncodingCache.swift",
-        "Sources/OrigamiEngine/Qwen/Execution/PrefillExpertReadAhead.swift",
-        "Sources/OrigamiEngine/Qwen/Execution/PrefillReadPolicy.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertCache.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertCacheEviction.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertGPUResidency.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertReuseCalibration.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertReusePolicy.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertSourceOnlineCalibration.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/ExpertSourceSelection.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/HostStagePrefetch.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/HotExpertRanking.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/KnownPLERows.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/PLERowPrefetch.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/PairResidencyBackoff.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/RoutingProfile.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/SourceExpertLoader.swift",
-        "Sources/OrigamiEngine/Qwen/Streaming/SpanReadPool.swift",
+        "Sources/OrigamiEngine/Conversation/PersistentCheckpointStore.swift",
         "Sources/OrigamiEngine/Family/FamilyGPUProfile.swift",
         "Sources/OrigamiEngine/Family/FamilyHostPhaseTiming.swift",
         "Sources/OrigamiEngine/Family/FamilyRouteTrace.swift",
@@ -79,25 +45,5 @@ public struct ArithmeticDigest: Sendable, Equatable {
         "Sources/OrigamiEngine/Family/Streaming/FamilyPoolState.swift",
         "Sources/OrigamiEngine/Family/Streaming/FamilyPrefetchObservations.swift",
         "Sources/OrigamiEngine/Family/Streaming/FamilyPrefetchPolicy.swift",
-        "Sources/OrigamiEngine/Family/Streaming/FamilySlabStorage.swift",
-    ]
-    package static let only: [(String, [String])] = [
-        ("Sources/OrigamiEngine/Qwen/", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Serving/GenerationDriver.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Streaming/FastLateMissSkip.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Planning/", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Models/ModelContract.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Models/ModelLayout.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Formats/PackStore.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Formats/StoreBuilder.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Formats/StoreFormat.swift", ["qwen", "qwen_gguf"]),
-        ("Sources/OrigamiEngine/Formats/GGUFExperts.swift", ["qwen_gguf"]),
-        ("Sources/OrigamiEngine/Formats/GGUF.swift", ["qwen_gguf", "family"]),
-        ("Sources/OrigamiEngine/Formats/GGUFConversion.swift", ["qwen_gguf", "family"]),
-        ("Sources/OrigamiEngine/Formats/GGUFGrids.swift", ["qwen_gguf", "family"]),
-        ("Sources/OrigamiEngine/Formats/GGUFQuantize.swift", ["qwen_gguf", "family"]),
-        ("Sources/OrigamiEngine/Formats/GGMLMatrixKernels.swift", ["qwen_gguf", "family"]),
-        ("Sources/OrigamiEngine/Family/", ["family"]),
-        ("Sources/OrigamiEngine/Models/ModelFamily.swift", ["family"]),
     ]
 }

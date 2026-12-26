@@ -36,9 +36,9 @@ Which Macs:
   M1 MacBook Air with 16 GB on macOS 27 and, at a user's, an M4 Max with 128 GB ([which others should work](performance.md#which-macs)).
 - 24 GB of memory or more, 32 GB recommended. `origami setup` checks the Mac first: under 16 GB it refuses, and
   under 24 GB it warns that only an 8K context fits.
-- A fast SSD with room for the model: about 110 GB for Qwen, 199.7 GB for GLM-5.3-Flash and 500.7 GB for
-  DeepSeek-V4.1-Flash (their UD-Q4_K_XL files; [Get the files](models.md#get-the-files)). Plus room for the hot copy
-  (about 18 GB for Qwen, 20–40 GB for GLM and DeepSeek to start) and saved prompts.
+- A fast SSD with room for the model: about 85 GB for Qwen, 120 GB for GLM-5.3-Flash and 224 GB for
+  DeepSeek-V4.1-Flash (the builds [models.md](models.md) lists). Plus room for the hot copy
+  (20–40 GB to start) and saved prompts.
 
 Speed depends mostly on the SSD and on how much memory the Mac has. Qwen and Mistral 5 Nano are the fastest; GLM and
 DeepSeek are much larger and slow on a 32 GB Mac. Measured figures:
@@ -86,11 +86,10 @@ install updates itself yet. `origami config set update_check false` turns the ch
 
 ## Get a model
 
-- **Qwen3.8-Flash-Next** (the main, most-tested model; text and images): `origami setup` finds it on this Mac (the
-  Hugging Face cache, LM Studio, SlotStream) or downloads the build it recommends (the MLX 4-bit build, 104 GB,
-  resumable). Other Qwen builds and checkpoints: `origami model add <folder, file.gguf or owner/repo>`
-  ([models.md](models.md#qwen38-flash-next)).
-- **GLM-5.3-Flash** and **DeepSeek-V4.1-Flash** (text only, slow on 32 GB): `origami setup` offers their vetted
+- **Qwen3.8-Flash-Next** (text and images): `origami setup` finds the build it recommends on this Mac or downloads it (85 GB,
+  resumable). Another Qwen GGUF: `origami model add <first .gguf file>` ([models.md](models.md#qwen38-flash-next)). MLX and NVFP4 folders no longer run
+  ([coming from one](models.md#coming-from-an-mlx-or-nvfp4-build)).
+- **GLM-5.3-Flash** (text only) and **DeepSeek-V4.1-Flash** (text and images), both slow on 32 GB: `origami setup` offers their vetted
   builds and downloads the one you pick. By hand: download a GGUF with the Hugging Face CLI, then
   `origami model add <first .gguf file> --name glm` ([Get the files](models.md#get-the-files)).
 
@@ -125,8 +124,7 @@ origami dashboard    # open the dashboard
    they resume if stopped).
 4. **The hot copy**, **saved prompts** and **request records**: where each goes (the hot copy best on a second drive;
    request records are off unless you turn them on). The hot copy is the most-used experts, 20-40 GB to start, built
-   while serving, proposed on the fastest drive the models are not on (none when there is no such drive); a size such as `30GB` fixes it. Nothing else is copied unless you choose **All experts, <size>, on
-   <drive>**, offered once a Qwen MLX model is here and a drive keeps 20 GB free after it.
+   while serving, proposed on the fastest drive the models are not on (none when there is no such drive); a size such as `30GB` fixes it.
    A network share is listed under This Mac but never used for Origami's files.
 5. **Context, memory and quality**: the context this Mac keeps in memory (8K on 16 GB), automatic memory, exact.
    Then whether to check GitHub for new releases once a day (`update_check`; yes by default, kept as it is on a Mac
@@ -138,7 +136,7 @@ origami dashboard    # open the dashboard
 In a script: `origami setup --yes` takes every default, `--answer <step>=<choice>` gives one (for example
 `--answer glm=glm-ud-iq3xxs --answer service=no`, or `--answer qwen=custom:/path/to/model`), `--lossy` agrees to a
 lossy conversion, and `--json` prints the steps with this Mac's defaults and changes nothing. Without a terminal and
-without `--yes` or `--answer`, `origami setup` is the setup of one model, as before (`--model`, `--store`).
+without `--yes` or `--answer`, `origami setup` is the setup of one model, as before (`--model`).
 
 Without starting at login, start the server yourself and leave it running:
 
@@ -164,7 +162,7 @@ stopped model, and `idle_unload_minutes 30` unloads it after 30 idle minutes.
 
 - **Now:** live status; the last request and why it was slow, if it was (memory cut, a prompt read again, a drive it
   waited on); where experts came from; one health line each for memory, each drive, the hot copy, tuning and access.
-  The memory line has **Measure the best limit** and **Measure by itself when idle**.
+  The memory line has **Measure the best limit**.
 - **Setup:** context, quality, thinking and memory as dials, with this Mac's memory answering each move;
   **Tune for this Mac**; sampling. **Save** keeps a draft; **Save & reload** applies it.
 - **Models:** load, add or remove models; add low-bit experts; where experts are read from, with the hot copy control;
@@ -199,8 +197,6 @@ takes it again about 10 seconds after they free it.
 - **Measured.** `origami tune --memory` (or **Measure the best limit** on the dashboard) reloads the running model at a few
   limits and suggests the highest one macOS kept without cuts or swap: about 4 minutes for Qwen, 6 for GLM, 10 for
   DeepSeek. It changes no setting, but automatic memory then starts from that limit until the measurement goes stale.
-  `memory_auto_measure true` lets an idle server measure by itself (30 minutes without requests, on power, at most
-  once a day).
 - **A cut.** When macOS runs short of memory, Origami shrinks its expert cache instead of letting the Mac swap. Replies
   slow down but stay the same. The dashboard's memory line says "macOS took memory back … because …" and that it grows back by itself.
 - **Recovery.** Under a limit of yours, or a measured one, the budget climbs back by half the gap (at least 1 GB) every
@@ -223,8 +219,7 @@ is automatic and replies are the same with or without it.
   models' copies on that drive (each keeps what covers half its uses) and gives them back when you switch.
   **Keep when idle** (`hot_copy_keep`, per model) keeps a model's copy whole.
 - **More drives.** Tick more drives in **Change…** (or set `hot_copy_more`): the fastest drive holds the most-used
-  experts, the next drive the next ones, and each read goes to the drive expected to finish first. For Qwen,
-  `origami store add <folder>` also keeps a full copy of the experts on another drive.
+  experts, the next drive the next ones, and each read goes to the drive expected to finish first.
 
 Details: [settings.md](settings.md#model-and-files).
 
@@ -293,7 +288,7 @@ counts, tuning and saved prompts are no longer found. Move it with Origami inste
   drive line and `origami doctor` say so, and warn ahead of the next slowdown. Quit `origami serve`, then run
   `origami refresh`: it rewrites the model's files in place, byte for byte and checked, and keeps everything keyed on
   the model. It is safe to stop and run again. `origami config set idle_refresh true` lets the server do it by itself while
-  idle, when the drive slows down. `origami refresh --copy` does the same for the hot copy when its
+  idle, and only for the parts the drive reads slowly. `origami refresh --copy` does the same for the hot copy when its
   drive is the slow one.
 
 Details: [troubleshooting.md](troubleshooting.md#the-model-drive-got-slow).

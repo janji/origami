@@ -186,7 +186,7 @@ package final class NemoChonkVisionEncoder {
         self.queue = queue
         var weights: [String: (buffer: MTLBuffer, shape: [Int], type: MPSDataType)] = [:]
         do {
-            // As `VisionEncoder.init`: the pool lets the buffers go with the encoder, not with the request's thread.
+            // As `QwenVisionEncoder.init`: the pool lets the buffers go with the encoder, not with the request's thread.
             var files: [String: ExactFile] = [:]
             try autoreleasepool {
                 for name in names {

@@ -69,20 +69,6 @@ func hotCopyCurve() throws {
             runs.count == 7 && runs.map { $0[0] }.reduce(0, +) == Set(uses.keys).union(misses.keys).count,
             "popularity runs \(runs.map { $0[0] })")
     }
-    // Qwen: records of one size, ranked by the routing profile (ties in the shipped order).
-    let record = 16384
-    var counts: (uses: [Int: Int], misses: [Int: Int]) = ([:], [:])
-    let keys = ModelContract.layers * ModelContract.experts
-    for _ in 0..<3000 { counts.uses[Int.random(in: 0..<keys, using: &rng), default: 0] += Int.random(in: 1...50, using: &rng) }
-    for _ in 0..<500 { counts.misses[Int.random(in: 0..<keys, using: &rng), default: 0] += 4 }
-    let qwen = HotCopyCurve(
-        uses: counts.uses, order: RoutingProfile.hotCopyChoice(counts, budget: .max, record: record), size: { _ in UInt64(record) })
-    let total = counts.uses.values.reduce(0, +)
-    for budget in [0, 1, 100, 2000, 3000, 3499, 5000, keys].map({ UInt64($0 * record) }) {
-        let held = Set(RoutingProfile.hotCopyChoice(counts, budget: budget, record: record))
-        let replay = Double(counts.uses.filter { held.contains($0.key) }.values.reduce(0, +)) / Double(total)
-        try require(abs(qwen.coverage(budget) - replay) < 1e-12, "Qwen replay at \(budget): \(qwen.coverage(budget)) vs \(replay)")
-    }
 }
 
 /// The automatic size (`HotCopyCurve.automatic`, applied by `HotCopyKeeper` for a `Place` with `auto`): it grows past
@@ -126,19 +112,6 @@ func hotCopyAutomaticSize() throws {
         let first = HotCopyKeeper.Auto(room: room, whole: routed).familyStart
         try require(first == start, "Family's first size with \(room) room of \(routed): \(first), not \(start)")
     }
-
-    // Qwen-shaped: uses spread over 40% of the experts, ranked by the routing profile.
-    let qwenRecord = 16384
-    let keys = ModelContract.layers * ModelContract.experts
-    let counts = (uses: Dictionary(uniqueKeysWithValues: (0..<(keys * 2 / 5)).map { ($0 * 5 / 2, 3 + $0 % 7) }), misses: [Int: Int]())
-    let qwen = HotCopyCurve(
-        uses: counts.uses, order: RoutingProfile.hotCopyChoice(counts, budget: .max, record: qwenRecord),
-        size: { _ in UInt64(qwenRecord) })
-    let qwenWhole = UInt64(keys * qwenRecord)
-    got = qwen.automatic(floor: qwenWhole / 5, room: .max, whole: qwenWhole)
-    try require(
-        got.bytes == qwen.full && got.limit == .flat && qwen.full == UInt64(keys * 2 / 5 * qwenRecord),
-        "Qwen-shaped stops at its counted set: \(got)")
 
     // A larger automatic size is a top-up of the copy it has; a room shrinking within the rebuild tolerance (10%, at
     // least 1 GB) rebuilds nothing; beyond it, it does. Records of 100 MB: a 100 GB expert set, ranked as `zipf`.

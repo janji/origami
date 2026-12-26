@@ -1,10 +1,9 @@
-import CryptoKit
 import Darwin
 import Foundation
 import Metal
 import OrigamiEngine
 
-/// The commands that set up, serve and manage Origami: setup, serve, status, model, store, config, cache, verify,
+/// The commands that set up, serve and manage Origami: setup, serve, status, model, config, cache, verify,
 /// uninstall. Each loads `Settings` itself; failures are `CLIError`s that `main` prints and maps to an exit status.
 enum Commands {
     /// Stable provenance for HTTP observations, computed once at startup. Credentials are excluded before hashing;
@@ -15,7 +14,7 @@ enum Commands {
         func value<T>(_ item: T?) -> Any { item.map { $0 as Any } ?? NSNull() }
         // Settings.report is for people: its rounded GB amounts and joined path lists are not identities.
         let values: [String: Any] = [
-            "model": value(settings.model), "stores": settings.stores.map { ["path": $0.path, "size_bytes": value($0.size)] },
+            "model": value(settings.model),
             "data_dir": settings.dataDir.path, "memory_limit_bytes": value(settings.memoryLimit),
             "expert_memory_bytes": value(settings.expertMemory), "context_dir": value(settings.contextDir?.path),
             "hot_copy_bytes": value(settings.hotCopy), "hot_copy_dir": value(settings.hotCopyDir?.path),
@@ -24,7 +23,7 @@ enum Commands {
             "reasoning_effort": value(settings.reasoningEffort), "max_thinking_tokens": value(settings.maxThinkingTokens),
             "commands": settings.commands, "list_models": settings.listModels, "stopped": settings.stopped,
             "context_on_disk": value(settings.contextOnDisk), "status_messages": settings.statusMessages,
-            "gpu_keepalive": value(settings.gpuKeepAlive), "speculation": value(settings.mtpWeights?.path),
+            "gpu_keepalive": value(settings.gpuKeepAlive),
             "prompt_reader": value(settings.promptReader?.path),
             "request_log": value(settings.requestLog?.path), "listen_lan": settings.listenLAN, "lan_open": settings.lanOpen,
             "prompt_cache_entries": settings.promptCacheEntries,
@@ -42,270 +41,47 @@ enum Commands {
     /// Installed RAM the way Apple sells it (binary gigabytes: 32 GB, not 34.4).
     static func ram(_ bytes: UInt64) -> String { String(format: "%.0f GB", Double(bytes) / 1_073_741_824) }
 
-    /// The model folder from the settings, or a clear next step.
-    static func model(_ settings: Settings) throws -> ModelSource {
-        guard let url = Models.locate(settings.model, settings: settings) else {
-            if let spec = settings.model {
-                if Models.isGGUF(Settings.expand(spec)), FileManager.default.fileExists(atPath: Settings.expand(spec)) {
-                    throw CLIError("\(spec) is a GGUF; `origami model add \(spec)` converts it once into the layout Origami runs.")
-                }
-                let why = missingModel(spec, settings: settings)
-                throw CLIError(why.prefix(1).uppercased() + why.dropFirst())
-            }
-            throw CLIError("No model found. Run `origami setup` to download \(Models.defaultRepo), or `origami setup --model <folder>`.")
+    /// The GGUF the settings name, for `serve`, `setup` and `verify`, or a clear next step.
+    static func modelFile(_ settings: Settings) throws -> URL {
+        func fail(_ why: String) -> CLIError { CLIError(why.prefix(1).uppercased() + why.dropFirst()) }
+        guard let spec = settings.model else {
+            throw CLIError("No model found. Run `origami setup` to download one, or name yours with `origami model add <file.gguf>`.")
         }
-        try requirePresent(url, settings: settings)
-        return try ModelSource(directory: url)
-    }
-    /// A registered model whose folder is gone says why (its drive not connected) rather than "No config.json".
-    static func requirePresent(_ url: URL, settings: Settings) throws {
-        guard !FileManager.default.fileExists(atPath: url.path), let spec = settings.model else { return }
-        let why = missingModel(spec, settings: settings)
-        throw CLIError(why.prefix(1).uppercased() + why.dropFirst())
+        if let why = ModelRegistry.entry(spec, settings: settings).flatMap(ModelRegistry.refusal) { throw CLIError(why) }
+        guard let url = FamilySetup.named(settings) else {
+            throw Models.locate(spec, settings: settings) == nil
+                ? fail(missingModel(spec, settings: settings)) : CLIError(Models.notGGUF(spec))
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { throw fail(missingModel(spec, settings: settings)) }
+        return url
     }
 
     // MARK: setup
 
-    /// `origami setup`: the first-time wizard (`Wizard`) for a person, `--yes` or `--answer`; the classic setup of one
-    /// model (`prepare`) for `--model`, `--store` and the dashboard's copy jobs.
+    /// `origami setup`: the first-time wizard (`Wizard`) for a person, `--yes` or `--answer`; the setup of one model
+    /// (`prepare`) for `--model`.
     static func setup(flags: [String: [String]], switches: Set<String>) async throws {
         if Wizard.applies(flags: flags, switches: switches) { return try await Wizard.run(flags: flags, switches: switches) }
-        try await prepare(flags: flags, switches: switches)
+        try prepare(flags: flags)
     }
 
-    /// Finds or downloads the model, measures the drives and builds the copies. `quiet`: the wizard has shown this Mac.
-    static func prepare(flags: [String: [String]], switches: Set<String>, quiet: Bool = false) async throws {
-        var settings = try Settings.load(flags: flags)
-        if let added = flags["store"] {
-            // Merged into the stores this config file lists (a --store flag alone would replace them), and tried first
-            // in this run: the dashboard's conversion passes the folder the user chose.
-            settings.stores = try Settings.load(flags: flags.filter { $0.key != "store" }).stores
-            let first = added.map(Settings.expand)
-            try settings.changeStores { stores in
-                for path in first where !stores.contains(where: { $0.path == path }) { stores.append(.init(path: path)) }
-            }
-            let stored = settings.stores
-            settings.stores = stored.filter { first.contains($0.path) } + stored.filter { !first.contains($0.path) }
-        }
-        if let gguf = FamilySetup.gguf(settings) {
-            // A GGUF given by path becomes the model, as a Qwen folder does: `status`, `doctor` and a service then use it;
-            // only once its setup succeeded, so a GGUF Origami refuses never replaces the default that worked.
-            try FamilySetup.setup(gguf, settings: settings)
-            if try Settings.readConfig(settings.configFile)["model"] as? String != gguf.path,
-                ModelRegistry.entry(settings.model, settings: settings) == nil
-            {
-                try Settings.write(["model": gguf.path], to: settings.configFile)
-            }
-            return
-        }
-        let yes = switches.contains("yes")
-        // The Mac first: one too small learns it before any download (README: 24 GB or more; 16 GB fits only an 8K context).
-        let host = try OrigamiHost.current()
-        if !quiet {
-            print("Mac     \(host.gpuName), \(ram(host.physicalMemory)) memory")
-            for note in host.notes { print("        \(note)") }
-        }
-        guard host.physicalMemory >= 16 << 30 else {
+    /// Checks the GGUF `--model` names, measures its drives and makes it the default.
+    static func prepare(flags: [String: [String]]) throws {
+        let settings = try Settings.load(flags: flags)
+        guard settings.model != nil else {
             throw CLIError(
-                "This Mac has \(ram(host.physicalMemory)) of memory; Origami needs 24 GB or more (16 GB runs only an 8K context).")
+                "No model set. In a terminal, `origami setup` asks which to download; without one, add --yes to take every default, "
+                    + "or name yours with --model <file.gguf>.")
         }
-        if host.physicalMemory < 24 << 30, !quiet {
-            print("        Not recommended: 24 GB or more is needed for more than an 8K context.")
+        let gguf = try modelFile(settings)
+        // A GGUF given by path becomes the model: `status`, `doctor` and a service then use it; only once its setup
+        // succeeded, so a GGUF Origami refuses never replaces the default that worked.
+        try FamilySetup.setup(gguf, settings: settings)
+        if try Settings.readConfig(settings.configFile)["model"] as? String != gguf.path,
+            ModelRegistry.entry(settings.model, settings: settings) == nil
+        {
+            try Settings.write(["model": gguf.path], to: settings.configFile)
         }
-        var url = Models.locate(settings.model, settings: settings)
-        if let url { try requirePresent(url, settings: settings) }
-        if url == nil {
-            let spec = settings.model
-            let repo = spec == nil ? Models.defaultRepo : (spec!.contains("/") && !"/~.".contains(spec!.first!) ? spec! : nil)
-            guard let repo else {
-                throw CLIError(
-                    "No model folder at \(spec!) (it needs config.json): pass a folder, an owner/name Hugging Face repo, or a name from `origami model list`"
-                )
-            }
-            // Another repo is checked before a byte is fetched (GGUF files, a model Origami does not run as it is).
-            if repo != Models.defaultRepo {
-                let report = try Models.checkRepo(repo)
-                guard report.verdict == .runs else {
-                    throw CLIError(
-                        "\(repo) is converted once before it runs: `origami model add \(repo)` does that, then `origami setup --model <its name>`."
-                    )
-                }
-            }
-            print(
-                "Origami needs the model weights\(repo == Models.defaultRepo ? " (about 104 GB)" : ""). None were found on this Mac.")
-            guard Terminal.confirm("Download \(repo) from Hugging Face to \(settings.modelsDir.path)?", yes: yes) else {
-                throw CLIError("No model. Pass --model <folder> if you already have it, or run `origami setup --yes` to download.")
-            }
-            url = try await Models.download(repo: repo, settings: settings)
-        }
-        let model = try ModelSource(directory: url!)
-        print(
-            "Model   \(model.displayName) (\(gigabytes(model.totalBytes)), \(model.quantization.rawValue))\n        \(model.directory.path)"
-        )
-        // A named model keeps its name (and the expert width it was added with); a found or downloaded folder becomes the default.
-        if settings.model != model.directory.path, ModelRegistry.entry(settings.model, settings: settings) == nil {
-            try Settings.write(["model": model.directory.path], to: settings.configFile)
-            settings.model = model.directory.path
-        }
-        if let note = settings.expertBitsNote { print("        \(note)") }
-        let resident = try OrigamiPlan.make(
-            model: model, host: host, context: settings.context, memoryLimit: settings.memoryLimit, expertMemory: settings.expertMemory,
-            promptCache: settings.promptCacheRoot
-        ).allResident
-        if model.ggufExperts != nil {
-            print("Stores  no packs: this model's experts are read from its GGUF as they are; packs are for MLX experts")
-            if Stores.plan(model: model, settings: settings, found: Stores.scan(model: model, settings: settings)).hotCopyFolder != nil {
-                print("Hot copy built while serving, after the first reply (see the dashboard's Health).")
-            }
-        } else if resident && !switches.contains("full-pack") {
-            print("Stores  not needed: this Mac keeps all \(OrigamiPlan.maximumSlots) experts in memory once they are read")
-        } else {
-            try prepareStores(
-                model: model, settings: settings, noPack: switches.contains("no-pack"), fullPack: switches.contains("full-pack"))
-        }
-        let storage = Stores.plan(model: model, settings: settings, found: Stores.scan(model: model, settings: settings))
-        let plan = try OrigamiPlan.make(
-            model: model, host: host, context: settings.context, memoryLimit: settings.memoryLimit, expertMemory: settings.expertMemory,
-            storage: storage, promptCache: settings.promptCacheRoot)
-        print(
-            "Memory  up to \(gigabytes(plan.memory.cap)) (now \(gigabytes(plan.memory.start)); leaves \(gigabytes(plan.memory.floor)) for other apps)"
-        )
-        let context = OrigamiPlan.contextPlan(
-            model: model, host: host, context: settings.context, memoryLimit: settings.memoryLimit, expertMemory: settings.expertMemory,
-            storage: storage, promptCache: settings.promptCacheRoot)
-        print(
-            "Context \(context.served) tokens " + (context.paged ? "kept in a file on disk" : "in memory")
-                + "; this Mac keeps up to \(context.inMemory / 1024)K in memory, more is paged to disk")
-        if let note = context.note { print("        \(note)") }
-        if !settings.promptsBesideData {
-            print(
-                "Prompts saved in \(settings.promptCacheRoot.path): \(Stores.driveName(settings.dataDir.path)) has no file ownership "
-                    + "(exFAT or FAT), so they could not be kept private or reused there")
-        }
-        print("\nReady. Start the server with `origami serve`, then point any OpenAI client at http://127.0.0.1:\(settings.port)/v1")
-    }
-
-    /// Builds what is missing: a pack on another drive (or on the model's drive with --full-pack),
-    /// further copies on other drives, and drive measurements for two-drive routing (the hot copy is built while serving).
-    /// Fails, once the rest is done, when a further copy could not be built for lack of room, saying how much (`noRoom`).
-    static func prepareStores(model: ModelSource, settings: Settings, noPack: Bool, fullPack: Bool) throws {
-        ModelLayout.use(model)
-        let modelDisk = Stores.volume(model.directory).disk
-        for store in settings.storeFolders {
-            // Creating the folder once from Terminal makes macOS ask for removable-volume access here,
-            // not later in a background server where nobody sees the prompt.
-            try? FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
-            StoreBuilder.removePartials(in: StoreHeader.modelFolder(store: store, model: model))  // an interrupted build's payloads
-        }
-        var found = Stores.scan(model: model, settings: settings)
-        for item in found { for problem in item.problems { print("Store   \(item.store.path): \(problem)") } }
-        let reserve: UInt64 = 10_000_000_000  // keep the drive usable
-        func limit(_ item: Stores.Found) -> UInt64 {
-            let free = item.volume.free > reserve ? item.volume.free - reserve : 0
-            let size = settings.stores.first { URL(fileURLWithPath: $0.path) == item.store }?.size
-            return min(free, size ?? .max)
-        }
-        // The smallest copy worth making (512 records) that its drive has no room for, said with the numbers.
-        var short: [String] = []
-        let least = StoreBuilder.mirrorBytes(records: 512, model)
-        func roomless(_ what: String, _ item: Stores.Found) -> Bool {
-            guard item.volume.free < least + reserve else { return false }
-            short.append(noRoom(what, need: least, keep: reserve, item: item, settings: settings))
-            return true
-        }
-        let packBytes = StoreBuilder.packBytes(model)
-        if !noPack, !found.contains(where: { $0.pack != nil && ($0.volume.disk != modelDisk || fullPack) }) {
-            let candidates = found.filter {
-                $0.volume.mounted && ($0.volume.disk != modelDisk || fullPack) && settings.holdsPacks($0.store)
-            }
-            if let target = candidates.first(where: { limit($0) >= packBytes }) {
-                print("Pack    building a full expert pack on \(target.volume.name) (\(gigabytes(packBytes)); one read per expert)")
-                try StoreBuilder.buildPack(model: model, folder: target.folder, progress: Terminal.steps("pack"))
-                found = Stores.scan(model: model, settings: settings)
-            } else if let target = candidates.first {
-                print(
-                    "Pack    not built: \(target.volume.name) has \(gigabytes(limit(target))) usable, the pack needs \(gigabytes(packBytes))"
-                )
-            }
-        }
-        let pack = found.first { $0.pack != nil }
-        // Once enough of this model's routing is counted (`RoutingProfile`), further copies hold its most missed experts.
-        let ranking = RoutingProfile.load(settings.routingFile(model))?.ranking()
-        let recordBytes = UInt64(model.expertRecordBytes)
-        // The hot copy is built while serving (`HotCopyKeeper`): further copies skip the experts it holds now.
-        let hotFolder = Stores.plan(model: model, settings: settings, found: found).hotCopyFolder
-        let hotKeys = Set(
-            hotFolder.flatMap { OrigamiEngine.HotCopy.open(folder: $0, identity: Stores.hotCopyIdentity(model))?.keys } ?? [])
-        if hotFolder != nil {
-            print("Hot copy built while serving, after the first reply (see the dashboard's Health).")
-        }
-        // Several drives: every other store in `stores` off the model's drive gets a copy, the whole pack where it
-        // fits, else the most-used experts after the hot copy's that fit; each read then goes to the least busy one.
-        var drives: Set<String> = [modelDisk]
-        for item in found where item.pack != nil || item.mirror != nil || item.further > 0 { drives.insert(item.volume.disk) }
-        if let hotFolder, !hotKeys.isEmpty { drives.insert(Stores.volume(hotFolder).disk) }
-        let listed = Set(settings.stores.map { URL(fileURLWithPath: $0.path, isDirectory: true) })
-        for item in found
-        where pack != nil && item.volume.mounted && listed.contains(item.store) && drives.insert(item.volume.disk).inserted {
-            if limit(item) >= packBytes {
-                print("Copy    building another full expert pack on \(item.volume.name) (\(gigabytes(packBytes))); reads use every drive")
-                try StoreBuilder.buildPack(model: model, folder: item.folder, progress: Terminal.steps("copy"))
-            } else {
-                let hot = hotKeys
-                let order = StoreBuilder.ranked(ranking, skipping: hot)
-                // A further copy is a hot-copy store (`copy/`), its records padded to 16 KiB as the hot copy's are.
-                let padded = (recordBytes + 16383) / 16384 * 16384
-                let records = min(order.count, Int(limit(item) / padded))
-                guard records >= 512 else {
-                    if !roomless("Copy on \(item.volume.name)", item) {
-                        print("Copy    skipped: \(item.volume.name) has too little room (\(gigabytes(limit(item))))")
-                    }
-                    continue
-                }
-                print(
-                    "Copy    copying the next \(records) most-used experts to \(item.volume.name) (\(gigabytes(UInt64(records) * padded))); reads use every drive"
-                )
-                // Read as the 3.0 builder read its mirror's: from the pack, every read digest-checked (a bad pack record
-                // is read from the checkpoint), each record then written with its CRC32.
-                let source = try PackStore(model: model, pack: pack?.folder, integrity: .sha256)
-                try source.enableConcurrentOriginalSpans(pool: SpanReadPool(threads: 16))
-                let step = Terminal.steps("copy")
-                var written: UInt64 = 0
-                _ = try OrigamiEngine.HotCopy.write(
-                    source: source, keys: Array(order.prefix(records)),
-                    folder: item.folder.appendingPathComponent(PackStore.furtherCopyFolder, isDirectory: true),
-                    identity: Stores.hotCopyIdentity(model),
-                    wrote: { bytes in
-                        written += UInt64(bytes)
-                        step(Int(written / padded), records)
-                    })
-            }
-        }
-        found = Stores.scan(model: model, settings: settings)
-        print("Drives  measuring the read speed of each drive holding the model or a copy…")
-        Calibrations.measure(settings: settings, model: model, found: found, force: true) { print("        \($0)") }
-        for item in found where item.pack != nil || item.mirror != nil || item.further > 0 {
-            let kinds = [
-                item.pack.map { _ in "pack" }, item.mirror.map { "copy (\($0.records.count) most-used experts)" },
-                item.further > 0 ? "copy (\(item.further) most-used experts)" : nil,
-            ].compactMap { $0 }
-            print("Store   \(item.store.path): \(kinds.joined(separator: ", "))")
-        }
-        if !short.isEmpty { throw CLIError(short.joined(separator: ". ")) }
-    }
-
-    /// Why `what` was not built on `item`'s drive: what it needs, what is kept free and what is free, and what copies an
-    /// earlier Origami version left there hold (this version never reads them; the dashboard's Models & Storage deletes them).
-    static func noRoom(_ what: String, need: UInt64, keep: UInt64, item: Stores.Found, settings: Settings) -> String {
-        let held = Storage.items(settings, found: ([], "setup does not search")).filter {
-            $0.earlier != nil && $0.readable && Stores.volume(URL(fileURLWithPath: $0.path)).disk == item.volume.disk
-        }.reduce(UInt64(0)) { $0 + $1.allocated }
-        let drive = item.volume.name == "internal drive" ? "the internal drive" : item.volume.name
-        return "\(what) not built: it needs \(gigabytes(need)) plus \(gigabytes(keep)) kept free, and \(drive) has "
-            + "\(gigabytes(item.volume.free)) free"
-            + (held > 0
-                ? "; \(gigabytes(held)) there is held by copies an earlier Origami version made, which this version does not "
-                    + "use: delete them in the dashboard's Models view" : "")
     }
 
     // MARK: serve
@@ -323,8 +99,8 @@ enum Commands {
                 [
                     "model", "context", "expert_bits", "memory_limit", "expert_memory", "hot_copy", "context_dir", "quality",
                     "reasoning_effort",
-                    "stores", "hot_copy_dir", "models_dirs", "listen", "lan_key", "sampling", "sampling_override",
-                    "memory_auto_measure", "prompt_cache_entries",
+                    "hot_copy_dir", "models_dirs", "listen", "lan_key", "sampling", "sampling_override",
+                    "prompt_cache_entries",
                 ] + SamplingDefaults.keys + Presets.advanced + advancedServer
             var stored: [String: Any?] = [:]
             for (key, text) in values.sorted(by: { $0.key < $1.key }) {
@@ -338,10 +114,10 @@ enum Commands {
                 }
                 // A relative path would resolve against the server's working folder (/ under launchd).
                 let folders =
-                    ["stores", "models_dirs"].contains(key)
+                    key == "models_dirs"
                     ? ((try? JSONDecoder().decode([String].self, from: Data(text.utf8)))
                         ?? text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
-                    : ["context_dir", "hot_copy_dir", "request_log", "speculation", "prompt_reader"].contains(key)
+                    : ["context_dir", "hot_copy_dir", "request_log", "prompt_reader"].contains(key)
                         && !["auto", "off"].contains(text)
                         ? [text] : []
                 if let relative = folders.first(where: { !$0.hasPrefix("/") && !$0.hasPrefix("~") }) {
@@ -380,7 +156,7 @@ enum Commands {
             do {
                 try modelSettings(&stored, target: target)
                 // What Origami left in the folders these named stays on the storage map.
-                if !Set(saved).isDisjoint(with: ["stores", "hot_copy_dir", "context_dir"]) { Storage.remember(settings) }
+                if !Set(saved).isDisjoint(with: ["hot_copy_dir", "context_dir"]) { Storage.remember(settings) }
                 // A level means what it says: knobs set alone before are reset with it.
                 if values["quality"] != nil { for knob in Settings.qualityKnobs { stored.updateValue(nil, forKey: knob) } }
                 stored.merge(settings.lanKeyFor(stored)) { $1 }
@@ -471,300 +247,20 @@ enum Commands {
                     + " If it cannot finish (a file it cannot write), delete \(ModelRefresh.journalURL(data: settings.dataDir).path) to give it up:"
                     + " the files keep their bytes; copies made for the files already rewritten are rebuilt")
         }
-        // A GLM or DeepSeek GGUF, given as a path or a registered name, runs on its family engine.
-        if let spec = settings.model {
-            let path =
-                Models.isGGUF(Settings.expand(spec))
-                ? Settings.expand(spec)
-                : (ModelRegistry.entry(spec, settings: settings)?["path"] as? String)
-                    ?? (Settings.expand(spec).lowercased().hasSuffix(".gguf") ? Settings.expand(spec) : nil)
-            if let path, path.lowercased().hasSuffix(".gguf"), !FileManager.default.fileExists(atPath: path) {
-                let why = missingModel(path, settings: settings)
-                throw CLIError(why.prefix(1).uppercased() + why.dropFirst())
-            }
-            if let path, Models.isGGUF(path), let family = ModelFamily.detect(gguf: try GGUFSource(URL(fileURLWithPath: path)).metadata),
-                family != .qwen
-            {
-                return try await serveFamily(settings: settings, flags: flags, gguf: URL(fileURLWithPath: path))
-            }
-        }
-        var opened = try model(settings)
-        // A slice of the idle refresh that a crash left half written, before anything reads the files.
-        if try IdleRefresh.recover(Refresh.weightFiles(opened)) { opened = try model(settings) }
-        let model = opened
-        let host = try OrigamiHost.current()
-        let events = EventLog()
-        let log: @Sendable (String) -> Void = { line in
-            let stamp = ISO8601DateFormatter().string(from: Date())
-            FileHandle.standardError.write(Data("\(stamp) origami: \(line)\n".utf8))
-            events.add(line)
-        }
-        let found = Stores.scan(model: model, settings: settings)
-        // Drives not measured yet (or stale) are measured now, before the server listens: never during a request.
-        Calibrations.measure(settings: settings, model: model, found: found, log: log)
-        let storage = Stores.plan(model: model, settings: settings, found: found)
-        log("model \(model.displayName) at \(model.directory.path)")
-        for item in found where !item.problems.isEmpty { log("store \(item.store.path) skipped: \(item.problems.joined(separator: "; "))") }
-        if let note = settings.expertBitsNote { log("warning: " + note) }
-        if let pack = storage.packFolder { log("pack \(pack.path)" + (storage.packSharesModelDrive ? " (same drive as the model)" : "")) }
-        if let hot = storage.hotCopyFolder { log("hot copy \(hot.path) (built and kept while serving)") }
-        for copy in storage.copyFolders { log("expert copy \(copy.path)") }
-        // What `origami tune` keeps its measurements under for this model and context, and what this Mac's memory taught.
-        let tuning = Tuning.State(
-            model: model.fingerprint, context: settings.context, gpu: host.gpuName,
-            drives: [model.directory, storage.packFolder, storage.hotCopyFolder].compactMap { $0 })
-        let history = Tuning.memoryHistory(settings)
-        // A measured memory limit (`origami tune --memory`): shown, and without memory_limit served with unless stale.
-        nonisolated(unsafe) let measuredMemory = Tuning.memoryAdvice(settings, key: tuning.key)
-        let automaticMemory = OrigamiPlan.automaticMemory(host: host)
-        let (memoryLimit, memoryStart) = Tuning.memoryStart(settings, advice: measuredMemory, automatic: automaticMemory)
-        log(Tuning.memoryLine(settings, advice: measuredMemory, automatic: automaticMemory))
-        // The tier serving `context`: in memory when this Mac has room, the file tier above (the plan's own choice).
-        let contextPlan = OrigamiPlan.contextPlan(
-            model: model, host: host, context: settings.context, memoryLimit: memoryLimit, expertMemory: settings.expertMemory,
-            storage: storage, promptCache: settings.promptCacheRoot)
-        if let note = contextPlan.note { log(note) }
-        if let note = ExpertVariant.note(model) {
-            log("experts: \(note)")
-            if let line = ExpertVariant.seedCounts(settings.model, settings: settings) { log(line) }
-        } else if storage.packFolder == nil && storage.hotCopyFolder == nil {
-            log("no expert copies: reading the checkpoint directly (run `origami setup` for faster reads)")
-        }
-        if storage.packFolder != nil && !storage.packSharesModelDrive && storage.calibration == nil {
-            log("drive speeds not measured yet; reads split evenly between the drives until they are")
-        }
-
-        let context = contextPlan.tier
-        var http = LocalHTTPConfiguration()  // buffers sized for the tier; requests are held to the user's context
-        http.port = UInt16(settings.port)
-        http.applyContextLimits(context)
-        http.model = ModelFront.listedID(settings)
-        http.log = log
-        http.apiKey = settings.apiKey
-        http.lan = settings.listenLAN
-        if let effort = settings.reasoningEffort { http.defaults.reasoningEffort = effort }
-        http.defaults.maxThinkingTokens = settings.maxThinkingTokens
-        http.defaults.recommendedSampling = SamplingDefaults.recommended(
-            folder: model.directory, gguf: model.ggufExperts?.files.first?.path)
-        http.defaults.sampling = settings.sampling(http.defaults.recommendedSampling)
-        http.defaults.samplingOverride = settings.samplingOverride
-        // The server's buffers are counted in the engine plan; this ledger only bounds them.
-        let source = StatusSource(settings: settings, model: model, host: host, found: found, storage: storage, events: events)
-        http.observationTags = try observationTags(settings, version: version, identity: model.fingerprint, context: context)
-        http.statusReport = {
-            var report = source.report()
-            guard let loaded = source.loadedRuntime else { return report }
-            if let memory = report["memory"] as? [String: Any] {
-                report["memory"] = memory.merging(Self.cutReport(loaded.governor, usable: memory["budget_bytes"] as? UInt64)) { $1 }
-            }
-            report["tuning"] = tuning.report
-            report["memory_learned"] = history.summary(
-                cap: loaded.plan.memory.cap, minimum: loaded.plan.memory.minimum,
-                advice: measuredMemory ?? loaded.governor.limitAdvice
-            ).merging([
-                // As a memory_limit (`tune --memory` tries it), not the owners' budget the governor keeps.
-                "minimum_bytes": loaded.plan.minimumLimit,
-                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: automaticMemory),
-                "auto_measure": Tuning.autoMeasureLine(settings) ?? NSNull(),
-            ]) { $1 }
-            report["memory_pressure_cuts"] = loaded.governor.pressureCuts
-            report["memory_pressure_cut_to"] = loaded.governor.lowestPressureCut ?? NSNull()
-            report["memory_budget_deficit_gb_seconds"] = loaded.governor.budgetDeficitGBSeconds()
-            report["disk_budget"] = DiskBudget.shared.report
-            return report
-        }
-        http.actions["/v1/memory/learned"] = { _ in
-            history.reset()
-            return ["reset": true]
-        }
-        http.planReport = { try source.preview($0) }
-        let hotReads = ReadsSince()
-        let review = DriveReview()
-        let driveReads = DriveReadLog(data: settings.dataDir)
-        http.requestTags = { seconds in
-            // Serving's reads against each measured drive: the model's, a pack's and every copy place (`DriveReview`).
-            if let backend = source.loadedRuntime?.backend {
-                review.qwen(
-                    settings, backend: backend, model: model.directory, pack: storage.packFolder, online: storage.calibration != nil,
-                    log: log)
-            }
-            StatusSource.recordReads(
-                driveReads, model: storage.packFolder == nil ? model.directory : nil, reads: source.loadedRuntime?.backend.modelDriveReads,
-                keeper: source.keeper)
-            return [
-                "hot_copy": hotReads.moved(source.loadedRuntime?.backend.storeReads.hot ?? 0),
-                "prompt_restore": source.loadedRuntime?.backend.promptCache?.takeRestore() ?? NSNull(),
-                "memory_budget_deficit_gb_seconds": source.loadedRuntime?.governor.budgetDeficitGBSeconds(last: seconds) ?? 0,
-            ]
-        }
-        // The Experts card: a drive or size saved (also from a front that forwarded it) and applied at once.
-        http.hotCopy = { body in
-            guard let keeper = source.keeper else { throw ServingFailure("This model has no hot copy", status: 404) }
-            // GGUF experts: their file's drive is refused, as a family model's is (no copy is built there).
-            _ = try HotCopy.save(
-                body, settings: (try? Settings.load(flags: flags)) ?? settings,
-                model: model.ggufExperts == nil ? nil : model.expertsLocation, qwen: true)
-            var fresh = (try? Settings.load(flags: flags)) ?? settings
-            // A place added, removed or moved takes a restart (one keeper per place); a size changes at once.
-            let restart = HotCopy.restartNeeded(fresh, started: settings)
-            if restart { fresh.hotCopyMore = settings.hotCopyMore }
-            keeper.trigger(places: HotCopy.qwenPlaces(fresh, model: model), force: body["build"] as? Bool == true)
-            if body["keep_when_idle"] != nil {
-                HotCopy.shareDrives(fresh, flags: flags, identity: Stores.hotCopyIdentity(model), keeper: keeper)
-            }
-            let rows = source.hotRows(fresh)
-            return ["hot_copy": rows.first ?? NSNull(), "hot_copies": rows, "restart": restart]
-        }
-        http.configWriter = configWriter(settings)
-        let deferred = DeferredBackend(version: version, context: min(settings.context, context))
-        if let note = settings.qualityNote { log(note) }
-        // Forgiving: a stored level this model does not offer serves as its nearest offered one.
-        http.defaults.quality = settings.quality.offered(by: .qwen)
-        if settings.quality.name != "custom", !QualityDial.offered(.qwen).contains(settings.quality.name) {
-            log(
-                "quality \(settings.quality.name) is not offered by \(ModelFamily.qwen.displayName); serving \(settings.quality.name(.qwen))"
-            )
-        }
-        let sticky = StickyQuality(file: settings.dataDir.appendingPathComponent("fast-mode.json"))
-        http.stickyQuality = { sticky.level($0) }
-        http.prompts = ChatCommands.prompts(keeper: { source.loadedRuntime.map(RuntimeKeeper.init) })
-        if settings.commands {
-            http.commands = ChatCommands.handler(
-                report: { source.report() }, serving: { deferred.status() },
-                keeper: { source.loadedRuntime.map(RuntimeKeeper.init) }, sticky: sticky, defaultQuality: http.defaults.quality,
-                family: .qwen)
-        }
-        http.defaults.commands = settings.commands
-        http.defaults.statusMessages = settings.statusMessages
-        if let folder = settings.requestLog {
-            let recorder = try RequestRecorder(folder: folder)
-            let experts = ExpertVariant.note(model)
-            http.recordRequest = { row, units in recorder.record(experts.map { row.merging(["experts": $0]) { $1 } } ?? row, units: units) }
-            http.recordRequestTextUnits = settings.requestTexts
-            log("request records in \(folder.path)")
-        }
-        http.shorten = shortening(settings, log: log) {
-            source.loadedRuntime.map { loaded in .init(ledger: loaded.ledger, trim: { loaded.backend.trimToMemoryBudget() }) }
-        }
-        let httpLedger = try MemoryLedger(ceiling: http.admittedBytes + 2, transientMargin: 1, availableFloor: 1)
-        let server = try LocalHTTPServer(configuration: http, backend: deferred, ledger: httpLedger)
-        do { try server.start() } catch {
-            throw CLIError("Cannot listen on 127.0.0.1:\(settings.port) (\(error)); is another server using it? Pick one with --port.")
-        }
-        log("listening on http://127.0.0.1:\(server.boundPort ?? 0) — loading the model")
-
-        let started = Date()
-        let loader = Task.detached { () -> OrigamiRuntime.Loaded? in
-            do {
-                let loaded = try await OrigamiRuntime.load(
-                    model: model, host: host, storage: storage, context: settings.context,
-                    memoryLimit: memoryLimit, expertMemory: settings.expertMemory, tier: context, inMemory: !contextPlan.paged,
-                    allowFast: settings.allowFast,
-                    promptCacheRoot: settings.promptCacheRoot.appendingPathComponent(
-                        "\(model.fingerprint.prefix(12))-\(context)", isDirectory: true),
-                    version: version, routingFile: settings.routingFile(model),
-                    mtpWeights: settings.mtpWeights, promptCacheEntries: settings.promptCacheEntries,
-                    gpuKeepAlive: settings.gpuKeepAlive,
-                    memoryHistory: history, keepsMemory: settings.memoryLimit == nil,
-                    memoryStart: memoryStart, stage: { deferred.stage = $0 }, log: log)
-                // Names this build in its saved prompts' folder, as the family engines' do: `origami cache` and the
-                // storage map tell this build's folder from another build's by it (`SavedPrompts.whyUnreadable`).
-                FamilySetup.markEpoch(
-                    loaded.promptCache.root, model: ModelFront.listedID(settings), key: model.fingerprint, context: context)
-                // The hot copy: attached now when one is finished, then built, grown and attached between replies.
-                source.keeper = try? HotCopy.qwenKeeper(
-                    settings, model: model, pack: storage.packFolder, backend: loaded.backend, event: log)
-                if let keeper = source.keeper {
-                    HotCopy.shareDrives(settings, flags: flags, identity: Stores.hotCopyIdentity(model), keeper: keeper)
-                }
-                deferred.ready(loaded.backend)
-                source.loaded(loaded)
-                // Not while a packed store is read instead of the model's files.
-                source.idleRefresh = IdleRefresh.start(
-                    enabled: settings.idleRefresh && storage.packFolder == nil, files: Refresh.expertFiles(model), folder: model.directory,
-                    data: settings.dataDir, known: Refresh.published,
-                    host: .init(
-                        idle: { [weak backend = loaded.backend, weak source] in
-                            backend?.hotCopyIdle == true && source?.keeper?.keepers.contains { $0.building } != true
-                        }, whileIdle: { [weak backend = loaded.backend] work in try backend?.withIdleHotCopy(work) ?? false },
-                        rewritten: { [weak backend = loaded.backend] in
-                            backend?.modelDriveReads.restart()
-                            Refresh.forgetSpeed(model.directory, settings: settings)
-                        }), event: log)
-                let memory = loaded.plan.memory
-                let served = min(settings.context, context)
-                log(
-                    String(
-                        format: "ready in %.0f s: %@ context, memory %@ now (up to %@), %@", Date().timeIntervalSince(started),
-                        served % 1024 == 0 ? "\(served / 1024)K" : "\(served)-token",
-                        gigabytes(min(memory.start, loaded.governor.target)), gigabytes(memory.cap),
-                        settings.allowFast
-                            ? "quality \(settings.display("quality")) unless a request chooses another" : "exact only (allow_fast false)"))
-                return loaded
-            } catch {
-                log("the model failed to load: \(error)")
-                deferred.failed(String(describing: error))
-                return nil
-            }
-        }
-        let previousINT = signal(SIGINT, SIG_IGN)
-        let previousTERM = signal(SIGTERM, SIG_IGN)
-        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
-        let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-        // A second Ctrl-C quits at once, without waiting for a request or a long save.
-        interrupt.setEventHandler {
-            if server.isStopped {
-                log("second Ctrl-C: quitting without waiting; a save in progress is lost")
-                exit(130)
-            }
-            server.stop()
-        }
-        terminate.setEventHandler { server.stop() }
-        interrupt.resume()
-        terminate.resume()
-        defer {
-            interrupt.cancel()
-            terminate.cancel()
-            signal(SIGINT, previousINT)
-            signal(SIGTERM, previousTERM)
-        }
-        while !server.isStopped {
-            // The saved prompts' canary, written while idle once something is saved (`PromptCache.canaryWhenIdle`), else at the stop.
-            if let backend = deferred.backend, let cache = backend.promptCache {
-                cache.canaryWhenIdle(idle: backend.hotCopyIdle, blocked: source.keeper?.keepers.contains { $0.building } == true) {
-                    try backend.canary(yielding: true)
-                }
-            }
-            try await Task.sleep(for: .milliseconds(200))
-        }
-        log("stopping (finishing prompt-cache saves; Ctrl-C again quits at once)")
-        let joined = server.stopAndJoin()
-        if !joined { log("request cleanup or metrics persistence was still pending after 30 s; finishing the saves already queued") }
-        let loaded = await loader.value
-        do { try loaded?.backend.drainSaves() }  // prompt-cache saves still being written
-        catch { log("a prompt-cache save did not finish: \(error)") }
-        if let backend = loaded?.backend { backend.promptCache?.canaryAtStop { try backend.canary() } }
-        loaded?.backend.flushRouting()
-        source.keeper?.stop(waiting: 3)
-        source.idleRefresh?.stop(waiting: 3)
-        withExtendedLifetime(loaded) {}
-        if !joined { throw CLIError("Request cleanup or metrics persistence was still pending at shutdown") }
+        try await serveFamily(settings: settings, flags: flags, gguf: modelFile(settings))
     }
 
-    /// `serve` for a GLM-5.3-Flash or DeepSeek-V4.1-Flash GGUF: the family engine reads the file as stored (dense
-    /// weights resident, routed experts read on demand into the expert memory); the tokenizer and chat template
-    /// come from the GGUF.
-    /// The epoch of a family model's saved prompts (`PromptCache`): the engine's arithmetic digest (`PromptCanary.epoch`;
-    /// `arithmetic`, for an earlier one),
-    /// the hot copy's identity (the GGUF's key and the expert representation), a resident pack's, the GGUF's tensor table
+    /// The epoch of a family model's saved prompts (`PromptCache`): the engine's arithmetic digest (`PromptCanary.epoch`),
+    /// the hot copy's identity (the GGUF's key and the expert representation), the GGUF's tensor table
     /// and the context.
     static func familyEpoch(
-        _ gguf: GGUFSource, identity: String, context: Int, halfState: Bool, arithmetic: String = ArithmeticDigest.family.value
+        _ gguf: GGUFSource, identity: String, context: Int, halfState: Bool
     ) throws -> String {
         let table = gguf.tensors.values.sorted { $0.name < $1.name }.map { "\($0.name):\($0.type):\($0.file):\($0.offset):\($0.length)" }
             .joined(separator: ",")
         // Half and f32 per-position states never share a folder (their saves differ in size and bits).
-        return PromptCanary.epoch(identity + table + "\(context)" + (halfState ? "|state-f16" : ""), arithmetic: arithmetic)
+        return PromptCanary.epoch(
+            identity + table + "\(context)" + (halfState ? "|state-f16" : ""), arithmetic: ArithmeticDigest.family.value)
     }
 
     /// `LocalHTTPConfiguration.shorten` for `prompt_reader`, or nil when it is off. Its tokenizer loads beside the model, so
@@ -810,6 +306,8 @@ enum Commands {
         }
     }
 
+    /// Serves one GGUF: the engine reads the file as stored (dense weights resident, routed experts read on demand into the
+    /// expert memory); the tokenizer and chat template come from the GGUF.
     static func serveFamily(settings: Settings, flags: [String: [String]], gguf url: URL) async throws {
         let initialSwapouts = swapoutBytes()
         let events = EventLog()
@@ -863,7 +361,10 @@ enum Commands {
         let (memoryLimit, memoryStart) = Tuning.memoryStart(settings, advice: measuredMemory, automatic: automatic)
         log(Tuning.memoryLine(settings, advice: measuredMemory, automatic: automatic))
         let ceiling = min(memoryLimit ?? automatic, OrigamiPlan.memoryCeiling(host: host))
-        let floor = physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
+        let floor =
+            memoryLimit == nil
+            ? WiredMemoryPolicy.automaticFloor(physicalMemoryBytes: physical)
+            : physical - WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: physical)
         let ledger = try MemoryLedger(
             ceiling: ceiling, transientMargin: 1, availableFloor: floor,
             budgetMode: memoryLimit == nil ? .automatic : .explicit)
@@ -946,10 +447,14 @@ enum Commands {
         backend.log = log
         backend.event = event
         backend.usesFile = usesFile
-        if let vision = geometry.family == .deepseek
-            ? DeepSeekVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden)
-            : geometry.family == .nemochonk ? NemoChonkVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden) : nil
-        {
+        let projector: GGUFSource? =
+            switch geometry.family {
+            case .qwen: QwenVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden)
+            case .deepseek: DeepSeekVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden)
+            case .nemochonk: NemoChonkVisionEncoder.find(beside: gguf.folder, hidden: geometry.hidden)
+            default: nil
+            }
+        if let vision = projector {
             backend.vision = vision
             log("images: read through \(vision.url(vision.files[0]).path)")
         }
@@ -981,21 +486,17 @@ enum Commands {
             ledger.setUsable(memoryStart)
             runner.fitExperts()
         }
-        // Saved prompts in Qwen's prompt cache, one folder per epoch: the engine's arithmetic (shared by the builds whose
+        // Saved prompts, one folder per epoch: the engine's arithmetic (shared by the builds whose
         // canary matches, `PromptCanary`), the GGUF (its tokenizer and template included), the effective expert
         // representation and the context. The support files written from the GGUF at each start do not enter it.
         let keyed = try familyEpoch(gguf, identity: identity, context: context, halfState: halfState)
         let root = settings.promptCacheRoot.appendingPathComponent(String(keyed.prefix(16)), isDirectory: true)
-        // Saves 3.1.8.3 keyed on its single digest are this engine's while its files are unchanged since (`PromptCanary.adopt`).
-        let earlier = try [ArithmeticDigest.family.before].compactMap { $0 }.map {
-            (epoch: try familyEpoch(gguf, identity: identity, context: context, halfState: halfState, arithmetic: $0), model: "")
-        }
-        let epoch = PromptCanary.adopt(root, epoch: keyed, model: "", arithmetic: ArithmeticDigest.family.value, from: earlier).epoch
+        let epoch = PromptCanary.adopt(root, epoch: keyed, model: "", arithmetic: ArithmeticDigest.family.value, from: []).epoch
         let cacheLedger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)
         let cache = try PromptCache(
             root: root, epoch: epoch,
             entries: PromptCache.regularEntries(context: context, entries: settings.promptCacheEntries),
-            // The slots' Qwen checkpoints are never written here; the smallest store holds the folders.
+            // Not used any more; the initialiser still takes them.
             entryBytes: PromptCache.entryDiskBytes(context: 8192) * 2, ledger: cacheLedger, capacity: 8192,
             // Sibling epoch folders are any family model's: only this key's and context's are its other builds.
             sameModel: { folder in
@@ -1058,7 +559,7 @@ enum Commands {
         http.family = geometry.family
         http.observationTags = try observationTags(settings, version: version, identity: identity, context: context)
         http.configWriter = configWriter(settings)
-        // `/v1/status` and `/v1/plan` as Qwen's server answers them, with where the experts are read from (`experts_from`).
+        // `/v1/status` and `/v1/plan`, with where the experts are read from (`experts_from`).
         let status = FamilyStatus(
             settings: settings, model: model, backend: backend, url: url, gguf: gguf, geometry: geometry, keeper: keeper,
             events: events)
@@ -1096,8 +597,7 @@ enum Commands {
             report["memory_learned"] = history.summary(
                 cap: ceiling, minimum: leastBytes, advice: measuredMemory ?? governor?.limitAdvice
             ).merging([
-                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: automatic),
-                "auto_measure": Tuning.autoMeasureLine(settings) ?? NSNull(),
+                "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: automatic)
             ]) { $1 }
             report["memory_pressure_cuts"] = governor?.pressureCuts ?? 0
             report["memory_pressure_cut_to"] = governor?.lowestPressureCut ?? NSNull()
@@ -1147,7 +647,7 @@ enum Commands {
                 "quality \(settings.quality.name) is not offered by \(geometry.family.displayName); serving \(settings.quality.name(geometry.family))"
             )
         }
-        http.defaults.recommendedSampling = SamplingDefaults.recommended(gguf.metadata, splitModes: false)
+        http.defaults.recommendedSampling = SamplingDefaults.recommended(gguf.metadata, splitModes: geometry.family == .qwen)
         http.defaults.sampling = settings.sampling(http.defaults.recommendedSampling)
         http.defaults.samplingOverride = settings.samplingOverride
         let sticky = StickyQuality(file: settings.dataDir.appendingPathComponent("fast-mode.json"))
@@ -1206,26 +706,31 @@ enum Commands {
         withExtendedLifetime((model, governor)) {}
     }
 
-    /// `model add` for a family engine's model: nil when `url` is not GLM or DeepSeek. A GGUF is checked (headers
-    /// only) and registered as stored; a GLM safetensors checkpoint is converted once into a GGUF in `folder` (`--to`, else the models folder),
-    /// its experts in Q2_K (`--expert-bits 2`, the default) or Q4_K (`--expert-bits 4`).
+    /// The entry of `model add`. A GGUF is checked (headers only) and registered as stored; a GLM safetensors checkpoint is
+    /// converted once into a GGUF in `folder` (`--to`, else the models folder), its experts in Q2_K (`--expert-bits 2`, the
+    /// default) or Q4_K (`--expert-bits 4`); any other folder is refused.
     static func addFamilyModel(
         _ url: URL, gguf: Bool, name given: String?, derived: (String) throws -> String, into folder: URL,
         flags: [String: [String]], yes: Bool, lossy: Bool, taken: (_ name: String, _ path: String) throws -> Void
-    ) throws -> [String: Any]? {
+    ) throws -> [String: Any] {
+        let report = try ModelCompatibility.check(local: url)
+        if flags["expert-bits"] != nil, gguf || report.family != .glm {
+            throw CLIError("--expert-bits is for converting a GLM-5.3-Flash checkpoint; otherwise it " + Settings.expertBitsRetired)
+        }
+
         if gguf {
-            let source = try GGUFSource(url)
-            guard let family = ModelFamily.detect(gguf: source.metadata), family != .qwen else { return nil }
-            let report = ModelCompatibility.check(gguf: source, source: url.path)
-            guard report.verdict == .runs else { throw CLIError("Origami cannot run \(url.lastPathComponent): \(report.reason)") }
+            guard report.verdict == .runs, let family = report.family else {
+                throw CLIError("Origami cannot run \(url.lastPathComponent): \(report.reason)")
+            }
             let name = try given ?? derived(GGUFSource.modelPrefix(url.lastPathComponent).replacingOccurrences(of: ".gguf", with: ""))
             try taken(name, url.path)
             return ["name": name, "path": url.path, "family": family.rawValue, "added": ISO8601DateFormatter().string(from: Date())]
         }
-        let config = (try? Data(contentsOf: url.appendingPathComponent("config.json"))).flatMap {
-            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        guard let family = report.family, family != .qwen else {
+            throw CLIError(
+                report.family == .qwen
+                    ? Models.notGGUF(url.lastPathComponent) : "Origami cannot run \(url.lastPathComponent): \(report.reason)")
         }
-        guard let config, let family = ModelFamily.detect(config: config), family != .qwen else { return nil }
         guard family == .glm else {
             throw CLIError(
                 "Origami converts GLM-5.3-Flash checkpoints; for \(family.displayName) use a GGUF (`origami inspect --family` shows which run)"
@@ -1243,7 +748,7 @@ enum Commands {
             "\(url.lastPathComponent) is \(family.displayName). Origami converts it once into a GGUF with \(GGUFQuant.name(type)) experts and Q8_0 dense "
                 + "matrices: \(gigabytes(UInt64(converter.outputBytes))) in \(target.path). The source is only read.")
         var agreed = false
-        if let line = (try? ModelCompatibility.check(local: url)).flatMap(ModelCompatibility.lossLine) {
+        if let line = ModelCompatibility.lossLine(report) {
             print(line)
             guard Terminal.confirm("Convert it with this loss?", yes: lossy, flag: "--lossy") else {
                 throw CLIError("Not added: \(url.lastPathComponent) was not converted (the conversion is lossy; pass --lossy to accept).")
@@ -1336,7 +841,8 @@ enum Commands {
                         ? "macOS has not taken memory back since the model loaded"
                         : "macOS took memory back \(cuts) time\(cuts == 1 ? "" : "s") since the model loaded")
                     + ((cut?["reason"] as? String).map {
-                        ", the last at \(since.map { AutoMeasure.shown($0) } ?? "?") because " + SlowReason.cutWhy($0)
+                        ", the last at \(since.map { $0.formatted(date: Calendar.current.isDateInToday($0) ? .omitted : .abbreviated, time: .shortened) } ?? "?") because "
+                            + SlowReason.cutWhy($0)
                     } ?? ""))
         }
         let from = live["experts_from"] as? [String: Any] ?? [:]
@@ -1397,7 +903,7 @@ enum Commands {
         report.merge(Tuning.reportFields(settings)) { $1 }
         let history = Tuning.memoryHistory(settings)
         // shortcut: without a loaded model the limit's margin over its budget is unknown, so this suggestion can be up to
-        // that margin (Qwen: 1 GB) lower than the server's; pass the plan's budget cap if that ever matters.
+        // that margin lower than the server's; pass the plan's budget cap if that ever matters.
         // The entry the running server looks up (its tuning key, which a move or refresh changes); with no server, the
         // newest for the configured model and context.
         let live = DashboardState.status(port: UInt16(clamping: settings.port), key: settings.apiKey)
@@ -1405,15 +911,12 @@ enum Commands {
         let measured = Tuning.memoryAdvice(settings, key: running)
         let host = try? OrigamiHost.current()
         let line = Tuning.memoryLine(settings, advice: measured, automatic: host.map(OrigamiPlan.automaticMemory(host:)))
-        // The loaded model's own line when a server answers (it may not be the configured model).
-        let auto = (live["memory_learned"] as? [String: Any])?["auto_measure"] as? String ?? Tuning.autoMeasureLine(settings)
         let learned = history.summary(
             cap: .max, minimum: 0,
             advice: measured ?? settings.memoryLimit.flatMap { history.limitAdvice(limit: $0, cap: $0, minimum: 0) }
-        ).merging(["in_force": line, "auto_measure": auto ?? NSNull()]) { $1 }
+        ).merging(["in_force": line]) { $1 }
         report["memory_learned"] = learned
         var lines = ["Memory    " + line.dropFirst("memory: ".count)]
-        if let auto { lines.append("Memory    " + auto.dropFirst("memory: ".count)) }
         let now = liveLines(live)
         lines += now.map { "Live      " + $0 }
         if !now.isEmpty { report["live"] = now }
@@ -1466,7 +969,7 @@ enum Commands {
             }
             return (lines, report)
         }
-        // A GLM or DeepSeek GGUF: its rows as `doctor` gives them (`FamilySetup.rows`).
+        // A GGUF: its rows as `doctor` gives them (`FamilySetup.rows`).
         if let family = FamilySetup.named(settings) {
             let (rows, fields) = FamilySetup.rows(family, settings: settings, host: host)
             for row in rows {
@@ -1477,149 +980,27 @@ enum Commands {
             report.merge(fields) { $1 }
             return finish()
         }
-        guard let url = Models.locate(settings.model, settings: settings) else {
-            let added = ((try? ModelRegistry.entries(settings)) ?? []).compactMap { $0["name"] as? String }
+        let added = ((try? ModelRegistry.entries(settings)) ?? []).compactMap { $0["name"] as? String }
+        if settings.model == nil, !added.isEmpty {
             lines.append(
-                "Model     "
-                    + (settings.model.map { missingModel($0, settings: settings) }
-                        ?? (added.isEmpty
-                            ? "none found: run `origami setup` (it can download the model)"
-                            : "no default model; added: \(added.joined(separator: ", ")) (pass --model <name>, or `origami model default <name>`)"))
+                "Model     no default model; added: \(added.joined(separator: ", ")) (pass --model <name>, or `origami model default <name>`)"
             )
-            return (lines, report)
-        }
-        let model: ModelSource
-        do { model = try ModelSource(directory: url) } catch {
-            lines.append("Model     \(url.path): \(error)")
-            return (lines, report)
-        }
-        // A low-bit variant: the base's files and its experts file, each with its size and the file's drive.
-        let expertsPaths = model.ggufExperts?.files.map(\.path) ?? []
-        let expertsFile = ExpertVariant.filesSummary(expertsPaths)
-        lines.append(
-            "Model     \(model.displayName) (\(model.quantization.rawValue), \(gigabytes(model.totalBytes))"
-                + (expertsFile.map { " + \(gigabytes($0.bytes)) low-bit experts file" } ?? "") + ")")
-        lines.append("          \(model.directory.path)")
-        if let expertsFile { lines.append("          experts file: \(expertsFile.text)") }
-        report["model"] = [
-            "path": model.directory.path, "name": model.displayName, "fingerprint": model.fingerprint,
-            "quantization": model.quantization.rawValue, "experts": ExpertVariant.note(model).map { $0 as Any } ?? NSNull(),
-            "bytes": model.totalBytes,
-            "experts_file": expertsFile.map { ["paths": expertsPaths, "drive": $0.drive, "bytes": $0.bytes] as Any } ?? NSNull(),
-        ]
-        if let note = ExpertVariant.note(model) { lines.append("          " + note) }
-        let found = Stores.scan(model: model, settings: settings)
-        let storage = Stores.plan(model: model, settings: settings, found: found)
-        var stores: [[String: Any]] = []
-        for item in found {
-            var contents: [String] = []
-            let copy = storage.copyFolders.contains(item.folder)
-            if item.pack != nil { contents.append(item.folder == storage.packFolder || copy ? "pack (in use)" : "pack") }
-            if let mirror = item.mirror {
-                contents.append(
-                    item.folder == Stores.legacyMirror(model: model, settings: settings, found: found)?.folder && settings.hotCopy != 0
-                        ? "offline mirror of an earlier version (\(mirror.records.count) experts; not read, removed when the hot copy is built)"
-                        : "copy (\(copy ? "in use, " : "")\(mirror.records.count) most-used experts)")
-            }
-            if item.further > 0 { contents.append("copy (\(copy ? "in use, " : "")\(item.further) most-used experts)") }
-            contents += [Stores.hotCopyHeld(item, model: model)].compactMap { $0 } + item.problems
-            lines.append(
-                "Store     \(item.store.path) on \(item.volume.name), \(gigabytes(item.volume.free)) free: \(contents.isEmpty ? "empty" : contents.joined(separator: ", "))"
-            )
-            stores.append(["path": item.store.path, "volume": item.volume.name, "free": item.volume.free, "contents": contents])
-        }
-        report["stores"] = stores
-        let routing =
-            storage.packFolder == nil || storage.packSharesModelDrive
-            ? Stores.reads(storage)
-            : (Stores.reads(storage)
-                + (storage.calibration.map {
-                    String(
-                        format: " (measured: model drive %.1f GB/s, pack drive %.1f GB/s)", $0.atFourReaders.model / 1e9,
-                        $0.atFourReaders.pack / 1e9)
-                }
-                    ?? " (not measured yet: split evenly; measured at the next start)"))
-        lines.append("Reads     \(routing)")
-        if let folder = storage.hotCopyFolder {
-            let copy = OrigamiEngine.HotCopy.open(folder: folder, identity: Stores.hotCopyIdentity(model))
-            lines.append(
-                "Hot copy  "
-                    + (copy.map { "\($0.keys.count) experts (\(gigabytes($0.heldBytes))) in \(folder.path)" }
-                        ?? "not built yet: the server builds it in \(folder.path) after the first reply"))
-            report["hot_copy"] = ["path": folder.path, "records": copy?.keys.count ?? 0, "bytes": copy?.bytes ?? 0]
-            // The usage curve from the saved routing counts, ranked as the server's keeper ranks them.
-            if let counts = RoutingProfile.load(settings.routingFile(model))?.hotCopyCounts, !counts.uses.isEmpty {
-                let curve = HotCopyCurve(
-                    uses: counts.uses, order: RoutingProfile.hotCopyChoice(counts, budget: .max, record: model.expertRecordBytes),
-                    size: { UInt64(((model.hotCopyRecordBytes($0) ?? 0) + 16383) / 16384 * 16384) })
-                let sizes = HotCopyCurve.quoted(copy: UInt64(copy?.bytes ?? 0))
-                let shares = sizes.map { ["bytes": $0, "share": curve.coverage($0)] as [String: Any] }
-                lines.append(
-                    "          a copy of "
-                        + sizes.map { "\(gigabytes($0)) would cover \(Int((curve.coverage($0) * 100).rounded()))%" }.joined(separator: ", ")
-                        + " of expert uses counted")
-                report["hot_copy_coverage"] = shares
-            }
-        }
-        // Whose routing ranks the hot copy and further copies: this model's own counts once enough are counted.
-        let counted = RoutingProfile.load(settings.routingFile(model))?.tokens ?? 0
-        lines.append(
-            "Ranking   "
-                + (counted >= RoutingProfile.minimumTokens
-                    ? "the hot copy holds the experts this model used most (\(counted) tokens counted)"
-                    : "the hot copy holds a built-in list of experts until this model has \(RoutingProfile.minimumTokens) tokens counted (\(counted) so far)")
-        )
-        report["routing_tokens"] = counted
-        let plan: OrigamiPlan?
-        do {
-            plan = try host.map {
-                try OrigamiPlan.make(
-                    model: model, host: $0, context: settings.context, memoryLimit: settings.memoryLimit,
-                    expertMemory: settings.expertMemory,
-                    storage: storage, promptCache: settings.promptCacheRoot, footprintNow: loadedFootprint(live))
-            }
-        } catch {
-            plan = nil
-            lines.append("Memory    cannot plan: \(error)")
-        }
-        if let host, let plan {
-            let experts = plan.configuration.experts
-            lines.append(
-                "Memory    up to \(gigabytes(plan.memory.cap)), \(gigabytes(plan.memory.start)) if started now; keeps \(gigabytes(plan.memory.floor)) free for other apps"
-            )
-            lines.append(
-                "          expert cache up to \(experts.cacheSlots) experts (\(gigabytes(experts.cacheBytes))), "
-                    + (plan.allResident
-                        ? "all of them: once read, an expert stays in memory"
-                        : "at least \(experts.effectivePrefillCacheSlots) while a prompt is read (more for shorter prompts)"))
-            lines += plan.notes.map { "          \($0)" }
-            report["memory"] = [
-                "cap": plan.memory.cap, "start": plan.memory.start, "floor": plan.memory.floor, "cache_experts": experts.cacheSlots,
-                "prefill_cache_experts": experts.effectivePrefillCacheSlots, "all_resident": plan.allResident,
-            ]
-            let context = OrigamiPlan.contextPlan(
-                model: model, host: host, context: settings.context, memoryLimit: settings.memoryLimit, expertMemory: settings.expertMemory,
-                storage: storage, promptCache: settings.promptCacheRoot)
-            lines.append(
-                "Context   \(context.served) tokens " + (context.paged ? "kept in a file on disk" : "in memory")
-                    + "; this Mac keeps up to \(context.inMemory / 1024)K in memory")
-            if let note = context.note { lines.append("          \(note)") }
-            report["context_plan"] = context.report
+        } else {
+            do { _ = try modelFile(settings) } catch { lines.append("Model     \(error)") }
         }
         return finish()
     }
 
     // MARK: model
 
-    /// `origami model list|add|replace|standalone|remove|default`: named models (`ModelRegistry`); `--model <name>` and the
-    /// `model` setting accept a name. Removing a name never touches the model's folder. `replace` adds a model under a
-    /// name already registered, keeping that entry's settings; `standalone` replaces a Qwen variant with a copy of it that
-    /// owns its base's files (`ExpertVariant.standalone`).
+    /// `origami model list|add|replace|remove|default`: named models (`ModelRegistry`); `--model <name>` and the
+    /// `model` setting accept a name. Removing a name never touches the model's files. `replace` adds a model under a
+    /// name already registered, keeping that entry's settings.
     static func model(_ arguments: [String], flags: [String: [String]], switches: Set<String>) async throws {
         let settings = try Settings.load(flags: flags)
         let entries = try ModelRegistry.entries(settings)
         let usage =
-            "Usage: origami model list | add <folder|org/repo> [--name <name>] [--to <folder>] [--expert-bits 2|4|8] | add <experts.gguf> --base <model> [--name <name>] | replace <name> <folder|org/repo|file.gguf> [--base <model>] | standalone <name> [--to <folder>] | remove <name> | move <name> <folder> | default <name>"
+            "Usage: origami model list | add <file.gguf|folder|org/repo> [--name <name>] [--to <folder>] [--expert-bits 2|4|8] | add <experts.gguf> --base <model> [--name <name>] | replace <name> <file.gguf|folder|org/repo> [--base <model>] | remove <name> | move <name> <folder> | default <name>"
         func named(_ name: String) throws -> [String: Any] {
             guard let entry = entries.first(where: { $0["name"] as? String == name }) else {
                 throw CLIError("No model named \(name); `origami model list` shows them")
@@ -1639,13 +1020,13 @@ enum Commands {
                 var line = (name == settings.model ? "* " : "  ") + name + "  " + path
                 var bytes = ((entry["manifest"] as? [String: Any])?["bytes"] as? Int64).map { UInt64(max(0, $0)) }
                 // A low-bit variant: its base's files and its experts file, each with its size.
-                let experts = ExpertVariant.filesSummary(ExpertVariant.readFiles(entry))
+                let experts = ExpertVariant.filesSummary(ExpertVariant.expertFiles(entry))
                 if experts != nil, bytes == nil, let parts = try? GGUFSource.parts(URL(fileURLWithPath: path)) {
                     bytes = parts.files.reduce(UInt64(0)) {
                         $0 + UInt64(max(0, Models.fileSize(parts.folder.appendingPathComponent($1)) ?? 0))
                     }
                 }
-                // A GLM or DeepSeek variant: what it reads, not its base's size.
+                // A low-bit variant: what it reads, not its base's size.
                 if let read = ExpertVariant.familyBytes(entry) {
                     line +=
                         ", \(gigabytes(read)) read (the base's weights other than its experts, and the experts file \(experts?.text ?? "?"))"
@@ -1664,29 +1045,35 @@ enum Commands {
                 }
                 if let alias = aliases.first(where: { $0.value == name })?.key { line += "  (alias \(alias))" }
                 lines.append(line)
+                if let why = ModelRegistry.refusal(entry) { lines.append("    no longer runs: " + why) }
             }
             lines =
                 lines.isEmpty
                 ? [
-                    "No models added; `origami model add <folder|org/repo>` names one. Origami serves \(settings.model ?? Models.defaultRepo)."
+                    "No models added; `origami model add <file.gguf>` names one, `origami setup` downloads one."
+                        + (settings.model.map { " Origami serves \($0)." } ?? "")
                 ]
                 : lines + [
                     "", "* the default (`origami model default <name>` changes it)",
                     "alias: a request may name the family (qwen, glm, deepseek, nemochonk) instead; it means the default model of that family, else the one added last",
                 ]
-            emit(lines, ["default": settings.model ?? NSNull(), "models": entries, "aliases": aliases], switches.contains("json"))
-        case "add", "replace", "standalone":
-            // `replace <name> <source>` and `standalone <name>`: the add below, under that name, in place of its entry.
+            let models = entries.map { entry in
+                ModelRegistry.refusal(entry).map { why in entry.merging(["no_longer_runs": why]) { $1 } } ?? entry
+            }
+            emit(lines, ["default": settings.model ?? NSNull(), "models": models, "aliases": aliases], switches.contains("json"))
+        case "standalone":
+            throw CLIError(
+                "`origami model standalone` was removed in 3.7.0: it copied the MLX base of a low-bit Qwen model, and MLX folders no longer run"
+            )
+        case "add", "replace":
+            // `replace <name> <source>`: the add below, under that name, in place of its entry.
             var arguments = arguments
             var replacing: [String: Any]?
-            let standalone = arguments.first == "standalone"
-            if arguments.first != "add" {
-                guard arguments.count == (standalone ? 2 : 3), flags["name"] == nil, !standalone || flags["base"] == nil else {
-                    throw CLIError.usage(usage)
-                }
+            if arguments.first == "replace" {
+                guard arguments.count == 3, flags["name"] == nil else { throw CLIError.usage(usage) }
                 replacing = try named(arguments[1])
                 if flags["base"]?.last == arguments[1] { throw CLIError("\(arguments[1]) cannot be the base of its own replacement") }
-                arguments = ["add", standalone ? "" : arguments[2]]
+                arguments = ["add", arguments[2]]
             }
             guard arguments.count == 2 else { throw CLIError.usage(usage) }
             func valid(_ name: String) throws -> String {
@@ -1701,17 +1088,12 @@ enum Commands {
             if destination.path.hasPrefix("/Volumes/"), !Stores.volume(destination).mounted {
                 throw CLIError("\(Stores.driveName(destination.path)) is not connected; connect it or pass another --to folder")
             }
-            if let replacing, standalone {
-                let target = destination.appendingPathComponent(given!, isDirectory: true)
-                try ExpertVariant.standalone(replacing, into: target, settings: settings)
-                arguments[1] = target.path
-            }
             // What `model replace` reports left behind is judged against what the old entry had before anything changed.
             let before = replacing.map { _ in Storage.map(settings, found: ([], "the command line does not search for models")) }
             /// After the new entry is saved: what the old one leaves behind, and the running server told.
             func afterReplace(_ entry: [String: Any]) async {
                 guard let replacing, let before else { return }
-                await Self.replaced(replacing, by: entry, before: before, settings: settings, carryCounts: standalone)
+                await Self.replaced(replacing, by: entry, before: before, settings: settings)
             }
             let spec = arguments[1]
             func derived(_ text: String) throws -> String {
@@ -1719,7 +1101,6 @@ enum Commands {
                     .map { $0.isASCII && ($0.isLetter || $0.isNumber) || "._-".contains($0) ? $0 : "-" }
                 return try valid(String(String(base).prefix(64)))
             }
-            var downloaded = false
             // Agreed to a conversion that quantizes weights a second time (`--lossy`, or asked and answered).
             var lossy = switches.contains("lossy")
             /// A name derived again for another copy (another path) would silently re-point the first: refused without --name,
@@ -1754,7 +1135,7 @@ enum Commands {
                     || FileManager.default.fileExists(atPath: String(spec.prefix { $0 != "/" }))
             {
                 throw CLIError(
-                    "No model folder at \(local) (it needs config.json)"
+                    "No model at \(local) (a .gguf file, or a checkpoint folder with its config.json)"
                         + (spec.split(separator: "/", omittingEmptySubsequences: false).count == 2
                             ? "; \(spec) may also mean the Hugging Face repo \(spec), not downloaded because ./\(spec.prefix { $0 != "/" }) is a folder here. Fix the path, or run the command from another folder to download that repo"
                             : ": fix the path"))
@@ -1764,15 +1145,13 @@ enum Commands {
                 // Known before a byte is fetched: a repo of GGUF files, a model Origami cannot use, a drive too small to
                 // hold the download and its conversion (what an interrupted download or conversion holds there counts).
                 let report = try Models.checkRepo(spec)
+                guard report.family != .qwen else { throw CLIError(Models.notGGUF(spec)) }
                 if report.verdict == .converts, let family = report.family {
                     let base = String(report.source.dropFirst(spec.count + 1))
                     let need = Models.conversionNeeds(
                         UInt64(max(0, report.totalBytes))
-                            + (try Models.conversionBytes(hub: HubRepo(spec), base: base, family: family, settings: settings)))
-                    let name = try given ?? derived(folder.lastPathComponent)
-                    let held = [folder.path, destination.appendingPathComponent(name + "-4bit.partial").path].reduce(UInt64(0)) {
-                        $0 + Storage.size($1).allocated
-                    }
+                            + (try Models.conversionBytes(hub: HubRepo(spec), base: base, family: family)))
+                    let held = Storage.size(folder.path).allocated
                     let free = Stores.volume(destination).free
                     guard free + held >= need else {
                         throw CLIError(
@@ -1792,186 +1171,46 @@ enum Commands {
                     throw CLIError("Not added: \(spec) was not downloaded.")
                 }
                 url = try await Models.download(repo: spec, settings: settings, into: flags["to"] == nil ? nil : folder)
-                downloaded = true
             }
-            guard var url else { throw CLIError("No model folder at \(spec): it needs config.json and .safetensors files") }
-            // Low-bit experts from a GGUF on an exact model already here: a generated folder, nothing copied or converted.
-            var variant: [String: Any]?
+            guard let url else {
+                throw CLIError("No model at \(spec): pass a .gguf file (`origami inspect --family <repo>` shows which run)")
+            }
+            // Low-bit experts from a GGUF on an exact GGUF already here: only an entry, its path the base's; nothing copied.
             if let base = flags["base"]?.last {
                 let name = try given ?? derived(GGUFSource.modelPrefix(url.lastPathComponent).replacingOccurrences(of: ".gguf", with: ""))
                 if replacing == nil, let earlier = entries.first(where: { $0["name"] as? String == name }), earlier["base"] == nil {
                     throw CLIError("\(name) already names a model; pass --name <another name>")
                 }
-                variant = ["base": base, "experts": url.path]
-                // A GLM or DeepSeek GGUF base: only an entry, its path the base's GGUF.
-                if var entry = try ExpertVariant.family(
-                    experts: url, base: base, name: name, settings: settings, yes: switches.contains("yes"))
-                {
-                    let kept = ExpertVariant.keepSettings(&entry, from: entries, always: replacing != nil)
-                    let replaced = try ModelRegistry.put(entry, settings: settings)
-                    var probe = settings
-                    probe.model = name
-                    let note = ExpertVariant.note(
-                        try ExpertVariant.source(URL(fileURLWithPath: entry["path"] as! String), settings: probe))!
-                    print("\(replaced ? "Updated" : "Added") \(name): \(base) with \(note).")
-                    if let kept { print(kept) }
-                    await afterReplace(entry)
-                    print("Opt-in: \(base) itself stays exact. Serve it with `origami serve --model \(name)`.")
-                    if let line = ExpertVariant.seedCounts(name, settings: settings) {
-                        print(line.prefix(1).uppercased() + line.dropFirst() + ".")
-                    }
-                    return
-                }
-                url = try ExpertVariant.make(experts: url, base: base, name: name, settings: settings)
-            }
-            // GLM-5.3-Flash and DeepSeek-V4.1-Flash: a GGUF runs as stored; a GLM safetensors checkpoint converts once to a GGUF.
-            if var entry = try addFamilyModel(
-                url, gguf: gguf && variant == nil, name: given, derived: derived, into: destination, flags: flags,
-                yes: switches.contains("yes"), lossy: lossy, taken: sameName)
-            {
+                guard
+                    var entry = try ExpertVariant.family(
+                        experts: url, base: base, name: name, settings: settings, yes: switches.contains("yes"))
+                else { throw CLIError(ExpertVariant.notABase(base, settings: settings)) }
                 let kept = ExpertVariant.keepSettings(&entry, from: entries, always: replacing != nil)
                 let replaced = try ModelRegistry.put(entry, settings: settings)
-                print(
-                    "\(replaced ? "Updated" : "Added") \(entry["name"]!): \(entry["path"]!). Serve it with `origami serve --model \(entry["name"]!)`."
-                )
+                var probe = settings
+                probe.model = name
+                let note = ExpertVariant.note(
+                    try ExpertVariant.source(URL(fileURLWithPath: entry["path"] as! String), settings: probe))!
+                print("\(replaced ? "Updated" : "Added") \(name): \(base) with \(note).")
                 if let kept { print(kept) }
                 await afterReplace(entry)
-                return
-            }
-            if flags["expert-bits"] != nil {
-                throw CLIError("--expert-bits is for converting a GLM-5.3-Flash checkpoint; otherwise it " + Settings.expertBitsRetired)
-            }
-            let model: ModelSource
-            let source = url
-            // A split GGUF is named after its parts without the part number.
-            let sourceName =
-                gguf
-                ? url.deletingPathExtension().lastPathComponent.replacingOccurrences(
-                    of: "-\\d{5}-of-\\d{5}$", with: "", options: .regularExpression)
-                : url.lastPathComponent
-            var converted = false
-            do { model = try ModelSource(directory: url) } catch {
-                // An unquantized checkpoint (the official bf16 release, most fine-tunes), the FP8 release or a GGUF is converted once.
-                let converter: CheckpointConverter
-                if gguf {
-                    let source = try GGUFSource(url)
-                    if let problem = CheckpointConverter.ggufProblem(source) {
-                        throw CLIError("Origami cannot convert this GGUF: \(problem)")
-                    }
-                    converter = try CheckpointConverter(gguf: source, support: try await Models.ggufSupport(settings: settings))
-                } else {
-                    // The converter's own refusal names what it cannot convert; for a checkpoint it does not convert in kind
-                    // (one already quantized), the loader's error says more.
-                    do { converter = try CheckpointConverter(source: url) } catch let refusal as EngineError
-                        where !refusal.description.contains("already quantized")
-                    { throw refusal } catch _ { throw error }
-                }
-                let name = try given ?? derived(sourceName)
-                let target = destination.appendingPathComponent(name + "-4bit", isDirectory: true)
-                try sameName(name, target.path)
-                let manifest = (try? Data(contentsOf: target.appendingPathComponent("origami-model.json")))
-                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-                if manifest?["source_identity"] as? String == converter.identity, let earlier = try? ModelSource(directory: target) {
-                    print("Using the earlier conversion in \(target.path).")
-                    url = target
-                    converted = true
-                    model = earlier
-                } else {
-                    // A resumed conversion's own partial folder is room it already holds.
-                    let free = Stores.volume(destination).free + Storage.size(target.path + ".partial").allocated
-                    let need = Models.conversionNeeds(converter.outputBytes)
-                    print(
-                        "\(spec) is \(converter.sourceKind) (\(gigabytes(converter.sourceBytes))). Origami converts it once into the 4-bit layout it runs: "
-                            + "\(gigabytes(converter.outputBytes)) in \(target.path). The source is only read."
-                            + (converter.expertManifest == nil
-                                ? "" : " Its routed experts stay in the GGUF and are read from it while serving: keep it where it is."))
-                    if manifest != nil {
-                        print(
-                            "That folder holds an earlier conversion of another source, which this replaces; pass --name <name> to keep both."
-                        )
-                    }
-                    var agreed = false
-                    if let line = (try? ModelCompatibility.check(local: source)).flatMap(ModelCompatibility.lossLine) {
-                        print(line)
-                        guard Terminal.confirm("Convert it with this loss?", yes: lossy, flag: "--lossy") else {
-                            throw CLIError("Not added: \(spec) was not converted (the conversion is lossy; pass --lossy to accept).")
-                        }
-                        agreed = true
-                    }
-                    guard free >= need else {
-                        // The download stays where it is and is named, so the next run converts it instead of fetching it again.
-                        throw CLIError(
-                            "Converting needs \(gigabytes(need)) free there, 10 GB to spare included (\(gigabytes(free)) now). "
-                                + (downloaded
-                                    ? "The download is kept in \(source.path): run `origami model add \(source.path) --to <a folder on a bigger drive>`."
-                                    : "Pass --to with a folder on a bigger drive: `origami model add <source> --to /Volumes/…`.")
-                        )
-                    }
-                    guard Terminal.confirm("Convert it now? This reads the whole checkpoint once.", yes: switches.contains("yes") || agreed)
-                    else {
-                        throw CLIError("Not added: \(spec) was not converted.")
-                    }
-                    let steps = Terminal.steps("converting")
-                    // Stopped, it keeps the shards it finished and resumes from them: kept, and said so.
-                    let partial = target.path + ".partial"
-                    let keep = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
-                        signal(number, SIG_IGN)
-                        let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
-                        source.setEventHandler {
-                            Terminal.progress(nil)
-                            FileHandle.standardError.write(
-                                Data(
-                                    "origami: stopped; the unfinished conversion is kept in \(partial): run the same command again to resume it, or delete it\n"
-                                        .utf8))
-                            exit(130)
-                        }
-                        source.resume()
-                        return source
-                    }
-                    defer {
-                        for source in keep { source.cancel() }
-                        signal(SIGINT, SIG_DFL)
-                        signal(SIGTERM, SIG_DFL)
-                    }
-                    try converter.convert(to: target) { done, total in steps(Int(done), Int(total)) }
-                    url = target
-                    converted = true
-                    model = try ModelSource(directory: target)
-                }
-            }
-            let name = try given ?? derived(converted ? sourceName : model.displayName)
-            var entry: [String: Any] = ["name": name, "path": url.path, "added": ISO8601DateFormatter().string(from: Date())]
-            entry.merge(variant ?? [:]) { $1 }
-            var manifest = try Diagnostics.inspectReport(url).report
-            manifest["fingerprint"] = model.fingerprint
-            // What stays when the folder moves (Locate compares it): its config, index and shard sizes.
-            manifest["earlier_fingerprint"] = ModelSource.earlierFingerprint(directory: url) ?? NSNull()
-            if converted {
-                manifest["converted_from"] = source.path
-                manifest["chain"] =
-                    (try? Data(contentsOf: url.appendingPathComponent("origami-model.json")))
-                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["chain"] ?? "converted"
-            }
-            manifest["template_sha256"] =
-                (try? Data(contentsOf: url.appendingPathComponent("chat_template.jinja")))
-                .map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? NSNull()
-            entry["manifest"] = manifest
-            try sameName(name, url.path)
-            let kept = ExpertVariant.keepSettings(&entry, from: entries, always: replacing != nil)
-            let replaced = try ModelRegistry.put(entry, settings: settings)
-            print(
-                "\(replaced ? "Updated" : "Added") \(name): \(url.path) (\(model.quantization.rawValue))."
-            )
-            if let kept { print(kept) }
-            await afterReplace(entry)
-            if variant != nil, let note = ExpertVariant.note(model) {
-                print("It runs \(variant!["base"]!) with \(note). Opt-in: \(variant!["base"]!) itself stays exact.")
+                print("Opt-in: \(base) itself stays exact. Serve it with `origami serve --model \(name)`.")
                 if let line = ExpertVariant.seedCounts(name, settings: settings) {
                     print(line.prefix(1).uppercased() + line.dropFirst() + ".")
                 }
+                return
             }
+            // A GGUF runs as stored; a GLM safetensors checkpoint converts once to a GGUF.
+            var entry = try addFamilyModel(
+                url, gguf: gguf, name: given, derived: derived, into: destination, flags: flags,
+                yes: switches.contains("yes"), lossy: lossy, taken: sameName)
+            let kept = ExpertVariant.keepSettings(&entry, from: entries, always: replacing != nil)
+            let replaced = try ModelRegistry.put(entry, settings: settings)
             print(
-                "Serve it with `origami serve --model \(name)`, or make it the default: `origami model default \(name)`.")
+                "\(replaced ? "Updated" : "Added") \(entry["name"]!): \(entry["path"]!). Serve it with `origami serve --model \(entry["name"]!)`, "
+                    + "or make it the default: `origami model default \(entry["name"]!)`.")
+            if let kept { print(kept) }
+            await afterReplace(entry)
         case "remove":
             guard arguments.count == 2 else { throw CLIError.usage(usage) }
             let entry = try named(arguments[1])
@@ -1980,7 +1219,7 @@ enum Commands {
             try ModelRegistry.update(settings) { $0.removeAll { $0["name"] as? String == arguments[1] } }
             if settings.model == arguments[1] { try Settings.write(["model": nil], to: settings.configFile) }
             if entry["base"] != nil, ExpertVariant.owns(path, settings: settings) {
-                // Links and two small files that `model add --base` wrote; the links' targets stay.
+                // Links and two small files that an earlier `model add --base` wrote; the links' targets stay.
                 try? FileManager.default.removeItem(atPath: path)
                 print(
                     "Removed \(arguments[1]) and its generated folder; \(entry["base"]!) and \(entry["experts"] ?? "the experts file") are untouched."
@@ -1989,7 +1228,7 @@ enum Commands {
                 print("Removed \(arguments[1]); \(entry["base"]!) and \(entry["experts"] ?? "the experts file") are untouched.")
             } else {
                 print(
-                    "Removed \(arguments[1]); its folder \(path) is untouched. Its hot copy and saved prompts stay too; the dashboard's Models view lists and deletes them."
+                    "Removed \(arguments[1]); its files in \(path) are untouched. Its hot copy and saved prompts stay too; the dashboard's Models view lists and deletes them."
                 )
             }
         case "move":
@@ -2010,14 +1249,12 @@ enum Commands {
         }
     }
 
-    /// `model replace` and `model standalone`, once `new` is saved under `old`'s name: a Qwen variant's generated folder
+    /// `model replace`, once `new` is saved under `old`'s name: a Qwen variant's generated folder
     /// of links goes (as `model remove` removes it); what was kept for the old build's files and cannot serve the new one
-    /// (hot copies, packs and saved prompts, by fingerprint or GGUF key, and usage counts) is named with how to remove it,
+    /// (hot copies and saved prompts, by fingerprint or GGUF key, and usage counts) is named with how to remove it,
     /// and so are the variants made on it; a server on the port loads a loaded old build's replacement after its reply.
-    /// `carryCounts`: the same router and experts (`standalone`), so the usage counts are copied to the new build.
     static func replaced(
-        _ old: [String: Any], by new: [String: Any], before: (items: [Storage.Item], prompts: [SavedPrompts.Build]), settings: Settings,
-        carryCounts: Bool
+        _ old: [String: Any], by new: [String: Any], before: (items: [Storage.Item], prompts: [SavedPrompts.Build]), settings: Settings
     ) async {
         let name = old["name"] as? String ?? "?"
         let manager = FileManager.default
@@ -2034,7 +1271,7 @@ enum Commands {
         left += before.prompts.filter { $0.model == name && !kept.contains($0.path) }.map {
             "  saved prompts \($0.path) (\(gigabytes($0.bytes)), \($0.conversations) conversations): `origami cache prune` removes them"
         }
-        // Usage counts, by the build's identity: Qwen's fingerprint, a GGUF's key.
+        // Usage counts, by the build's identity: a GGUF's key, an old MLX folder's fingerprint.
         func counts(_ entry: [String: Any]) -> [URL] {
             guard entry["family"] != nil else {
                 return ((entry["manifest"] as? [String: Any])?["fingerprint"] as? String).map {
@@ -2046,14 +1283,7 @@ enum Commands {
             return ["uses.json", "misses.json"].map { settings.dataDir.appendingPathComponent("family/\(key)/\($0)") }
         }
         let now = counts(new)
-        for (index, from) in counts(old).enumerated() where manager.fileExists(atPath: from.path) {
-            let to = index < now.count ? now[index] : nil
-            guard to != from else { continue }
-            if carryCounts, let to, !manager.fileExists(atPath: to.path), (try? manager.copyItem(at: from, to: to)) != nil {
-                print("Usage counts copied to the new files (the same router), for its hot copy.")
-                try? manager.removeItem(at: from)
-                continue
-            }
+        for from in counts(old) where manager.fileExists(atPath: from.path) && !now.contains(from) {
             left.append("  usage counts \(from.path): delete the file; the new files are counted afresh")
         }
         print(
@@ -2195,82 +1425,8 @@ enum Commands {
                 : "The model is still unloading; origami doctor shows when it has stopped")
     }
 
-    // MARK: store
-
-    static func store(_ arguments: [String], flags: [String: [String]], switches: Set<String>) async throws {
-        // The stores the config file lists: a --store flag would replace that list for this run only.
-        var settings = try Settings.load(flags: flags.filter { $0.key != "store" })
-        switch arguments.first {
-        case "add":
-            guard arguments.count == 2 else { throw CLIError.usage("Usage: origami store add <folder> [--size 200GB]") }
-            let path = Settings.expand(arguments[1])
-            var size: UInt64?
-            if let text = flags["size"]?.last {
-                guard let bytes = Settings.parseBytes(text) else { throw CLIError("--size \(text) is not a size such as 200GB") }
-                size = bytes
-            }
-            do { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) } catch {
-                throw CLIError("Cannot use \(path): \(error)")
-            }
-            try settings.changeStores { stores in
-                stores.removeAll { $0.path == path }
-                stores.append(.init(path: path, size: size))
-            }
-            print("Added store \(path)\(size.map { " (up to \(gigabytes($0)))" } ?? "")")
-            if let model = try? model(settings) {
-                try prepareStores(
-                    model: model, settings: settings, noPack: switches.contains("no-pack"), fullPack: switches.contains("full-pack"))
-            }
-        case "remove":
-            guard arguments.count == 2 else { throw CLIError.usage("Usage: origami store remove <folder>") }
-            let path = Settings.expand(arguments[1])
-            guard settings.stores.contains(where: { $0.path == path }) else {
-                throw CLIError("\(path) is not a store (see `origami store list`)")
-            }
-            try requireNoServer(settings, "store remove")
-            // The storage map keeps listing what is left there.
-            Storage.remember(settings)
-            let payloads = origamiFolders(in: URL(fileURLWithPath: path))
-            if !payloads.isEmpty {
-                print("Origami's expert copies in \(path):")
-                for folder in payloads { print("  \(folder.lastPathComponent)") }
-                guard Terminal.confirm("Delete these \(payloads.count) folder(s)?", yes: switches.contains("yes")) else {
-                    throw CLIError("Nothing was deleted (not confirmed).")
-                }
-                for folder in payloads { try FileManager.default.removeItem(at: folder) }
-            }
-            try settings.changeStores { $0.removeAll { $0.path == path } }
-            print("Removed store \(path)")
-        case "list", nil:
-            // Conversions stopped part way, which can be large: with their size and what to do.
-            defer {
-                for item in Storage.items(settings, found: ([], "not searched")) where item.path.hasSuffix(".partial") {
-                    print("\(item.path)  \(gigabytes(item.allocated))  \(item.note ?? "")")
-                }
-            }
-            let model: ModelSource
-            do { model = try Commands.model(settings) } catch {
-                for path in settings.stores.map(\.path) + [settings.homeStore.path] {
-                    let volume = Stores.volume(URL(fileURLWithPath: path))
-                    print("\(path)  [\(volume.name), \(gigabytes(volume.free)) free]")
-                }
-                print("Contents not checked: \(error)")
-                return
-            }
-            for item in Stores.scan(model: model, settings: settings) {
-                let contents =
-                    [
-                        item.pack.map { _ in "pack" }, item.mirror.map { "copy (\($0.records.count) most-used experts)" },
-                        item.further > 0 ? "copy (\(item.further) most-used experts)" : nil,
-                        Stores.hotCopyHeld(item, model: model),
-                    ].compactMap { $0 } + item.problems
-                print(
-                    "\(item.store.path)  [\(item.volume.name), \(gigabytes(item.volume.free)) free]  \(contents.isEmpty ? "empty" : contents.joined(separator: ", "))"
-                )
-            }
-        default: throw CLIError.usage("Usage: origami store add|remove|list")
-        }
-    }
+    /// `origami store` (3.6 and earlier): what replaced it.
+    static func store() -> CLIError { CLIError("`origami store` " + Settings.retired["stores"]!) }
 
     /// Moves a storage map item as the dashboard's Move does (`Storage.plan`, then `Storage.execute` with its journal), with
     /// progress on the terminal; Ctrl-C cancels a copy under way and puts everything back.
@@ -2400,7 +1556,7 @@ enum Commands {
             // Every setting option given is carried into the service's arguments, its folders made absolute the way
             // they read here (launchd starts the service in /).
             let folders: Set = [
-                "model", "data-dir", "context-dir", "hot-copy-dir", "request-log", "speculation", "prompt-reader", "models-dirs",
+                "model", "data-dir", "context-dir", "hot-copy-dir", "request-log", "prompt-reader", "models-dirs",
             ]
             // The launcher: the one copied before, else the one built beside this binary copied there; without either,
             // origami itself is the program (and an upgrade is asked about again).
@@ -2413,10 +1569,10 @@ enum Commands {
             let launched = FileManager.default.isExecutableFile(atPath: launcher.path)
             var program = (launched ? [launcher.path] : []) + [binary, "serve"]
             for option in settingOptions {
-                for value in (flags[option] ?? []).suffix(option == "store" ? Int.max : 1) {
+                for value in (flags[option] ?? []).suffix(1) {
                     let key = option.replacingOccurrences(of: "-", with: "_")
                     let stored = try folders.contains(option) ? Settings.storedValue(key, value, current: settings) as? String : nil
-                    program += ["--" + option, option == "store" || option == "config" ? Settings.expand(value) : stored ?? value]
+                    program += ["--" + option, option == "config" ? Settings.expand(value) : stored ?? value]
                 }
             }
             let contents: [String: Any] = [
@@ -2457,7 +1613,9 @@ enum Commands {
             )
             let external =
                 ([Models.locate(settings.model, settings: settings)?.path, settings.dataDir.path, settings.promptCacheRoot.path]
-                + settings.stores.map(\.path)).compactMap { $0 }.filter { $0.hasPrefix("/Volumes/") }
+                + settings.hotCopyMore.map(\.folder.path) + [settings.hotCopyDir?.path]).compactMap { $0 }.filter {
+                    $0.hasPrefix("/Volumes/")
+                }
             if !external.isEmpty {
                 print(
                     "Its files are on an external drive (\(external[0])): macOS may ask once to allow Removable Volumes for "
@@ -2498,14 +1656,14 @@ enum Commands {
         Storage.noteVolumes(try Settings.load(flags: flags), volumes: volumes)
     }
 
-    /// Subfolders of a store that hold an Origami pack, further copy, Qwen hot copy (`hot/index.json`; any model) or the
+    /// Subfolders of an earlier version's store that hold an Origami pack, further copy, Qwen hot copy (`hot/index.json`) or the
     /// 3- or 2-bit pack an earlier Origami made (`Stores.retiredExperts`), known by a header in
     /// Origami's store format: a folder that merely holds a file of that name is the user's.
     static func origamiFolders(in store: URL) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: store, includingPropertiesForKeys: nil)) ?? []).filter { folder in
             ["pack.json", "mirror.json", "pack-3bit.json", "pack-2bit.json"].contains { name in
                 (try? Data(contentsOf: folder.appendingPathComponent(name)))
-                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["format"] as? String == StoreHeader.format
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["format"] as? String == "origami-store-v1"
             } || interruptedBuild(folder)
                 || (folder.lastPathComponent.range(of: "-[0-9a-f]{12}$", options: .regularExpression) != nil
                     && FileManager.default.fileExists(atPath: folder.appendingPathComponent("hot/index.json").path))
@@ -2534,10 +1692,12 @@ enum Commands {
     /// Why the model `spec` names is not there, and what to do: its drive is not connected, no model has that name, or
     /// nothing is at that path.
     static func missingModel(_ spec: String, settings: Settings) -> String {
-        let path = ModelRegistry.entry(spec, settings: settings)?["path"] as? String ?? Settings.expand(spec)
+        let registered = ModelRegistry.entry(spec, settings: settings)?["path"] as? String
+        let path = registered ?? Settings.expand(spec)
         if let drive = driveNotConnected(path) { return "no model at \(path): the drive \(drive) is not connected; connect it" }
+        if registered != nil { return "no model file at \(path), where \(spec) was added: `origami model list` shows the names" }
         if !spec.contains("/"), !spec.hasPrefix("~"), !spec.hasPrefix(".") {
-            return "no model named \(spec): `origami model list` shows the names, `origami model add <folder>` adds one"
+            return "no model named \(spec): `origami model list` shows the names, `origami model add <file.gguf>` adds one"
         }
         return spec.lowercased().hasSuffix(".gguf")
             ? "no model file at \(spec): fix the path"
@@ -2633,21 +1793,20 @@ enum Commands {
             }
             print(effective(arguments[1]))
         case "set":
-            if arguments.count >= 2, arguments[1] == "expert_bits" { throw CLIError("expert_bits " + Settings.expertBitsRetired) }
+            if arguments.count >= 2, let why = Settings.retired[arguments[1]] { throw CLIError("\(arguments[1]) \(why)") }
             guard arguments.count >= 3, keys.contains(arguments[1]) else {
                 throw CLIError.usage("Usage: origami config set <\(keys.joined(separator: "|"))> <value>")
             }
             let key = arguments[1]
             let text = arguments[2...].joined(separator: " ")
             let value = try Settings.storedValue(key, text, current: settings)
-            // The configured model's widths, when it can be read now; any width is kept for one that cannot.
             if key == "hot_copy_dir", let dir = value as? String, let gguf = FamilySetup.gguf(settings),
                 Stores.volume(gguf).disk == Stores.volume(URL(fileURLWithPath: dir)).disk
             {
                 FileHandle.standardError.write(
                     Data("origami: note: \(HotCopy.onModelDrive); it is kept, and the hot copy stays off while it is set\n".utf8))
             }
-            if ["stores", "hot_copy_dir", "hot_copy_more", "context_dir"].contains(key) { Storage.remember(settings) }
+            if ["hot_copy_dir", "hot_copy_more", "context_dir"].contains(key) { Storage.remember(settings) }
             // A new data folder leaves the old one's models, counts, tuning and saved prompts behind, unseen.
             let old = settings.dataDir
             let leaves =
@@ -2682,9 +1841,9 @@ enum Commands {
                 }
             }
         case "unset":
-            // `expert_bits` is retired but can still be removed (from the file and the named model's entry).
+            // A retired setting can still be removed (`expert_bits` from the file and the named model's entry).
             guard arguments.count == 2,
-                keys.contains(arguments[1]) || arguments[1] == "expert_bits" || settings.unknownKeys.contains(arguments[1])
+                keys.contains(arguments[1]) || Settings.retired[arguments[1]] != nil || settings.unknownKeys.contains(arguments[1])
             else {
                 throw CLIError.usage("Usage: origami config unset <key>")
             }
@@ -2693,7 +1852,7 @@ enum Commands {
                     for i in entries.indices where entries[i]["name"] as? String == name { entries[i]["expert_bits"] = nil }
                 }
             }
-            if ["stores", "hot_copy_dir", "hot_copy_more", "context_dir"].contains(arguments[1]) { Storage.remember(settings) }
+            if ["hot_copy_dir", "hot_copy_more", "context_dir"].contains(arguments[1]) { Storage.remember(settings) }
             var changes: [String: Any?] = [arguments[1]: nil]
             try modelSettings(&changes, target: settings)
             try Settings.write(changes, to: settings.configFile)
@@ -2759,7 +1918,7 @@ enum Commands {
     static func verify(flags: [String: [String]], deep: Bool) throws {
         let settings = try Settings.load(flags: flags)
         var failures = 0
-        /// A hot copy (either engine's): every record against its CRC32 (`HotCopy.verify`), and with `--deep` against the
+        /// A hot copy: every record against its CRC32 (`HotCopy.verify`), and with `--deep` against the
         /// model's own bytes (`source`).
         func hotCopy(_ folder: URL, identity: String, source: HotCopySource) {
             guard
@@ -2795,55 +1954,24 @@ enum Commands {
                 )
             }
         }
-        if let url = FamilySetup.gguf(settings) {
-            let gguf = try ExpertVariant.source(url, settings: settings)
-            let geometry = try ModelGeometry(gguf: gguf)
-            let key = FamilySupport.key(gguf)
-            let source = FamilySetup.RecordSizes(
-                FamilyExperts.recordBytes(gguf, geometry: geometry), experts: geometry.experts, gguf: gguf)
-            // Every place (`hot_copy_dir`, then `hot_copy_more`), as serving opens them.
-            for place in HotCopy.placeSettings(settings) {
-                hotCopy(
-                    FamilySetup.hotFolder(place, key: key), identity: LocalModelIdentity.familyRepresentation(source: key), source: source)
-            }
-            if failures > 0 { throw CLIError("verification found \(failures) problem(s)") }
-            return
-        }
-        let model = try model(settings)
-        ModelLayout.use(model)
-        print(
-            "Model   \(model.displayName): \(model.tensors.count) tensors in \(model.shardSizes.count) shards, layout \(model.quantization.rawValue) — OK"
-        )
-        let found = Stores.scan(model: model, settings: settings)
-        for item in found {
-            for (kind, header) in [(StoreHeader.Kind.pack, item.pack), (.mirror, item.mirror)] where header != nil {
-                let label = kind.rawValue
-                let problems = try StoreBuilder.verify(
-                    model: model, folder: item.folder, kind: kind, compareModel: deep,
-                    progress: Terminal.steps("\(label) on \(item.volume.name)"))
-                if problems.isEmpty {
-                    print("Store   \(item.folder.path) \(label): OK")
-                } else {
-                    failures += problems.count
-                    print(
-                        "Store   \(item.folder.path) \(label): \(problems.count) problem(s), first: \(problems[0]). Rebuild it: delete the folder and run `origami setup`."
-                    )
-                }
-            }
-        }
-        // The hot copy, then each further copy in the hot-copy format: every record against its CRC32, and with `--deep`
-        // against the checkpoint's (or its GGUF's) record.
-        let copies =
-            [Stores.plan(model: model, settings: settings, found: found).hotCopyFolder].compactMap { $0 }
-            + found.filter { $0.further > 0 }.map { $0.folder.appendingPathComponent(PackStore.furtherCopyFolder, isDirectory: true) }
-        if !copies.isEmpty {
-            let source = try PackStore(model: model, integrity: .sha256)
-            for folder in copies { hotCopy(folder, identity: Stores.hotCopyIdentity(model), source: source) }
+        let url = try modelFile(settings)
+        let gguf = try ExpertVariant.source(url, settings: settings)
+        let geometry = try ModelGeometry(gguf: gguf)
+        let key = FamilySupport.key(gguf)
+        let source = FamilySetup.RecordSizes(
+            FamilyExperts.recordBytes(gguf, geometry: geometry), experts: geometry.experts, gguf: gguf)
+        // Every place (`hot_copy_dir`, then `hot_copy_more`), as serving opens them.
+        for place in HotCopy.placeSettings(settings) {
+            hotCopy(
+                FamilySetup.hotFolder(place, key: key), identity: LocalModelIdentity.familyRepresentation(source: key), source: source)
         }
         if failures > 0 { throw CLIError("verification found \(failures) problem(s)") }
     }
 
     // MARK: uninstall
+
+    /// The data folder's `store`, where 3.6 and earlier kept Qwen's packs and hot copy.
+    private static func homeStore(_ settings: Settings) -> URL { settings.dataDir.appendingPathComponent("store", isDirectory: true) }
 
     /// The real paths `uninstall` must leave: each registered model and the default one (not a variant's folder of links),
     /// and every weight file in `targets` with its folder, registered or not.
@@ -2852,7 +1980,7 @@ enum Commands {
         let named = entries.compactMap { $0["path"] as? String } + [settings.model.map(Settings.expand)].compactMap { $0 }
         var places = Set(named.filter { $0.hasPrefix("/") && !ExpertVariant.owns($0, settings: settings) }.compactMap(Folders.real))
         // Folders holding more than one model: a weight file directly in one is kept alone.
-        let shared = Set([settings.dataDir, settings.homeStore, settings.promptCacheRoot, variants].compactMap { Folders.real($0.path) })
+        let shared = Set([settings.dataDir, homeStore(settings), settings.promptCacheRoot, variants].compactMap { Folders.real($0.path) })
         for target in targets {
             // The target too: it may be a weight file itself.
             let inside = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
@@ -2878,7 +2006,8 @@ enum Commands {
         try requireNoServer(settings, "uninstall")
         // The default data folder is Origami's own; elsewhere (data_dir or context_dir may be a shared folder) only what it made goes.
         let own = settings.dataDir.path == Settings.defaultDataDir.path
-        // Every folder that may hold Origami's copies: the stores and copy places, each model's own copy places, and the
+        let home = homeStore(settings)
+        // Every folder that may hold Origami's copies: the copy places (and the stores of an earlier version), each model's own copy places, and the
         // folders named before (`former-folders.json`, deleted below).
         let entries = (try? ModelRegistry.entries(settings)) ?? []
         let named =
@@ -2886,33 +2015,35 @@ enum Commands {
                 [entry["hot_copy_dir"] as? String].compactMap { $0 }
                     + ((entry["hot_copy_more"] as? String).flatMap { try? Settings.copyPlaces($0) } ?? []).map(\.folder.path)
             } + Storage.formerFolders(settings)
-        var places = settings.storeFolders.filter { $0 != settings.homeStore }
+        var places = settings.storeFolders.filter { $0 != home }
         for path in named where !places.contains(where: { $0.path == path }) { places.append(URL(fileURLWithPath: path)) }
         var targets = places.flatMap(origamiFolders(in:))
-        targets += own ? [settings.homeStore] : origamiFolders(in: settings.homeStore)
+        targets += own ? [home] : origamiFolders(in: home)
         targets += own && settings.contextDir == nil ? [settings.promptCacheRoot] : cacheFolders(settings)
         targets += [
-            settings.calibrationFile, settings.driveSpeedsFile, settings.configFile, Settings.logDir, ModelRegistry.file(settings),
+            settings.calibrationFile, settings.driveSpeedsFile, settings.configFile, ModelRegistry.file(settings),
             settings.dataDir.appendingPathComponent("fast-mode.json"),
         ]
         targets += ((try? manager.contentsOfDirectory(at: settings.dataDir, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent.hasPrefix("routing-") && $0.pathExtension == "json" }
         targets += ["former-folders.json", "moving.json"].map { settings.dataDir.appendingPathComponent($0) }
         targets.append(ExpertVariant.folder(settings))  // links and manifests only (`model add --base`)
-        // Origami's own data folder: everything in it but the downloaded models.
+        // Origami's own data folder: everything in it but the downloaded models; and the logs, which no setting moves, so
+        // with another data folder they may be another server's.
         if own {
+            targets.append(Settings.logDir)
             targets += ((try? manager.contentsOfDirectory(at: settings.dataDir, includingPropertiesForKeys: nil)) ?? []).filter {
                 $0.standardizedFileURL.path != settings.modelsDir.standardizedFileURL.path
             }
         }
-        // GLM and DeepSeek: `family-<key>/hot` and `family-<key>/pack-<type>` in a store or hot_copy_dir, their counts and
+        // `family-<key>/hot` and `family-<key>/pack-<type>` in a copy place, each model's counts and
         // default hot copy in the data folder's `family/<key>`.
         func keyed(_ folder: URL, _ pattern: String) -> [URL] {
             ((try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter {
                 $0.lastPathComponent.range(of: pattern, options: .regularExpression) != nil
             }
         }
-        let familyFolders = (places + (own ? [] : [settings.homeStore])).flatMap { keyed($0, "^family-[0-9a-f]{16}$") }
+        let familyFolders = (places + (own ? [] : [home])).flatMap { keyed($0, "^family-[0-9a-f]{16}$") }
         targets += familyFolders.flatMap { base in
             keyed(base, "^(hot|pack-.+)$").filter {
                 $0.lastPathComponent == "hot" || manager.fileExists(atPath: $0.appendingPathComponent("pack.json").path)
@@ -2933,7 +2064,7 @@ enum Commands {
             return ((try? manager.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)) ?? []).flatMap(sparing)
         }
         targets = targets.flatMap(sparing)
-        // A hot_copy_dir (or home store) that is also a store lists its folders twice: a second delete would fail.
+        // A hot_copy_dir that is also an old store lists its folders twice: a second delete would fail.
         var seen = Set<String>()
         targets = targets.filter { manager.fileExists(atPath: $0.path) && seen.insert($0.standardizedFileURL.path).inserted }
         // One inside another goes with it.
@@ -2958,7 +2089,7 @@ enum Commands {
         }
         // Their parent folders too, once empty (rmdir leaves a folder that still holds anything).
         for folder in familyFolders + [settings.dataDir.appendingPathComponent("family")] { rmdir(folder.path) }
-        rmdir(settings.homeStore.path)
+        rmdir(home.path)
         if settings.contextDir == nil { rmdir(settings.promptCacheRoot.path) }
         guard failed.isEmpty else {
             throw CLIError(
@@ -2972,6 +2103,8 @@ enum Commands {
                 + (binary.map { " and \($0.appendingPathComponent("swift-transformers_Hub.bundle").path)" } ?? " and its Hub bundle")
                 + (manager.fileExists(atPath: agent.path) ? ", the LaunchAgent \(agent.path) (unload it first)" : "")
                 + (manager.fileExists(atPath: settings.modelsDir.path) ? ", the downloaded models in \(settings.modelsDir.path)" : "")
+                + (!own && manager.fileExists(atPath: Settings.logDir.path)
+                    ? ", the logs in \(Settings.logDir.path) (another Origami may write there)" : "")
                 + ". Delete them by hand to finish.")
     }
 }

@@ -76,7 +76,7 @@ public enum SlowedBy {
             [
                 source + "role", source + "detail", source + "slow_reads.high", source + "slow_reads.share",
                 source + "slow_reads.hour_share",
-                source + "since_rewrite.high", source + "since_rewrite.share",
+                source + "since_rewrite.high", source + "since_rewrite.share", source + "since_rewrite.incurable?",
             ] + refreshReads, modelDriveSlow
         ),
         (
@@ -268,7 +268,9 @@ public enum SlowedBy {
         }
         return (
             "The model's drive reads slowly: \(Int((100 * share).rounded()))% of its reading time is far below its own speed",
-            "Stop Origami and run `origami refresh`: it rewrites the model's files in place, which usually cures this\(refreshCost(row)).",
+            since?["incurable"] as? Bool == true
+                ? "Rewriting the slow parts did not help on this drive: check it, or move the model to another."
+                : "Stop Origami and run `origami refresh`: it rewrites the model's files in place, which usually cures this\(refreshCost(row)).",
             nil
         )
     }

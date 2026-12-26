@@ -17,6 +17,9 @@ func wiredMemoryPolicyLimits() throws {
         try require(WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: ram) == 0, "Small host underflowed")
     }
     let oddRAM = 32 * gib + 12345
+    try require(
+        WiredMemoryPolicy.automaticFloor(physicalMemoryBytes: 32 * gib) == 3 * gib
+            && WiredMemoryPolicy.automaticFloor(physicalMemoryBytes: 16 * gib) == 9 * gib / 4, "The automatic floor")
     let oddMax = WiredMemoryPolicy.maximumBudgetBytes(physicalMemoryBytes: oddRAM)
     try require(oddMax % mib == 0 && oddMax <= oddRAM - max(3 * gib, oddRAM / 8), "MiB rounding crossed OS headroom")
     let boundary = try WiredMemoryPolicy.plan(requestedBudgetBytes: 20 * gib + 1, physicalMemoryBytes: 32 * gib, currentLimitMiB: 20480)

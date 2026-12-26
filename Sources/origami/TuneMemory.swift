@@ -28,14 +28,14 @@ extension Tuning {
     }
 
     /// The trials an interrupted `tune --memory` kept (`memory-partial@<key>`, each saved as it ends) for the same build
-    /// and Mac, for a day (`AutoMeasure.backOff`).
+    /// and Mac, for a day.
     static func keptMemoryTrials(_ settings: Settings, key: String, identity: [String: Any]) -> (
         trials: [SelfTuning.MemoryTrial], date: Date
     )? {
         guard let entry = ((try? entries(settings)) ?? nil)?["memory-partial@" + key] as? [String: Any],
             entry["build"] as? String == version,
             let date = (entry["date"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) }),
-            Date().timeIntervalSince(date) < AutoMeasure.backOff,
+            Date().timeIntervalSince(date) < 86_400,
             SelfTuning.staleness(saved: entry["identity"] as? [String: Any] ?? [:], current: identity, date: date).state == "current",
             let data = try? JSONSerialization.data(withJSONObject: entry["trials"] ?? []),
             let trials = try? JSONDecoder().decode([SelfTuning.MemoryTrial].self, from: data), !trials.isEmpty
@@ -393,7 +393,8 @@ extension Tuning {
     /// The measured suggestion for `origami status`, `/v1/status` and the dashboard (`limit_advice`, before the unmeasured
     /// one): this model's `memory@<key>` entry (without a key, the newest for the configured model and context), its text
     /// for the limit set now, and whether it is stale (`SelfTuning.memoryStaleness`) or
-    /// `applied`: with no memory_limit, a current result is the limit automatic mode serves with.
+    /// `applied`: with no memory_limit, a current result is the limit automatic mode serves with. Nil for one an earlier
+    /// version measured by itself (`measuredByItself`).
     static func memoryAdvice(_ settings: Settings, key: String? = nil) -> [String: Any]? {
         let all = ((try? entries(settings)) ?? nil) ?? [:]
         let entry =
@@ -401,7 +402,7 @@ extension Tuning {
             ?? all.filter { $0.key.hasPrefix("memory@") }.compactMap { $0.value as? [String: Any] }
             .filter { $0["model_setting"] as? String == settings.model ?? "" && $0["context"] as? Int == settings.context }
             .max { ($0["date"] as? String ?? "") < ($1["date"] as? String ?? "") }
-        guard let entry, let data = try? JSONSerialization.data(withJSONObject: entry["trials"] ?? []),
+        guard let entry, !measuredByItself(entry, all), let data = try? JSONSerialization.data(withJSONObject: entry["trials"] ?? []),
             let trials = try? JSONDecoder().decode([SelfTuning.MemoryTrial].self, from: data)
         else { return nil }
         let automatic = (entry["automatic_bytes"] as? NSNumber)?.uint64Value ?? 0
@@ -452,46 +453,15 @@ extension Tuning {
         return "memory: automatic (not measured: run `origami tune --memory`)"
     }
 
-    /// `memory_auto_measure`'s last try (`AutoMeasure`): one tuning.json entry per model and context (`settings.model`, the
-    /// model a server runs), its date and line, and why it waits (`waiting`, since `waiting_since`) while it does.
-    static func autoMeasureKey(_ settings: Settings) -> String { "memory-auto@\(settings.model ?? "")@\(settings.context)" }
-
-    /// The last automatic try for this model and context, or nil.
-    static func autoMeasureRecord(_ settings: Settings) -> [String: Any]? {
-        ((try? entries(settings)) ?? nil)?[autoMeasureKey(settings)] as? [String: Any]
-    }
-
-    /// Its line for `origami status`, `/v1/status` and the dashboard, or nil: why it waits, else how the last try ended.
-    static func autoMeasureLine(_ settings: Settings) -> String? {
-        let record = autoMeasureRecord(settings)
-        // During the back-off the last try's own line says how it ended and that it tries again.
-        if let reason = record?["waiting"] as? String, !(reason.hasPrefix("tried at") && record?["line"] is String),
-            let since = (record?["waiting_since"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) })
-        {
-            return AutoMeasure.waitingLine(reason, since: since)
-        }
-        return record?["line"] as? String
-    }
-
-    static func storeAutoMeasure(_ settings: Settings, _ record: [String: Any]) {
-        try? save(
-            settings, key: autoMeasureKey(settings),
-            entry: record.merging(["model_setting": settings.model ?? "", "context": settings.context]) { $1 })
-    }
-
-    /// Keeps why it waits (nil: it does not), written only when that changes; the time is when this reason began.
-    static func noteAutoMeasureWaiting(_ settings: Settings, _ reason: String?) {
-        let record = autoMeasureRecord(settings) ?? [:]
-        guard record["waiting"] as? String != reason else { return }
-        var next = record.filter { $0.key != "waiting" && $0.key != "waiting_since" }
-        if let reason { (next["waiting"], next["waiting_since"]) = (reason, ISO8601DateFormatter().string(from: Date())) }
-        storeAutoMeasure(settings, next)
-    }
-
-    /// Every stored try still saying it measures, settled (`AutoMeasure.settled`): the server that ran it has stopped.
-    static func settleAutoMeasures(_ settings: Settings) {
-        for (key, value) in ((try? entries(settings)) ?? nil) ?? [:] where key.hasPrefix("memory-auto@") {
-            if let record = AutoMeasure.settled(value as? [String: Any]) { try? save(settings, key: key, entry: record) }
-        }
+    /// Whether an idle server measured `entry` (`memory@<key>`) by itself (`memory_auto_measure`, removed in 3.6.1), not
+    /// the user. The entry does not say; the note of the last such run for its model and context (`memory-auto@…`) has
+    /// the time it began, which is this entry's end less its minutes, give or take the job's start.
+    private static func measuredByItself(_ entry: [String: Any], _ all: [String: Any]) -> Bool {
+        let note = all["memory-auto@\(entry["model_setting"] as? String ?? "")@\(entry["context"] as? Int ?? 0)"] as? [String: Any]
+        let dates = ISO8601DateFormatter()
+        guard let began = (note?["date"] as? String).flatMap(dates.date), let ended = (entry["date"] as? String).flatMap(dates.date),
+            let minutes = entry["minutes"] as? Double
+        else { return false }
+        return abs(ended.timeIntervalSince(began) - minutes * 60) < 60
     }
 }

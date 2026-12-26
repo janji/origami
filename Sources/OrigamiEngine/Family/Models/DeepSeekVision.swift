@@ -141,7 +141,7 @@ package enum DeepSeekImage {
 /// DeepSeek-V4.1-Flash's vision tower from its projector GGUF (`mmproj-…`, llama.cpp's `deepseek41v`): a ViT of
 /// RMSNorm blocks with 2-D rotary positions and gated SiLU feed-forwards over 14-pixel patches, then the aligner
 /// (3 x 3 patches merged, two linear layers) to the language model's width, after `inference/vision.py` of the
-/// model's repository. On the GPU through MPSGraph in float32, as Qwen's `VisionEncoder`: NUMERIC, not bitwise. The
+/// model's repository. On the GPU through MPSGraph in float32, as `QwenVisionEncoder`: NUMERIC, not bitwise. The
 /// weights (about 1 GB) are held only while an encoder lives. One encoder serves one request on one thread.
 package final class DeepSeekVisionEncoder {
     /// What the projector's header says: sizes, and the limits the preprocessor works to.
@@ -245,8 +245,8 @@ package final class DeepSeekVisionEncoder {
     }
 
     package static func weightBytes(_ source: GGUFSource) -> UInt64 { source.tensors.values.reduce(0) { $0 + UInt64($1.length) } }
-    /// A bound on the graph's float32 activations, as `VisionEncoder.workingBytes` (the towers are alike).
-    package static func workingBytes(patches: Int) -> UInt64 { VisionEncoder.workingBytes(patches: patches) }
+    /// A bound on the graph's float32 activations, as `QwenVisionEncoder.workingBytes` (the towers are alike).
+    package static func workingBytes(patches: Int) -> UInt64 { QwenVisionEncoder.workingBytes(patches: patches) }
 
     package init(source: GGUFSource, ledger: MemoryLedger?) throws {
         shape = try Self.shape(of: source)
@@ -261,7 +261,7 @@ package final class DeepSeekVisionEncoder {
         self.queue = queue
         var weights: [String: (buffer: MTLBuffer, shape: [Int], type: MPSDataType)] = [:]
         do {
-            // As `VisionEncoder.init`: the pool lets the buffers go with the encoder, not with the request's thread.
+            // As `QwenVisionEncoder.init`: the pool lets the buffers go with the encoder, not with the request's thread.
             var files: [String: ExactFile] = [:]
             try autoreleasepool {
                 for name in names {
@@ -435,7 +435,7 @@ package final class DeepSeekVisionEncoder {
             let q = graph.transposeTensor(rotate(part(0)), dimension: 0, withDimension: 1, name: nil)
             let k = graph.transposeTensor(rotate(part(1)), dimension: 0, withDimension: 1, name: nil)
             let v = graph.transposeTensor(part(2), dimension: 0, withDimension: 1, name: nil)
-            // In chunks of 1024 queries with the softmax normalised after the value product, for `VisionEncoder`'s
+            // In chunks of 1024 queries with the softmax normalised after the value product, for `QwenVisionEncoder`'s
             // reasons: the score matrix's size, and MPSGraph's fused attention kernel that fails to compile.
             let keys = graph.transposeTensor(k, dimension: 1, withDimension: 2, name: nil)
             let pieces = stride(from: 0, to: count, by: 1024).map { start -> MPSGraphTensor in

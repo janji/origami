@@ -4,8 +4,7 @@ import Darwin
 import Foundation
 import Synchronization
 
-/// The drive a model's own files are read from, as their open descriptors see it (both engines: Qwen's
-/// checkpoint or GGUF through `PackStore`, GLM's and DeepSeek's GGUF through `FamilyWeights`). A read of one of its
+/// The drive a model's own files are read from, as their open descriptors see it (`FamilyWeights`). A read of one of its
 /// files that fails because the device is gone (the descriptor's `fstat` fails, or the read fails with ENXIO, ENODEV,
 /// EBADF, ENOENT, ESTALE or EDEVERR; a bad block on a present drive is not this) marks the drive away: from then on every read
 /// of its files fails at once with `drive_away` (sent to clients as `drive_stalled`), while what is in memory and the

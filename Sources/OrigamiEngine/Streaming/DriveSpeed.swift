@@ -270,22 +270,6 @@ public enum DriveSpeeds {
     }
 }
 
-/// A drive's live estimate (a rate, or a time multiple of the measurement) settled back toward its stored measurement
-/// once the drive has had no reads for `graceSeconds`, with a `settleSeconds` time constant: a drive that slowed and was
-/// then avoided is tried again at its measured speed instead of being judged forever on its last slow reads.
-public enum LiveDriveEstimate {
-    public static let graceSeconds = 0.25
-    public static let settleSeconds = 1.0
-    /// A read observed `gapSeconds` after the drive's previous one weighs at least this much in a moving average: rare
-    /// reads (a drive mostly avoided) stand for more time, so its estimate follows the drive within seconds, not reads.
-    public static func weight(_ smoothing: Double, gapSeconds: Double) -> Double {
-        max(smoothing, 1 - exp(-max(0, gapSeconds) / 0.5))
-    }
-    public static func settled(_ live: Double, stored: Double, idleSeconds: Double) -> Double {
-        stored + (live - stored) * exp(-max(0, idleSeconds - graceSeconds) / settleSeconds)
-    }
-}
-
 /// Serving's own view of a drive against its saved measurement: once their ratio stays outside [1/3, 3] for ten
 /// minutes of observations in a row, the measurement is taken as wrong (a different drive behind the same volume, a
 /// worn or throttling one) and `observe` says so once, so the caller forgets it and the next start measures again.

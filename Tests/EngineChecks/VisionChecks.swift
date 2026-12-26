@@ -25,84 +25,8 @@ private func npyFloats(_ url: URL) throws -> (shape: [Int], values: [Float]) {
     return (shape, values)
 }
 
-/// The vision encoder against the transformers reference on a test image: every merged token within float
-/// tolerance (cosine at least 0.9999); its memory goes when it does, without an autorelease pool around it.
-/// Needs ORIGAMI_VISION_REFERENCE (a folder with the reference's test-image.png, pixel-values.npy,
-/// vision-output.npy and reference.json) and ORIGAMI_MODEL (a model folder with the vision tower).
-func visionEncoderMatchesReference() throws {
-    let environment = ProcessInfo.processInfo.environment
-    guard let reference = environment["ORIGAMI_VISION_REFERENCE"], let modelPath = environment["ORIGAMI_MODEL"] else {
-        throw FixtureUnavailable(description: "set ORIGAMI_VISION_REFERENCE and ORIGAMI_MODEL to run the vision reference check")
-    }
-    let folder = URL(fileURLWithPath: reference, isDirectory: true)
-    let model = try ModelSource(directory: URL(fileURLWithPath: modelPath, isDirectory: true))
-    let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 100_000_000)
-    let footprint = ledger.snapshot().physicalFootprint
-    try visionEncoderRuns(model: model, ledger: ledger, folder: folder)
-    Thread.sleep(forTimeInterval: 1)  // Metal returns some pages a moment after release
-    let after = ledger.snapshot().physicalFootprint
-    FileHandle.standardError.write(
-        Data(
-            String(
-                format: "vision: footprint %.2f GB before, %.2f GB after the encoder is gone\n", Double(footprint) / 1e9,
-                Double(after) / 1e9
-            ).utf8))
-    guard after < footprint + 400_000_000 else { throw EngineError("The vision encoder left \(after - footprint) bytes behind") }
-}
-
-private func visionEncoderRuns(model: ModelSource, ledger: MemoryLedger, folder: URL) throws {
-    let encoder = try VisionEncoder(model: model, ledger: ledger)
-    let pixels = try npyFloats(folder.appendingPathComponent("pixel-values.npy"))
-    let expected = try npyFloats(folder.appendingPathComponent("vision-output.npy"))
-    let info = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("reference.json"))) as! [String: Any]
-    let thw = (info["grid_thw"] as! [[Int]])[0]
-    let started = Date()
-    let actual = try encoder.encode(patches: pixels.values, rows: thw[1], columns: thw[2])
-    let seconds = Date().timeIntervalSince(started)
-    guard actual.count == expected.values.count else {
-        throw EngineError("Vision output has \(actual.count) values, reference \(expected.values.count)")
-    }
-    var worst = 1.0
-    var largest: Float = 0
-    for token in 0..<expected.shape[0] {
-        let a = actual[(token * 2560)..<((token + 1) * 2560)]
-        let b = expected.values[(token * 2560)..<((token + 1) * 2560)]
-        var dot = 0.0
-        var na = 0.0
-        var nb = 0.0
-        for (x, y) in zip(a, b) {
-            dot += Double(x) * Double(y)
-            na += Double(x) * Double(x)
-            nb += Double(y) * Double(y)
-            largest = max(largest, abs(x - y))
-        }
-        worst = min(worst, dot / (na.squareRoot() * nb.squareRoot()))
-    }
-    FileHandle.standardError.write(
-        Data(
-            String(
-                format: "vision: %d tokens in %.2f s, worst cosine %.6f, largest difference %.4g\n", expected.shape[0], seconds, worst,
-                largest
-            ).utf8))
-    guard worst >= 0.9999 else {
-        throw EngineError(String(format: "Vision encoder differs from the reference: worst token cosine %.6f", worst))
-    }
-    // The largest image Origami accepts (1,048,576 pixels: 4,096 patches), for time and peak memory.
-    let capped = Date()
-    let large = try encoder.encode(patches: [Float](repeating: 0.1, count: 4096 * VisionEncoder.patchValues), rows: 64, columns: 64)
-    let again = Date()
-    _ = try encoder.encode(patches: [Float](repeating: 0.2, count: 4096 * VisionEncoder.patchValues), rows: 64, columns: 64)
-    FileHandle.standardError.write(
-        Data(
-            String(
-                format: "vision: 4096 patches -> %d tokens in %.2f s (%.2f s with the graph compiled)\n",
-                large.count / VisionEncoder.output, again.timeIntervalSince(capped), Date().timeIntervalSince(again)
-            ).utf8))
-}
-
 /// M-RoPE positions follow the reference's rule (text sequential, an image's grid at (p, p+row, p+column),
-/// the text after it at p + max(rows, columns)), and the pinned RoPE tables give every rotary pair the
-/// same cos/sin a text token at that section's position gets, bit for bit; without images nothing changes.
+/// the text after it at p + max(rows, columns)).
 func mropePositionsAndTables() throws {
     func require(_ value: Bool, _ message: @autoclosure () -> String) throws { if !value { throw EngineError(message()) } }
     // 3 text tokens, a 2 x 3 image at 3..<9, 2 text tokens, a 4 x 1 image at 11..<15, 1 text token.
@@ -117,29 +41,6 @@ func mropePositionsAndTables() throws {
         try require(p.t == value.0 && p.h == value.1 && p.w == value.2, "Token \(index) at \(p), expected \(value)")
     }
     try require(map.position(100) == (97, 97, 97), "Decode positions after images shift by the images' max(rows, columns) - count")
-    let ledger = try MemoryLedger(ceiling: 64_000_000, transientMargin: 1)
-    try autoreleasepool {
-        let rope = try PinnedRoPE(ledger: ledger)
-        let indices = Array(0..<16)
-        let plain = try rope.tables(positions: indices)
-        rope.positionMap = RoPEPositionMap(images: [])
-        let empty = try rope.tables(positions: indices)
-        try require(empty.cosines == plain.cosines && empty.sines == plain.sines, "An empty map changed text tables")
-        rope.positionMap = map
-        let mapped = try rope.tables(positions: indices)
-        rope.positionMap = nil
-        for index in indices {
-            let p = map.position(index)
-            let components = [p.t, p.h, p.w]
-            for k in 0..<32 {
-                let scalar = try rope.tables(positions: [components[k % 3 == 1 && k < 33 ? 1 : (k % 3 == 2 && k < 30 ? 2 : 0)]])
-                try require(
-                    mapped.cosines[index * 32 + k].bitPattern == scalar.cosines[k].bitPattern
-                        && mapped.sines[index * 32 + k].bitPattern == scalar.sines[k].bitPattern, "Token \(index) pair \(k) differs")
-            }
-        }
-    }
-    try require(ledger.snapshot().reserved == 0, "RoPE tables leaked")
 }
 
 /// Image preprocessing: smart_resize agrees with transformers' on edge cases; a generated PNG decodes to
@@ -278,27 +179,6 @@ func promptImageIdentity() throws {
         withImage.holds(ids.prefix(600), images: [a, late]) && !withImage.holds(ids.prefix(600), images: [b])
             && !withImage.holds(ids.prefix(600), images: []) && text.holds(ids.prefix(600), images: [late])
             && !text.holds(ids.prefix(600), images: [a]) && PromptCache.digest([]) == nil, "Saved prefixes and image keys")
-    var images = try PromptImages(
-        map: RoPEPositionMap(images: [.init(start: 2, rows: 1, columns: 2), .init(start: 6, rows: 1, columns: 1)]),
-        digests: ["x", "y"])
-    try require(
-        images.keys == [ImageKey(start: 2, digest: "x"), ImageKey(start: 6, digest: "y")] && images.unencoded(from: 0) == [0, 1]
-            && images.unencoded(from: 4) == [1] && images.unencoded(from: 7) == [], "Images still to encode")
-    var embeddings = [Float](repeating: 0, count: 8 * 2560)
-    do {
-        try images.inject(into: &embeddings, start: 0)
-        throw EngineError("An image token was read before its image was encoded")
-    } catch let error as EngineError where error.description.contains("before it was encoded") {}
-    try images.setFeatures([Float](repeating: 2, count: 2560), image: 1)
-    embeddings = [Float](repeating: 0, count: 4 * 2560)
-    try images.inject(into: &embeddings, start: 4)  // tokens 4..<8 hold only the second image, at 6
-    try require(
-        embeddings[2 * 2560] == 2 && embeddings[0] == 0 && embeddings[3 * 2560] == 0 && images.unencoded(from: 4) == [],
-        "Restored first image, second injected")
-    try images.setFeatures((0..<(2 * 2560)).map(Float.init), image: 0)
-    embeddings = [Float](repeating: -1, count: 2 * 2560)
-    try images.inject(into: &embeddings, start: 3)  // a scope that starts inside the first image takes its second token
-    try require(embeddings[0] == 2560 && embeddings[2560] == -1, "A scope starting inside an image")
     func png(_ red: CGFloat) throws -> Data {
         let context = CGContext(
             data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -330,63 +210,6 @@ func visionNpyHeaderVersions() throws {
         let array = try npyFloats(url)
         guard array.shape == [2, 3], array.values == [1, 2, 3, 4, 5, 6] else {
             throw EngineError("A version \(version) .npy read as \(array)")
-        }
-    }
-}
-
-/// The vision encoder checks every tower tensor's name, dtype, shape and byte length before it reserves or reads
-/// anything, and refuses a mismatch as `model_incompatible`; a matching table gets past the check.
-func visionEncoderRefusesMismatchedTensors() throws {
-    func span(_ shape: [Int], length: Int? = nil) -> [String: Any] {
-        ["file": "absent.safetensors", "dtype": "BF16", "offset": 0, "length": length ?? shape.reduce(2, *), "shape": shape]
-    }
-    var valid: [String: Any] = [:]
-    for (name, shape) in VisionEncoder.shapes { valid["vision_tower." + name] = span(shape) }
-    var renamed = valid
-    var shortTable = valid
-    var shortBuffer = valid
-    renamed["vision_tower.merger.norm.gamma"] = renamed.removeValue(forKey: "vision_tower.merger.norm.weight")
-    shortTable["vision_tower.pos_embed.weight"] = span([1_024, 1_152])
-    shortBuffer["vision_tower.blocks.3.attn.qkv.weight"] = span([3_456, 1_152], length: 1_000)
-    let ledger = try MemoryLedger(ceiling: 64_000_000, transientMargin: 1)
-    for (spans, expectation) in [
-        (renamed, "merger.norm.gamma"), (shortTable, "pos_embed.weight"), (shortBuffer, "attn.qkv.weight"), (valid, nil),
-    ] {
-        let model = try ModelSource(fixture: CheckFixtures.scratch, spans: spans)
-        do {
-            _ = try VisionEncoder(model: model, ledger: ledger)
-            throw EngineError("A vision tower with no weight files loaded")
-        } catch let error as EngineError where error.code == "model_incompatible" {
-            guard let expectation, error.description.contains(expectation) else { throw EngineError("Vision tensor check: \(error)") }
-        } catch let error as EngineError where expectation == nil && !error.description.contains("loaded") {}  // past the check
-    }
-    guard ledger.snapshot().reserved == 0 else { throw EngineError("A refused vision tower kept its reservation") }
-}
-
-/// The vision encoder runs small images (16 x 16 and 14 x 22 patches) and the largest (64 x 64) to finite output: MPSGraph
-/// fused the attention into a kernel that failed to compile under 512 patches on macOS 26 and aborted the process. Zero
-/// weights from a sparse file: the graph compiles the same whatever the values.
-func visionEncoderRunsSmallAndLargeImages() throws {
-    var spans: [String: Any] = [:]
-    var offset = 0
-    for (name, shape) in VisionEncoder.shapes {
-        let length = shape.reduce(2, *)
-        spans["vision_tower." + name] = ["file": "vision.safetensors", "dtype": "BF16", "offset": offset, "length": length, "shape": shape]
-        offset += length
-    }
-    let url = CheckFixtures.scratch.appendingPathComponent("vision.safetensors")
-    guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw EngineError("Cannot create \(url.path)") }
-    defer { try? FileManager.default.removeItem(at: url) }
-    let handle = try FileHandle(forWritingTo: url)
-    try handle.truncate(atOffset: UInt64(offset))
-    try handle.close()
-    let encoder = try VisionEncoder(
-        model: ModelSource(fixture: CheckFixtures.scratch, spans: spans), ledger: MemoryLedger(ceiling: 2_000_000_000, transientMargin: 1))
-    for (rows, columns) in [(16, 16), (14, 22), (64, 64)] {
-        let output = try encoder.encode(
-            patches: [Float](repeating: 0.1, count: rows * columns * VisionEncoder.patchValues), rows: rows, columns: columns)
-        guard output.count == rows * columns / 4 * VisionEncoder.output, output.allSatisfy(\.isFinite) else {
-            throw EngineError("A \(rows) x \(columns) image encoded to \(output.count) values, finite: \(output.allSatisfy(\.isFinite))")
         }
     }
 }

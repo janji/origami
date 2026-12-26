@@ -10,7 +10,7 @@ import OrigamiEngine
 /// (`FamilyWeights.Rows`) is the row the resident matrix gives.
 func familyShortTurnReadAhead(_ family: ModelFamily) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) short turns: " + what) }
     }

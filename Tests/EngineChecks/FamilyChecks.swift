@@ -37,6 +37,11 @@ func familyGGUF(
             u32(5)
             u64(UInt64(v.count))
             v.forEach { u32(UInt32(bitPattern: Int32($0))) }
+        case let v as [Float]:
+            u32(9)
+            u32(6)
+            u64(UInt64(v.count))
+            v.forEach { u32($0.bitPattern) }
         case let v as [String]:
             u32(9)
             u32(8)

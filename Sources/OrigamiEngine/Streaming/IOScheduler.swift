@@ -1,8 +1,8 @@
 import Dispatch
 import Foundation
 
-/// The drive a read touches: `internalSSD` is the model's drive (checkpoint spans, hot-expert mirror),
-/// `externalSSD` the pack queue (every pack and partial copy, on one or more other drives).
+/// The drive a read touches: `internalSSD` is the model's drive (its files' spans),
+/// `externalSSD` the copies' queue (hot copies, on one or more other drives).
 public enum IOSource: String, CaseIterable, Codable, Sendable {
     case internalSSD, externalSSD
 }
@@ -116,11 +116,6 @@ package final class IOReadPriority: @unchecked Sendable {
     private let stats: IOReadHygieneStats
     fileprivate init(stats: IOReadHygieneStats) { self.stats = stats }
 
-    package var isDeferrable: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return deferrable
-    }
     fileprivate func promote() {
         lock.lock()
         deferrable = false
@@ -142,12 +137,6 @@ package final class IOReadPriority: @unchecked Sendable {
         defer { pthread_setspecific(key, previous) }
         return try withExtendedLifetime(token) { try body() }
     }
-    /// Standalone checks only: a token outside a scheduler.
-    package static func makeForChecks() -> (IOReadPriority, IOReadHygieneStats) {
-        let stats = IOReadHygieneStats()
-        return (IOReadPriority(stats: stats), stats)
-    }
-    package func promoteForChecks() { promote() }
 }
 
 /// Read-hygiene counters shared by the scheduler's tokens (reader threads may record).
@@ -505,40 +494,8 @@ public final class IOScheduler: @unchecked Sendable {
         _ source: IOSource, _ bytesIncludingNew: UInt64, _ jobsIncludingNew: Int, _ maximumConcurrent: Int
     ) -> Double
 
-    /// Choose and charge one actual source atomically. No destination, ticket,
-    /// speculative read, or capacity claim is created for the losing source.
-    /// Availability reflects PackStore's currently verified exact sources; loss
-    /// after selection still uses the loader's ordinary joined fallback.
-    /// `estimate` runs under the scheduler lock and must not call back into it; `ties`: the source an exact tie goes to.
-    @discardableResult
-    public func submitEarliest(
-        availableSources: [IOSource], estimate: Estimate, ties: IOSource = .externalSSD, idleProbeSource: IOSource? = nil,
-        priority: IOPriority, generation: Generation, byteCount: Int,
-        operation: @escaping @Sendable (IOSource, IOCancellation) throws -> Void,
-        completion: @escaping @Sendable (IOTicket, IOOutcome) -> Void = { _, _ in }
-    ) throws -> IOTicket {
-        try validateSources(availableSources)
-        lock.lock()
-        do {
-            try validateSubmissionLocked(generation: generation, byteCount: byteCount)
-            guard
-                let source = earliestLocked(
-                    availableSources, estimate: estimate, ties: ties, idleProbeSource: idleProbeSource, priority: priority,
-                    byteCount: byteCount, pendingBytes: [:], pendingJobs: [:])
-            else { throw EngineError("I/O queue admission denied for every available exact source") }
-            let (ticket, ready) = enqueueLocked(
-                source: source, priority: priority, generation: generation,
-                byteCount: byteCount, operation: { cancellation in try operation(source, cancellation) }, completion: completion)
-            lock.unlock()
-            launch(ready)
-            return ticket
-        } catch {
-            lock.unlock()
-            throw error
-        }
-    }
-
-    /// `submitEarliest`'s choice without submitting: nil when no available source would admit the read. `pendingBytes`
+    /// The source a read would finish on first; nil when no available source would admit it. `estimate` runs under the
+    /// scheduler lock and must not call back into it; `ties`: the source an exact tie goes to. `pendingBytes`
     /// and `pendingJobs`: reads a caller has placed on a source but not submitted yet (a batch being planned), counted
     /// as if outstanding there.
     package func earliestSource(
@@ -602,15 +559,6 @@ public final class IOScheduler: @unchecked Sendable {
             selected = probe
         }
         return selected
-    }
-
-    /// Reads currently executing on one drive (demand and prefetch), including
-    /// the caller's own when called from inside an operation.
-    package func runningCount(_ source: IOSource) -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        let drive = drives[source]!
-        return drive.runningDemand + drive.runningPrefetch
     }
 
     private func validateSubmissionLocked(generation: Generation, byteCount: Int) throws {
@@ -861,13 +809,6 @@ public final class IOScheduler: @unchecked Sendable {
         lock.unlock()
         job.ticket.state.finish(outcome)
         launch(next)
-    }
-
-    /// Reads finished on either drive so far (succeeded, failed or cancelled): a slot wait's sign of progress.
-    package var finishedReads: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return drives.values.reduce(0) { $0 &+ $1.succeeded &+ $1.failed &+ $1.cancelled }
     }
 
     public func snapshot() -> Snapshot {

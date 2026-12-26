@@ -8,17 +8,17 @@ import OrigamiEngine
 /// and the cache to its new limit, and while the pools reshuffle under that limit, owned bytes never pass it.
 func familyCutMemoryLeaves(_ family: ModelFamily) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let name = family == .glm ? "glm" : "deepseek"
+    let name = family.short
     func require(_ condition: Bool, _ what: String) throws {
         if !condition { throw EngineError("synthetic \(name) cut memory: " + what) }
     }
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-cut-memory-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let saved = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = saved }
+    let saved = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = saved }
     FamilyExperts.slabBytes = 1  // a slab a slot: every slot past a limit is a slab to give back
-    FamilySlabStorage.unwire = { _, _ in true }
+    ExpertSlabStorage.unwire = { _, _ in true }
     let weights = try FamilyWeights(gguf: GGUFSource(try syntheticFamilyGGUF(family, in: folder)), device: device)
     let vocab = weights.geometry.vocab
     let ledger = try MemoryLedger(ceiling: 64 << 30, transientMargin: 1, availableFloor: 1, budgetMode: .explicit)
@@ -28,7 +28,7 @@ func familyCutMemoryLeaves(_ family: ModelFamily) throws {
         let experts = runner.experts!
         var peak = 0
         // The largest owned bytes any new slab makes, the slab itself included (no real pages are wired).
-        FamilySlabStorage.wire = { _, length in
+        ExpertSlabStorage.wire = { _, length in
             peak = max(peak, experts.wiring.ownedBytes + length)
             return true
         }
@@ -144,51 +144,4 @@ func familyCutAfterHungGuess() throws {
             UInt64(experts.residentBytes) <= limit,
             "a cut that met a hung guess never applied: the cache holds \(experts.residentBytes) bytes, its limit is \(limit)")
     }
-}
-
-/// W18's check on Qwen's cache (`ExpertCache`, `ExpertSlotCore.retireSlabsLocked`), inside one request's autorelease
-/// pool: records read and pinned as decode does, one still pinned by running GPU work when the governor cuts. Once that
-/// work ends and the next boundary retries the trim, the charged slab bytes (which follow the Metal buffers) are the
-/// cache's, within its new limit.
-func expertCacheCutMemoryLeaves() throws {
-    guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "Metal unavailable") }
-    func require(_ condition: Bool, _ what: String) throws {
-        if !condition { throw EngineError("Qwen cut memory: " + what) }
-    }
-    let ledger = try MemoryLedger(ceiling: 64_000_000_000, transientMargin: 1_000_000)
-    let slab = UInt64(8 * PackStore.expertBytes)
-    let full = ledger.maximumUsableBytes
-    let others = full - 8 * slab
-    let fixed = try ledger.reserve(bytes: others, category: "fixture-phase-owners")
-    defer { try? ledger.release(fixed) }
-    try autoreleasepool {
-        let cache = try ExpertCache(device: device, ledger: ledger, byteLimit: 8 * slab, slotsPerSlab: 8, maximumByteLimit: 8 * slab)
-        var tickets: [ExpertTicket] = []
-        for expert in 0..<64 {
-            let acquired = try cache.acquire(ExpertKey(layer: expert / 16, expert: expert % 16))
-            let buffer = try cache.beginRead(acquired.ticket)
-            buffer.bytes[0] = UInt8(expert)
-            try require(cache.completeRead(acquired.ticket, verified: true), "record \(expert) did not verify")
-            tickets.append(acquired.ticket)
-        }
-        for ticket in tickets {
-            _ = try cache.pin(ticket)
-            try cache.unpinAfterGPUCompletion(ticket)
-        }
-        try require(ledger.reservedBytes == full, "filled: \(ledger.reservedBytes - others) charged of \(8 * slab)")
-        // GPU work still runs on the last record when the governor cuts the budget in half.
-        var running: ExpertBuffer? = try cache.pin(tickets[63])
-        ledger.setUsable(others + 4 * slab)
-        _ = try cache.trimToBudget(minimumBytes: 0)
-        try cache.unpinAfterGPUCompletion(tickets[63])
-        withExtendedLifetime(running) {}
-        running = nil
-        cache.completePendingTrim()
-        let allocated = cache.snapshot().allocatedBytes
-        try require(allocated <= 4 * slab, "one boundary after the cut the cache holds \(allocated / slab) slabs, not 4")
-        try require(
-            ledger.reservedBytes - others == allocated,
-            "Metal still owns \((ledger.reservedBytes - others - allocated) / slab) retired slabs one boundary after the cut")
-    }
-    try require(ledger.reservedBytes == others, "the cache's slabs stayed charged after it went")
 }

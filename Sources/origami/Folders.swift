@@ -70,7 +70,7 @@ enum Folders {
                 ("Home", home), ("Models", home + "/Models"), ("Origami data", settings.dataDir.path),
                 ("Saved prompts", settings.promptCacheRoot.path),
             ]
-            + settings.stores.map { ("Store", $0.path) } + [settings.hotCopyDir].compactMap { $0.map { ("Hot copy", $0.path) } }
+            + [settings.hotCopyDir].compactMap { $0.map { ("Hot copy", $0.path) } }
             + settings.modelsDirs.map { ("Model search", $0.path) }
         var roots: [Root] = []
         for (name, path) in volumes + places {
@@ -114,9 +114,6 @@ enum Folders {
         return [
             "roots": roots(settings).map { described($0.path, name: $0.name) },
             "settings": [
-                "stores": settings.stores.map { store in
-                    described(store.path).merging(["size": store.size.map { $0 as Any } ?? NSNull()]) { $1 }
-                },
                 "hot_copy_dir": settings.hotCopyDir.map { described($0.path) } ?? NSNull(),
                 "context_dir": described(settings.promptCacheRoot.path), "data_dir": settings.dataDir.path,
                 "models_dirs": settings.modelsDirs.map { described($0.path) },

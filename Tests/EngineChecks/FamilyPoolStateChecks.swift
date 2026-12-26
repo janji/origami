@@ -133,7 +133,7 @@ func familyWorkingSetPhases() throws {
     let oldSlabs = FamilyExperts.slabBytes
     FamilyExperts.slabBytes = 64 << 10
     defer { FamilyExperts.slabBytes = oldSlabs }
-    for family in [ModelFamily.deepseek, .glm] {
+    for family in [ModelFamily.deepseek, .glm, .qwen] {
         for mode in 0..<3 {  // automatic with ledger, explicit cap with ledger, automatic without ledger
             let limit = FamilyRunner.baseWorkingBytes + (64 << 20)
             let ledger = mode < 2 ? try MemoryLedger(ceiling: limit + 1, transientMargin: 1, availableFloor: 1) : nil
@@ -437,7 +437,7 @@ func familySecondConversationAfterLongOne() throws {
             })
     }
     let prompts = [text(4_500, seed: 1), text(1_200, seed: 2), text(1_300, seed: 3)]
-    for family in [ModelFamily.glm, .deepseek] {
+    for family in [ModelFamily.glm, .deepseek, .qwen] {
         let path = try syntheticFamilyGGUF(family, in: folder)
         func session() throws -> (FamilyServingBackend, FamilyRunner, MemoryLedger) {
             let ledger = try MemoryLedger(ceiling: 64 << 30, transientMargin: 1, availableFloor: 1)
@@ -593,6 +593,7 @@ func familyExpertSlabWaitsForReclaim() throws {
 }
 
 func poolModelFixture(_ family: ModelFamily, in folder: URL, experts: Int = 2, perToken: Int = 1, expertType: Int = 0) throws -> URL {
+    if family == .qwen { return try qwenFamilyFixture(in: folder, little: false) }
     let architecture = family == .deepseek ? "deepseek41" : "glm5-next"
     var config: [String: Any] = [
         "model_type": family == .deepseek ? "deepseek_v41" : "glm5_next", "num_hidden_layers": 1,
@@ -678,7 +679,7 @@ func familyDecodeStepFinishesOnCancel() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-decode-cancel-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    for family in [ModelFamily.deepseek, .glm] {
+    for family in [ModelFamily.deepseek, .glm, .qwen] {
         let weights = try FamilyWeights(gguf: GGUFSource(try poolModelFixture(family, in: folder)), device: device)
         let model = try makeFamilyModel(weights, expertBudget: 1 << 20, context: 64) { _ in }
         _ = try model.forward([1, 2, 3])
@@ -706,7 +707,7 @@ func familyStartMinimum() throws {
         let weights = try FamilyWeights(gguf: GGUFSource(path), device: device)
         return try makeFamilyModel(weights, expertBudget: nil, memoryLimit: limit, context: 8192, ledger: ledger) { _ in } as! FamilyRunner
     }
-    for family in [ModelFamily.deepseek, .glm] {
+    for family in [ModelFamily.deepseek, .glm, .qwen] {
         let path = try poolModelFixture(family, in: folder)
         let minimum = try start(path, limit: 8 << 30).minimumLimit
         try require(try start(path, limit: minimum).minimumLimit == minimum, "\(family): the minimum moved when started at it")

@@ -119,10 +119,30 @@ package final class FamilyWeights: @unchecked Sendable {
         return opened
     }
 
+    /// Experiment: dense tensors by the GGUF's names that come from elsewhere (the Qwen engine's MLX folder), and tables read a
+    /// row at a time from there; set before the model is made.
+    package struct Substitute {
+        package let shape: [Int], type: Int
+        package let data: () throws -> Data
+        package init(shape: [Int], type: Int, data: @escaping () throws -> Data) {
+            self.shape = shape
+            self.type = type
+            self.data = data
+        }
+    }
+    package typealias RowReader = @Sendable (Int, UnsafeMutablePointer<Float>) throws -> Void
+    package var substitutes: [String: Substitute] = [:]
+    package var substituteRows: [String: RowReader] = [:]
+
     /// The first tensor present among `names` (with `{L}` replaced by the layer).
     package func tensor(_ names: [String], layer: Int? = nil) -> GGUFSource.Tensor? {
         for name in names {
             let resolved = layer.map { name.replacingOccurrences(of: "{L}", with: "\($0)") } ?? name
+            if let s = substitutes[resolved] {
+                let (block, bytes) = GGUFQuant.sizes[s.type]!
+                return .init(
+                    name: resolved, shape: s.shape, type: s.type, file: "", offset: 0, length: Int64(s.shape.reduce(1, *) / block * bytes))
+            }
             if let tensor = gguf.tensors[resolved] { return tensor }
         }
         return nil
@@ -140,6 +160,14 @@ package final class FamilyWeights: @unchecked Sendable {
         return tensor
     }
 
+    private func substituted(_ tensor: GGUFSource.Tensor) throws -> Data? {
+        guard let s = substitutes[tensor.name] else { return nil }
+        let data = try s.data()
+        guard data.count == Int(tensor.length) else {
+            throw EngineError("The substitute for \(tensor.name) has \(data.count) bytes, not \(tensor.length)")
+        }
+        return data
+    }
     /// The raw bytes of a tensor in a new shared buffer.
     func load(_ tensor: GGUFSource.Tensor) throws -> MTLBuffer {
         let page = Int(getpagesize())
@@ -149,8 +177,12 @@ package final class FamilyWeights: @unchecked Sendable {
         guard let buffer = wiredBuffer(device, length: Int(tensor.length), wired: &wired) else {
             throw EngineError("Out of memory loading \(tensor.name) (\(tensor.length) bytes)", code: "insufficient_memory")
         }
-        try file(tensor.file).read(
-            offset: tensor.offset, into: UnsafeMutableRawBufferPointer(start: buffer.contents(), count: Int(tensor.length)))
+        if let data = try substituted(tensor) {
+            data.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        } else {
+            try file(tensor.file).read(
+                offset: tensor.offset, into: UnsafeMutableRawBufferPointer(start: buffer.contents(), count: Int(tensor.length)))
+        }
         lock.lock()
         residentBytes += buffer.length
         wiredBytes += wired
@@ -189,7 +221,7 @@ package final class FamilyWeights: @unchecked Sendable {
         // Both the encoded staging bytes and decoded CPU array coexist until dequantization finishes.
         let staging = try startupAdmission?.reserve(bytes: UInt64(tensor.length) + UInt64(count) * 4)
         defer { if let staging { startupAdmission?.release(staging) } }
-        let raw = try file(tensor.file).read(offset: tensor.offset, length: Int(tensor.length))
+        let raw = try substituted(tensor) ?? file(tensor.file).read(offset: tensor.offset, length: Int(tensor.length))
         var out = [Float](repeating: 0, count: count)
         raw.withUnsafeBytes { source in
             out.withUnsafeMutableBufferPointer {
@@ -310,6 +342,9 @@ package final class FamilyExperts: @unchecked Sendable {
         let tensors: [GGUFSource.Tensor]  // `ModelGeometry.expertParts`: gate, up, down (up, down without a gate)
         let types: [Int]  // per projection
         let bytes: [Int]  // per expert, per projection
+        /// Where a projection's first expert starts in its tensor, and from one expert to the next: another's than `bytes` in a
+        /// Qwen GGUF's fused gate and up bank.
+        var starts: [Int]?, strides: [Int]?
         var record: Int { bytes.reduce(0, +) }
     }
     /// A resident record: buffer, offset of each projection, and their types and shapes.
@@ -487,8 +522,8 @@ package final class FamilyExperts: @unchecked Sendable {
     /// Slots in all pools up to their limits, and their bytes.
     package var slotCount: Int { limits.reduce(0, +) }
     package var poolBytes: Int { zip(pools, limits).reduce(0) { $0 + $1.0.slotBytes * $1.1 } }
-    private let slabWiring = FamilySlabWiring()
-    package var wiring: FamilySlabWiring.Snapshot { slabWiring.snapshot }
+    private let slabWiring = ExpertSlabWiring()
+    package var wiring: ExpertSlabWiring.Snapshot { slabWiring.snapshot }
     package var wiredBytes: Int { wiring.wiredBytes }
     private let pools: [Pool]
     /// The slots each pool may use (`setLimit`; all of them at first): slots past it hold nothing.
@@ -624,7 +659,8 @@ package final class FamilyExperts: @unchecked Sendable {
     /// read on a busy machine (a thread not scheduled yet, another process's I/O) is not taken for a stall, while the
     /// stalls a hedge is for (a throttling, sleeping or failing drive) last hundreds of milliseconds or more.
     package static let hedgeFloorSeconds = 0.05
-    /// Each drive's current and healthy rate beside the moving averages (`FamilyDriveRates`).
+    /// Each drive's rate and latency, learned from what the calls that read from it measured: from `seed` (this Mac's
+    /// drive measurements), else equal, until reads are observed.
     private let driveRates = FamilyDriveRates()
     /// The GGUF's drive: how much of its demand reading went far below its own healthy rate (`origami refresh`).
     package let modelDriveReads = SlowDriveReads()
@@ -637,13 +673,9 @@ package final class FamilyExperts: @unchecked Sendable {
     /// Checks: runs on the reader thread before each part of a guessed or warm-up record (its key) is read (a hung
     /// drive, `ExpertReadStall`).
     package var backgroundProbe: (@Sendable (Int) -> Void)?
-    /// Each drive's read rate (bytes per second), smoothed over the calls that read from it: from `seed` (this Mac's
-    /// drive measurements), else equal, until reads are observed.
-    private var bandwidth = (hot: 2e9, gguf: 2e9)
+    /// The moving averages of the drives' rates (bytes per second).
+    private var bandwidth: (hot: Double, gguf: Double) { (driveRates.average(.internalSSD).rate, driveRates.average(.externalSSD).rate) }
     private var seeded = (hot: 2e9, gguf: 2e9)
-    /// Where the copy's moving average starts and an idle copy settles back to (`startCopyRate`): the attached copies'
-    /// places summed when on several drives, else `seeded.hot`.
-    private var copyStart = 2e9
     /// Each copy place's measured rate, by its copy's folder (`seed`).
     private var placeSeeds: [String: Double] = [:]
     /// Where the moving averages start (and `attach` restarts the copy's): this Mac's measured rates (`DriveSpeed`) of the
@@ -653,23 +685,22 @@ package final class FamilyExperts: @unchecked Sendable {
     package func seed(copy: Double?, model: Double?, places: [URL: Double] = [:]) {
         placeSeeds = Dictionary(places.map { ($0.key.standardizedFileURL.path, $0.value) }) { a, _ in a }
         seeded = (copy ?? seeded.hot, model ?? seeded.gguf)
-        bandwidth = seeded
+        driveRates.start(.externalSSD, rate: seeded.gguf)
         startCopyRate()
         refreshStorageCosts()
     }
-    /// Restarts the copy's moving average at `copyStart`, from the attached copies and the seeds.
+    /// Starts the copy's estimate over: at the attached copies' places summed when on several drives, else `seeded.hot`.
     private func startCopyRate() {
         let stores = hot?.stores ?? []
         let rates = stores.compactMap { placeSeeds[$0.folder.standardizedFileURL.path] }
-        copyStart = stores.count > 1 && rates.count == stores.count ? rates.reduce(0, +) : seeded.hot
-        bandwidth.hot = copyStart
+        driveRates.start(.internalSSD, rate: stores.count > 1 && rates.count == stores.count ? rates.reduce(0, +) : seeded.hot)
     }
     /// The moving averages now, for comparing serving's view with the measurements (`DriveSpeedReview`).
     package var driveBandwidth: (copy: Double, model: Double) { (bandwidth.hot, bandwidth.gguf) }
     /// The copies reads come from now, with each drive's lane (`HotCopySet.laneRates`).
     package var hotCopySet: HotCopySet? { hot }
-    private var readLatency = (hot: 0.0, gguf: 0.0)
-    private var unservedHotBatches = 0, unservedGGUFBatches = 0
+    /// After 64 demand fetches in a row with no copy-held miss read from one drive, one is.
+    private var starvation = StarvationProbe(every: 64)
     package private(set) var counters = Counters()
     /// Guessed records still being read, by key; their slots are reserved or being read, never a victim. `unread`: guessed records no
     /// fetch has asked for yet (true: read ahead). `guessed`: the last guess, scored by the next decode fetch of its layer
@@ -695,11 +726,12 @@ package final class FamilyExperts: @unchecked Sendable {
     package let driveActivity = DriveActivity(lanes: 1)
     /// Counter C: the split rule's estimates now (point values, not sums).
     package var splitPlannerNotes: [String: Double] {
-        let planned = plannedBandwidth
+        let (copy, model) = (driveRates.average(.internalSSD), driveRates.average(.externalSSD))
         return [
-            "split.copy_rate_bytes_per_second": bandwidth.hot, "split.model_rate_bytes_per_second": bandwidth.gguf,
-            "split.copy_latency_seconds": readLatency.hot, "split.model_latency_seconds": readLatency.gguf,
-            "split.copy_planned_rate_bytes_per_second": planned.hot, "split.model_planned_rate_bytes_per_second": planned.gguf,
+            "split.copy_rate_bytes_per_second": copy.rate, "split.model_rate_bytes_per_second": model.rate,
+            "split.copy_latency_seconds": copy.latency, "split.model_latency_seconds": model.latency,
+            "split.copy_planned_rate_bytes_per_second": driveRates.planned(.internalSSD).rate,
+            "split.model_planned_rate_bytes_per_second": driveRates.planned(.externalSSD).rate,
         ]
     }
     private var guessed: (layer: Int, experts: Set<Int>, ranked: [Int], absent: Set<Int>, issued: [Int: Int], began: UInt64)?
@@ -796,6 +828,18 @@ package final class FamilyExperts: @unchecked Sendable {
         let g = weights.geometry
         var banks: [Int: Bank] = [:]
         for layer in g.moeLayers {
+            if g.family == .qwen, let fused = weights.tensor(["blk.{L}.ffn_gate_up_exps.weight"], layer: layer) {
+                let down = try weights.require(["blk.{L}.ffn_down_exps.weight"], layer: layer)
+                guard fused.shape == [g.experts, 2 * g.expertWidth, g.hidden], down.shape == [g.experts, g.hidden, g.expertWidth] else {
+                    throw EngineError("\(fused.name) is not a stack of gate and up rows", code: "model_incompatible")
+                }
+                let (half, last) = (Int(fused.length) / g.experts / 2, Int(down.length) / g.experts)
+                banks[layer] = Bank(
+                    tensors: [fused, fused, down], types: [fused.type, fused.type, down.type], bytes: [half, half, last],
+                    starts: [0, half, 0],
+                    strides: [2 * half, 2 * half, last])
+                continue
+            }
             let tensors = try g.expertParts.map { try weights.require(["blk.{L}.ffn_\($0)_exps.weight"], layer: layer) }
             // The kernels read each expert as gate/up (expertWidth × expertInput) and down (expertInput × expertWidth).
             let shapes =
@@ -1088,8 +1132,8 @@ package final class FamilyExperts: @unchecked Sendable {
                 if let reservation { try? ledger?.release(reservation) }
                 throw EngineError("Out of memory for expert slots", code: "insufficient_memory")
             }
-            let storage = FamilySlabStorage(buffer: buffer, ledger: ledger, reservation: reservation, wiring: slabWiring)
-            let first = core.insertSlabLocked(ExpertSlabStorage(buffer: buffer, retaining: storage), sizeClass: p, slots: slots)
+            let storage = ExpertSlabStorage(buffer: buffer, ledger: ledger, reservation: reservation, wiring: slabWiring)
+            let first = core.insertSlabLocked(storage, sizeClass: p, slots: slots)
             // Slabs come and go at the end, so the core numbers a slab's slots as the pool does.
             assert(first == range.lowerBound, "Expert slab out of order")
         }
@@ -1139,10 +1183,7 @@ package final class FamilyExperts: @unchecked Sendable {
         driveActivity.setLanes(1 + copies.count)
         hot = copies.isEmpty ? nil : HotCopySet(copies, activity: (driveActivity, 1))
         startCopyRate()
-        readLatency.hot = 0
-        driveRates.reset(.internalSSD)
-        unservedHotBatches = 0
-        unservedGGUFBatches = 0
+        starvation = StarvationProbe(every: 64)
         refreshStorageCosts()
     }
 
@@ -1151,12 +1192,13 @@ package final class FamilyExperts: @unchecked Sendable {
     /// (read from the model's files until a repaired copy is attached); no I/O or reader-thread lock is taken by victim
     /// selection.
     private func refreshStorageCosts() {
+        let (copy, model) = (driveRates.average(.internalSSD), driveRates.average(.externalSSD))
         let costs: [Int: Double] =
             hot == nil
             ? [:]
             : banks.mapValues { bank in
-                let original = readLatency.gguf + Double(bank.record) / bandwidth.gguf
-                let copied = readLatency.hot + Double(bank.record) / bandwidth.hot
+                let original = model.latency + Double(bank.record) / model.rate
+                let copied = copy.latency + Double(bank.record) / copy.rate
                 return log2(min(1, max(0.125, copied / max(1e-9, original))))
             }
         let offsets = hot?.heldOffsets
@@ -1165,32 +1207,14 @@ package final class FamilyExperts: @unchecked Sendable {
     /// What evicting `key`'s record costs relative to one read from the model's files (checks only).
     package func storageMultiplier(_ key: Int) -> Double { locked { policy.storageMultiplier(key) } }
 
-    /// Each drive's rate to plan with: its moving average, or its current rate while it is stalled (`FamilyDriveRates`).
-    private var plannedBandwidth: (hot: Double, gguf: Double) {
-        (
-            driveRates.rate(.internalSSD, average: bandwidth.hot, stored: copyStart),
-            driveRates.rate(.externalSSD, average: bandwidth.gguf, stored: seeded.gguf)
-        )
-    }
-
     /// `copyShare` on `reads` with this cache's drive estimates; `probe` (demand reads): the starvation probe.
     private func copyShare(held: Int, other: Int, record: Int, priority: IOPriority = .demand, probe: Bool = false) -> Int {
-        var share = Self.copyShare(
+        guard held > 0 else { return 0 }
+        let (copy, model) = (driveRates.planned(.internalSSD), driveRates.planned(.externalSSD))
+        let share = Self.copyShare(
             held: held, other: other, record: record, partJobs: 3, on: reads, priority: priority,
-            bandwidth: plannedBandwidth, latency: readLatency)
-        if probe && held > 0 {
-            // One existing demand read, at most once in 64 eligible batches, refreshes a starved
-            // path's observations. No duplicate bytes or background probe is added.
-            unservedHotBatches = share == 0 ? unservedHotBatches + 1 : 0
-            unservedGGUFBatches = other + held - share == 0 ? unservedGGUFBatches + 1 : 0
-            if unservedHotBatches >= 64 {
-                share = 1
-                unservedHotBatches = 0
-            } else if unservedGGUFBatches >= 64 {
-                share = max(0, share - 1)
-                unservedGGUFBatches = 0
-            }
-        }
+            bandwidth: (copy.rate, model.rate), latency: (copy.latency, model.latency), probe: probe ? starvation.due : nil)
+        if probe { starvation.chose(internalSSD: share > 0, externalSSD: other + held > share) }
         return share
     }
 
@@ -1198,9 +1222,10 @@ package final class FamilyExperts: @unchecked Sendable {
     /// holds, `partJobs` reads each, go to the GGUF's drive first: each in turn goes to the drive `reads` picks
     /// (`IOScheduler.earliestSource`, its outstanding reads plus this batch's earlier ones), the one whose queue would
     /// finish first, latency + (queued + record) / bandwidth, ties to the copy. A record no drive admits goes to the GGUF.
+    /// `probe`: the source the first one goes to if its drive is idle.
     package static func copyShare(
         held: Int, other: Int, record: Int, partJobs: Int, on reads: IOScheduler, priority: IOPriority,
-        bandwidth: (hot: Double, gguf: Double), latency: (hot: Double, gguf: Double)
+        bandwidth: (hot: Double, gguf: Double), latency: (hot: Double, gguf: Double), probe: IOSource? = nil
     ) -> Int {
         let estimate: IOScheduler.Estimate = { source, bytes, _, _ in
             source == .internalSSD ? latency.hot + Double(bytes) / bandwidth.hot : latency.gguf + Double(bytes) / bandwidth.gguf
@@ -1210,8 +1235,8 @@ package final class FamilyExperts: @unchecked Sendable {
         var share = 0
         for _ in 0..<held {
             let source = try? reads.earliestSource(
-                availableSources: [.internalSSD, .externalSSD], estimate: estimate, ties: .internalSSD, priority: priority,
-                byteCount: record, pendingBytes: pendingBytes, pendingJobs: pendingJobs)
+                availableSources: [.internalSSD, .externalSSD], estimate: estimate, ties: .internalSSD, idleProbeSource: probe,
+                priority: priority, byteCount: record, pendingBytes: pendingBytes, pendingJobs: pendingJobs)
             let fromCopy = source == .internalSSD
             pendingBytes[fromCopy ? .internalSSD : .externalSSD, default: 0] += UInt64(record)
             pendingJobs[fromCopy ? .internalSSD : .externalSSD, default: 0] += fromCopy ? 1 : partJobs
@@ -1228,7 +1253,7 @@ package final class FamilyExperts: @unchecked Sendable {
         var at = 0
         for part in bank.tensors.indices {
             try weights.file(bank.tensors[part].file).read(
-                offset: bank.tensors[part].offset + Int64(expert * bank.bytes[part]),
+                offset: bank.tensors[part].offset + Int64((bank.starts?[part] ?? 0) + expert * (bank.strides ?? bank.bytes)[part]),
                 into: UnsafeMutableRawBufferPointer(start: into + at, count: bank.bytes[part]))
             at += bank.bytes[part]
         }
@@ -1379,7 +1404,7 @@ package final class FamilyExperts: @unchecked Sendable {
     /// - the primary is older than its minimum delay, twice the record's read time at its drive's healthy rate, and
     ///   never sooner than `hedgeFloorSeconds`;
     /// - the replica would end first: the other drive's latency + (its outstanding bytes + the record) / its planned rate
-    ///   (`plannedBandwidth`) is below the primary's remaining time, the bytes still queued on its drive ahead of it and
+    ///   (`FamilyDriveRates.planned`) is below the primary's remaining time, the bytes still queued on its drive ahead of it and
     ///   its own / its drive's current rate, a rate no higher than those bytes over the time the primary has waited
     ///   (a read that has not ended in t seconds is read no faster than that).
     /// Nil when no record qualifies.
@@ -1431,28 +1456,24 @@ package final class FamilyExperts: @unchecked Sendable {
                     trace.lock.withLock { mark.replicaEnd = now }
                     wake.signal()
                 })
-            let healthy = driveRates.healthy(primary) ?? (primary == .internalSSD ? bandwidth.hot : bandwidth.gguf)
+            let healthy = driveRates.healthy(primary)
             race.expect(
                 parts: parts.count, source: primary, alternate: primary == .internalSSD ? .externalSSD : .internalSSD,
                 delay: max(Self.hedgeFloorSeconds, 2 * Double(bank.record) / healthy))
             return race
         }
         let primaries = marks.map { $0?.primary ?? .externalSSD }
-        let (rates, average, stored, latency, record, scheduler) = (
-            driveRates, bandwidth, (hot: copyStart, gguf: seeded.gguf), readLatency, Double(bank.record), reads
-        )
+        let (rates, record, scheduler) = (driveRates, Double(bank.record), reads)
         let decide: FamilyHedges.Decide = { n, elapsed in
             let primary = primaries[n]
             let other: IOSource = primary == .internalSSD ? .externalSSD : .internalSSD
             var outstanding: [IOSource: Double] = [:]
             for drive in scheduler.snapshot().drives { outstanding[drive.source] = Double(drive.outstandingBytes) }
             let left = max(1, min(outstanding[primary] ?? 0, ahead[n]))
-            let current = rates.current(primary) ?? (primary == .internalSSD ? average.hot : average.gguf)
+            let current = rates.current(primary) ?? rates.average(primary).rate
             let primaryLeft = left / min(current, ahead[n] / max(1e-6, elapsed))
-            let otherRate = rates.rate(
-                other, average: other == .internalSSD ? average.hot : average.gguf, stored: other == .internalSSD ? stored.hot : stored.gguf
-            )
-            let replica = (other == .internalSSD ? latency.hot : latency.gguf) + ((outstanding[other] ?? 0) + record) / otherRate
+            let planned = rates.planned(other)
+            let replica = planned.latency + ((outstanding[other] ?? 0) + record) / planned.rate
             // Not yet: the waited-time bound alone reaches the replica's time once elapsed = replica x ahead / left.
             return (replica < primaryLeft, primaryLeft, replica, replica * ahead[n] / left)
         }
@@ -1960,27 +1981,18 @@ package final class FamilyExperts: @unchecked Sendable {
     }
 
     /// Drive `d`'s (0 the copy's, 1 the GGUF's) estimates after demand reads of `bytes` over `span` seconds, `records`
-    /// reads of `recordBytes` each taking `service` seconds in all: its moving rate and latency, current and healthy rate,
+    /// reads taking `service` seconds in all: its moving rate and latency, current and healthy rate,
     /// and the GGUF's slow-read tally.
-    private func learn(drive d: Int, bytes: Int, span: Double, service: Double, records: Int, recordBytes: Int) {
-        let oldRate = d == 0 ? bandwidth.hot : bandwidth.gguf
-        let rate = min(64e9, max(1e6, min(oldRate * 4, max(oldRate / 4, Double(bytes) / span))))
-        driveRates.add(d == 0 ? .internalSSD : .externalSSD, bytes: Double(bytes), seconds: span)
-        let latency = records > 0 ? min(0.05, max(0, service / Double(records) - Double(recordBytes) / oldRate)) : 0
+    private func learn(drive d: Int, bytes: Int, span: Double, service: Double, records: Int) {
+        driveRates.learn(d == 0 ? .internalSSD : .externalSSD, bytes: Double(bytes), seconds: span)
         if d == 0 {
             counters.demandHotServiceSeconds += service
             counters.demandHotRecords += records
             counters.demandHotSpanSeconds += span
-            bandwidth.hot += (rate - bandwidth.hot) / 8
-            readLatency.hot += (latency - readLatency.hot) / 8
-            driveRates.observe(.internalSSD, average: bandwidth.hot)
         } else {
             counters.demandMainServiceSeconds += service
             counters.demandMainRecords += records
             counters.demandMainSpanSeconds += span
-            bandwidth.gguf += (rate - bandwidth.gguf) / 8
-            readLatency.gguf += (latency - readLatency.gguf) / 8
-            driveRates.observe(.externalSSD, average: bandwidth.gguf)
             modelDriveReads.add(bytes: Double(bytes), seconds: span)
         }
     }
@@ -2014,8 +2026,7 @@ package final class FamilyExperts: @unchecked Sendable {
                 records += 1
             }
             learn(
-                drive: d, bytes: bytes, span: Double(progress.last[d] - progress.first[d]) / 1e9, service: service, records: records,
-                recordBytes: bank.record)
+                drive: d, bytes: bytes, span: Double(progress.last[d] - progress.first[d]) / 1e9, service: service, records: records)
         }
         counters.hotReads += fromHot
         counters.hotBytes += fromHot * bank.record
@@ -2173,7 +2184,7 @@ package final class FamilyExperts: @unchecked Sendable {
         // from the GGUF.
         for p in part >= 0 ? [part] : Array(bank.tensors.indices) {
             try files[p].read(
-                offset: bank.tensors[p].offset + Int64(expert * bank.bytes[p]),
+                offset: bank.tensors[p].offset + Int64((bank.starts?[p] ?? 0) + expert * (bank.strides ?? bank.bytes)[p]),
                 into: UnsafeMutableRawBufferPointer(start: record + bank.bytes.prefix(p).reduce(0, +), count: bank.bytes[p]))
             benchPace(1, bytes: bank.bytes[p])
         }
@@ -2366,8 +2377,7 @@ package final class FamilyExperts: @unchecked Sendable {
             earlyReads[d] = (.max, 0, 0, 0, 0)
             guard read.records > 0, read.last > read.first else { continue }
             learn(
-                drive: d, bytes: read.bytes, span: Double(read.last - read.first) / 1e9, service: read.service, records: read.records,
-                recordBytes: read.bytes / read.records)
+                drive: d, bytes: read.bytes, span: Double(read.last - read.first) / 1e9, service: read.service, records: read.records)
         }
     }
 
@@ -2408,17 +2418,18 @@ package final class FamilyExperts: @unchecked Sendable {
         var prompt = ahead ? locked { policy.passed(usable(p), start: lastStart, pool: p, core) } : nil
         let bound = layer * e + (fresh.first ?? 0)
         let probe = backgroundProbe
+        let speeds = (copy: driveRates.average(.internalSSD), model: driveRates.average(.externalSSD))
         for (freshIndex, expert) in fresh.enumerated() {
             let key = layer * e + expert
             let fromHot = share > 0 && hot?.holds(key) == true
             let queued = reads.snapshot().drives.first { $0.source == (fromHot ? .internalSSD : .externalSSD) }!.outstandingBytes
-            let service = (fromHot ? readLatency.hot : readLatency.gguf) + Double(bank.record) / (fromHot ? bandwidth.hot : bandwidth.gguf)
+            let speed = fromHot ? speeds.copy : speeds.model
             if !ahead, !exact, adaptiveGuesses {
                 let decision = prefetchPolicy.decide(
                     layer: layer, rank: asked.firstIndex(of: expert) ?? 0,
                     queuedRecords: inFlight.values.filter { $0.done.wait(timeout: .now()) != .success }.count,
                     maximumRecords: max(2, weights.geometry.expertsPerToken),
-                    queuedSeconds: Double(queued) / (fromHot ? bandwidth.hot : bandwidth.gguf), serviceSeconds: service)
+                    queuedSeconds: Double(queued) / speed.rate, serviceSeconds: speed.latency + Double(bank.record) / speed.rate)
                 switch decision {
                 case .admit: break
                 case .confidence:

@@ -3,16 +3,16 @@ import Foundation
 import OrigamiEngine
 
 /// The saved prompts in `context_dir`, one row per build's folder, as `origami cache` lists them and the dashboard's
-/// storage map shows them: Qwen's `<fingerprint12>-<context>/<epoch16>` (and 1.0.0's entries in `<fingerprint12>-<context>`
-/// itself), the family engines' `<epoch16>`, and a GLM or DeepSeek context left on disk. Each is in use (a running
+/// storage map shows them: each model's `<epoch16>`, a context left on disk, and what the Qwen engine of 3.6 and earlier
+/// left (`<fingerprint12>-<context>/<epoch16>`, and 1.0.0's entries in `<fingerprint12>-<context>` itself). Each is in use (a running
 /// server holds its `.lock`), usable by this build, not checked against this build yet, or unusable, with the reason;
 /// `prune` removes the unusable ones and never a folder a server holds.
 enum SavedPrompts {
-    /// The models whose saved prompts may be read: registered or configured Qwen fingerprint12s and GGUF keys, with their
-    /// names (`known` false: some model's identity could not be read, so no folder is taken for another model file's).
+    /// The models whose saved prompts may be read: registered or configured GGUF keys (and the fingerprint12s of MLX
+    /// folders, to name what is left of them), with their names (`known` false: some model's identity could not be read, so no folder is taken for another model file's).
     struct Owners {
         var qwen: [String: String] = [:], family: [String: String] = [:]
-        var qwenKnown = false, familyKnown = false
+        var familyKnown = false
         /// The last name of each identity no model has now (`ModelRegistry.former`).
         var former: [String: [String: String]] = [:]
         /// How a build of no registered model names its model: its last name, else its identity.
@@ -43,7 +43,7 @@ enum SavedPrompts {
         }
     }
     struct Build {
-        /// Qwen's `<fingerprint12>-<context>`, a family epoch or `family-context`: the folder the build is listed under.
+        /// An epoch, `family-context` or an earlier `<fingerprint12>-<context>`: the folder the build is listed under.
         let group: URL
         /// What removing it deletes.
         let items: [URL]
@@ -77,8 +77,7 @@ enum SavedPrompts {
         }
     }
 
-    /// Why the running build cannot read the saved prompts in `folder` (one build's: a Qwen
-    /// `<fingerprint12>-<context>/<epoch16>`, a family `<epoch16>`), nil when it can or may: `PromptCanary` decides (the
+    /// Why the running build cannot read the saved prompts in `folder` (one build's `<epoch16>`), nil when it can or may: `PromptCanary` decides (the
     /// same arithmetic, and a canary this build reproduced or has yet to be checked against); the words name the folder's
     /// build from its marker, and one without a marker was made by a build before markers.
     static func whyUnreadable(_ folder: URL) -> String? {
@@ -122,12 +121,11 @@ enum SavedPrompts {
                 let id = String(fingerprint)
                 let context = Int(name.dropFirst(13))
                 let model = owners.qwen[id] ?? id
-                let orphan = owners.qwenKnown && owners.qwen[id] == nil
-                let owner = owners.qwen[id] == nil ? owners.gone(id, known: owners.qwenKnown) : nil
+                let owner = owners.qwen[id] == nil ? owners.gone(id, known: true) : nil
                 for build in children(group) where epoch(build) {
                     let state: State =
                         PromptCache.inUse(build)
-                        ? .inUse : orphan ? .unusable("a model file no model uses") : readable(build)
+                        ? .inUse : .unusable("saved by the Qwen engine of Origami 3.6 and earlier, which 3.7.0 replaced")
                     builds.append(
                         make(
                             group, [build], label: name + "/" + build.lastPathComponent, model: model, owner: owner, context: context,
@@ -148,7 +146,7 @@ enum SavedPrompts {
             } else if epoch(group) {
                 let marker = FamilySetup.epoch(group)
                 let key = marker?["family_key"] as? String ?? ""
-                let model = owners.family[key] ?? marker?["model"] as? String ?? "GLM or DeepSeek"
+                let model = owners.family[key] ?? marker?["model"] as? String ?? "a model not named"
                 let state: State =
                     PromptCache.inUse(group)
                     ? .inUse
@@ -175,8 +173,8 @@ enum SavedPrompts {
                 if !left.isEmpty {
                     builds.append(
                         make(
-                            group, left, label: "family-context", model: "GLM or DeepSeek", context: nil, index: nil,
-                            state: .unusable("a GLM or DeepSeek context left on disk")))
+                            group, left, label: "family-context", model: "no model running", context: nil, index: nil,
+                            state: .unusable("a context left on disk")))
                 }
             }
         }

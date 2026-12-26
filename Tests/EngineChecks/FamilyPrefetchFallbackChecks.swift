@@ -12,11 +12,11 @@ func familyPrefetchAllocatedFallback() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-prefetch-fallback-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let saved = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
+    let saved = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
     FamilyExperts.slabBytes = 1
-    FamilySlabStorage.wire = { _, _ in false }
-    FamilySlabStorage.unwire = { _, _ in true }
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = saved }
+    ExpertSlabStorage.wire = { _, _ in false }
+    ExpertSlabStorage.unwire = { _, _ in true }
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = saved }
     for type in [8, 12] {
         let partBytes = GGUFQuantize.bytes(type, count: 256 * 256)
         let slotBytes = (3 * partBytes + 16383) / 16384 * 16384

@@ -546,8 +546,8 @@ private func jsonModeSyntheticReplies() throws {
         ],
         "required": ["ok", "n", "tag"], "additionalProperties": false,
     ]
-    for family in [ModelFamily.glm, .deepseek] {
-        let name = family == .glm ? "glm" : "deepseek"
+    for family in [ModelFamily.glm, .deepseek, .qwen] {
+        let name = family.short
         let weights = try FamilyWeights(gguf: GGUFSource(try syntheticFamilyGGUF(family, in: folder)), device: device)
         let tokenizer = try tinyFamilyTokenizer(
             "{% for m in messages %}{{ m.content }}{% endfor %}", fillerTexts: jsonFillers(weights.geometry.vocab - 261))
@@ -604,7 +604,9 @@ private func jsonModeSyntheticReplies() throws {
             try require(
                 reply.finish == "stop" && (try? JSONSerialization.jsonObject(with: Data(answer.utf8))) is [String: Any],
                 "\(name) thinking seed \(seed): \(reply.text)")
-            try require(reply.tokens.firstIndex(of: 258) == 12, "\(name) thinking seed \(seed): the think block was constrained")
+            // Qwen's block closes after its closing sentence, the others' at once.
+            let closing = family == .qwen ? tokenizer.thinkClosing.firstIndex(of: 258)! : 0
+            try require(reply.tokens.firstIndex(of: 258) == 12 + closing, "\(name) thinking seed \(seed): the think block was constrained")
         }
         // A cut reply: length, and what came is a prefix of valid JSON.
         let cut = try run(["response_format": ["type": "json_object"], "seed": 1, "max_tokens": 2])

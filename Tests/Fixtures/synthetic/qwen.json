@@ -1,0 +1,44 @@
+{
+  "continued" : [
+    160,
+    315,
+    110,
+    243,
+    64,
+    85,
+    159,
+    325
+  ],
+  "digests" : {
+    "continued_logits" : "f7eedd0a4469c2352a721f8a41f5fc013903b60c817fe47db0289d3243458bc4",
+    "prompt_logits" : "899ac52211ca91aa87004c406f2c1eafce08994fe1db0d1c3247ade677e2b96d",
+    "reply_logits" : "36826d657ae11b1a1181b53650596eaf34dcb4c67ce42d8c5ea24ec4eae70dfe",
+    "state" : "562cdd34c2a364046d253f4ee8bcf8922b67b3efbcb7606911d8dbcccbea2ef8"
+  },
+  "reply" : [
+    400,
+    41,
+    223,
+    185,
+    103,
+    303,
+    452,
+    154,
+    348,
+    468,
+    254,
+    242,
+    208,
+    274,
+    313,
+    309,
+    151,
+    56,
+    354,
+    507,
+    4,
+    266,
+    340,
+    436
+  ]
+}

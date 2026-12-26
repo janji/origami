@@ -43,9 +43,11 @@ Where these come from:
 
 | Model | Build | Origami | When | Requests |
 |---|---|---|---|---|
-| Qwen3.8-Flash-Next | the MLX 4-bit model with ISTA-DASLab's IQ3_XXS experts, all of them in the hot copy | 3.3.4 to 3.3.5 | 2–11 December | 375 |
+| Qwen3.8-Flash-Next | the MLX 4-bit model with ISTA-DASLab's IQ3_XXS experts (runs only on 3.6 and earlier), all of them in the hot copy | 3.3.4 to 3.3.5 | 2–11 December | 375 |
 | Mistral 5 Nano (NemoChonk 95B) | LM Studio's MXFP4_MOE, nearly always with a hot copy | 3.5.0 to 3.5.3.1 | 19–24 December | 98 |
 | DeepSeek-V4.1-Flash-1214 | Unsloth's UD-IQ1_M, with a hot copy | 3.5.0 to 3.5.2.2 | 19–22 December | 402 |
+
+Qwen runs on another engine since 3.7.0, from whole GGUFs only: its figures on this page are the earlier engine's.
 
 They are an agent's and a person's real requests, with other apps open. They vary for the reasons [below](#what-decides-it).
 
@@ -100,10 +102,10 @@ macOS 27, and a Mac Studio M4 Max with 128 GB that a user built it on and report
 | M2 Pro, 32 GB | Tested. |
 | M4 Max, 128 GB | Tested by a user: every one of Qwen's experts stays in memory, about 30 tok/s once warm ([its numbers](#an-m4-max-with-128-gb)). |
 | Other M2, M3 and M4 Macs, 24 GB or more | Expected to work (same kernels). Never run. |
-| M1 family, 24 GB or more | Expected to work, with slower prompt reading (no bfloat16 matrix units). Its kernels, forced on the M2 Pro, gave the same replies with prompt reading about 10% slower. Run on an M1 with 16 GB only (last row). |
-| M5 family, 24 GB or more | Expected to work. Long prompts use the M5's matrix units, so replies may differ slightly from other Macs. Never run. |
-| 64 GB or more | Faster: more experts stay in memory (all of Qwen's from 128 GB, as the M4 Max showed). 64 and 96 GB are planned by simulation, never run. |
-| 16 GB | Not recommended: the always-resident part of Qwen needs about 11 GB, so only an 8K context fits; `origami setup` warns. Under 16 GB it refuses. Tested on an M1 MacBook Air: it works and is slow ([its numbers](#a-16-gb-m1-macbook-air)). |
+| M1 family, 24 GB or more | Expected to work. Run on an M1 with 16 GB only (last row). |
+| M5 family, 24 GB or more | Expected to work (same kernels). Never run. |
+| 64 GB or more | Faster: more experts stay in memory (all of the 4-bit Qwen's from 128 GB, as the M4 Max showed). 64 and 96 GB are planned by simulation, never run. |
+| 16 GB | Not recommended: until 3.6 the always-resident part of Qwen needed about 11 GB, so only an 8K context fit (not measured on 3.7.0); `origami setup` warns. Under 16 GB it refuses. Tested on an M1 MacBook Air: it works and is slow ([its numbers](#a-16-gb-m1-macbook-air)). |
 
 **If you run Origami on any other Mac, please help:** start the server, run `origami report`, and paste its output
 into a GitHub issue. It shows the Mac, the memory plan and a short benchmark, with home-folder paths shortened.

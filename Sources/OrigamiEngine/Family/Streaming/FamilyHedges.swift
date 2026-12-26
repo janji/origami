@@ -1,53 +1,79 @@
 import Dispatch
 import Foundation
 
-/// Each drive's read rate beside `FamilyExperts`' moving average: the current rate (bytes over busy seconds, both
-/// decaying with a one-second time constant, so it follows the last second or so, a stalled read's wait included) and
-/// the healthy rate (the moving average's running maximum, decaying toward it with a one-minute time constant, so a
-/// slow period of many seconds barely lowers it, while a drive that really is slower is learned within minutes). Both
-/// constants are times, not drive speeds: nothing here depends on the Mac.
-final class FamilyDriveRates: @unchecked Sendable {
+/// The family engine's two sources of a record, the hot copy (`.internalSSD`, its places together) and the model's drive
+/// (`.externalSSD`): each one's rate and latency (`DriveEstimate`), its current rate (bytes over busy seconds, both decaying
+/// with a one-second time constant, so it follows the last second or so, a stalled read's wait included) and its healthy
+/// rate (the moving average's running maximum, decaying toward it with a one-minute time constant, so a slow period of
+/// many seconds barely lowers it, while a drive that really is slower is learned within minutes). The constants are
+/// times, not drive speeds: nothing here depends on the Mac. Stalls are told from a whole fetch's reads on a drive, so
+/// Qwen, which times each of several reads at once, has no such rule: its samples are bounded instead
+/// (`ExpertSourceOnlineCalibration`).
+package final class FamilyDriveRates: @unchecked Sendable {
+    private struct Drive {
+        var rate: DriveEstimate
+        var latency = DriveEstimate(stored: 0, smoothing: 1.0 / 8)
+        var current = (bytes: 0.0, seconds: 0.0, at: 0.0)
+        var healthy: (rate: Double, at: Double)?
+        init(rate: Double) { self.rate = DriveEstimate(stored: rate, smoothing: 1.0 / 8) }
+        var currentRate: Double? { current.seconds > 0 ? current.bytes / current.seconds : nil }
+        mutating func add(bytes: Double, seconds: Double, now: Double) {
+            let keep = exp(-max(0, now - current.at))
+            current = (current.bytes * keep + bytes, current.seconds * keep + seconds, now)
+        }
+    }
     private let lock = NSLock()
-    private var current: [IOSource: (bytes: Double, seconds: Double, at: UInt64)] = [:]
-    private var healthy: [IOSource: (rate: Double, at: UInt64)] = [:]
+    private let clock: @Sendable () -> Double
+    private var copy = Drive(rate: 2e9), model = Drive(rate: 2e9)
 
-    /// `bytes` read from `source` over `seconds` (a batch, a stalled read's wait so far, or a lost read's remainder).
+    /// `clock`: seconds, monotonic (checks pass their own).
+    package init(clock: @escaping @Sendable () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }) { self.clock = clock }
+
+    private func with<T>(_ source: IOSource, _ body: (inout Drive) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return source == .internalSSD ? body(&copy) : body(&model)
+    }
+    /// Starts `source` over at `rate` (bytes per second), its measured rate, which an idle drive settles back to.
+    package func start(_ source: IOSource, rate: Double) { with(source) { $0 = Drive(rate: rate) } }
+    /// A batch of reads from `source`: `bytes` over `seconds` from its first read's start to its last one's end. What that
+    /// took beyond the bytes at the drive's rate is its latency (a read's own time beyond its bytes would count the
+    /// batch's other reads, already in the queue the plan adds).
+    package func learn(_ source: IOSource, bytes: Double, seconds: Double) {
+        let now = clock()
+        with(source) { drive in
+            let old = drive.rate.average
+            drive.add(bytes: bytes, seconds: seconds, now: now)
+            drive.rate.observe(min(64e9, max(1e6, min(old * 4, max(old / 4, bytes / seconds)))), now: now)
+            drive.latency.observe(min(0.05, max(0, seconds - bytes / old)), now: now)
+            let average = drive.rate.average
+            let healthy = drive.healthy ?? (average, now)
+            drive.healthy = (max(average, average + (healthy.rate - average) * exp(-max(0, now - healthy.at) / 60)), now)
+        }
+    }
+    /// A stalled read's wait so far (`bytes`, the record's), or the rest of a lost one's (none): its current rate alone.
     func add(_ source: IOSource, bytes: Double, seconds: Double) {
-        lock.withLock {
-            let now = DispatchTime.now().uptimeNanoseconds
-            let old = current[source] ?? (0, 0, now)
-            let keep = exp(-Double(now - min(now, old.at)) / 1e9)
-            current[source] = (old.bytes * keep + bytes, old.seconds * keep + seconds, now)
+        let now = clock()
+        with(source) { $0.add(bytes: bytes, seconds: seconds, now: now) }
+    }
+    /// The moving averages themselves.
+    package func average(_ source: IOSource) -> (rate: Double, latency: Double) { with(source) { ($0.rate.average, $0.latency.average) } }
+    func current(_ source: IOSource) -> Double? { with(source) { $0.currentRate } }
+    func healthy(_ source: IOSource) -> Double { with(source) { $0.healthy?.rate ?? $0.rate.average } }
+    /// The rate and latency to plan with: the current rate while the drive is stalled (below a third of its healthy rate:
+    /// outside the factor of two a healthy drive's short-window rate moves by with queue depth and record size), else its
+    /// estimate.
+    package func planned(_ source: IOSource) -> (rate: Double, latency: Double) {
+        let now = clock()
+        return with(source) { drive in
+            let latency = drive.latency.value(now: now)
+            if now - drive.current.at <= DriveEstimate.graceSeconds, let current = drive.currentRate,
+                current < (drive.healthy?.rate ?? drive.rate.average) / 3
+            {
+                return (max(1, current), latency)
+            }
+            return (drive.rate.value(now: now), latency)
         }
-    }
-    /// The moving average of `source` after a measurement.
-    func observe(_ source: IOSource, average: Double) {
-        lock.withLock {
-            let now = DispatchTime.now().uptimeNanoseconds
-            let old = healthy[source] ?? (average, now)
-            let keep = exp(-Double(now - min(now, old.at)) / 60e9)
-            healthy[source] = (max(average, average + (old.rate - average) * keep), now)
-        }
-    }
-    func reset(_ source: IOSource) {
-        lock.withLock {
-            current[source] = nil
-            healthy[source] = nil
-        }
-    }
-    func current(_ source: IOSource) -> Double? {
-        lock.withLock { current[source].flatMap { $0.seconds > 0 ? $0.bytes / $0.seconds : nil } }
-    }
-    func healthy(_ source: IOSource) -> Double? { lock.withLock { healthy[source]?.rate } }
-    /// The rate to plan with: the current rate while the drive is stalled (below a third of its healthy rate: outside
-    /// the factor of two a healthy drive's short-window rate moves by with queue depth and record size), else `average`;
-    /// once the drive has had no reads for a while, settled toward `stored`, its measured rate (`LiveDriveEstimate`).
-    func rate(_ source: IOSource, average: Double, stored: Double) -> Double {
-        let now = DispatchTime.now().uptimeNanoseconds
-        let idle = lock.withLock { current[source].map { Double(now - min(now, $0.at)) / 1e9 } } ?? 0
-        guard idle <= LiveDriveEstimate.graceSeconds else { return LiveDriveEstimate.settled(average, stored: stored, idleSeconds: idle) }
-        guard let rate = current(source), rate < (healthy(source) ?? average) / 3 else { return average }
-        return max(1, rate)
     }
 }
 

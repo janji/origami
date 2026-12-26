@@ -1,23 +1,12 @@
 import Foundation
 import OrigamiEngine
 
-/// What `origami save`, `forget` and `prompts` (and the dashboard's `/v1/prompts`) need from the model that runs,
-/// whichever engine it is: its saved prompts, its tokenizer, saving a chat's system prompt, and waiting for saves in flight.
+/// What `origami save`, `forget` and `prompts` (and the dashboard's `/v1/prompts`) need from the model that runs: its saved prompts, its tokenizer, saving a chat's system prompt, and waiting for saves in flight.
 protocol PromptKeeper {
     var savedPrompts: PromptCache? { get }
     var tokenizer: TokenizerStack { get }
     func saveSystemPrompt(_ request: ServingRequest, name: String?, cancellation: GenerationControl) throws -> String
     func drainSaves(cancellation: GenerationControl?) throws
-}
-/// Qwen's loaded runtime as a `PromptKeeper`.
-struct RuntimeKeeper: PromptKeeper {
-    let runtime: OrigamiRuntime.Loaded
-    var savedPrompts: PromptCache? { runtime.promptCache }
-    var tokenizer: TokenizerStack { runtime.backend.tokenizer }
-    func saveSystemPrompt(_ request: ServingRequest, name: String?, cancellation: GenerationControl) throws -> String {
-        try runtime.backend.saveSystemPrompt(request, name: name, cancellation: cancellation)
-    }
-    func drainSaves(cancellation: GenerationControl?) throws { try runtime.backend.drainSaves(cancellation: cancellation) }
 }
 /// The family engines save as they go: nothing is in flight.
 extension FamilyServingBackend: PromptKeeper {
@@ -29,7 +18,7 @@ extension FamilyServingBackend: PromptKeeper {
 enum ChatCommands {
     static let help = """
         commands (type the whole message):
-        - `origami status`: version, model, memory, stores
+        - `origami status`: version, model, memory, drives
         - `origami save [name]`: keep this chat's system prompt cached, pinned under a name
         - `origami prompts`: the saved system prompts
         - `origami forget <name|all>`: remove saved system prompts
@@ -135,7 +124,8 @@ enum ChatCommands {
                 let (item, tokens) = try cache.saved(id)
                 let tokenizer = keeper.tokenizer
                 var row = PromptCache.wire(item)
-                let text = try tokenizer.decode(tokens)
+                // An image's rows are keyed by ids past every vocabulary, which no token has: left out of the text.
+                let text = try tokenizer.decode(tokens.filter { $0 < TokenizerStack.vocabularyLimit })
                 row["text"] = text
                 if item.kind == "system",
                     let probe = try? tokenizer.decode(
@@ -194,10 +184,10 @@ enum ChatCommands {
             lines.append(String(format: "expert cache %@ experts, %.0f%% hits", "\(cache["slots"] ?? 0)", rate * 100))
         }
         if let stores = report["stores"] as? [[String: Any]] {
-            let used = stores.filter { store in ["pack_in_use", "copy_in_use", "hot_copy_in_use"].contains { store[$0] as? Bool == true } }
-                .map { "\($0["drive"] ?? "?")" }
+            let used = stores.filter { $0["mirror_in_use"] as? Bool == true }.map { "\($0["drive"] ?? "?")" }
             lines.append(
-                "reads from " + (used.isEmpty ? "the model files" : used.joined(separator: " and ")) + " (\(report["reads"] ?? "?"))")
+                "reads from the model files" + (used.isEmpty ? "" : " and the hot copies on " + used.joined(separator: " and "))
+                    + " (\(report["reads"] ?? "?"))")
         }
         if let entries = (report["prompt_cache"] as? [String: Any])?["entries"] as? [[String: Any]] {
             lines.append("saved prompts: \(entries.filter { $0["kind"] as? String == "system" }.count) system, \(entries.count) in all")

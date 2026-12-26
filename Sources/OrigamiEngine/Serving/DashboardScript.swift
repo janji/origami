@@ -561,17 +561,6 @@ enum DashboardScript {
         // `SelfTuning.memoryStaleness` as why a measurement no longer counts.
         const staleWhy = (r) => /^cut on (\d+) days/.test(r) ? "macOS took memory back on " + /^cut on (\d+)/.exec(r)[1] + " days since then"
           : /^another /.test(r) ? "it was made for " + r : /^over (\d+) days old/.test(r) ? "it is " + r : r;
-        // `AutoMeasure`'s lines, other than its result, as what Origami's own measurement is doing.
-        const autoWords = (line) => {
-          const t = String(line || "").replace(/^memory: /, ""), m = (re) => re.exec(t);
-          let x;
-          if ((x = m(/^not measured yet: (.*)$/))) return "Origami will measure the best limit by itself while the Mac is idle. It has not yet, because " + x[1].replace(/ since /, " (since ") + (/ since /.test(x[1]) ? ")" : "") + ".";
-          if (/^measuring automatically/.test(t)) return "Origami is measuring the best limit by itself now. A request from an app stops it.";
-          if ((x = m(/^automatic measurement (stopped|did not finish)[:(]? ?(.*?)\)?; will try again tomorrow$/))) return "Origami's own measurement " + (x[1] === "stopped" ? "stopped" : "did not finish") + (x[2] ? " (" + x[2] + ")" : "") + ". It tries again tomorrow.";
-          if (/^automatic measurement found no limit/.test(t)) return "Origami's own measurement found no limit this Mac kept.";
-          if ((x = m(/^automatic measurement (cancelled|ended); restoring/))) return "Origami's own measurement " + x[1] + ". The model reloads with your saved limit.";
-          return "";
-        };
         function memoryWords(s) {
           const m = s.memory || {}, ml = s.memory_learned || {}, a = ml.limit_advice || null, may = m.cap_bytes || 0;
           const saved = dashboard && dashboard.saved_settings || {}, explicit = m.budget_mode === "explicit";
@@ -581,17 +570,16 @@ enum DashboardScript {
           const startsAt = measuredKind && a.applied === true && !!sugg && sugg + 3e8 <= may;
           const inForce = measuredKind && a.applied === true && !!sugg && (near(sugg) || startsAt);
           const yours = saved.memory_limit ? /^\d/.test(saved.memory_limit.value || "") : explicit && !inForce;
-          const byItself = /measured automatically while idle/.test(ml.auto_measure || "");
           // As `SlowedBy.memoryShort`: a budget a little under the limit is this Mac's normal state, not a warning.
           const lower = m.temporarily_reduced && m.budget_bytes < 0.85 * (m.target_bytes || may);
           // Under the limit all the same: after a cut, or resting at the level this Mac kept lately (`MemoryHistory.kept`).
           const keeps = !lower && (m.temporarily_reduced || (m.recovery_target_bytes || 0) + 2.5e8 < (m.target_bytes || 0));
-          const w = { mark: "ok", lines: [], use: 0, measure: "", yours, testing };
+          const w = { mark: "ok", lines: [], use: 0, measure: "" };
           w.title = lower ? "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b>. It may use up to " + gb(may) + " but holds itself to " + gb(m.budget_bytes) + " for now."
             : "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b> of the " + gb(may) + " it may use.";
           w.who = testing ? "A memory search is running. Origami reloads the model at a few limits to find the most memory this Mac keeps, so these figures change until it ends."
-            : startsAt ? "Automatic starts at the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + (byItself ? " by itself while the Mac was idle" : "") + ", the most this Mac kept for Origami then. Origami uses more by itself while memory stays free."
-            : inForce ? "Automatic uses the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + (byItself ? " by itself while the Mac was idle" : "") + ". It is the most memory this Mac kept for Origami without macOS taking any back."
+            : startsAt ? "Automatic starts at the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + ", the most this Mac kept for Origami then. Origami uses more by itself while memory stays free."
+            : inForce ? "Automatic uses the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + ". It is the most memory this Mac kept for Origami without macOS taking any back."
             : yours ? "You set this limit yourself."
             : measuredKind && a.stale ? "Origami chose this limit from this Mac's memory size, because its measurement from " + onDay(a.measured) + " no longer counts (" + staleWhy(a.stale) + ")."
             : "Origami chose this limit from this Mac's memory size, leaving room for macOS and other apps.";
@@ -624,8 +612,6 @@ enum DashboardScript {
             }
           }
           if (!a && !yours && !testing) w.measure = "Measure the best limit";
-          // What Origami's own measurement is doing, only when nothing more pressing is said.
-          if (!yours && !byItself && ml.auto_measure && w.lines.length === 1) { const said = autoWords(ml.auto_measure); if (said) w.lines.push(said); }
           if (lower || w.use) w.mark = "warn";
           return w;
         }
@@ -1795,11 +1781,10 @@ enum DashboardScript {
           const go = (view, label, at) => '<button type="button" class="small" data-key="go:' + (at || view) + '" data-go="' + view + '"' + (at ? ' data-at="' + at + '"' : "") + ">" + label + "</button>";
           const act = (name, label, extra = "") => '<button type="button" class="small" data-key="' + name + '" data-hact="' + name + '"' + extra + ">" + label + "</button>";
           if (m && m.cap_bytes) {
-            const w = memoryWords(s), autoOn = ((dashboard && dashboard.saved_settings || {}).memory_auto_measure || {}).value === "true";
+            const w = memoryWords(s);
             const memRow = row(w.mark, "Memory", w.title, w.lines.map(esc).join(" "),
               (w.use ? act("use-limit", "Use " + gb(w.use), ' data-value="' + (w.use / 1e9).toFixed(1) + 'GB" title="Sets the limit to ' + gb(w.use) + ' and reloads the model"') : "") +
               (w.measure ? act("tune-memory", w.measure, ' title="Origami reloads the model at a few limits and keeps the highest one macOS does not take memory back from: about 4 minutes for Qwen, 6 for GLM, 10 for DeepSeek. Requests wait meanwhile."') : "") +
-              (w.yours || w.testing ? "" : act("auto-measure", autoOn ? "Stop measuring by itself" : "Measure by itself when idle", ' data-value="' + !autoOn + '" title="Origami finds the best limit by itself after half an hour without requests, on power, at most once a day. A request stops it."')) +
               go("setup", "Change the limit…"));
             if (memParts) memFlow(memRow); else rows.push(memRow);
           }
@@ -1820,7 +1805,7 @@ enum DashboardScript {
               : [slow && slow.busy_seconds > 0 ? "reads at its own speed" : since && since.bytes ? "" : "nothing read yet", rate ? one.format(rate) + " GB/s measured" : ""].filter(Boolean).join(" · ");
             rows.push(row(bad ? "fail" : high || due ? "warn" : "ok", "Drive", ["<b>" + esc(place(r.drive)) + "</b>", body, since ? tbs(since.bytes) + " read" : ""].filter(Boolean).join(" · "),
               bad || (slow && slow.high) ? esc(r.detail || "") : since ? esc((since.text || "").replace(/^[\d.,]+ [TG]B read s/, "S")) : "",
-              high || due ? '<button type="button" class="small" data-key="copy-refresh" data-copy-text="' + esc(refresh) + '">Copy the command</button>' : ""));
+              (high || due) && !(since && since.incurable) ? '<button type="button" class="small" data-key="copy-refresh" data-copy-text="' + esc(refresh) + '">Copy the command</button>' : ""));
           }
           const hot = sources.find((r) => r.role === "hot");
           // The copy's drive can slow down on heavily read blocks too: a rebuilt copy is written on fresh blocks.
@@ -1870,11 +1855,6 @@ enum DashboardScript {
           }
           $("health-note").textContent = "";
           if (b.dataset.hact === "use-limit") return useLimit(b.dataset.value, b);
-          if (b.dataset.hact === "auto-measure") {
-            const saved = await post("v1/config", { memory_auto_measure: b.dataset.value }), result = await saved.json();
-            if (!saved.ok) { if (saved.status === 409) conflict = true; $("health-note").textContent = result.error && result.error.message || "Not saved"; return; }
-            revision = result.revision || revision; syncedRevision = null; auxAt = 0; await refresh(); return;
-          }
           if (b.dataset.hact === "tune-memory" && await ask(MEMORY_ASK, "Find the limit")) { tuneBy = "st-go"; startJob({ kind: "tune", mode: "memory" }, b, $("health-note")); }
         }
         $("health").addEventListener("click", healthClick); $("flow-mem").addEventListener("click", healthClick);
@@ -1913,8 +1893,8 @@ enum DashboardScript {
           if (b.dataset.madd) return addFound(b.dataset.madd, b);
           if (b.dataset.mload) loadChosen(b.dataset.mload);
         });
-        // The one next action where no model runs: Start when stopped; on a first run what Origami found, the download it is
-        // made for, or your own file; a model added but not loaded yet.
+        // The one next action where no model runs: Start when stopped; on a first run what Origami found, the setup
+        // steps, or your own file; a model added but not loaded yet.
         function showFirst(s) {
           const none = noticeKind === "missing", list = (found && found.models) || [];
           $("picker").hidden = none;
@@ -1930,17 +1910,16 @@ enum DashboardScript {
           else if (none && there.length) html = path(1) + "<p>No model is loaded.</p>" + '<div class="actions">' + there.slice(0, 3).map((m, i) => button('data-key="load:' + esc(m.origami ? m.origami.setting : m.id) +
             '" data-mload="' + esc(m.origami ? m.origami.setting : m.id) + '"', "Load " + esc(named(m)), !i)).join("") + "</div>";
           else if (none) html = path(0) + "<p>" + (list.length ? "No model added yet. Origami found " + (list.length === 1 ? "one" : list.length) + " on this Mac." : found && found.searching ? "No model yet. Looking on this Mac…"
-            : "No model yet. Download the one Origami is made for, or choose your own.") + '</p><div class="actions">' +
+            : "No model yet. Set up this Mac, or choose your own.") + '</p><div class="actions">' +
             list.slice(0, 3).map((f, i) => button('data-key="add:' + esc(f.path) + '" data-madd="' + esc(f.path) + '"', "Add " + esc(f.name) + " · " + Math.round(f.bytes / 1e9) + " GB", !i)).join("") +
             button('data-key="wizard" data-first="wizard"', "Set up this Mac…", !list.length) +
-            (s.download ? button('data-key="download" data-first="download"', "Download " + esc(s.download.split("/").pop()) + "…") : "") + button('data-key="own" data-first="own"', "Choose a file or folder…") + "</div>";
+            button('data-key="own" data-first="own"', "Choose a file or folder…") + "</div>";
           $("first").hidden = !html; swap("first", html);
         }
         $("first").addEventListener("click", (event) => {
           const b = event.target.closest && event.target.closest("button");
           if (!b || b.disabled) return;
           if (b.dataset.first === "start") return power("power");
-          if (b.dataset.first === "download") return openAdd((status && status.download) || "");
           if (b.dataset.first === "own") return openAdd("");
           if (b.dataset.first === "wizard") return openWizard();
           if (b.dataset.madd) return addFound(b.dataset.madd, b);
@@ -2657,8 +2636,8 @@ enum DashboardScript {
         $("fs-make").addEventListener("click", fsMake);
         $("fs-name").addEventListener("keydown", (event) => { if (event.key === "Enter") fsMake(); });
 
-        // Where Origami keeps things, each set with the browser: the saved prompts' and long contexts' folder, more folders the
-        // model search looks in and, for a model with a smaller width, the expert folders (stores). The hot copy is the Experts card's.
+        // Where Origami keeps things, each set with the browser: the saved prompts' and long contexts' folder, and more folders
+        // the model search looks in. The hot copy is the Experts card's.
         let folderSettings = null;
         async function loadFolders() {
           const expected = revision, request = loadFolders.request = (loadFolders.request || 0) + 1;
@@ -2678,30 +2657,17 @@ enum DashboardScript {
               (f.prompt_cache_entries ? '<label class="fentries">Conversations kept <select data-act="entries" data-key="entries">' + [3, 4, 5, 6, 7, 8].map((n) => "<option" + (n === f.prompt_cache_entries ? " selected" : "") + ">" + n + "</option>").join("") +
                 '</select><span class="sub">above an 8K context (8K keeps 8); a supervisor with sub-agents needs more</span></label>' : "")) +
             group("Model search", "The Model menu also lists the models found in these folders.", f.models_dirs.map((x) => row(x, "search-remove", "Remove")).join(""),
-              '<button type="button" data-act="search-add">Add a folder…</button>') +
-            (storesMatter() ? group("Expert folders", "Where Origami may write copies of the experts. It always also uses its data folder.",
-              ownStores().map((x) => row(x, "store-remove", "Remove")).join(""), '<button type="button" data-act="store-add">Add a folder…</button>') : "");
+              '<button type="button" data-act="search-add">Add a folder…</button>');
           gate();
         }
-        // The expert folders (stores) matter only to a running model that writes there: Qwen's 4-bit build, whose pack and
-        // further copies go there (not a GGUF, whose experts stay in their file).
-        const storesMatter = () => !noModel && ready && (kind === "qwen" || kind === "fixed" && !!xFrom && !xFrom.no_hot_copy);
-        // The stores but the data folder's own, which Origami always uses.
-        const dataStore = () => folderSettings && folderSettings.data_dir ? folderSettings.data_dir.replace(/\/+$/, "") + "/store" : null;
-        const ownStores = () => folderSettings.stores.filter((x) => x.path.replace(/\/+$/, "") !== dataStore());
         async function folderAction(act, path, button, start, note = $("folders-note")) {
           const f = folderSettings, paths = (list) => list.map((x) => x.path);
           if (!f) return;
-          if (act === "store-remove") return saveFolder({ stores: JSON.stringify(paths(ownStores()).filter((p) => p !== path)) }, button, "Removed; what it holds stays on the drive, listed under Storage, where it can be removed.");
           if (act === "search-remove") return saveFolder({ models_dirs: JSON.stringify(paths(f.models_dirs).filter((p) => p !== path)) }, button, "Removed.");
-          const titles = { "store-add": "Add a folder for expert copies", "context-choose": "The folder for saved prompts and long contexts", "search-add": "Add a folder to the model search" };
+          const titles = { "context-choose": "The folder for saved prompts and long contexts", "search-add": "Add a folder to the model search" };
           const chosen = await browse(titles[act], { start: start || (act === "context-choose" ? f.context_dir.path : null) });
           if (!chosen) return;
-          // Lists are saved comma-separated.
-
-          const at = chosen.path.replace(/\/+$/, "");
-          if (act === "store-add" && (at === (f.data_dir || "").replace(/\/+$/, "") || at === dataStore())) { note.textContent = "Origami already uses its data folder."; return; }
-          saveFolder(act === "store-add" ? { stores: JSON.stringify(paths(ownStores()).concat(chosen.path)) } : act === "search-add" ? { models_dirs: JSON.stringify(paths(f.models_dirs).concat(chosen.path)) }
+          saveFolder(act === "search-add" ? { models_dirs: JSON.stringify(paths(f.models_dirs).concat(chosen.path)) }
             : { context_dir: chosen.path }, button, null, note);
         }
         async function saveFolder(body, button, said, note = $("folders-note")) {
@@ -3157,8 +3123,6 @@ enum DashboardScript {
               help: "How much free space each hot copy leaves on its drive." },
             { key: "prompt_reader", label: "Small model for long texts", kind: "path", def: "off",
               help: "A Qwen3.5 GGUF (the 2B) that shortens long texts for requests that ask with origami_shorten: a sooner first word, but the model does not see what was left out. Empty: off." },
-            { key: "speculation", label: "MTP speculation (Qwen)", kind: "path", def: "off",
-              help: "Qwen only: a safetensors file with the model's MTP head turns on speculative decoding. Empty: off." },
           ]],
           ["Records and updates", [
             { key: "request_log", label: "Request records folder", kind: "path", def: "off",

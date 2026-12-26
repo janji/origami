@@ -1,13 +1,14 @@
 # Models
 
-Origami runs three mixture-of-experts models. All measurements on this page come from one Mac: an M2 Pro with
+Origami runs four families of mixture-of-experts models, all with one engine and all from GGUF files. All measurements on this page come from one Mac: an M2 Pro with
 32 GB of memory on macOS 26. No other Mac has run Origami yet.
 
 | Model | What Origami reads | Status |
 |---|---|---|
-| Qwen3.8-Flash-Next | MLX 4-bit builds directly; bf16, FP8, NVFP4 and GGUF checkpoints after a one-time conversion | Mature: the main, most-tested path. Text and images. |
+| Qwen3.8-Flash-Next | GGUF files as they are (n-gram table included); the build's vision projector for images | Text, and images with the projector beside the files. New engine in 3.7.0: until 3.6 it ran from MLX 4-bit folders. |
 | GLM-5.3-Flash | GGUF files as they are; FP8 or BF16 safetensors after a one-time conversion to GGUF | Newer. Text only. Slow on 32 GB. |
 | DeepSeek-V4.1-Flash (1017 and 1214) | GGUF files as they are (Engram included); the build's vision projector for images | Newer. Text, and images with the projector beside the files. Slow on 32 GB. |
+| NemoChonk (Mistral 5 Nano 95B and Flash 422B) | GGUF files as they are; the build's vision projector for images | Newer. Text, and images with the projector beside the files. |
 
 Every file linked on this page is published under its publisher's license; the README lists them
 ([Model licenses](model-licenses.md)).
@@ -20,7 +21,7 @@ Origami, whose usage counts, hot copy, tuning and saved prompts start over. A ha
 change of its permissions, keeps the identity, and so does a drive macOS numbers anew when it is attached again: Origami
 keeps the change time and drive number it first saw while the file's size and modification and creation times stay
 (`file-stamps.json` in the data folder).
-`origami inspect --family <file, folder or owner/repo>` does the same for GLM and DeepSeek from the file headers
+`origami inspect --family <file, folder or owner/repo>` does the same from the file headers
 alone: whether the checkpoint runs, converts or is refused, and why.
 
 ## What each published format becomes
@@ -30,9 +31,8 @@ Add use), every published build of the three models falls into one of four class
 
 - **native**: read as stored, nothing converted;
 - **quantized once**: full-precision weights (BF16, F16, F32) quantized the way the format's own reference
-  conversion does it (Qwen: byte-identical to MLX's 4-bit conversion; GLM: DwarfStar's GGUF plan), and already
-  quantized weights kept as stored. No weight is quantized twice. MLX 4-bit group-64 codes rewritten onto the same
-  grid come back bit for bit, so they count here too;
+  conversion does it (GLM: DwarfStar's GGUF plan), and already quantized weights kept as stored. No weight is
+  quantized twice;
 - **lossy**: some already-quantized weights are quantized a second time onto another grid. `origami model add`
   names what goes onto what and its measured cost, and converts only with `--lossy` (or a yes at its question); the
   dashboard's Add shows the same line and asks;
@@ -40,16 +40,9 @@ Add use), every published build of the three models falls into one of four class
 
 | Model | Format | Class | What happens |
 |---|---|---|---|
-| Qwen3.8-Flash-Next | MLX 4-bit group 64 or 32 (carloslfu, mlx-community) | native | |
-| | BF16 safetensors (official, fine-tunes) | quantized once | to MLX 4-bit group 64 |
-| | FP8 E4M3 with block scales (official FP8) | lossy | FP8 weights re-quantized to 4-bit group 64 |
-| | NVIDIA NVFP4 (ModelOpt) | lossy | NVFP4 experts native; the FP8 n-gram table re-quantized to 4-bit group 32; BF16 quantized once |
-| | MLX 8-bit, 2-bit, 4-bit group 128 or 32 with other widths mixed in | lossy | every tensor not already 4-bit group 64 (n-gram tables 32) re-quantized |
-| | MLX with any 3-, 5- or 6-bit module, other modes | refused | no reader for those codes |
-| | GGUF, any readable type (Q8_0 to IQ1_M, GSQ-RCO mixes) | lossy | attention, recurrent mixer, shared expert, hyper-connections, embedding, output and n-gram table re-quantized to 4-bit group 64; routed experts native under 4.5 bits per weight, else re-quantized too |
-| | GGUF of F32/F16/BF16 only | quantized once | |
-| | GGUF with Hadamard rotations folded in, or TQ/I8 types | refused | rotations not undone; no reader |
-| | GPTQ, AWQ, AutoRound, compressed-tensors, MXFP4, EXL3; pruned safetensors (288 or 384 experts) | refused | no converter, or another geometry |
+| Qwen3.8-Flash-Next | GGUF, any type the ggml kernels read, whole or pruned to fewer experts | native | |
+| | GGUF with Hadamard rotations folded in, or a type no kernel reads (TQ, I8) | refused | rotations not undone; no kernel |
+| | any safetensors (MLX, NVFP4, FP8, BF16, GPTQ, AWQ, EXL3, …) | refused | since 3.7.0 Qwen runs from GGUFs only; the message names the build to download |
 | GLM-5.3-Flash | GGUF, any type the ggml kernels read | native | |
 | | BF16 safetensors | quantized once | to a GGUF: Q2_K experts (`--expert-bits 4` or `8`: Q4_K, Q8_0), Q8_0 dense |
 | | FP8 E4M3 with block scales (official) | lossy | FP8 re-quantized: experts to Q2_K (or Q4_K, Q8_0), dense matrices to Q8_0 |
@@ -59,33 +52,9 @@ Add use), every published build of the three models falls into one of four class
 | | GGUF of forks' own types (104, 107, 143, 1010–1012), without an Engram table, or a LoRA adapter | refused | no kernel; incomplete; not a model |
 | | any safetensors (FP8, BF16, compressed-tensors, EXL3) | refused | no DeepSeek safetensors converter; its GGUFs run as stored |
 
-So every popular GLM and DeepSeek build that runs at all runs native, and every Qwen GGUF is converted lossy (ROADMAP
-D4 is the native path). On the Hub survey of 2026-11-25 (180 repos, headers only): of Qwen's 196 GGUF models
-171 are lossy, 3 quantized once (BF16) and 22 refused (16 with Hadamard rotations); of its 17 safetensors
-checkpoints 1 is native, 2 quantized once (the official BF16), 9 lossy (the official FP8, five NVFP4 builds and three
-MLX mixes) and 5 refused (an MLX mix with 6-bit modules, AutoRound, an MXFP4 build, two pruned builds); GLM's 144
-readable GGUF models and DeepSeek's 58 are native, GLM's BF16 checkpoints (3) are quantized once and its FP8 ones
-(2) lossy.
-
-**What Qwen's GGUF conversion costs** (measured offline, no model run: `engine-checks --measure-conversion-error`
-on 50 non-expert tensors of ISTA-DASLab's GSQ-RCO IQ3_XXS build, against the 4-bit MLX build's tensors of the same
-BF16 weights). Relative RMS error per tensor, median (worst):
-
-| Stored type | Tensors | Conversion vs the GGUF's own values | 4-bit MLX vs the GGUF | Stored type's own error, estimated | Converted, estimated vs BF16 |
-|---|---|---|---|---|---|
-| IQ3_S | 8 | 11.6% (15.5%) | 19.3% | 15.7% | 19.3% |
-| IQ4_XS | 8 | 10.3% (10.6%) | 13.5% | 8.8% | 13.5% |
-| IQ4_NL | 2 | 9.8% (10.0%) | 14.0% | 9.8% | 14.0% |
-| Q4_K | 8 | 10.5% (12.3%) | 13.3% | 8.2% | 13.3% |
-| Q5_K | 8 | 10.1% (12.8%) | 10.9% | 4.0% | 10.9% |
-| Q6_K | 8 | 10.9% (11.8%) | 11.1% | 2.0% | 11.1% |
-| BF16 | 8 | 10.6% (11.6%) | 10.4% | 0 | 10.4% |
-
-The BF16 tensors convert to exactly the 4-bit MLX build's values, so both come from the same BF16 weights. With no
-BF16 copy of the others, the stored type's own error is estimated as √(MLX-vs-GGUF² − conversion²), assuming the
-two quantizations' errors are independent. The conversion adds about 10% to every tensor whatever its type, so it
-costs most where the GGUF is most precise: a Q6_K tensor goes from about 2% to 11%, a Q4_K one from 8% to 13%, an
-IQ3_S one from 16% to 19%. How that shows in answers is not measured.
+So every popular build that runs at all runs native, except GLM's safetensors checkpoints. On the Hub survey of 2026-11-25 (180
+repos, headers only), 22 of Qwen's 196 GGUF models are refused (16 with Hadamard rotations); GLM's 144 readable GGUF models and
+DeepSeek's 58 are native, GLM's BF16 checkpoints (3) are quantized once and its FP8 ones (2) lossy.
 
 ## The builds `origami setup` offers
 
@@ -96,9 +65,7 @@ against the SHA-256 recorded when it was first downloaded; the others are checke
 
 | Model | Build | Download | Score (Origami version) | Recommended |
 |---|---|---|---|---|
-| Qwen | MLX 4-bit (carloslfu), native | 105.3 GB | 12 of 14 checkable tasks (3.1 development build, exact) | yes, on every Mac: its replies are the model's own at 4 bits |
-| | IQ3_XXS experts (ISTA-DASLab) on the MLX 4-bit build, pinned, replies differ | 47.0 GB, plus the 4-bit build | B2: 9 of 12 (3.2.0), 8 of 12 (3.1.8.3); 12 of 14 checkable tasks, 94.9% of the 4-bit build's next tokens | |
-| | Q2_0 experts (ISTA-DASLab) on the MLX 4-bit build, replies differ | 37.6 GB, plus the 4-bit build | 12 of 14 checkable tasks, 91% of the 4-bit build's next tokens | |
+| Qwen | GSQ-RCO IQ3_S (ISTA-DASLab), all 512 experts, with its vision projector, native, pinned | 84.5 GB | B2: 11 of 12 (3.7.0, exact, high effort), with a larger n-gram table than this download's; not scored yet with its own | yes, from 32 GB |
 | GLM | UD-IQ3_XXS (Unsloth), native, pinned | 120.4 GB | B2: 12 of 12 (3.1.8.3, exact, high effort) | yes, from 32 GB; offered, not downloaded by default |
 | | UD-Q4_K_XL (Unsloth), native | 199.7 GB | 10 of 14 checkable tasks (3.1 development build, exact) | |
 | DeepSeek | GSQ-RCO IQ2_XXS (ISTA-DASLab), the 1017 release, native, pinned | 248.8 GB | B2: 10 of 12 (3.1.8.3, at the dynamic level) | yes, from 32 GB; offered, not downloaded by default |
@@ -106,11 +73,9 @@ against the SHA-256 recorded when it was first downloaded; the others are checke
 
 B2 is the 12-task set of `Tools/bench/quality_tasks.py`; the 14 checkable tasks are the earlier set of 2026-11-14.
 None of these builds was scored beside a higher-precision build of the same model (ROADMAP D1), so the
-recommendation rests on these scores alone: Qwen's exact 4-bit build by default, as Origami keeps exact by default;
-for GLM and DeepSeek the build with the best score recorded. "From 32 GB": none has run on a smaller Mac. Memory:
-Qwen's 4-bit build keeps about 11 GB in memory (a 16 GB Mac fits an 8K context only); DeepSeek's IQ2_XXS 6.2 GB; the
-others are not measured. Sizes of the GGUF builds are the Hub survey's (2026-11-25); a Qwen experts build downloads
-only its first part (the second, the PLE table, is not used).
+recommendation rests on these scores alone: the build with the best score recorded. "From 32 GB": none has run on a
+smaller Mac. Memory: DeepSeek's IQ2_XXS keeps 6.2 GB in memory; the others are not measured. Sizes of the GLM and DeepSeek builds
+are the Hub survey's (2026-11-25).
 
 **Another build**, a Hugging Face repo or a file or folder, is judged from its headers by the same check as
 `origami model add` ([What each published format becomes](#what-each-published-format-becomes)) before anything is
@@ -119,145 +84,61 @@ you pick one by number, in a script you give it as `owner/name/<folder>/<name>` 
 
 ## Qwen3.8-Flash-Next
 
-### Builds it runs directly
-
-MLX builds quantized to **4-bit with group size 64 or 32** (with the PLE table at group 32):
-
-- group 64, such as [carloslfu/Qwen3.8-Flash-Next-MLX-4bit](https://huggingface.co/carloslfu/Qwen3.8-Flash-Next-MLX-4bit)
-  (tested), and fine-tunes converted the same way;
-- group 32, such as [mlx-community/Qwen3.8-Flash-Next-4bit](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit)
-  (tested). Its 8-bit router is turned into floats and its norms are shifted to Origami's `1 + w` form when it loads.
-
-Other MLX builds, 2-, 4- or 8-bit affine, are converted once by `origami model add <folder> --lossy`: their codes
-are quantized again to 4-bit group 64 ([What each published format becomes](#what-each-published-format-becomes)).
-
-### Checkpoints it converts once
-
-`origami model add <folder or file>` converts these into the 4-bit layout above. Conversion needs about 105 GB free
-in the data folder (`origami config set data_dir …` moves it) and only reads the source.
-
-| Source | Result |
-|---|---|
-| Official bf16 release, [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next), and fine-tunes saved the same way | Byte-identical to the MLX conversion of the same weights. |
-| Official FP8 release, [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) (185 GB, half the download) | Experts differ from the MLX conversion by about the rounding error 4-bit quantization adds anyway (checked on one layer). |
-| NVIDIA's [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) (133 GB) | Experts are kept as they are: 4-bit floats (E2M1) with an FP8 scale per 16 weights and one scale per matrix, read natively. Same size as the usual 4-bit experts and closer to the original weights (on two layers: 8.1% RMS error against bf16, versus 9.5% for group 64 and 8.3% for group 32). The rest is quantized to 4-bit group 64. |
-| llama.cpp GGUF files of this model | Origami reads F32, F16, BF16, Q4_0 to Q8_0, Q2_K to Q6_K, the IQ types, MXFP4 and Q2_0 tensors, undoes llama.cpp's renames and reshapes, and fetches the official config and tokenizer (a few MB). The GGUF's own chat template is kept. |
-
-Notes on GGUF sources:
-
-- Every quantized GGUF tensor gets quantized twice, so `model add` needs `--lossy` for a GGUF; the table above has
-  the measured cost. A Q8_0, Q6_K or Q5_K file gives the closest result. On one layer of a
-  Q4_K_XL file, the dense Q8_0 matrices were 98% equal to the official conversion and the Q4_K experts 73%.
-- The 1- to 3-bit IQ types are read too, but a 2-bit source quantized again to 4-bit is lossy.
-- Files with Hadamard rotations folded in are refused.
-- Images need the separate mmproj file, which Origami does not read yet, so a converted GGUF serves text only.
-
-### GGUFs with smaller experts
-
-When a GGUF's routed experts average under 4.5 bits per weight (Origami's own 4-bit experts are 4.5),
-`origami model add <file.gguf>` converts only the rest of the model (about 37 GB, most of it the PLE table) and
-reads the experts from the GGUF while serving, each layer and projection in its own type (IQ1_M to Q6_K, Q2_0
-included), computed with llama.cpp's kernels. Keep the GGUF where it is: the converted folder points into it. GGUFs
-whose experts are 4.5 bits or more (Q4_K and up) convert as in the table above.
-
-This is what ISTA-DASLab's GSQ-RCO releases are for:
-
-- [Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) picks a type
-  per tensor under a size budget. Its IQ3_XXS build is 3.0 bits per weight, 99.4% of BF16 on their benchmarks, with
-  43 GB of experts instead of 68.
-- [Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF)
-  keeps 256 of the 512 experts per layer (code, tool use and vision); Origami limits the router to them.
-
-Add the transformer shard (the `-00001-of-00002` file, with its PLE shard beside it).
-
-What to expect:
-
-- Replies differ from the MLX 4-bit build (other weights, other arithmetic).
-- More experts fit in memory: the IQ3_XXS build's take 2.33 MB each in the cache against 2.76 MB; the Coder's take
-  2.66 MB, but it has half as many (33 GB in all).
-- Packs and MTP do not apply (`origami setup` says so). The hot copy does, on another drive than the GGUF's: it is
-  built while serving, as for the 4-bit model ([settings](settings.md)).
-- Measured on eight short benchmark replies at 8K, with the GGUF on an external drive: the IQ3_XXS build decoded at
-  7.8 tok/s against 5.8 for 4-bit at the same 18 GB memory limit, with every scored answer right and 89% of 4-bit's
-  next tokens. The Coder also got every scored answer right (8.6 tok/s at the default memory; 77% of 4-bit's next
-  tokens overall, 85–100% on the code and tool cases, 36% on the multilingual one it was not kept for).
-
-### Low-bit experts on the 4-bit model (opt-in)
-
-A faster variant of the MLX 4-bit model you already have: its routed experts come from a calibrated low-bit GGUF, and
-everything else (dense weights, router, PLE table, tokenizer) stays the 4-bit model's. Nothing is converted or copied
-and the PLE shard is not needed.
+Origami runs Qwen from a whole GGUF, as the file stores it: every tensor in its own type (Q2_K to Q8_0, the IQ types, F16,
+BF16, F32), with the file's own tokenizer and chat template. Nothing is converted. `origami setup` downloads the build
+above; by hand:
 
 ```sh
-origami model add Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf --base <your 4-bit model's name> --name flash-q2
-origami serve --model flash-q2
+hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include "IQ3_S/*.gguf" \
+  --include "mmproj-Qwen3.8-Flash-Next-BF16.gguf" --local-dir /Volumes/MySSD/qwen3.8-flash-next
+origami model add /Volumes/MySSD/qwen3.8-flash-next/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --name qwen
 ```
 
-- The file: `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf` (38 GB) from
-  [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF);
-  its `-00002` part (the PLE table) is not used. The IQ3_XXS part works the same way.
-- `model add` first checks that the file is the same checkpoint as the base (headers and about 13 MB of reads): no
-  folded rotations, the same geometry, every token of the base's tokenizer at the same id, the router and
-  shared-expert gate of five layers equal value for value, and expert types and shapes Origami's kernels run. It
-  refuses a mismatch and says what differs.
-- It changes replies: `origami status`, `doctor`, the dashboard, the server log and the request log say the model uses
-  low-bit experts and from which file. Packs and MTP do not apply; the variant gets its own hot copy (the `hot_copy`
-  settings, on another drive than the experts file's), built while serving. The base model and
-  the default stay exact.
-- `origami model remove flash-q2` removes only the variant's small generated folder (in the data folder); the base
-  model and the GGUF stay.
-- `origami model standalone flash-q2 [--to <folder>]` gives the variant its own copy of the base's files (about 36 GB,
-  most of it the PLE table), each compared byte for byte with its source, in `<folder>/flash-q2` (default
-  `<data_dir>/models`), so the base can be removed. It needs that much free there and 10 GB to spare, and copies
-  nothing otherwise. The name keeps its settings, as `model replace` keeps them; the usage counts carry over, and the
-  old hot copy and saved prompts (keyed by the files) are listed for removal.
-- Measured on one 32 GB Mac with the Q2_0 file and the experts on an external drive: 12 of 14 checkable tasks solved,
-  the same as exact; 91% of exact's next tokens; about 12 tok/s on a first reply and 14 warm (exact: see the
-  page [What to expect](performance.md#what-to-expect)). With the IQ3_XXS file: 94.9% of exact's next tokens,
-  10.9 tok/s.
+- [Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) picks a type per tensor
+  under a size budget; IQ3_S is 54.8 GB and its table 28.8. The second part of a build is the n-gram (PLE) table: keep both parts side by side. The table is read from
+  the drive as tokens need it and takes almost no memory.
+- [Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) keeps 256 of the
+  512 experts per layer (code, tool use and vision); Origami routes only to those.
+- **Images** need the build's vision projector (`mmproj-…gguf`) in the model's folder or the folder above it, as for DeepSeek
+  ([Serving](#serving)). Without it Qwen reads text only.
+- Files with Hadamard rotations folded in are refused, with the reason.
 
-GLM-5.3-Flash and DeepSeek-V4.1-Flash take the same command: see
-[Low-bit experts on an exact GGUF](#low-bit-experts-on-an-exact-gguf-opt-in).
+### Coming from an MLX or NVFP4 build
 
-### Smaller experts made by Origami (removed)
+Until 3.6 Origami ran Qwen from MLX 4-bit folders and converted other checkpoints to that layout. 3.7.0 runs neither: such a model
+stays in `origami model list` and can be removed or deleted, and starting it says what to download instead. A low-bit variant
+made with `--base <MLX model>` read its experts from a GGUF and the rest from the MLX folder; add the whole GGUF (both parts)
+as a model of its own.
 
-The `expert_bits` setting of earlier versions is gone: published low-bit experts (above) do better on every count
-measured. A settings file that still sets it starts with the model's own experts and says so;
-`origami config unset expert_bits` removes it. Packs it made are no longer read; `origami status`, `origami doctor`
-and the dashboard's Models tab list them for deletion. `--expert-bits 2|4|8` remains only for converting GLM-5.3
-safetensors.
-
-### MTP speculation (opt-in)
-
-Every release of this model carries a multi-token-prediction (MTP) head that guesses the token after next. With
-`origami config set speculation <file>`, Origami drafts one token with the head and checks it together with the
-current token in one step; an accepted draft gives two tokens per step (79% were accepted on the benchmark replies).
-
-- The file is a safetensors file holding `language_model.mtp.*`, as in ARC4NUM's MLX-Serve build.
-  `python3 scripts/fetch-mtp-head.py mtp.safetensors` fetches only those 1.5 GB.
-- It is meant for Macs that hold every expert in memory (96 GB or more). Each reply measures the two-token step
-  against a plain one and decodes plainly when speculating would be slower.
-- On a 32 GB Mac the step reads both tokens' experts from the drive and costs about 2.5 plain steps, so it stays off.
-  Even with every expert in memory, the step costs about 1.7 plain steps in GPU time, so it only pays when most
-  drafts are accepted (79% is near break-even).
-- At temperature 0, replies can differ slightly from plain decode (the two-token step's arithmetic differs). With
-  sampling, a rejected draft is replaced by a token drawn so the distribution is unchanged.
+- `origami model replace <name> <first .gguf file>` puts the GGUF under the old name, with its settings.
+- Replies are the new build's own, so they differ from the MLX build's.
+- Saved prompts, usage counts and hot copies of the old folder are not used by the new build.
+- Packs of experts an earlier version wrote to other drives are listed as unused in the dashboard's **Models** tab, which deletes them.
 
 ## Qwen4-35B-A3B (compatible)
 
-Compatible, not a supported model: Origami is built and measured for the three models above. This one has the same
-architecture as Qwen3.8-Flash-Next in a smaller size (40 layers, 256 experts, 8 per token), so from 3.3.6 it converts
-and runs; `origami setup` does not offer it and its speed and answers are not measured for each release.
+Compatible, not a supported model: Origami is built and measured for the models in the table at the top. This one has the same
+architecture as Qwen3.8-Flash-Next in a smaller size (40 layers, 256 experts, 8 per token), so it runs too;
+`origami setup` does not offer it and its speed and answers are not measured for each release.
 
 ```sh
 origami model add Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --name qwen4-35b
 ```
 
-Keep both parts of the GGUF side by side. The conversion takes about a minute and writes 14.5 GB (it re-quantizes the
-dense weights to 4-bit, as for every Qwen GGUF; the experts stay in the GGUF). Measured on a 32 GB M2 Pro with unsloth's
-UD-IQ4_XS: ready in 6 s, 13–23 tok/s on short replies. Text only (its vision file is not read). The whole model fits
-in 32 GB of memory, so an engine that holds it there answers faster; choose Origami for it when memory is short.
-Its context goes up to 1,048,576 tokens ([settings](settings.md)); past 262,144 it is kept in a file.
+Keep both parts of the GGUF side by side, and the projector beside them for images. The whole model fits in 32 GB of memory, so
+an engine that holds it there answers faster; choose Origami for it when memory is short. Its speed on 3.7.0's engine is not
+measured. Its context goes up to 1,048,576 tokens ([settings](settings.md)).
+
+## Mistral 5 Nano (NemoChonk 95B)
+
+```sh
+hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF --include "*IQ3_S.gguf" --include "mmproj-*BF16.gguf" \
+  --local-dir /Volumes/MySSD/nemochonk-nano
+origami model add /Volumes/MySSD/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --name nano
+```
+
+43.3 GB with its vision projector; it has no n-gram table. LM Studio's MXFP4_MOE build (55 GB) runs too. `origami setup` does not
+offer NemoChonk yet.
 
 ## GLM-5.3-Flash and DeepSeek-V4.1-Flash
 
@@ -292,6 +173,9 @@ origami model add /Volumes/MySSD/deepseek-v4.1-flash-1214/IQ2_XXS-Engram-Q3_K/De
 
 **DeepSeek-V4.1-Flash-1214** (DeepSeek's release of 2026-12-14) is the same model with new weights: its GGUF files load
 as 1017's do, with the chat template they carry. It calls several tools in one reply and reads images (below).
+ISTA-DASLab's own [1214 files](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) keep the Engram table in a
+separate file that their headers do not count (5 parts, not 6), so Origami does not find it and refuses them as published;
+AtomicChat's build of the same type has it inside.
 
 The 2-bit build's replies are its own, not the UD-Q4_K_XL build's. Its card scores it equal to the original model on
 AIME25, GPQA-Diamond and LiveCodeBench; Origami has not scored it. On one 32 GB Mac it needs 6.2 GB of fixed memory
@@ -328,12 +212,11 @@ Other builds than unsloth's load the same way, including these layouts:
   or a number from 1 to 100, and no `medium`. Such a template gets the level's number on DeepSeek's scale (low 50,
   medium 62, high 75, max 100), else the nearest name it takes, instead of failing the request.
 
-- **Images (DeepSeek).** Keep the build's vision projector (`mmproj-…gguf`, llama.cpp's `deepseek41v`, BF16 or F32;
-  about 1 GB) in the model's folder or the folder above it: Origami finds it there at load ("images: read through …"
-  in the log) and the model then takes images as Qwen does (`image_url` parts; the `vision` capability in the model
-  list). An image becomes up to 1,024 tokens (a 1920 x 1080 screenshot: 968); the tower runs on the GPU for a few
+- **Images (Qwen, DeepSeek, NemoChonk).** Keep the build's vision projector (`mmproj-…gguf`, BF16 or F32; 1 to 3.4 GB) in the model's folder or the folder above it: Origami finds it there at load ("images: read through …"
+  in the log) and the model then takes images (`image_url` parts; the `vision` capability in the model
+  list). For DeepSeek an image becomes up to 1,024 tokens (a 1920 x 1080 screenshot: 968); the tower runs on the GPU for a few
   seconds an image, in memory borrowed from the experts for that time. Without the projector, and for GLM, an image
-  becomes the line `[an image was left out: this model reads text only]`. Asked to point at something, the model
+  becomes the line `[an image was left out: this model reads text only]`. Asked to point at something, DeepSeek
   answers in its own markers, such as `<｜point｜>[[348,513]]<｜/point｜>` (thousandths of the picture's width and
   height), which arrive in the reply's text.
 - **GLM-5.3 safetensors** (FP8 or BF16) convert once into a GGUF with 2-bit experts:
@@ -350,11 +233,11 @@ Other builds than unsloth's load the same way, including these layouts:
 - **Shared features.** Saved prompts (the end of each system prompt and of each whole prompt, so a new chat or a
   restart starts from there), `origami save`, `forget`, `prompts` and `X-Origami-Keep`, the dashboard's memory plan
   and dials (context up to the model's own maximum, quality, memory), `/v1/status`, `/v1/plan` and the quality dial
-  all work as for Qwen. `memory_limit` sizes their expert slots.
+  are the same for every model. `memory_limit` sizes their expert slots.
 
 ### Low-bit experts on an exact GGUF (opt-in)
 
-The same idea as for Qwen: a GGUF you already serve exactly, with its routed experts read from a published low-bit
+A GGUF you already serve exactly, with its routed experts read from a published low-bit
 GGUF and everything else (attention, dense weights, routers, shared experts, tokenizer, DeepSeek's Engram table) from
 your GGUF. Decode on these models mostly waits for expert reads, and 2- to 3-bit experts move fewer bytes per token.
 
@@ -391,7 +274,7 @@ origami serve --model glm-q2
 
 ### Speed
 
-These models are much larger than Qwen, and on a 32 GB Mac most of every token's experts come from the drive, so
+These models are large, and on a 32 GB Mac most of every token's experts come from the drive, so
 the time goes to reading experts, not to the GPU. The measured figures are in the
 page [What to expect](performance.md#what-to-expect). Other Macs and drives will differ; a drive that has slowed down on the
 model's files makes them much slower ([The model drive got slow](troubleshooting.md#the-model-drive-got-slow)). In earlier short benchmarks with Origami 2.x, `fast` (then called `faster`) kept the answers (90% and 99% of exact's
@@ -449,7 +332,7 @@ DeepSeek takes bigger shortcuts at the same names, because the ones above saved 
 `fastest` skips after a token of at least 0.9 probability (exact after any other), and its `fast` is the `fastest`
 skips everywhere.
 
-An earlier Qwen run of eight benchmark replies at 8K, without a pack, measured `fast` at 1.7× exact's decode speed
+Qwen's figures here were measured on the MLX 4-bit build that Origami ran until 3.6, not yet on a GGUF of 3.7.0. An earlier run of eight benchmark replies at 8K, without a pack, measured `fast` at 1.7× exact's decode speed
 (94.8% of exact's next tokens) and `fastest` at 2.1× (90.0%, 3 of 4 answers right).
 
 A level a model does not offer is never refused: a request, setting or chat command naming `fastest` on GLM or
@@ -514,7 +397,7 @@ origami model replace tuned ~/Models/my-fine-tune-v2           # another build u
 takes them) puts another build under a name already listed: its settings (context, quality, reasoning effort, memory
 limit, hot copy size and folder), the presets and the default that name it stay. A running server keeps answering: if
 it has that model loaded, it loads the new build after the current reply, else at the next request for it. What
-Origami kept for the old build's files cannot serve the new one (its hot copy, packs, saved prompts and usage counts are
+Origami kept for the old build's files cannot serve the new one (its hot copy, saved prompts and usage counts are
 keyed by those files), so `replace` lists each with its size and how to remove it: the dashboard's Models view, or
 `origami cache prune` for saved prompts. A conversion is never written over the files of the model it replaces.
 
@@ -545,4 +428,4 @@ client keeps working when the model behind it is replaced. A model registered un
 exact name always wins. `origami model list`, the dashboard's Models view and `/v1/models` (`origami.alias` on the
 model it names now) show where each alias points.
 
-[INTERNALS.md](../INTERNALS.md) explains how the engines work and how to add a quantization layout.
+[INTERNALS.md](../INTERNALS.md) explains how the engine works.

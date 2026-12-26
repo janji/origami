@@ -105,8 +105,6 @@ package final class HotCopyPlaces: @unchecked Sendable {
         return chosen
     }
 
-    /// Re-orders the places after a drive was measured again; the next refresh moves records to follow.
-    package func reorder(_ speeds: [Double?]) { lock.withLock { order = Self.order(speeds) } }
     /// Place indices, fastest first.
     package var ranking: [Int] { lock.withLock { order } }
     /// Records place `index` holds that a faster place holds too (duplicates for redundancy, `fit`).

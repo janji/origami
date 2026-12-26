@@ -141,23 +141,8 @@ enum Diagnostics {
             families[family] = entry
         }
         let verdict: String
-        do {
-            let model = try ModelSource(directory: folder)
-            verdict =
-                "Origami runs this checkpoint."
-                + (model.ggufExperts == nil ? "" : " Its routed experts are read from the GGUF as they are.")
-            if let gguf = model.ggufExperts {
-                var formats: [String: Int] = [:]
-                for layer in gguf.layers { for part in layer.parts { formats[GGUFQuant.name(part.type), default: 0] += 1 } }
-                families["experts (in the GGUF, \(gguf.experts) per layer)"] = (gguf.layers.count * 3, Int64(gguf.bankBytes), formats)
-            }
-        } catch {
-            if let converter = try? CheckpointConverter(source: folder) {
-                verdict =
-                    "Origami converts it once into the 4-bit layout it runs (\(OrigamiPlan.gigabytes(converter.outputBytes))): origami model add \(folder.path)"
-            } else {
-                verdict = "Origami refuses it: \(error)"
-            }
+        do { verdict = try Self.verdict(ModelCompatibility.check(local: folder), at: folder) } catch {
+            verdict = "Origami refuses it: \(error)"
         }
         let total = tensors.values.reduce(Int64(0)) { $0 + $1.length }
         let ordered = families.sorted { $0.value.bytes > $1.value.bytes }
@@ -172,7 +157,16 @@ enum Diagnostics {
         return (report, ordered, verdict)
     }
 
-    /// A GGUF's tensors per family and encoding, and whether Origami converts it (`inspect`).
+    /// `inspect`'s closing line for a file or folder.
+    private static func verdict(_ report: CompatibilityReport, at url: URL) -> String {
+        switch report.verdict {
+        case .runs: "Origami runs it: origami model add \(url.path)"
+        case .converts: "Origami converts it once, then runs it: origami model add \(url.path)"
+        case .refused: "Origami refuses it: \(report.reason)"
+        }
+    }
+
+    /// A GGUF's tensors per family and encoding, and whether Origami runs it (`inspect`).
     static func ggufReport(_ url: URL) throws -> (
         report: [String: Any], families: [(key: String, value: (tensors: Int, bytes: Int64, formats: [String: Int]))], verdict: String
     ) {
@@ -208,17 +202,13 @@ enum Diagnostics {
             entry.formats[GGUFQuant.name(tensor.type), default: 0] += 1
             families[family] = entry
         }
-        let verdict =
-            CheckpointConverter.ggufProblem(gguf).map { "Origami refuses it: \($0)" }
-            ?? (CheckpointConverter.keepsExpertsNative(gguf)
-                ? "Origami converts it once into the 4-bit layout it runs, all but its routed experts (about 37 GB), and reads those from the GGUF as they are: origami model add \(url.path)"
-                : "Origami converts it once into the 4-bit layout it runs (about 105 GB): origami model add \(url.path)")
+        let verdict = Self.verdict(ModelCompatibility.check(gguf: gguf, source: url.path), at: url)
         let ordered = families.sorted { $0.value.bytes > $1.value.bytes }
         var architecture = "?"
         if case .string(let value)? = gguf.metadata["general.architecture"] { architecture = value }
         let report: [String: Any] = [
             "folder": url.path, "model_type": architecture + " (GGUF)", "bytes": Int64(gguf.bytes), "shards": gguf.files.count,
-            "runs": false, "converts": verdict.hasPrefix("Origami converts"), "verdict": verdict,
+            "runs": verdict.hasPrefix("Origami runs"), "converts": verdict.hasPrefix("Origami converts"), "verdict": verdict,
             "families": ordered.map {
                 ["family": $0.key, "tensors": $0.value.tensors, "bytes": $0.value.bytes, "formats": $0.value.formats]
             },
@@ -248,7 +238,7 @@ enum Diagnostics {
             == URL(fileURLWithPath: b).resolvingSymlinksInPath().standardizedFileURL.path
     }
 
-    /// Checks what can go wrong before the model loads: settings, Mac, model, template, stores, memory, disk.
+    /// Checks what can go wrong before the model loads: settings, Mac, model, drives, memory, disk.
     static func doctor(flags: [String: [String]]) async throws {
         var problems = 0
         func report(_ ok: Bool, _ text: String) {
@@ -315,9 +305,8 @@ enum Diagnostics {
             )
             print("      delete: \(item.delete)   (or in the dashboard's Models view)")
         }
-        // A GLM or DeepSeek GGUF (named or registered, as `serve` finds it), else a Qwen model folder.
-        let family = FamilySetup.named(settings)
-        let asked = family ?? Models.locate(settings.model, settings: settings)
+        let model = Result { try Commands.modelFile(settings) }
+        let asked = try? model.get()
         // The running model's drive: how much of its reading went far below its own speed (`SlowDriveReads`), when the
         // server runs the model asked about.
         let status = server.hasPrefix("not ") ? [:] : DashboardState.status(port: UInt16(settings.port), key: settings.apiKey)
@@ -338,7 +327,8 @@ enum Diagnostics {
                 let experts = file.map { "\($0["path"] as? String ?? "?") on \($0["drive"] as? String ?? "?")" }
                 let total = bytes + ((file?["bytes"] as? NSNumber)?.uint64Value ?? 0)
                 if let advice = SlowDriveReads.advice(slow, modelBytes: total, experts: experts) {
-                    report(false, "model drive: " + advice)
+                    let incurable = (row["since_rewrite"] as? [String: Any])?["incurable"] as? Bool == true
+                    report(false, "model drive: " + (incurable ? row["detail"] as? String ?? advice : advice))
                 } else {
                     report(
                         true,
@@ -363,102 +353,16 @@ enum Diagnostics {
                 print((history.high || history.due ? "warn  " : "info  ") + line)
             }
         }
-        if let family {
-            let (rows, _) = FamilySetup.rows(family, settings: settings, host: host)
+        switch model {
+        case .success(let file):
+            let (rows, _) = FamilySetup.rows(file, settings: settings, host: host)
             for row in rows {
                 report(row.ok, "\(row.label): \(row.text)")
                 for line in row.more { print("      " + line) }
             }
             for line in Calibrations.lines(settings) { report(true, "drive speed: " + line) }
-            if problems > 0 { throw CLIError("\(problems) problem\(problems == 1 ? "" : "s") to fix") }
-            return
+        case .failure(let error): report(false, "model: \(error)")
         }
-        guard let url = asked else {
-            report(
-                false,
-                settings.model.map { "model: " + Commands.missingModel($0, settings: settings) }
-                    ?? "model: none found; run `origami setup` (it can download the model) or pass --model <folder>")
-            throw CLIError("\(problems) problem\(problems == 1 ? "" : "s") to fix")
-        }
-        do {
-            let model = try ModelSource(directory: url)
-            report(true, "model: \(model.displayName) (\(model.quantization.rawValue)) in \(model.directory.path)")
-            if let note = ExpertVariant.note(model) { print("      " + note) }
-            if let file = ExpertVariant.filesSummary(model.ggufExperts?.files.map(\.path) ?? []) {
-                print(
-                    "      \(Commands.gigabytes(model.totalBytes)) of the base's files + \(Commands.gigabytes(file.bytes)) low-bit experts file: \(file.text)"
-                )
-            }
-            let probe = try await TokenizerStack(modelDirectory: model.directory).templateCheck()
-            report(
-                probe?.thinkingSwitch ?? false,
-                probe == nil
-                    ? "chat template: cannot render a test conversation; the model folder's chat_template.jinja or tokenizer_config.json is missing or broken: download the model again (`origami inspect` shows what the folder holds)"
-                    : probe!.thinkingSwitch
-                        ? "chat template: thinking turns on and off"
-                        : "chat template: ignores the thinking switch, so reasoning_effort none still thinks; set max_thinking_tokens to bound it, or use the model's original template"
-            )
-            let found = Stores.scan(model: model, settings: settings)
-            for item in found {
-                let contents = [
-                    item.pack.map { _ in "full expert copy" }, item.mirror.map { "\($0.records.count) most-used experts" },
-                    item.further > 0 ? "\(item.further) most-used experts" : nil,
-                    Stores.hotCopyHeld(item, model: model),
-                ].compactMap { $0 }
-                if item.problems.isEmpty {
-                    report(true, "store \(item.store.path): " + (contents.isEmpty ? "empty" : contents.joined(separator: ", ")))
-                }
-                let listed = settings.stores.contains { $0.path == item.store.path }
-                for problem in item.problems {
-                    report(
-                        false,
-                        "store \(item.store.path): \(problem)"
-                            + (problem == "drive not connected"
-                                ? "; connect it" : problem.hasPrefix("drive") ? "" : "; run `origami setup` to rebuild it")
-                            + (listed ? ", or stop using it: `origami store remove \(item.store.path)`" : ""))
-                }
-            }
-            let storage = Stores.plan(model: model, settings: settings, found: found)
-            var plan: OrigamiPlan?
-            if let host {
-                do {
-                    plan = try OrigamiPlan.make(
-                        model: model, host: host, context: settings.context, memoryLimit: settings.memoryLimit,
-                        expertMemory: settings.expertMemory,
-                        storage: storage, promptCache: settings.promptCacheRoot, footprintNow: Commands.loadedFootprint(status))
-                } catch { report(false, "memory: \(error)") }
-            }
-            if storage.packFolder == nil && storage.hotCopyFolder == nil {
-                // Copies cannot help when every expert stays in memory, and hot_copy off asks for none.
-                if plan?.allResident == true {
-                    report(true, "reads: from the model files (every expert stays in memory once read)")
-                } else if settings.hotCopy == 0 {
-                    report(true, "reads: from the model files (hot_copy is off)")
-                } else {
-                    report(false, "reads: straight from the model files; run `origami setup` to build faster expert copies")
-                }
-            } else if storage.packFolder != nil && !storage.packSharesModelDrive && storage.calibration == nil {
-                report(
-                    false, "reads: \(Stores.reads(storage)), drive speeds not measured yet; the next start or `origami setup` measures them"
-                )
-            } else {
-                report(
-                    true,
-                    "reads: "
-                        + (storage.packFolder == nil
-                            ? "model files and the hot copy (built and kept while serving)"
-                            : storage.packSharesModelDrive && storage.packDrives == 1
-                                ? "expert copy on the model's drive" : "\(Stores.reads(storage)), measured"))
-            }
-            for line in Calibrations.lines(settings) { report(true, "drive speed: " + line) }
-            if let plan {
-                report(
-                    true,
-                    "memory: up to \(OrigamiPlan.gigabytes(plan.memory.cap)), \(OrigamiPlan.gigabytes(plan.memory.start)) if started now; \(OrigamiPlan.gigabytes(plan.memory.floor)) always left for other apps"
-                )
-                for note in plan.notes { print("      " + note) }
-            }
-        } catch { report(false, "model at \(url.path): \(error)") }
         if problems > 0 { throw CLIError("\(problems) problem\(problems == 1 ? "" : "s") to fix") }
     }
 
@@ -576,7 +480,7 @@ enum Diagnostics {
 
     // MARK: report
 
-    /// A paste-ready block for the support table: this Mac, the memory plan, the stores and the benchmark.
+    /// A paste-ready block for the support table: this Mac, the memory plan, the drives and the benchmark.
     static func report(flags: [String: [String]]) async throws {
         let settings = try Settings.load(flags: flags)
         let status = try Commands.statusReport(flags: flags).report

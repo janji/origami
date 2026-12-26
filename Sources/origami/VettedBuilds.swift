@@ -1,6 +1,6 @@
 /// The builds `origami setup` offers for each model: the one data file a release updates. Every figure is one the
 /// repository's docs (README, docs/models.md, CHANGELOG, ROADMAP) or the 2026-11 runs behind them recorded: sizes from
-/// the Hub survey of 2026-11-25, the docs or a real download (Qwen MLX 4-bit: 105.3 GB on 2026-11-29), SHA-256s from the downloads that matched Hugging Face, scores from B2's 12
+/// the Hub survey of 2026-11-25, the docs or a real download, SHA-256s from the downloads that matched Hugging Face, scores from B2's 12
 /// tasks (`Tools/bench/quality_tasks.py`) and the 14 checkable tasks of 2026-11-14. A figure not measured is left out
 /// (null): the wizard then says "not measured". Only builds Origami has scored are listed (owner, 2026-11-29); speeds
 /// are not, as they depend on the Mac and its drive. `ORIGAMI_TEST_BUILDS` (a file of this shape) replaces it in the checks.
@@ -10,43 +10,27 @@
 /// low-bit experts of (`origami model add --base`); `class`: D5's native / quantized once / lossy; `exact`: replies
 /// are the published model's own; `bytes`: the download; `needs_bytes`: download and a conversion together;
 /// `min_memory_gb`: the smallest Mac it ran on.
+///
+/// `qwen-iq3s` was scored with a larger n-gram table (Q8_0) than its download has, and its line says so (owner,
+/// 2026-12-27); ROADMAP 3.7.1 scores the download itself.
 enum VettedBuilds {
     static let json = #"""
         {
-          "updated": "2026-12-15",
+          "updated": "2026-12-26",
           "models": {
             "qwen": {
               "name": "Qwen3.8-Flash-Next",
               "builds": [
                 {
-                  "id": "qwen-mlx-4bit", "label": "MLX 4-bit (carloslfu)", "recommended": true,
-                  "repo": "carloslfu/Qwen3.8-Flash-Next-MLX-4bit", "format": "MLX 4-bit group 64", "class": "native", "exact": true,
-                  "bytes": 105300000000, "min_memory_gb": 16,
-                  "memory": "about 11 GB always in memory; on a 16 GB Mac only an 8K context fits",
-                  "scores": [
-                    {"tasks": "14 checkable tasks", "passed": 12, "total": 14, "origami": "3.1 (development build, 2026-11-14)", "settings": "exact"}
-                  ]
-                },
-                {
-                  "id": "qwen-iq3xxs-experts", "label": "MLX 4-bit with ISTA-DASLab's GSQ-RCO IQ3_XXS experts", "base": "qwen-mlx-4bit",
-                  "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "format": "GGUF IQ3_XXS experts on the MLX 4-bit model",
-                  "files": {"IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": "219ea929900dfa9ef091f3aa473fdba6874b65fcb36526d7d851ac9e95856d15"},
-                  "class": "native", "exact": false, "bytes": 47028835840, "min_memory_gb": 32,
-                  "memory": "each expert takes 2.33 MB in memory against 2.76 MB, so more of them fit",
-                  "scores": [
-                    {"tasks": "B2's 12 tasks", "passed": 9, "total": 12, "origami": "3.2.0", "settings": "exact, max effort"},
-                    {"tasks": "B2's 12 tasks", "passed": 8, "total": 12, "origami": "3.1.8.3", "settings": "exact, max effort"},
-                    {"tasks": "14 checkable tasks", "passed": 12, "total": 14, "origami": "3.1 (development build, 2026-11-14)", "settings": "exact; 94.9% of the 4-bit build's next tokens"}
-                  ]
-                },
-                {
-                  "id": "qwen-q2-experts", "label": "MLX 4-bit with ISTA-DASLab's GSQ-RCO Q2_0 experts", "base": "qwen-mlx-4bit",
-                  "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "format": "GGUF Q2_0 experts on the MLX 4-bit model",
-                  "files": {"Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf": null},
-                  "class": "native", "exact": false, "bytes": 37612715520, "min_memory_gb": 32,
-                  "scores": [
-                    {"tasks": "14 checkable tasks", "passed": 12, "total": 14, "origami": "3.1 (development build, 2026-11-14)", "settings": "exact; 91% of the 4-bit build's next tokens"}
-                  ]
+                  "id": "qwen-iq3s", "label": "ISTA-DASLab's GSQ-RCO IQ3_S, with its vision projector", "recommended": true,
+                  "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "format": "GGUF IQ3_S",
+                  "files": {
+                    "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf": "4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3",
+                    "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf": "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113",
+                    "mmproj-Qwen3.8-Flash-Next-BF16.gguf": "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0"
+                  },
+                  "class": "native", "exact": true, "bytes": 84525205664, "min_memory_gb": 32,
+                  "scores": [{"tasks": "B2's 12 tasks", "passed": 11, "total": 12, "origami": "3.7.0", "settings": "exact, high effort; with a larger n-gram table than this download's"}]
                 }
               ]
             },

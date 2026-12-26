@@ -185,7 +185,7 @@ package struct DriveReadHistory: Codable, Equatable, Sendable {
     /// The files' identity where a rebuild writes new ones (a hot copy's payload name and birth time): a change counts
     /// as a rewrite.
     package var generation: String?
-    /// When counting started, or when the files were last rewritten (`rewritten`).
+    /// When counting started, or when the files (or the slow parts of them) were last rewritten (`rewritten`).
     package var since: Date
     package var rewritten = false
     package var bytes = 0.0, busySeconds = 0.0, slowSeconds = 0.0
@@ -212,13 +212,6 @@ package struct DriveReadHistory: Codable, Equatable, Sendable {
     /// Within `ahead` of the bytes the last slowdown began after, and not slow yet.
     package var due: Bool { !high && earlier.last.map { bytes >= Self.ahead * $0 } == true }
 
-    /// Reading slowed down after a terabyte or more since the files were last written: what a rewrite cures. Less than that is
-    /// more likely something else on the drive (`SlowDriveReads.settledBytes`), and would have a drive that is slow for
-    /// another reason rewritten every day.
-    package var slowed: Bool {
-        bytes >= SlowDriveReads.settledBytes && (high || slowAfter.map { $0 >= SlowDriveReads.settledBytes } == true)
-    }
-
     /// The files were rewritten `at`: counting starts again; the bytes this round's slowdown began after are kept.
     package mutating func rewrite(at: Date, generation: String? = nil) {
         let kept = Array((earlier + [slowAfter].compactMap { $0 }).suffix(8))
@@ -231,21 +224,16 @@ package struct DriveReadHistory: Codable, Equatable, Sendable {
 
     /// One plain sentence for the status and `origami doctor`: what was read and how much of it slowly, then, from this
     /// drive's history, whether a rewrite is due. `hot`: a hot copy, cured by rebuilding it rather than a refresh.
-    /// `idle`: the idle refresh (`IdleRefresh`) takes care of these files.
-    package func text(hot: Bool = false, idle: Bool = false) -> String {
+    /// `cure`: what to do about slow reading, where it is not a refresh by hand (`IdleRefresh.text`).
+    package func text(hot: Bool = false, cure: String? = nil) -> String {
         let day = since.formatted(.iso8601.year().month().day())
         let start =
             !rewritten
             ? "since Origami started counting on \(day)"
-            : hot ? "since the copy was written on \(day)" : "since its files were last rewritten on \(day)"
+            : hot ? "since the copy was written on \(day)" : "since its files were last refreshed on \(day)"
         var text = "\(Self.amount(bytes)) read \(start); slow \(Int((100 * share).rounded()))% of the reading time."
         if let last = earlier.last { text += " Last time the slowdown began after about \(Self.amount(last))." }
-        let cure =
-            hot
-            ? "stop the server and run `origami refresh --copy`"
-            : idle
-                ? "the idle refresh rewrites these files while Origami is idle, at most once a day"
-                : "stop the server and run `origami refresh`"
+        let cure = cure ?? "stop the server and run `origami refresh\(hot ? " --copy" : "")`"
         if high && settled {
             text += " The drive reads these files slowly now: \(cure)."
         } else if high {

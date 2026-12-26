@@ -1250,14 +1250,15 @@ package class FamilyRunner: @unchecked Sendable {
         probability: @escaping @Sendable (Float) -> Float, normalize: Bool, scale: Float, sum: @Sendable (Float) -> Float, limit: Float,
         next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)? = nil, slice: Int = FamilyRunner.promptSlice,
         keepRows: Range<Int>? = nil, imageRows: (bias: [Float], rows: [Bool])? = nil,
-        sharedInput: MTLBuffer? = nil, experts expertIO: (input: MTLBuffer, output: MTLBuffer)? = nil
+        sharedInput: MTLBuffer? = nil, experts expertIO: (input: MTLBuffer, output: MTLBuffer)? = nil,
+        behindRouter: (() throws -> Void)? = nil
     ) throws {
         // NemoChonk: the router reads `input`, the shared expert `sharedInput`, and the routed experts add into their
         // own latent rows (`expertIO`); the others read `input` and add into `output` throughout.
         let e = g.experts
         let (logits, guess) = try routeAndShared(
             router: router, shared: shared, input: input, sharedInput: sharedInput ?? input, output: output, rows: n, limit: limit,
-            next: next)
+            next: next, behindRouter: behindRouter)
         let (input, output) = expertIO ?? (input, output)
         if n == 1 { experts.routerResultKnown() }
         let p = logits.contents().bindMemory(to: Float.self, capacity: n * e)
@@ -1304,6 +1305,10 @@ package class FamilyRunner: @unchecked Sendable {
         func prefetchNext() {
             guard n == 1, !predictionSent, let next, let guess else { return }
             predictionSent = true
+            if let buffer = guessBuffer {
+                guessBuffer = nil
+                try? finish(buffer)
+            }
             let q = guess.contents().bindMemory(to: Float.self, capacity: e)
             for i in 0..<e { probs[i] = probability(q[i]) }
             experts.prefetch(
@@ -1356,10 +1361,12 @@ package class FamilyRunner: @unchecked Sendable {
         experts.demand(layer: l, experts: picked.map(\.expert))
     }
 
+    /// The next layer's guess committed behind the router (`behindRouter`), not yet waited for.
+    private var guessBuffer: MTLCommandBuffer?
     /// `moe`'s router (and the next layer's guess) and its shared expert, committed in the order `moe` describes.
     private func routeAndShared(
         router: FamilyWeights.Matrix, shared: FFN, input: MTLBuffer, sharedInput: MTLBuffer, output: MTLBuffer, rows n: Int, limit: Float,
-        next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)?
+        next: (layer: Int, router: FamilyWeights.Matrix, bias: [Float], input: MTLBuffer?)?, behindRouter: (() throws -> Void)? = nil
     ) throws -> (logits: MTLBuffer, guess: MTLBuffer?) {
         let h = hidden
         let e = g.experts
@@ -1372,7 +1379,8 @@ package class FamilyRunner: @unchecked Sendable {
                 try chunked(n) { first, rows in
                     try mm(encoder, next.router, Ref(next.input ?? input, first * h * 4), Ref(guess, first * e * 4), rows: rows)
                 }
-            } else {
+            } else if behindRouter == nil || !Self.overlapsRouting {
+                try behindRouter?()
                 try mm(encoder, next.router, Ref(next.input ?? input), Ref(guess), rows: 1)
             }
         }
@@ -1383,7 +1391,13 @@ package class FamilyRunner: @unchecked Sendable {
             try chunked(n) { first, rows in
                 try swigluFFN(shared, Ref(sharedInput, first * h * 4), Ref(output, first * h * 4), rows: rows, limit: limit)
             }
-            try flush(wait: false)
+            if let behindRouter, let next, let guess {
+                try behindRouter()
+                try mm(encoder, next.router, Ref(next.input ?? input), Ref(guess), rows: 1)
+                guessBuffer = try flush(wait: false)
+            } else {
+                try flush(wait: false)
+            }
             try finish(routed)
             // Only the shared expert may still run (no expert slot) and no fetch runs: a trim the governor asked for applies
             // here, before the wave size.
@@ -1481,7 +1495,8 @@ package class FamilyRunner: @unchecked Sendable {
         timingLock.lock()
         timingState.reads += Date().timeIntervalSince(readStarted)
         timingLock.unlock()
-        prefetchNext()
+        let guessRuns = guessBuffer != nil  // still running behind the router: read once the experts are committed
+        if !guessRuns { prefetchNext() }
         if first.isEmpty {
             try runExperts(encoder, slots: slots, input: input, output: output, weights: w, limit: limit)
         } else {
@@ -1502,6 +1517,7 @@ package class FamilyRunner: @unchecked Sendable {
         }
         // Committed at once: the GPU runs the experts while the host encodes the next layer's attention and router.
         if Self.overlapsRouting { try flush(wait: false) } else { try commitIfLong() }
+        if guessRuns { prefetchNext() }
         return
     }
 

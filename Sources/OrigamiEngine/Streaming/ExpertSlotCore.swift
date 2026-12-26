@@ -1,43 +1,6 @@
 import CExactIO
 import Foundation
 import Metal
-import ObjectiveC
-
-package final class ExpertSlabReservation {
-    private let ledger: MemoryLedger
-    private let reservation: MemoryLedger.Reservation
-    package init(ledger: MemoryLedger, reservation: MemoryLedger.Reservation) {
-        self.ledger = ledger
-        self.reservation = reservation
-    }
-    deinit { try? ledger.release(reservation) }
-}
-package enum AllocationAssociation { nonisolated(unsafe) package static var key: UInt8 = 0 }
-package final class ExpertSlabStorage {
-    package let buffer: MTLBuffer
-    /// Pages user-wired by `wire_decode_slabs` (mutated under the cache lock). Unwired when the
-    /// last cache-side owner drops, before the storage's own retain of the Metal resource ends.
-    package var wiredBytes = 0
-    /// The owner's own slab object (`init(buffer:retaining:)`), released with this storage.
-    private let owner: AnyObject?
-    deinit {
-        if wiredBytes > 0 { _ = autoreleasepool { origami_unwire_pages(buffer.contents(), wiredBytes) } }
-    }
-    package init(buffer: MTLBuffer, ledger: MemoryLedger, reservation: MemoryLedger.Reservation) {
-        self.buffer = buffer
-        owner = nil
-        // The charge follows the Objective-C Metal resource itself, including a
-        // raw MTLBuffer retained by a command encoder or another caller.
-        objc_setAssociatedObject(
-            buffer, &AllocationAssociation.key,
-            ExpertSlabReservation(ledger: ledger, reservation: reservation), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-    }
-    /// A slab its owner charged and wired (`owner` carries the reservation and unwires when it goes).
-    package init(buffer: MTLBuffer, retaining owner: AnyObject) {
-        self.buffer = buffer
-        self.owner = owner
-    }
-}
 
 /// Slot life cycle: free -> reserved -> reading (-> free when not verified) -> verified -> pinned <-> evictable.
 public enum ExpertSlotPhase: String, Codable, Sendable {

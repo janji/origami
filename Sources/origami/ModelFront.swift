@@ -89,7 +89,7 @@ final class ModelFront: @unchecked Sendable {
     /// A reload waiting for the running reply, and why (`pending` in `/health`, `/v1/status` and the dashboard's state,
     /// which the model that still serves answers meanwhile); nil from the moment that model is being stopped.
     private var pendingReload: String?
-    /// `idle_unload_minutes`: the last look that found the model stopped, loading, replying or a job running.
+    /// `idle_unload_minutes`: the last request, or look that found the model stopped, loading, replying or a job running.
     private var activeAt = Date()
     /// `origami tune --memory`: the limit the next model loads at instead of the saved one, until a reload without it;
     /// `trialModel` the model it measures (the one loaded when it began, not necessarily the default); `trialEnded` once an
@@ -108,16 +108,12 @@ final class ModelFront: @unchecked Sendable {
     /// The drive a model is on that macOS has not let Origami read (`drive`, `path`), while that keeps it from starting.
     private var permission: [String: String]?
     let jobs: Jobs
-    /// `memory_auto_measure`: when the last request came, and the memory limit measured while idle.
-    private let autoMeasure = AutoMeasure()
     /// The model menu's one source of truth, kept by the front whichever model runs: each listed model's last check
     /// (`Stores.Availability`, and a GGUF's size) with the checks still running, and the last complete model search with
     /// whether another runs. Both are learned off the request path, so a sleeping or unreadable drive never holds a
     /// listing, and what was last known answers while a check runs.
     private var checked: [String: (state: Stores.Availability, bytes: UInt64?, date: Date)] = [:], checking: [String: Date] = [:]
-    /// A Qwen folder's bytes read from GGUF files outside it (`Storage.expertsElsewhere`), from its last check.
-    private var expertsElsewhere: [String: UInt64] = [:]
-    /// A GLM or DeepSeek variant's bytes read (`ExpertVariant.familyBytes`), by name, from its base GGUF's last check.
+    /// A variant's bytes read (`ExpertVariant.familyBytes`), by name, from its base GGUF's last check.
     private var variantBytes: [String: UInt64] = [:]
     /// Each checked model's recommended sampling (`Models.recommendedSampling`), read by its availability check.
     private var recommendations: [String: SamplingDefaults] = [:]
@@ -148,8 +144,7 @@ final class ModelFront: @unchecked Sendable {
         self.port = port
         unloaded = settings.stopped
         Tuning.removeTrialHistories()  // a trial limit lives in this process only: none is left from before
-        Tuning.settleAutoMeasures(settings)
-        // Jobs read the same settings file and stores; the port, the model and a conversion's width are the job's own.
+        // Jobs read the same settings file; the port, the model and a conversion's width are the job's own.
         jobs = Jobs(
             options: flags.sorted { $0.key < $1.key }.filter { !["port", "model", "expert-bits"].contains($0.key) }
                 .flatMap { key, values in values.map { "--\(key)=\($0)" } }, log: log)
@@ -209,13 +204,12 @@ final class ModelFront: @unchecked Sendable {
             let chosen = spec ?? settings.model
             let target = path ?? chosen.map { "/~.".contains($0.first ?? " ") ? Settings.expand($0) : "locate:" + $0 } ?? "locate:"
             // A GGUF's size comes from its check (no file is touched here); a split one counts its first part only.
-            // A folder whose experts are read from a GGUF elsewhere counts what it reads there too (its check reads that).
-            // A GLM or DeepSeek variant counts what it reads (from its base's check), not its base's size.
+            // A variant counts what it reads (from its base's check), not its base's size.
             let variant = (entry?["name"] as? String).flatMap { name in lock.withLock { variantBytes[name] } }
             let bytes =
                 variant
-                ?? (((entry?["manifest"] as? [String: Any])?["bytes"] as? NSNumber)?.uint64Value ?? lock.withLock { checked[target]?.bytes }
-                    ?? 0) + lock.withLock { expertsElsewhere[target] ?? 0 }
+                ?? ((entry?["manifest"] as? [String: Any])?["bytes"] as? NSNumber)?.uint64Value ?? lock.withLock { checked[target]?.bytes }
+                ?? 0
             let family = (entry?["family"] as? String).flatMap(ModelFamily.init(rawValue:)) ?? ModelFamily(rawValue: id) ?? .qwen
             return Row(
                 id: id, spec: spec, family: family, bytes: bytes,
@@ -230,7 +224,7 @@ final class ModelFront: @unchecked Sendable {
             }
         if !rows.contains(where: { $0.id == startup.id }) {
             rows.append(
-                row(nil, id: startup.id, spec: startup.setting.map(Settings.expand) ?? Models.defaultRepo, setting: startup.setting))
+                row(nil, id: startup.id, spec: startup.setting.map(Settings.expand) ?? Models.ggufRepo, setting: startup.setting))
         }
         return rows.filter { row in
             entries.contains { $0["name"] as? String == row.id } || !lock.withLock { retiredModels.contains(row.id) }
@@ -284,27 +278,6 @@ final class ModelFront: @unchecked Sendable {
     /// The 202 answer to a reload: `pending` when a reply runs, so the page says the model reloads after it.
     private func reloading(_ id: String, _ more: [String: Any] = [:]) -> [String: Any] {
         more.merging(["reloading": true, "model": id, "pending": scheduler.busy ? Self.pendingText : NSNull()]) { $1 }
-    }
-
-    /// After a Qwen hot-copy job: the model reloads only when the job changed what it reads (a copy built, resized, moved
-    /// or removed: `Stores.signature`) or the saved change alone does (the copy turned off or on, or its folder). The
-    /// job's closing line.
-    private func afterHotCopy(_ state: String, before: [String: UInt64]) -> String? {
-        guard state != "cancelled" else { return nil }
-        let fresh = (try? Settings.load(flags: flags)) ?? settings
-        let after = Stores.signature(fresh)
-        let built = after.filter { before[$0.key] == nil }.values.reduce(0, +)
-        let now = DashboardState.configuration(fresh)
-        let moved =
-            scheduler.current.map {
-                $0.child.configuration["hot_copy_dir"] != now["hot_copy_dir"]
-                    || ($0.child.configuration["hot_copy"] == "off") != (now["hot_copy"] == "off")
-            } ?? false
-        guard after != before || moved, (try? reload(because: "to use the new hot copy")) != nil else {
-            return state == "done" ? "Nothing changed, so the model keeps running as it is." : nil
-        }
-        return (built > 0 ? "\(OrigamiPlan.gigabytes(built)) copied; the model" : "The model")
-            + " reloads after the current reply to use it."
     }
 
     var isStopped: Bool { lock.withLock { stopped } }
@@ -397,10 +370,6 @@ final class ModelFront: @unchecked Sendable {
         }
     }
     func stop() {
-        // A memory search while idle ends with the server: its line says so now, whether or not its job gets to.
-        if jobs.report?["state"] as? String == "running", let fresh = try? Settings.load(flags: flags) {
-            Tuning.settleAutoMeasures(fresh)
-        }
         lock.withLock {
             stopped = true
             launching?.terminate()
@@ -457,6 +426,10 @@ final class ModelFront: @unchecked Sendable {
         // attempt here is what makes macOS show it), or, refused, take the model for missing; so say which drive instead
         // (the dashboard says how to allow it). The drive gets 30 s to wake first, and the menu learns what this found.
         let spec = row.spec ?? settings.model
+        // An MLX folder added before 3.7.0: refused before the running model stops for it.
+        if let why = ModelRegistry.entry(spec, settings: settings).flatMap(ModelRegistry.refusal) {
+            throw ServingFailure(why, status: 503, type: "engine_unavailable")
+        }
         if let path = spec.map({ ModelRegistry.entry($0, settings: settings)?["path"] as? String ?? Settings.expand($0) }),
             path.hasPrefix("/Volumes/")
         {
@@ -542,7 +515,7 @@ final class ModelFront: @unchecked Sendable {
             log(
                 "starting \(id) (process \(process.processIdentifier))"
                     + (trial.map { " at a trial memory limit of \($0 / 1_000_000) MB" } ?? ""))
-            // Until it listens: a Qwen child listens while it loads (requests wait there), the others once loaded.
+            // Until it listens, once loaded.
             let deadline = Date().addingTimeInterval(Self.startWait)
             while process.isRunning {
                 let probe = Self.connect(port: port)
@@ -715,21 +688,15 @@ final class ModelFront: @unchecked Sendable {
         lock.unlock()
         defer { requests.leave() }
         Thread.detachNewThread { [weak self] in
-            var measured = Date()
             // A thread that never ends never drains its autorelease pool: each pass's settings read and checks would
             // stay for the server's life (ROADMAP W18: the front grew to 2 GB of small allocations in a day and a half).
             while autoreleasepool(invoking: { () -> Bool in
-                // Every 5 s at most, so `idle_unload_minutes` set meanwhile counts (a quarter of it when shorter); the
-                // memory measurement looks once per `AutoMeasure.every`.
+                // Every 5 s at most, so `idle_unload_minutes` set meanwhile counts (a quarter of it when shorter).
                 let unload = (self.flatMap { try? Settings.load(flags: $0.flags) })?.idleUnloadMinutes.map { $0 * 60 }
-                Thread.sleep(forTimeInterval: min(AutoMeasure.every, 5, unload.map { max(0.25, $0 / 4) } ?? .infinity))
+                Thread.sleep(forTimeInterval: min(5, unload.map { max(0.25, $0 / 4) } ?? .infinity))
                 guard let self, !self.isStopped else { return false }
                 self.checkModelDrive()
                 if let unload { self.unloadIfIdle(after: unload) }
-                if Date().timeIntervalSince(measured) >= AutoMeasure.every * 0.99 {
-                    measured = Date()
-                    self.measureIfIdle()
-                }
                 return true
             }) {}
         }
@@ -868,7 +835,7 @@ final class ModelFront: @unchecked Sendable {
             }
             guard !isUnloaded else { return reject(Self.stoppedFailure) }
             let arrived = Date()
-            autoMeasure.noteRequest()
+            lock.withLock { activeAt = Date() }
             // An app's request during a memory search (not one of the search's own, which carry `origami_tune`): the saved
             // limit is loaded again before it is admitted, so it is never served at a trial limit nor met by the reload.
             if !TuneOverrides.requested(in: request.body) { endTrialForRequest() }
@@ -949,8 +916,8 @@ final class ModelFront: @unchecked Sendable {
                 guard let values = saved[fresh.model ?? ""] as? [String: String] else {
                     throw ServingFailure("No working configuration has been saved for this model", status: 404)
                 }
-                // One saved before `expert_bits` was retired restores without it.
-                answer(try Commands.configWriter(fresh)(values.filter { $0.key != "expert_bits" }))
+                // One saved before a setting was removed (`expert_bits`, `stores`, `speculation`) restores without it.
+                answer(try Commands.configWriter(fresh)(values.filter { Settings.retired[$0.key] == nil }))
             } catch { reject(ServingFailure.from(error)) }
         // Presets: named copies of the Setup settings (`Presets`); a use saves its values, as a restore does.
         case _ where path == "/v1/presets" || path.hasPrefix("/v1/presets/"):
@@ -1052,8 +1019,7 @@ final class ModelFront: @unchecked Sendable {
             } catch let conflict as DashboardState.Conflict {
                 answer(conflict.body, status: 409)
             } catch { reject(ServingFailure.from(error)) }
-        // The Experts card's hot copy: the running model builds and attaches it while serving (the request goes to it); a
-        // further Qwen copy on another drive (`copy`) is built by `origami setup` as a job, after which the model reloads;
+        // The Experts card's hot copy: the running model builds and attaches it while serving (the request goes to it);
         // with no model running the change is saved.
         case "/v1/hot-copy":
             guard jobs.report?["state"] as? String != "running", !scheduler.isDraining else {
@@ -1071,23 +1037,11 @@ final class ModelFront: @unchecked Sendable {
             }
             if !isUnloaded, let running = scheduler.acquireRunning() {
                 defer { scheduler.releaseRunning() }
-                if rows.first(where: { $0.id == running.id })?.family != .qwen || body["copy"] == nil {
-                    return Self.pipe(raw, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle)
-                }
+                return Self.pipe(raw, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle)
             }
             do {
                 let fresh = try Settings.load(flags: flags)
-                let saved = try HotCopy.save(body, settings: fresh, model: FamilySetup.gguf(fresh), qwen: FamilySetup.gguf(fresh) == nil)
-                guard scheduler.current != nil, FamilySetup.gguf(fresh) == nil, body["copy"] != nil else {
-                    return answer(["saved": saved, "restart": false])
-                }
-                // A further Qwen copy: setup builds it where the settings say, then the model reloads if that changed what
-                // it reads.
-                let before = Stores.signature(fresh)
-                try jobs.start(
-                    kind: "hot-copy", title: "Copying the experts", arguments: ["setup", "--yes"]
-                ) { [weak self] state in self?.afterHotCopy(state, before: before) }
-                answer(["saved": saved, "job": "hot-copy", "reload": "if the job changes the copy, " + Self.pendingText], status: 202)
+                answer(["saved": try HotCopy.save(body, settings: fresh, model: FamilySetup.gguf(fresh)), "restart": false])
             } catch { reject(ServingFailure.from(error)) }
         // Forgets the learned memory budget: the running model's own history, else the file.
         case "/v1/memory/learned":
@@ -1270,7 +1224,7 @@ final class ModelFront: @unchecked Sendable {
                     failure != nil && starting == nil
                     ? [
                         "status": "failed", "failure": failure ?? "", "version": version, "model": firstID,
-                        "permission": permission ?? NSNull(), "download": Models.defaultRepo,
+                        "permission": permission ?? NSNull(),
                     ]
                     : ["status": "loading", "version": version, "model": starting ?? firstID, "loading": loadingProgress() ?? NSNull()]
                 markSlowed(&state)
@@ -1356,10 +1310,9 @@ final class ModelFront: @unchecked Sendable {
                 "status": failure != nil && starting == nil ? "failed" : "loading", "version": version,
                 "model": starting ?? firstID, "failure": failure ?? NSNull(), "loading": loadingProgress() ?? NSNull(),
             ]
-            // As `/v1/status` says them: the page's first run offers the download, and names a drive macOS has not allowed.
+            // As `/v1/status` says them: the page names a drive macOS has not allowed.
             if failure != nil && starting == nil {
                 state["permission"] = permission ?? NSNull()
-                state["download"] = Models.defaultRepo
             }
         }
         if let pending = lock.withLock({ pendingReload }), active != nil { state["pending"] = pending }
@@ -1543,13 +1496,7 @@ final class ModelFront: @unchecked Sendable {
                 throw ServingFailure(item.deleteBlocked ?? "Reconnect this disk first", status: 409)
             }
             preview["disables_cache"] = item.role == "hot copy"
-            // Which files go and which stay: an experts file elsewhere goes with its model unless another model reads it.
-            let deletes = Storage.deletes(item)
-            preview["deletes"] = deletes
-            preview["keeps"] = item.elsewhere.compactMap { file in
-                item.sharedWith[file].map { ["path": file, "why": $0 + " reads it too"] }
-            }
-            preview["allocated_bytes"] = deletes.dropFirst(item.pieces.count).reduce(item.allocated) { $0 + Storage.size($1).allocated }
+            preview["deletes"] = item.pieces.map(\.from)
         } else if !["remove", "forget"].contains(action) {
             throw ServingFailure("Unknown storage action")
         }
@@ -1619,39 +1566,6 @@ final class ModelFront: @unchecked Sendable {
         }
     }
 
-    /// The tuning key the running model looks its measured memory limit up by (a move or refresh changes it), or nil.
-    private func runningTuningKey() -> String? {
-        guard let running = scheduler.acquireRunning() else { return nil }
-        defer { scheduler.releaseRunning() }
-        return (DashboardState.status(port: running.child.port, key: settings.apiKey)["tuning"] as? [String: Any])?["key"] as? String
-    }
-
-    /// `memory_auto_measure` (`AutoMeasure`): the memory search started by itself when the saved settings, the job,
-    /// the power and the last request allow it, for the model that is loaded (its own record and back-off: `memory-auto@`
-    /// its name and context); `startJob` refuses it while that model is not idle and ready. Why it waits is kept with
-    /// its time (`Tuning.noteAutoMeasureWaiting`).
-    private func measureIfIdle() {
-        guard !isUnloaded, let saved = try? Settings.load(flags: flags), saved.memoryAutoMeasure else { return }
-        let fresh = modelSettings(saved)
-        let conditions = AutoMeasure.Conditions(
-            enabled: fresh.memoryAutoMeasure, limitSet: fresh.memoryLimit != nil,
-            jobRunning: jobs.report?["state"] as? String == "running",
-            measurement: runningTuningKey().flatMap { Tuning.memoryAdvice(fresh, key: $0) },
-            power: DriveSpeed.refusal(),
-            lastTry: (Tuning.autoMeasureRecord(fresh)?["date"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) })
-        autoMeasure.tick(
-            conditions,
-            start: { ended in
-                try startJob(["kind": "tune", "mode": "memory"]) { [jobs, unowned self] state in
-                    let after = modelSettings((try? Settings.load(flags: flags)) ?? saved)
-                    let advice = runningTuningKey().flatMap { Tuning.memoryAdvice(after, key: $0) }
-                    let measured = !(advice?["stale"] is String) ? (advice?["suggested_bytes"] as? NSNumber)?.uint64Value : nil
-                    return ended(state, jobs.report?["message"] as? String, measured)
-                }
-            }, store: { Tuning.storeAutoMeasure(fresh, $0) }, log: log,
-            waiting: { Tuning.noteAutoMeasureWaiting(fresh, $0) })
-    }
-
     /// Whether the loaded model's drive (one under /Volumes) is mounted, without reading it (a sleeping drive stays
     /// asleep): seen gone twice in a row makes the status `degraded`, seen back clears it (if the model process
     /// refuses the files it finds there, its own status says so).
@@ -1691,7 +1605,7 @@ final class ModelFront: @unchecked Sendable {
         guard !isUnloaded, scheduler.current != nil, !scheduler.busy, jobs.report?["state"] as? String != "running" else {
             return lock.withLock { activeAt = Date() }
         }
-        guard autoMeasure.idleFor >= seconds, Date().timeIntervalSince(lock.withLock { activeAt }) >= seconds else { return }
+        guard Date().timeIntervalSince(lock.withLock { activeAt }) >= seconds else { return }
         log("no request for \(String(format: "%.0f", seconds / 60)) min: unloading the model (idle_unload_minutes)")
         _ = try? unload()
     }
@@ -1708,8 +1622,7 @@ final class ModelFront: @unchecked Sendable {
     /// `{"kind": "move", "path": "<item>", "to": "<folder>"}` and `{"kind": "remove", "path": "<item>"}` move or delete an
     /// item of the storage map (`Storage`), nothing else. A move of what the running model reads stops it first and starts
     /// it again once the move is done (or failed), so no model reads a file while it moves.
-    /// `then`: the memory search started by `measureIfIdle`, told how it ended.
-    private func startJob(_ body: [String: Any], then: (@Sendable (String) -> String?)? = nil) throws {
+    private func startJob(_ body: [String: Any]) throws {
         DashboardState.mutationLock.lock()
         defer { DashboardState.mutationLock.unlock() }
         // A folder is passed as one `--key=<path>` argument, without a shell: a full path, on one line.
@@ -1778,24 +1691,19 @@ final class ModelFront: @unchecked Sendable {
             guard ["tradeoffs", "memory"].contains(mode) else { throw ServingFailure("mode must be memory or tradeoffs") }
             try jobs.start(
                 kind: "tune",
-                title: (mode == "memory" ? "Finding the fastest memory limit" : "Comparing quality modes")
-                    + (then == nil ? "" : " while idle"),
+                title: mode == "memory" ? "Finding the fastest memory limit" : "Comparing quality modes",
                 arguments: mode == "memory"
                     ? ["tune", "--port=\(port)", "--memory"] + (spec.map { ["--model=\($0)"] } ?? [])
                     : ["tune", "--port=\(port)", "--tradeoffs=true"] + ((body["minutes"] as? Int).map { ["--minutes=\($0)"] } ?? [])
                         + ((body["quality_floor"] as? String).map { ["--quality-floor=\($0)"] } ?? []),
                 then: mode != "memory"
-                    ? then
-                    : { @Sendable [weak self] state in
+                    ? nil
+                    : { @Sendable [weak self] _ in
                         // However the search ended (its own restore never ran if it was killed): the saved limit is back.
-                        // An automatic search's line says so during that reload, and its final words once it is done.
-                        if then != nil, let record = Tuning.autoMeasureRecord(fresh) {
-                            Tuning.storeAutoMeasure(fresh, record.merging(["line": AutoMeasure.restoringLine(state)]) { $1 })
-                        }
                         self?.endMemoryTrial()
                         self?.lock.withLock { self?.trialEnded = false }
                         Tuning.removeTrialHistories()
-                        return then?(state)
+                        return nil
                     })
         case "recover":
             let fresh = try Settings.load(flags: flags)
@@ -1899,16 +1807,7 @@ final class ModelFront: @unchecked Sendable {
                     try scheduler.holding(holds) { try Storage.remove(item, settings: fresh) }
                 }
             }
-            guard var to = try folder("to") else { throw ServingFailure("to must be a full folder path") }
-            // `drive`: `to` names a drive; a pack goes to that drive's store (the Experts card's Move…).
-            if body["drive"] as? Bool == true {
-                guard item.move == "pack", Stores.volume(URL(fileURLWithPath: to)).mounted else {
-                    throw ServingFailure("drive moves a pack to a connected drive")
-                }
-                let store = HotCopy.store(forDrive: URL(fileURLWithPath: to, isDirectory: true), settings: fresh)
-                try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
-                to = store.path
-            }
+            guard let to = try folder("to") else { throw ServingFailure("to must be a full folder path") }
             let move = try Storage.plan(item, to: to, settings: fresh, items: all)
             try jobs.run(kind: kind, title: "Moving \(item.name)") { [self] step, cancelled in
                 let work = { () throws -> String in
@@ -1984,13 +1883,10 @@ final class ModelFront: @unchecked Sendable {
         return (cache.models, nil)
     }
 
-    /// The paths registered or configured, which the search leaves out, and the GGUFs a registered Qwen folder reads its
-    /// routed experts from (`gguf-experts.json`): those are that model's files, not another model to add.
+    /// The paths registered or configured, which the search leaves out.
     static func known(_ settings: Settings) -> [String] {
-        let paths =
-            ((try? ModelRegistry.entries(settings)) ?? []).compactMap { $0["path"] as? String }
+        ((try? ModelRegistry.entries(settings)) ?? []).compactMap { $0["path"] as? String }
             + [settings.model.map(Settings.expand)].compactMap { $0 }
-        return paths + paths.flatMap { Storage.expertsElsewhere($0)?.files ?? [] }
     }
 
     /// One model search; the drives it could not read keep the models a search found there before.
@@ -2029,8 +1925,8 @@ final class ModelFront: @unchecked Sendable {
             // a new one), its model kept `slow` meanwhile, so the label does not fall back to `checking`.
             let abandoned = recheck && checking[target].map { now.timeIntervalSince($0) > 30 } ?? false
             if abandoned { checked[target] = (.slow, last?.bytes, now) }
-            // A GLM or DeepSeek variant added after its base was checked is checked once more for what it reads.
-            let unsized = row.variantOf != nil && row.family != .qwen && variantBytes[row.id] == nil
+            // A variant added after its base was checked is checked once more for what it reads.
+            let unsized = row.variantOf != nil && variantBytes[row.id] == nil
             if abandoned || checking[target] == nil && (last == nil || unsized || recheck && now.timeIntervalSince(last!.date) > 15) {
                 checking[target] = now
                 let settings = loaded.settings
@@ -2057,14 +1953,12 @@ final class ModelFront: @unchecked Sendable {
                         return Models.fileSize(url).map { UInt64(max(0, $0)) }
                     }
                     let recommended = state == .available ? path.map(Models.recommendedSampling) : nil
-                    let outside = state == .available ? path.flatMap(Storage.expertsElsewhere)?.bytes : nil
                     let variants =
                         state == .available
                         ? lock.withLock { lastEntries }.filter { $0["path"] as? String == path }.compactMap { entry in
                             (entry["name"] as? String).flatMap { name in ExpertVariant.familyBytes(entry).map { (name, $0) } }
                         } : []
                     lock.withLock {
-                        if state == .available { expertsElsewhere[target] = outside }
                         for (name, bytes) in variants { variantBytes[name] = bytes }
                         checked[target] = (state, bytes ?? checked[target]?.bytes, Date())
                         checking[target] = nil
@@ -2080,7 +1974,7 @@ final class ModelFront: @unchecked Sendable {
     }
 
     /// `GET v1/models/check?source=`: what adding a folder, a .gguf file or a Hugging Face repo would do, from its headers
-    /// alone: the family, `runs` (as it is), `converts` (once, into the 4-bit layout or a GLM GGUF) or `refused` with the reason,
+    /// alone: the family, `runs` (as it is), `converts` (once, into a GGUF) or `refused` with the reason,
     /// and whether the drive it is written to (`to`, else the data folder's) has the room a download or conversion needs: its
     /// size and 10 GB to spare, the conversion's counted as `model add` counts it (`Models.conversionBytes`), a Hugging Face
     /// checkpoint's from its headers before it is downloaded, beside the download.
@@ -2109,9 +2003,9 @@ final class ModelFront: @unchecked Sendable {
                 }
                 guard FileManager.default.fileExists(atPath: url.path) else { return refused("Nothing at \(url.path)") }
                 report = try ModelCompatibility.check(local: url)
-                // What `model add` writes converting it (a GLM GGUF, Qwen's 4-bit layout), as it counts it; a model that runs is read where it is.
+                // What `model add` writes converting it (a GGUF), as it counts it; a model that runs is read where it is.
                 if report.verdict == .converts, let family = report.family {
-                    needs = Models.conversionNeeds(try Models.conversionBytes(url, family: family, settings: settings))
+                    needs = Models.conversionNeeds(try Models.conversionBytes(url, family: family))
                 } else {
                     needs = 0
                 }
@@ -2126,8 +2020,7 @@ final class ModelFront: @unchecked Sendable {
                     first.verdict == .converts
                     ? try first.family.map { family in
                         try Models.conversionBytes(
-                            hub: HubRepo(source), base: String(first.source.dropFirst(source.count + 1)), family: family, settings: settings
-                        )
+                            hub: HubRepo(source), base: String(first.source.dropFirst(source.count + 1)), family: family)
                     } ?? 0 : 0
                 report = first
                 // A download stopped part way resumes: what is already in its folder is not needed again, as `model add`
@@ -2157,17 +2050,17 @@ final class ModelFront: @unchecked Sendable {
     /// Whether every model is listed and chosen by name (`list_models`), or only `origami`.
     private var listsAll: Bool { settings.listModels }
 
-    /// Whether a listed model reads images, without opening it: a DeepSeek or NemoChonk GGUF with its vision projector
-    /// beside it (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`, the projector's header only).
-    /// shortcut: Qwen by family (its checkpoints keep their vision tower); read the checkpoint's tensor names if a text-only
-    /// Qwen checkpoint is ever listed. The running model's own server answers from its checkpoint.
+    /// Whether a listed model reads images, without opening it: a GGUF with its vision projector beside it (the
+    /// projector's header only). The running model's own server answers from its checkpoint.
     private static func vision(_ row: Row) -> Bool {
-        guard row.family == .deepseek || row.family == .nemochonk else { return row.family == .qwen }
         let target = URL(fileURLWithPath: row.target)
         let folder = target.pathExtension == "gguf" ? target.deletingLastPathComponent() : target
-        return row.family == .deepseek
-            ? DeepSeekVisionEncoder.find(beside: folder, hidden: nil) != nil
-            : NemoChonkVisionEncoder.find(beside: folder, hidden: nil) != nil
+        switch row.family {
+        case .qwen: return QwenVisionEncoder.find(beside: folder, hidden: nil) != nil
+        case .deepseek: return DeepSeekVisionEncoder.find(beside: folder, hidden: nil) != nil
+        case .nemochonk: return NemoChonkVisionEncoder.find(beside: folder, hidden: nil) != nil
+        default: return false
+        }
     }
 
     /// `/v1/models`, `/api/tags` or `/api/version`: with `all`, every model and, where non-exact levels are allowed, one

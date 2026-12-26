@@ -85,13 +85,12 @@ final class MoveJournal {
             || pairs.contains { pair in
                 entries.contains { $0["path"] as? String == pair["to"] as? String } || config["model"] as? String == pair["to"] as? String
             } || (record["kind"] as? String == "prompts" && config["context_dir"] as? String == folder)
-        // A hot-copy profile or store entry may have committed just before the journal write was interrupted.
+        // A hot-copy profile may have committed just before the journal write was interrupted.
         let owner = entries.first { $0["name"] as? String == record["model"] as? String }
         let hotCommitted = record["kind"] as? String == "hot" && ((owner?["hot_copy_dir"] ?? config["hot_copy_dir"]) as? String) == folder
-        let packCommitted = record["kind"] as? String == "pack" && settings.stores.contains { $0.path == folder }
         // A setting that already names the destination folder commits nothing until every part is there.
         let placed = pairs.allSatisfy { ($0["to"] as? String).map { FileManager.default.fileExists(atPath: $0) } ?? false }
-        let isCommitted = committed || (hotCommitted || packCommitted) && placed
+        let isCommitted = committed || hotCommitted && placed
         let renames = record["renames"] as? Bool == true
         let fm = FileManager.default
         for pair in pairs.reversed() {

@@ -17,11 +17,11 @@ private func withShrinkFixture(_ body: (FamilyExperts) throws -> Void) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-shrink-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
-    let saved = (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire)
+    let saved = (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire)
     FamilyExperts.slabBytes = 1
-    FamilySlabStorage.wire = { _, _ in false }
-    FamilySlabStorage.unwire = { _, _ in true }
-    defer { (FamilyExperts.slabBytes, FamilySlabStorage.wire, FamilySlabStorage.unwire) = saved }
+    ExpertSlabStorage.wire = { _, _ in false }
+    ExpertSlabStorage.unwire = { _, _ in true }
+    defer { (FamilyExperts.slabBytes, ExpertSlabStorage.wire, ExpertSlabStorage.unwire) = saved }
     let weights = try FamilyWeights(gguf: GGUFSource(try expertFixtureGGUF(in: root)), device: device)
     let pool = try FamilyExperts(weights: weights, budget: UInt64(4 * (212_992 + 114_688)))
     pool.guessDepth = nil

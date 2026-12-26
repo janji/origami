@@ -5,39 +5,21 @@ import OrigamiEngineChecks
 private func placesRequire(_ value: Bool, _ message: @autoclosure () -> String) throws {
     if !value { throw EngineError("Hot copy places: " + message()) }
 }
-private func placesRecord(_ expert: Int) -> [UInt8] {
-    (0..<PackStore.expertBytes).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ expert &* 31 &+ 3) }
-}
-/// A checkpoint whose layer 0 holds experts 0 to 15 (`placesRecord`), in the spans `PackStore` reads them from.
-private func placesModel(_ directory: URL) throws -> ModelSource {
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let file = directory.appendingPathComponent("model.bin")
-    FileManager.default.createFile(atPath: file.path, contents: nil)
-    let handle = try FileHandle(forWritingTo: file)
-    let records = (0..<16).map(placesRecord)
-    var spans: [String: Any] = [:]
-    var offset = 0
-    var recordOffset = 0
-    for projection in ExpertProjection.allCases {
-        let values = projection.outputs * projection.width
-        for (part, bytes, dtype, columns) in [
-            ("weight", values / 2, "U32", projection.width / 8), ("scales", values / 32, "BF16", projection.width / 64),
-            ("biases", values / 32, "BF16", projection.width / 64),
-        ] {
-            spans["language_model.model.layers.0.mlp.switch_mlp.\(projection)_proj.\(part)"] = [
-                "file": "model.bin", "dtype": dtype, "offset": offset, "length": bytes * 512, "shape": [512, projection.outputs, columns],
-            ]
-            for (expert, record) in records.enumerated() {
-                try handle.seek(toOffset: UInt64(offset + expert * bytes))
-                try handle.write(contentsOf: Data(record[recordOffset..<(recordOffset + bytes)]))
-            }
-            offset += bytes * 512
-            recordOffset += bytes
-        }
+private func placesRecord(_ expert: Int) -> [UInt8] { RecordSource.pattern(step: 7, first: expert &* 31 &+ 3) }
+
+/// Records of one size made of a pattern, as a model's files would give them.
+final class RecordSource: HotCopySource, @unchecked Sendable {
+    static let bytes = 2_764_800
+    static func pattern(step: Int, first: Int) -> [UInt8] {
+        (0..<bytes).map { UInt8(truncatingIfNeeded: $0 &* step &+ first) }
     }
-    try handle.truncate(atOffset: UInt64(offset))
-    try handle.close()
-    return try ModelSource(fixture: directory, spans: spans, fingerprint: String(repeating: "e", count: 64))
+    let records: [[UInt8]]
+    init(_ records: [[UInt8]]) { self.records = records }
+    func hotCopyRecordBytes(_ key: Int) -> Int? { records.indices.contains(key) ? Self.bytes : nil }
+    func readHotCopyRecord(_ key: Int, into target: UnsafeMutableRawPointer) throws {
+        guard records.indices.contains(key) else { throw EngineError("no record \(key)") }
+        records[key].withUnsafeBytes { target.copyMemory(from: $0.baseAddress!, byteCount: Self.bytes) }
+    }
 }
 
 private final class PlacesFixture: @unchecked Sendable {
@@ -95,10 +77,9 @@ func hotCopyPlacesSplitBySpeed() throws {
         DiskBudget.shared.freeForChecks = nil
         try? FileManager.default.removeItem(at: root)
     }
-    let model = try placesModel(root.appendingPathComponent("model"))
-    let source = try PackStore(model: model, integrity: .sha256)
-    let identity = PackStore.hotCopyIdentity(model)
-    let padded = UInt64((PackStore.expertBytes + 16383) / 16384 * 16384)
+    let source = RecordSource((0..<16).map(placesRecord))
+    let identity = "places"
+    let padded = UInt64((RecordSource.bytes + 16383) / 16384 * 16384)
     let state = PlacesFixture(budgets: [2 * padded, 2 * padded, 2 * padded])
     let counts = (uses: Dictionary(uniqueKeysWithValues: (0..<16).map { ($0, 100 - $0) }), misses: [Int: Int]())
     let places: [(place: (_ heldHere: (URL) -> UInt64) -> HotCopyKeeper.Place, copy: HotCopy?)] = (0..<3).map { n in
@@ -197,44 +178,8 @@ func hotCopyPlacesSplitBySpeed() throws {
     let reading = HotCopySet(state.lock.withLock { state.engine })
     try placesRequire(reading.sources(0).count == 2 && reading.sources(2).count == 1 && reading.sources(99).isEmpty, "sources per record")
     for key in 0..<8 {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
+        var bytes = [UInt8](repeating: 0, count: RecordSource.bytes)
         try bytes.withUnsafeMutableBytes { _ = try reading.read(key, into: $0) }
         try placesRequire(bytes == placesRecord(key), "key \(key) from the places")
     }
-}
-
-/// Qwen's reads with copies on two "drives" (`PackStore.attachHotCopies`): each record comes exact from a copy holding
-/// it; one drive's file going away mid-run (a read error) gives way to the other copy, then to the model's spans, so no
-/// read fails while the model's files hold the record.
-func qwenHotCopiesOnTwoDrives() throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("origami-qwen-places-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let model = try placesModel(root.appendingPathComponent("model"))
-    let source = try PackStore(model: model)
-    let identity = PackStore.hotCopyIdentity(model)
-    let a = try HotCopy.write(source: source, keys: [0, 1, 2, 3], folder: root.appendingPathComponent("driveA/hot"), identity: identity)
-    let b = try HotCopy.write(source: source, keys: [2, 3, 4, 5], folder: root.appendingPathComponent("driveB/hot"), identity: identity)
-    let store = try PackStore(model: model, log: { _ in })
-    store.attachHotCopies([a, b])
-    func read(_ expert: Int) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: PackStore.expertBytes)
-        try bytes.withUnsafeMutableBytes { try store.readInternalExpert(ExpertKey(layer: 0, expert: expert), into: $0) }
-        return bytes
-    }
-    for _ in 0..<2 { for key in 0..<8 { try placesRequire(try read(key) == placesRecord(key), "key \(key)") } }
-    // A record a swap takes out of a copy's lookup leaves that record's sources at once; put back, it is offered again.
-    let both = HotCopySet([a, b])
-    let slot = a.slots.firstIndex { $0.key == 2 }!
-    try placesRequire(both.sources(2) == [0, 1], "sources \(both.sources(2))")
-    let owner = a.vacate(slot)!
-    try placesRequire(both.sources(2) == [1] && !a.holds(2), "a vacated slot is no source")
-    a.restore(slot, owner: owner)
-    try placesRequire(both.sources(2) == [0, 1], "a restored slot is a source again")
-    try placesRequire(store.status().hotCopyReads == 12 && store.attachedHotCopies.count == 2, "copy reads \(store.status().hotCopyReads)")
-    // Drive B unplugged mid-run: keys 2-3 from A, 4-5 from the spans, exact.
-    try FileHandle(forWritingTo: b.payload).truncate(atOffset: 0)
-    for key in 0..<8 { try placesRequire(try read(key) == placesRecord(key), "key \(key) without drive B") }
-    try placesRequire(b.disabled && store.hasHotExpert(try ExpertKey(layer: 0, expert: 2)), "the gone drive is skipped")
-    try placesRequire(!store.hasHotExpert(try ExpertKey(layer: 0, expert: 4)), "a record only the gone drive held")
 }

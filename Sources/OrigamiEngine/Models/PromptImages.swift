@@ -59,44 +59,6 @@ package struct ImageKey: Codable, Equatable, Sendable {
     package static func below(_ keys: [ImageKey], _ count: Int) -> [ImageKey] { keys.filter { $0.start < count } }
 }
 
-/// A prompt's images: their positions, keys, and the vision tower's merged tokens (2560 values each per image).
-public struct PromptImages: Sendable {
-    public let map: RoPEPositionMap
-    package let keys: [ImageKey]
-    /// Empty until the image is encoded; an image whose tokens are restored from saved state is never encoded.
-    package private(set) var features: [[Float]]
-    package init(map: RoPEPositionMap, digests: [String]) throws {
-        guard digests.count == map.images.count else { throw EngineError("Image digests do not match the images") }
-        if !map.images.isEmpty { try VisionEncoder.requireShape() }
-        self.map = map
-        keys = zip(map.images, digests).map { ImageKey(start: $0.start, digest: $1) }
-        features = Array(repeating: [], count: map.images.count)
-    }
-    /// The images with tokens at or after `offset`, which prefill still reads, that are not encoded yet.
-    package func unencoded(from offset: Int) -> [Int] {
-        map.images.indices.filter { map.images[$0].start + map.images[$0].count > offset && features[$0].isEmpty }
-    }
-    package mutating func setFeatures(_ values: [Float], image: Int) throws {
-        guard values.count == map.images[image].count * VisionEncoder.output else {
-            throw EngineError("Image features do not match the image tokens")
-        }
-        features[image] = values
-    }
-    /// Replaces the embeddings of the image tokens in a scope of tokens starting at prompt index `start`.
-    package func inject(into embeddings: inout [Float], start: Int) throws {
-        let width = VisionEncoder.output
-        let end = start + embeddings.count / width
-        for (index, image) in map.images.enumerated() where image.start < end && image.start + image.count > start {
-            guard features[index].count == image.count * width else { throw EngineError("An image was read before it was encoded") }
-            for token in max(start, image.start)..<min(end, image.start + image.count) {
-                let row = token - start
-                let source = (token - image.start) * width
-                embeddings.replaceSubrange((row * width)..<((row + 1) * width), with: features[index][source..<(source + width)])
-            }
-        }
-    }
-}
-
 /// One image of a prompt: its bytes, its sha256 and its patch grid, read from the file's header when the request
 /// arrives. `patches()` decodes it and cuts it into the vision tower's patches the way the checkpoint's
 /// preprocessor (Qwen2-VL's) does: sides rounded to multiples of 32 within 65,536 to 1,048,576 pixels
@@ -359,7 +321,7 @@ public struct PromptImage: Sendable {
         context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
         let pixels = context.data!.assumingMemoryBound(to: UInt8.self)
         let stride = context.bytesPerRow
-        var patches = [Float](repeating: 0, count: rows * columns * VisionEncoder.patchValues)
+        var patches = [Float](repeating: 0, count: rows * columns * QwenVisionEncoder.patchValues)
         var index = 0
         for blockRow in 0..<(rows / 2) {
             for blockColumn in 0..<(columns / 2) {
@@ -404,8 +366,12 @@ public struct PromptImage: Sendable {
         return (h, w)
     }
 
-    /// Each image's single `<|image_pad|>` becomes its (rows / 2) x (columns / 2) tokens; the map places them.
-    package static func expand(_ prompt: [Int], pad: Int, images: [PromptImage]) throws -> (prompt: [Int], map: RoPEPositionMap) {
+    /// Each image's single `<|image_pad|>` becomes its (rows / 2) x (columns / 2) tokens; the map places them. With
+    /// `vocabulary` those tokens are the image's own id (`DeepSeekImage.token`), which tells two images apart in the
+    /// conversation and in saved prompts; the model reads such an id as the pad token.
+    package static func expand(_ prompt: [Int], pad: Int, images: [PromptImage], vocabulary: Int? = nil) throws -> (
+        prompt: [Int], map: RoPEPositionMap
+    ) {
         var result: [Int] = []
         var placed: [RoPEPositionMap.Image] = []
         result.reserveCapacity(prompt.count + images.reduce(0) { $0 + $1.rows * $1.columns / 4 })
@@ -417,7 +383,8 @@ public struct PromptImage: Sendable {
             guard placed.count < images.count else { throw EngineError("The prompt has more image markers than images") }
             let image = images[placed.count]
             placed.append(.init(start: result.count, rows: image.rows / 2, columns: image.columns / 2))
-            result += repeatElement(pad, count: image.rows * image.columns / 4)
+            result += repeatElement(
+                vocabulary.map { DeepSeekImage.token(vocabulary: $0, digest: image.digest) } ?? pad, count: image.rows * image.columns / 4)
         }
         guard placed.count == images.count else { throw EngineError("The prompt has fewer image markers than images") }
         return (result, RoPEPositionMap(images: placed))

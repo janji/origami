@@ -189,9 +189,6 @@ package final class ExpertReadReplica: @unchecked Sendable {
     private var replicaWinner: ExpertReplicaLease?
     private var droppedPrimary = false
     private var entryReleased = false
-    /// A pre-routed (speculative) primary gets no hedge replica until the
-    /// authoritative demand shares its entry; the read itself is unchanged.
-    private var speculative = false
 
     /// `read`: the record from a drive (the primary's from `start`, and the replica's); `completePrimary` runs on the
     /// primary's completion before the race records it (its cache publication); `releaseEntry` once the primary ended
@@ -252,7 +249,7 @@ package final class ExpertReadReplica: @unchecked Sendable {
     package var hedgeDeadline: UInt64? {
         condition.lock()
         defer { condition.unlock() }
-        guard !cancelled, !speculative, published == nil, !replicaSubmitted, alternateSource != nil else { return nil }
+        guard !cancelled, published == nil, !replicaSubmitted, alternateSource != nil else { return nil }
         return primaryOutcome != nil ? created : created + UInt64(max(0, delay) * 1e9)
     }
 
@@ -325,21 +322,6 @@ package final class ExpertReadReplica: @unchecked Sendable {
         }
     }
 
-    package func markSpeculative() {
-        condition.lock()
-        speculative = true
-        condition.unlock()
-    }
-    package func markDemanded() {
-        condition.lock()
-        speculative = false
-        condition.unlock()
-    }
-    package var isSpeculative: Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return speculative
-    }
     /// True once a replica read was submitted (its failure then means both sources failed).
     package var isHedged: Bool {
         condition.lock()
@@ -349,7 +331,7 @@ package final class ExpertReadReplica: @unchecked Sendable {
 
     package func tryReplica() {
         condition.lock()
-        guard !cancelled, !speculative, published == nil, !replicaSubmitted, let alternateSource,
+        guard !cancelled, published == nil, !replicaSubmitted, let alternateSource,
             primaryOutcome != nil || Double(DispatchTime.now().uptimeNanoseconds - created) / 1e9 >= delay
         else {
             condition.unlock()
@@ -410,7 +392,6 @@ package final class ExpertReadReplica: @unchecked Sendable {
         condition.lock()
         primaryOutcome = actual
         var cancelReplica = false
-        // A still-speculative race never gets a hedge, so its failed primary is final and must retire.
         if published == nil {
             if cancelled {
                 published = .cancelled
@@ -418,7 +399,7 @@ package final class ExpertReadReplica: @unchecked Sendable {
                 published = actual
                 arena.didPublish(source, replica: false)
                 cancelReplica = true
-            } else if alternateSource == nil || replicaOutcome != nil || speculative {
+            } else if alternateSource == nil || replicaOutcome != nil {
                 published = actual
             }
         }
@@ -482,23 +463,6 @@ package final class ExpertReadReplica: @unchecked Sendable {
         if retire { releaseEntry() }
     }
 
-    /// Read hygiene: cancel a still-speculative race only while its primary is queued (never
-    /// started) and no replica exists; the same terminal state as `cancel()`. The primary has
-    /// no outcome yet, so the entry is not retired here (the caller may hold the loader lock):
-    /// the primary's cancellation completion (`finishPrimary`) frees the cache slot and then
-    /// retires the loader entry. Lock order race -> scheduler, as in `tryReplica`.
-    package func cancelIfQueued() -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        guard !cancelled, speculative, published == nil, primaryOutcome == nil, !replicaSubmitted, primaryTickets.count == 1,
-            scheduler.cancelQueued(primaryTickets[0])
-        else { return false }
-        cancelled = true
-        published = .cancelled
-        condition.broadcast()
-        return true
-    }
-
     /// Every read submitted, primary first (condition locked).
     private var tickets: [IOTicket] { primaryTickets + (replicaTicket.map { [$0] } ?? []) }
 
@@ -510,13 +474,5 @@ package final class ExpertReadReplica: @unchecked Sendable {
         for ticket in current {
             if let deadline { _ = ticket.join(timeout: deadline.timeIntervalSinceNow) } else { _ = ticket.join() }
         }
-    }
-
-    package var isRetired: Bool {
-        condition.lock()
-        let current = tickets
-        let terminal = published != nil
-        condition.unlock()
-        return terminal && current.allSatisfy { $0.join(timeout: 0) != nil }
     }
 }

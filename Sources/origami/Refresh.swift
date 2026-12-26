@@ -14,6 +14,7 @@ enum Refresh {
                 settings.model.map { "No model to refresh at \($0): check the name (`origami model list`) or the path" }
                     ?? "No model to refresh: pass --model <name>, or set one with `origami model default <name>`")
         }
+        guard Models.isGGUF(url.path) else { throw CLIError(Models.notGGUF(settings.model ?? url.path)) }
         try Commands.requireNoServer(settings, copy ? "refresh --copy" : "refresh")
         if copy { return try copies(url, settings: settings, yes: yes) }
         let (family, files, identity, epochs, related) = try binding(url, settings: settings)
@@ -85,18 +86,10 @@ enum Refresh {
     /// drive that reads the copy slowly (ROADMAP R15: the internal drive cannot be replaced). The copy keeps its
     /// records, and the model its identity, counts and saved prompts.
     static func copies(_ url: URL, settings: Settings, yes: Bool) throws {
-        let identity: String
-        let first: URL?
-        if Models.isGGUF(url.path) {
-            let key = FamilySupport.key(try ExpertVariant.source(url, settings: settings))
-            identity = LocalModelIdentity.familyRepresentation(source: key)
-            first = FamilySetup.hotFolder(settings, key: key)
-        } else {
-            let model = try ModelSource(directory: url)
-            identity = Stores.hotCopyIdentity(model)
-            first = Stores.hotCopyFolder(model: model, settings: settings, found: Stores.scan(model: model, settings: settings))
-        }
-        let folders = [first].compactMap { $0 } + settings.hotCopyMore.compactMap { HotCopy.copyFolder(settings, place: $0.folder) }
+        let key = FamilySupport.key(try ExpertVariant.source(url, settings: settings))
+        let identity = LocalModelIdentity.familyRepresentation(source: key)
+        let folders =
+            [FamilySetup.hotFolder(settings, key: key)] + settings.hotCopyMore.compactMap { HotCopy.copyFolder(settings, place: $0.folder) }
         let found = folders.compactMap { OrigamiEngine.HotCopy.open(folder: $0, identity: identity) }
         guard !found.isEmpty else { throw CLIError("\(url.lastPathComponent) has no hot copy to refresh") }
         let bytes = found.reduce(Int64(0)) { $0 + $1.bytes }
@@ -118,18 +111,8 @@ enum Refresh {
         }
     }
 
-    /// A Qwen model's weight files: its shards and its GGUF experts'.
-    static func weightFiles(_ model: ModelSource) -> [URL] {
-        model.shardSizes.keys.sorted().map { model.directory.appendingPathComponent($0) }
-            + (model.ggufExperts?.files.map { URL(fileURLWithPath: $0.path) } ?? [])
-    }
     /// The weight files an idle server rewrites: the ones with routed experts in them, which every token reads. The others
     /// (dense weights and DeepSeek's Engram tables, whose reads are few and spread over all of them) are hardly read.
-    static func expertFiles(_ model: ModelSource) -> [URL] {
-        if let files = model.ggufExperts?.files, !files.isEmpty { return files.map { URL(fileURLWithPath: $0.path) } }
-        return Set(model.tensors.filter { $0.key.contains(".switch_mlp.") }.map(\.value.file))
-            .map { model.directory.appendingPathComponent($0) }
-    }
     static func expertFiles(_ gguf: GGUFSource) -> [URL] {
         Set(gguf.tensors.values.filter { $0.name.hasPrefix("blk.") && $0.name.contains("_exps.") }.map(\.file)).map(gguf.url)
     }
@@ -144,7 +127,7 @@ enum Refresh {
     static func binding(_ url: URL, settings: Settings) throws -> (
         family: Bool, files: [URL], identity: () throws -> String, epochs: (String) -> [String], related: [ModelRefresh.Related]
     ) {
-        let family = Models.isGGUF(url.path)
+        guard Models.isGGUF(url.path) else { throw CLIError(Models.notGGUF(url.path)) }
         let files: [URL]
         let identity: () throws -> String
         var epochs: (String) -> [String] = { _ in [] }
@@ -154,70 +137,48 @@ enum Refresh {
         let entries = (try? ModelRegistry.entries(settings)) ?? []
         let own = ModelRegistry.entry(settings.model, settings: settings)
         let ownName = own?["name"] as? String
-        if family {
-            let parts = try GGUFSource.parts(url)
-            // A variant's experts file is read as heavily as the base's experts: it is rewritten too.
-            let experts = own.map(ExpertVariant.expertFiles) ?? []
-            // Unreadable, the variant would be refreshed as its base and its counts left under a key nothing has.
-            if own?["family"] != nil, let file = own?["experts"] as? String, experts.isEmpty {
-                throw CLIError("The low-bit experts file \(file) cannot be read: connect its drive, then run `origami refresh` again")
-            }
-            files = parts.files.map { parts.folder.appendingPathComponent($0) } + experts.map { URL(fileURLWithPath: $0) }
-            identity = { FamilySupport.key(folder: parts.folder, files: parts.files, experts: experts) }
-            // A GGUF whose geometry cannot be read has no saved prompts to carry; its copies and counts still are.
-            let context = (try? ModelGeometry(gguf: try GGUFSource(url)).context).map { min(settings.context, $0) }
-            // The saved prompts of the current settings; those of other contexts or builds stay and are removed as other
-            // builds' are.
-            /// The epochs of the model `name` (nil: the base) reads, as `serve` reads it.
-            func epochsOf(_ name: String?) -> (String) -> [String] {
-                var probe = settings
-                probe.model = name ?? url.path
-                guard let context, let gguf = try? ExpertVariant.source(url, settings: probe) else { return { _ in [] } }
-                // Under this build's digest, and 3.1.8.3's while it keys the same bits (`PromptCanary.adopt` takes those later).
-                let digests = [ArithmeticDigest.family.value] + [ArithmeticDigest.family.before].compactMap { $0 }
-                // Both state precisions' (`state_precision`): a model's saves of either are carried.
-                return { key in
-                    digests.flatMap { digest in
-                        [false, true].compactMap {
-                            try? Commands.familyEpoch(
-                                gguf, identity: LocalModelIdentity.familyRepresentation(source: key), context: context, halfState: $0,
-                                arithmetic: digest)
-                        }
-                    }
+        let parts = try GGUFSource.parts(url)
+        // A variant's experts file is read as heavily as the base's experts: it is rewritten too.
+        let experts = own.map(ExpertVariant.expertFiles) ?? []
+        // Unreadable, the variant would be refreshed as its base and its counts left under a key nothing has.
+        if own?["family"] != nil, let file = own?["experts"] as? String, experts.isEmpty {
+            throw CLIError("The low-bit experts file \(file) cannot be read: connect its drive, then run `origami refresh` again")
+        }
+        files = parts.files.map { parts.folder.appendingPathComponent($0) } + experts.map { URL(fileURLWithPath: $0) }
+        identity = { FamilySupport.key(folder: parts.folder, files: parts.files, experts: experts) }
+        // A GGUF whose geometry cannot be read has no saved prompts to carry; its copies and counts still are.
+        let context = (try? ModelGeometry(gguf: try GGUFSource(url)).context).map { min(settings.context, $0) }
+        // The saved prompts of the current settings; those of other contexts or builds stay and are removed as other
+        // builds' are.
+        /// The epochs of the model `name` (nil: the base) reads, as `serve` reads it.
+        func epochsOf(_ name: String?) -> (String) -> [String] {
+            var probe = settings
+            probe.model = name ?? url.path
+            guard let context, let gguf = try? ExpertVariant.source(url, settings: probe) else { return { _ in [] } }
+            // Both state precisions' (`state_precision`): a model's saves of either are carried.
+            return { key in
+                [false, true].compactMap {
+                    try? Commands.familyEpoch(
+                        gguf, identity: LocalModelIdentity.familyRepresentation(source: key), context: context, halfState: $0)
                 }
             }
-            epochs = epochsOf(experts.isEmpty ? nil : ownName)
-            if !experts.isEmpty {
-                related.append(
-                    .init(
-                        name: url.path, identity: { FamilySupport.key(folder: parts.folder, files: parts.files) }, epochs: epochsOf(nil)))
-            }
-            for entry in entries {
-                let variant = ExpertVariant.expertFiles(entry)
-                guard let name = entry["name"] as? String, name != ownName, entry["path"] as? String == url.path, !variant.isEmpty
-                else { continue }
-                related.append(
-                    .init(
-                        name: name, identity: { FamilySupport.key(folder: parts.folder, files: parts.files, experts: variant) },
-                        epochs: epochsOf(name)))
-            }
-        } else {
-            let model = try ModelSource(directory: url)
-            files = weightFiles(model)
-            identity = { try ModelSource.fingerprint(directory: url) }
-            // A Qwen variant's folder links its base's shards: the base and each variant of it.
-            func baseOf(_ entry: [String: Any]) -> String? {
-                guard let base = entry["base"] as? String, let path = entry["path"] as? String, ExpertVariant.owns(path, settings: settings)
-                else { return nil }
-                return Models.locate(base, settings: settings)?.standardizedFileURL.path
-            }
-            let base = own.flatMap(baseOf) ?? url.standardizedFileURL.path
-            let group = [base] + entries.compactMap { baseOf($0) == base ? $0["path"] as? String : nil }
-            for path in Set(group) where URL(fileURLWithPath: path).standardizedFileURL.path != url.standardizedFileURL.path {
-                related.append(.init(name: path, identity: { try ModelSource.fingerprint(directory: URL(fileURLWithPath: path)) }))
-            }
         }
-        return (family, files, identity, epochs, related)
+        epochs = epochsOf(experts.isEmpty ? nil : ownName)
+        if !experts.isEmpty {
+            related.append(
+                .init(
+                    name: url.path, identity: { FamilySupport.key(folder: parts.folder, files: parts.files) }, epochs: epochsOf(nil)))
+        }
+        for entry in entries {
+            let variant = ExpertVariant.expertFiles(entry)
+            guard let name = entry["name"] as? String, name != ownName, entry["path"] as? String == url.path, !variant.isEmpty
+            else { continue }
+            related.append(
+                .init(
+                    name: name, identity: { FamilySupport.key(folder: parts.folder, files: parts.files, experts: variant) },
+                    epochs: epochsOf(name)))
+        }
+        return (true, files, identity, epochs, related)
     }
 
     /// Moves what is keyed by the model's identity `before` (each related model's in `relatedBefore`, by name) to the

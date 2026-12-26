@@ -37,57 +37,20 @@ func requestGPUKeepAliveJoinsAndReleases() throws {
     }
 }
 
-func requestGPUKeepAliveAdmissionAndDefault() throws {
+func requestGPUKeepAliveAdmission() throws {
     let ledger = try MemoryLedger(ceiling: 16384, transientMargin: 1)
     let helper = try RequestGPUKeepAlive(ledger: ledger)
     do {
         _ = try helper.begin()
         throw EngineError("Uncharged keepalive flag admitted")
     } catch let error as EngineError where error.code == "insufficient_memory" {}
-    guard ledger.snapshot().reserved == 0, !RuntimeConfiguration().gpuKeepAlive else {
-        throw EngineError("Keepalive denial changed accounting or default behavior")
-    }
-    // The release plan keeps it on (the 256K file tier, without register QSA, with the original long poll), and the
-    // `gpu_keepalive` setting's override turns it off.
-    let folder = FileManager.default.temporaryDirectory
-    for (context, fileBacked) in [(8192, false), (262_144, true)] {
-        let execution =
-            try OrigamiPlan.baseObject(
-                context: context, fileBacked: fileBacked, storage: .init(), promptCache: folder,
-                allowFast: true, bfloatMatrices: true, overrides: [:])["execution"] as! [String: Any]
-        guard execution["gpu_keepalive"] as? Bool == true, execution["register_qsa_decode"] as? Bool == !fileBacked else {
-            throw EngineError("Release plan keepalive or its poll policy changed at \(context)")
-        }
-    }
-    for value in [true, false] {
-        var object = try OrigamiPlan.baseObject(
-            context: 8192, storage: .init(), promptCache: folder, allowFast: true, bfloatMatrices: true,
-            overrides: ["gpu_keepalive": value, "expert_cache_slots": 6312, "prefill_expert_cache_slots": 4840])
-        object["process_ceiling_bytes"] = UInt64(25_000_000_000)
-        object["transient_margin_bytes"] = UInt64(2_000_000_000)
-        let configuration = try RuntimeConfiguration.load(object: object)
-        // Made either way: the tuner's requests turn it on or off for themselves (`TuneOverrides`); the plan's value is the default.
-        guard configuration.gpuKeepAlive == value,
-            try configuration.makeKeepAlive(ledger: try MemoryLedger(ceiling: 2_000_000, transientMargin: 1))?.policy
-                == .shortRegisterAttention
-        else {
-            throw EngineError("gpu_keepalive \(value) was not honoured by the plan")
-        }
+    guard ledger.snapshot().reserved == 0 else {
+        throw EngineError("Keepalive denial changed accounting")
     }
 }
 
 func requestGPUKeepAliveShortPolicy() throws {
     let ledger = try MemoryLedger(ceiling: 2_000_000, transientMargin: 1)
-    var configuration = RuntimeConfiguration()
-    configuration.gpuKeepAlive = true
-    configuration.registerQSADecode = true
-    guard try configuration.makeKeepAlive(ledger: ledger)?.policy == .shortRegisterAttention else {
-        throw EngineError("Configured register QSA lost short keepalive policy")
-    }
-    configuration.registerQSADecode = false
-    guard try configuration.makeKeepAlive(ledger: ledger)?.policy == .original else {
-        throw EngineError("Control keepalive policy changed")
-    }
     let helper = try RequestGPUKeepAlive(ledger: ledger, policy: .shortRegisterAttention)
     for iteration in 0..<8 {
         try autoreleasepool {

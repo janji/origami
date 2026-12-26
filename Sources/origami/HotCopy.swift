@@ -70,100 +70,6 @@ enum HotCopy {
         }
     }
 
-    /// Qwen's hot copy place, from `hot_copy` and `hot_copy_dir` as `origami setup` placed its mirror: in this model's
-    /// folder of the store `Stores.hotCopyFolder` picks (any drive, the model's included: a copy is one read per expert
-    /// instead of nine). Automatic, it starts at the shipped ranking's experts (`StoreBuilder.maximumMirrorRecords`) and
-    /// grows from the usage counts while the curve pays (`HotCopyCurve.automatic`); at least 512 records, leaving `HotCopyKeeper.keepFree(_:)` free. A copy already there, and the offline mirror it replaces, count as room.
-    /// `resident`: this Mac's plan keeps every expert in memory, so an automatic copy is not built (`Place.unneeded`).
-    static func qwenPlace(_ settings: Settings, model: ModelSource, resident: Bool = false) -> (_ heldHere: (URL) -> UInt64) ->
-        HotCopyKeeper.Place
-    {
-        { heldHere in
-            if let none = unplaced(settings, resident: resident) { return none }
-            let found = Stores.scan(model: model, settings: settings)
-            guard let folder = Stores.plan(model: model, settings: settings, found: found).hotCopyFolder else {
-                return .none(
-                    state: "not_possible",
-                    detail: model.ggufExperts == nil
-                        ? "The experts are read from a full copy on the model's own drive; no hot copy."
-                        : "The experts file is on this drive already: a copy here would not be faster. Set hot_copy_dir to another drive."
-                )
-            }
-            let legacy = Stores.legacyMirror(model: model, settings: settings, found: found).flatMap { item in
-                item.folder.standardizedFileURL == folder.deletingLastPathComponent().standardizedFileURL ? item.mirror : nil
-            }
-            let volume = Stores.volume(folder)
-            let held = heldHere(folder) + (legacy.map { StoreBuilder.mirrorBytes(records: $0.records.count, model) } ?? 0)
-            let keep = HotCopyKeeper.keepFree(capacity: volume.total)
-            // A record in the copy, padded to 16 KiB (GGUF experts: the average, a layer's records have its own size).
-            let whole = model.hotCopyWholeBytes
-            let record = model.hotCopyAverageRecordBytes
-            // What idle models' copies on this drive may give counts as room (`IdleHotCopy`, taken as the copy grows).
-            let spare = DiskBudget.shared.spare(on: folder, for: loadedModel)
-            let room = volume.free + held + spare > keep ? volume.free + held + spare - keep : 0
-            // The family copies' rule: falling free space only stops a copy growing; only a lower `hot_copy` shrinks it.
-            // Nil (no copy held, under 20 GB of room) leaves Qwen's own least size, 512 records, to decide below.
-            let wanted = settings.hotCopy ?? max(heldHere(folder), UInt64(StoreBuilder.maximumMirrorRecords) * record)
-            let budget =
-                HotCopyRefreshPlan.capacity(wanted: wanted, held: held, free: volume.free + spare, reserve: keep) ?? min(wanted, room)
-            guard heldHere(folder) > 0 || budget >= 512 * record else {
-                return .none(
-                    state: "not_possible",
-                    detail: "\(shown(volume))'s drive has \(OrigamiPlan.gigabytes(volume.free)) free; "
-                        + "the copy needs \(OrigamiPlan.gigabytes(512 * record)) and keeps \(OrigamiPlan.gigabytes(keep)) free.")
-            }
-            return .folder(
-                folder, drive: volume.name, budget: budget, free: volume.free + held - heldHere(folder),
-                auto: settings.hotCopy == nil ? HotCopyKeeper.Auto(room: room, whole: whole) : nil)
-        }
-    }
-
-    /// Qwen's keepers for the loaded `backend`, one per place (`qwenPlaces`): a finished copy in each is attached at once
-    /// (no request runs yet), then each keeper builds, grows and attaches its copy between replies from the routing
-    /// counts (`NativeServingBackend.hotCopyCounts`), ranked as `RoutingProfile.ranking` and split over the places fastest
-    /// drive first (`HotCopyPlaces`). Records are read for a build as `origami setup` read its mirror's: from a store with
-    /// the pack, every read digest-checked; GGUF experts from the GGUF, each record its layer's own size.
-    static func qwenKeeper(
-        _ settings: Settings, model: ModelSource, pack: URL?, backend: NativeServingBackend, event: @escaping @Sendable (String) -> Void
-    ) throws -> HotCopyPlaces? {
-        let source = try PackStore(model: model, pack: pack, integrity: .sha256)
-        let identity = Stores.hotCopyIdentity(model)
-        let places = qwenPlaces(settings, model: model)
-        let found = places.map { place -> OrigamiEngine.HotCopy? in
-            guard
-                case .folder(let folder, _, _, _, _, _) = place({
-                    UInt64(OrigamiEngine.HotCopy.open(folder: $0, identity: identity)?.bytes ?? 0)
-                })
-            else { return nil }
-            return OrigamiEngine.HotCopy.open(folder: folder, identity: identity, source: source)
-        }
-        let speeds = qwenFolders(settings, model: model).map { Calibrations.speed(settings, $0)?.rate(depth: 4) }
-        let start = HotCopyPlaces.order(speeds).compactMap { found[$0] }
-        let attached = !start.isEmpty && backend.attachHotCopies(start)
-        if attached {
-            for copy in start {
-                event("hot copy: \(copy.keys.count) expert records (\(OrigamiPlan.gigabytes(copy.heldBytes))) from \(copy.folder.path)")
-            }
-        }
-        let keeper = HotCopyPlaces(
-            source: source, identity: identity, places: places.indices.map { (places[$0], attached ? found[$0] : nil) }, speeds: speeds,
-            counts: backend.hotCopyCounts,
-            choose: { counts, budget in RoutingProfile.hotCopyChoice(counts, budget: budget, record: PackStore.expertBytes) },
-            attach: { [weak backend] copies in backend?.attachHotCopies(copies) ?? false },
-            idle: { [weak backend] in backend?.hotCopyIdle ?? false },
-            withIdle: { [weak backend] work in try backend?.withIdleHotCopy(work) ?? false },
-            retire: { folder in
-                if let bytes = Stores.retireLegacyMirror(model: model, settings: settings, hotCopy: folder) {
-                    event(
-                        "Hot copy: removed the offline mirror an earlier version built (\(OrigamiPlan.gigabytes(bytes))); the new copy replaces it."
-                    )
-                }
-            }, event: event)
-        backend.hotCopyKeeper = keeper
-        keeper.trigger()
-        return keeper
-    }
-
     /// Every hot copy place's settings (F10): the first is `hot_copy` and `hot_copy_dir` as they are, then one per
     /// `hot_copy_more` entry, with its folder as `hot_copy_dir` and its size as `hot_copy`, so each place follows the
     /// one-place rules (its drive's reserve, automatic size, not connected, not allowed, the model's own drive).
@@ -209,30 +115,6 @@ enum HotCopy {
             return index == 0 ? one : alone(one, folder: bases[index], earlier: Array(bases[..<index]))
         }
     }
-    /// Qwen's places' folders, on whose drive each copy goes: the hot copy's store, then `hot_copy_more`'s.
-    static func qwenFolders(_ settings: Settings, model: ModelSource) -> [URL] {
-        let first =
-            Stores.hotCopyFolder(model: model, settings: settings, found: Stores.scan(model: model, settings: settings))
-            ?? settings.homeStore
-        return [first] + settings.hotCopyMore.map(\.folder)
-    }
-    /// Every place of Qwen's hot copy (`qwenPlace` for each of `placeSettings`).
-    static func qwenPlaces(_ settings: Settings, model: ModelSource) -> [(_ heldHere: (URL) -> UInt64) -> HotCopyKeeper.Place] {
-        let all = placeSettings(settings)
-        let bases = qwenFolders(settings, model: model)
-        // Whether this Mac's plan keeps every one of Qwen's experts in memory, as `origami setup` asks for its stores.
-        let resident =
-            (try? OrigamiHost.current()).flatMap { host in
-                try? OrigamiPlan.make(
-                    model: model, host: host, context: settings.context, memoryLimit: settings.memoryLimit,
-                    expertMemory: settings.expertMemory, promptCache: settings.promptCacheRoot)
-            }?.allResident ?? false
-        return all.indices.map { index in
-            let one = qwenPlace(all[index], model: model, resident: resident)
-            return index == 0 ? one : alone(one, folder: bases[index], earlier: Array(bases[..<index]))
-        }
-    }
-
     /// The Experts card's rows for every place of `places` (`row` for each, role `hot`): `place` (its index: 0 is
     /// `hot_copy_dir`'s), `rank` (0 holds the most-used experts: the fastest drive), `cap` (its size setting: bytes,
     /// `auto` or `off`), `free_bytes` and `reserve_bytes` on its drive, `speed_bytes_per_second` (measured, at `depth`
@@ -363,25 +245,15 @@ enum HotCopy {
     }
 
     /// `hot_copy_dir` for a copy on the drive of `path`: none (automatic, the data folder) on the data folder's drive,
-    /// `/Volumes/<drive>/Origami/hot-copy` on another, the default data folder's `hot-copy` on the boot drive. Qwen's
-    /// automatic mirror goes beside the model, so on the data folder's drive Qwen's is named: the data folder's store.
-    static func folder(forDrive path: URL, settings: Settings, qwen: Bool = false) -> URL? {
-        if Stores.volume(path).disk == Stores.volume(settings.dataDir).disk { return qwen ? settings.homeStore : nil }
+    /// `/Volumes/<drive>/Origami/hot-copy` on another, the default data folder's `hot-copy` on the boot drive.
+    static func folder(forDrive path: URL, settings: Settings) -> URL? {
+        if Stores.volume(path).disk == Stores.volume(settings.dataDir).disk { return nil }
         let parts = path.pathComponents
         if parts.count > 2 && parts[1] == "Volumes" {
             return URL(fileURLWithPath: "/Volumes/\(parts[2])/Origami/hot-copy", isDirectory: true)
         }
         return Settings.defaultDataDir.appendingPathComponent("hot-copy", isDirectory: true)
     }
-    /// The store a pack or a further copy goes to on the drive of `path`: the data folder's own store on its drive,
-    /// `/Volumes/<drive>/Origami/store` on another, the default data folder's store on the boot drive.
-    static func store(forDrive path: URL, settings: Settings) -> URL {
-        if Stores.volume(path).disk == Stores.volume(settings.dataDir).disk { return settings.homeStore }
-        let parts = path.pathComponents
-        if parts.count > 2 && parts[1] == "Volumes" { return URL(fileURLWithPath: "/Volumes/\(parts[2])/Origami/store", isDirectory: true) }
-        return Settings.defaultDataDir.appendingPathComponent("store", isDirectory: true)
-    }
-
     /// The drives the card offers: the data folder's, then each connected writable drive, one row per disk, with its free
     /// bytes, its word (`holds all experts`: `reads`' drive, `goes here`: `current`'s, with `folder`, the place itself;
     /// `has room` for `need` bytes that leave `keep` free, else the hot copy's reserve on that drive; `too small`) and, with
@@ -428,10 +300,8 @@ enum HotCopy {
     }
 
     /// Saves a change from the card: `drive` (a drive's path, or `auto`) as `hot_copy_dir`, `size` (`40GB`, `auto`,
-    /// `off`) as `hot_copy`. A family model's own drive is refused. The keys saved.
-    /// For Qwen (`qwen`), `copy` (a drive's path) adds that drive's store (`store(forDrive:)`) to `stores`, where
-    /// `origami setup` writes all experts or, beside a pack elsewhere, a further copy.
-    static func save(_ body: [String: Any], settings: Settings, model: URL?, qwen: Bool = false) throws -> [String] {
+    /// `off`) as `hot_copy`. The model's own drive is refused. The keys saved.
+    static func save(_ body: [String: Any], settings: Settings, model: URL?) throws -> [String] {
         var changes: [String: Any?] = [:]
         func connected(_ key: String, in object: [String: Any]? = nil) throws -> URL? {
             guard let drive = (object ?? body)[key] as? String, drive != "auto" || key != "drive" else { return nil }
@@ -449,17 +319,7 @@ enum HotCopy {
             if let model, Stores.volume(model).disk == Stores.volume(url).disk {
                 throw ServingFailure(onModelDrive, status: 409)
             }
-            changes.updateValue(folder(forDrive: url, settings: settings, qwen: qwen)?.path, forKey: "hot_copy_dir")
-        }
-        if let url = try connected("copy") {
-            guard qwen else { throw ServingFailure("Further copies are for Qwen models") }
-            let store = store(forDrive: url, settings: settings)
-            guard store != settings.homeStore else { throw ServingFailure("Origami always uses its data folder's drive") }
-            try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
-            let listed = (try Settings.readConfig(settings.configFile)["stores"] as? [[String: Any]]) ?? []
-            if !listed.contains(where: { $0["path"] as? String == store.path }) {
-                changes.updateValue(listed + [["path": store.path]], forKey: "stores")
-            }
+            changes.updateValue(folder(forDrive: url, settings: settings)?.path, forKey: "hot_copy_dir")
         }
         if let size = body["size"] as? String {
             do { changes.updateValue(try Settings.storedValue("hot_copy", size, current: settings), forKey: "hot_copy") } catch let error
@@ -479,7 +339,7 @@ enum HotCopy {
                     guard text.hasPrefix("/"), !text.contains("\0") else { throw ServingFailure("folder must be a full path") }
                     folder = URL(fileURLWithPath: text, isDirectory: true)
                 } else if let url = try connected("drive", in: entry) {
-                    folder = placeFolder(forDrive: url, settings: settings, qwen: qwen)
+                    folder = placeFolder(forDrive: url, settings: settings)
                 } else {
                     throw ServingFailure("each place is {\"drive\": \"/Volumes/<drive>\"} or {\"folder\": \"<full path>\"}, with a size")
                 }
@@ -511,7 +371,7 @@ enum HotCopy {
                 changes.updateValue(keep, forKey: "hot_copy_keep")
             }
         }
-        if !changes.keys.filter({ ["hot_copy_dir", "hot_copy_more", "stores"].contains($0) }).isEmpty { Storage.remember(settings) }
+        if !changes.keys.filter({ ["hot_copy_dir", "hot_copy_more"].contains($0) }).isEmpty { Storage.remember(settings) }
         let saved = changes.keys.sorted()
         // The first place as this save leaves it: `drive` may name a removed place's folder, whose copy stays.
         var after = settings
@@ -519,29 +379,25 @@ enum HotCopy {
         try Commands.modelSettings(&changes, target: settings)
         if !changes.isEmpty { try Settings.write(changes, to: settings.configFile) }
         if body["delete_removed"] as? Bool == true { _ = removeCopies(removed, settings: after) }
-        for folder in added { Calibrations.measurePlace(folder, settings: settings, qwen: qwen, log: OrigamiEngine.HotCopy.log) }
+        for folder in added { Calibrations.measurePlace(folder, settings: settings, log: OrigamiEngine.HotCopy.log) }
         return saved
     }
 
     /// The folder a further place uses on the drive of `path` (`folder(forDrive:)`; on the data folder's drive its
     /// `hot-copy` folder, since a further place names its folder).
-    static func placeFolder(forDrive path: URL, settings: Settings, qwen: Bool = false) -> URL {
+    static func placeFolder(forDrive path: URL, settings: Settings) -> URL {
         if Stores.volume(path).disk == Stores.volume(settings.dataDir).disk {
             return settings.dataDir.appendingPathComponent("hot-copy", isDirectory: true)
         }
-        return folder(forDrive: path, settings: settings, qwen: qwen)
+        return folder(forDrive: path, settings: settings)
             ?? settings.dataDir.appendingPathComponent("hot-copy", isDirectory: true)
     }
-    /// The configured model's copy in the place `folder`: `family-<key>/hot` for GLM and DeepSeek, `<model folder>/hot`
-    /// for Qwen; nil when the model cannot be read now.
+    /// The configured model's copy in the place `folder`: `family-<key>/hot`; nil when the model cannot be read now.
     static func copyFolder(_ settings: Settings, place folder: URL) -> URL? {
         var one = settings
         one.hotCopyDir = folder
-        if let url = FamilySetup.gguf(settings) {
-            return (try? ExpertVariant.source(url, settings: settings)).map { FamilySetup.hotFolder(one, key: FamilySupport.key($0)) }
-        }
-        return (try? Commands.model(settings)).map {
-            StoreHeader.modelFolder(store: folder, model: $0).appendingPathComponent("hot", isDirectory: true)
+        return FamilySetup.gguf(settings).flatMap { try? ExpertVariant.source($0, settings: settings) }.map {
+            FamilySetup.hotFolder(one, key: FamilySupport.key($0))
         }
     }
     /// Deletes the configured model's copy in each of the places `removed` (asked explicitly: `delete_removed`, or
@@ -572,10 +428,10 @@ enum HotCopy {
             keeper.trigger()
         }
     }
-    /// Every hot copy place of each registered model but the one of `identity`, with its counts, its owner's size and
+    /// Every hot copy place of each registered model but the one of identity `loaded`, with its counts, its owner's size and
     /// `hot_copy_keep`, and when its model last served (its counts file's time). Models whose files cannot be read now
     /// (a drive not connected) are left out.
-    static func idleCopies(_ settings: Settings, flags: [String: [String]], except identity: String) -> [IdleHotCopy] {
+    static func idleCopies(_ settings: Settings, flags: [String: [String]], except loaded: String) -> [IdleHotCopy] {
         var out: [IdleHotCopy] = []
         for entry in (try? ModelRegistry.entries(settings)) ?? [] {
             guard let name = entry["name"] as? String, let path = entry["path"] as? String,
@@ -585,35 +441,24 @@ enum HotCopy {
             named["model"] = [name]
             guard let one = try? Settings.load(flags: named) else { continue }
             let places = placeSettings(one)
-            var copy: (identity: String, folders: [URL], counts: (uses: [Int: Int], misses: [Int: Int]), file: URL)?
-            if let url = FamilySetup.gguf(one) {
-                if let source = try? ExpertVariant.source(url, settings: one) {
-                    let key = FamilySupport.key(source)
-                    let counted = one.dataDir.appendingPathComponent("family/\(key)", isDirectory: true)
-                    copy = (
-                        LocalModelIdentity.familyRepresentation(source: key), places.map { FamilySetup.hotFolder($0, key: key) },
-                        (
-                            OrigamiEngine.HotCopy.loadUses(counted.appendingPathComponent("uses.json")),
-                            OrigamiEngine.HotCopy.loadUses(counted.appendingPathComponent("misses.json"))
-                        ), counted.appendingPathComponent("uses.json")
-                    )
-                }
-            } else if let model = try? Commands.model(one) {
-                let found = Stores.scan(model: model, settings: one)
-                let file = one.routingFile(model)
-                copy = (
-                    Stores.hotCopyIdentity(model), places.compactMap { Stores.hotCopyFolder(model: model, settings: $0, found: found) },
-                    RoutingProfile.load(file)?.hotCopyCounts ?? ([:], [:]), file
-                )
-            }
-            guard let copy, copy.identity != identity, !out.contains(where: { $0.identity == copy.identity }) else { continue }
-            let used = (try? copy.file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            guard let url = FamilySetup.gguf(one), let source = try? ExpertVariant.source(url, settings: one) else { continue }
+            let key = FamilySupport.key(source)
+            let identity = LocalModelIdentity.familyRepresentation(source: key)
+            guard identity != loaded, !out.contains(where: { $0.identity == identity }) else { continue }
+            let counted = one.dataDir.appendingPathComponent("family/\(key)", isDirectory: true)
+            let file = counted.appendingPathComponent("uses.json")
+            let counts = (
+                uses: OrigamiEngine.HotCopy.loadUses(file),
+                misses: OrigamiEngine.HotCopy.loadUses(counted.appendingPathComponent("misses.json"))
+            )
+            let used = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             var earlier: [IdleHotCopy] = []
-            for (index, folder) in copy.folders.enumerated() where index < places.count {
+            for place in places {
                 let before = earlier
                 let idle = IdleHotCopy(
-                    model: name, folder: folder, identity: copy.identity, cap: places[index].hotCopy, keep: one.hotCopyKeep,
-                    lastUsed: used, counts: copy.counts, redundant: { before.reduce(into: Set<Int>()) { $0.formUnion($1.keys) } })
+                    model: name, folder: FamilySetup.hotFolder(place, key: key), identity: identity, cap: place.hotCopy,
+                    keep: one.hotCopyKeep,
+                    lastUsed: used, counts: counts, redundant: { before.reduce(into: Set<Int>()) { $0.formUnion($1.keys) } })
                 earlier.append(idle)
                 if idle.held > 0 { out.append(idle) }
             }

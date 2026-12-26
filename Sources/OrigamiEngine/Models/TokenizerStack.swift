@@ -766,10 +766,6 @@ public final class TokenizerStack: Sendable {
         return .string(try dumps(value, 0))
     }
 
-    /// Where this turn's reply begins (the last `<|im_start|>`, the generation prompt's): the next turn
-    /// of the chat re-renders everything before it.
-    public func turnStart(_ ids: [Int]) -> Int? { imStart.flatMap { ids.lastIndex(of: $0) } }
-
     /// Startup probe of the chat template: does thinking off change the prompt, and does a follow-up
     /// turn (thinking off) extend the previous prompt plus its reply?
     public func templateCheck() -> (thinkingSwitch: Bool, followUpExtends: Bool)? {

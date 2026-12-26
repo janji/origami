@@ -22,7 +22,7 @@ private enum KeepAliveAssociation { nonisolated(unsafe) static var key: UInt8 = 
 /// is changed.
 public final class RequestGPUKeepAlive {
     /// `original` polls up to 200,000 iterations per command; `shortRegisterAttention` 1,024, the bound used with
-    /// register QSA decode, which cannot share the long poll (GenerationDriver refuses that pairing).
+    /// register QSA decode, which cannot share the long poll.
     public enum Policy: String, Codable, Sendable {
         case original, shortRegisterAttention
         public var pollIterations: Int { self == .original ? 200_000 : 1_024 }

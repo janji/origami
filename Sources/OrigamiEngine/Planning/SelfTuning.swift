@@ -17,7 +17,6 @@ public struct TuneOverrides: Sendable, Equatable {
     public var qwenPrefillScope: Int?
     public var familyPrefillSlices: Int?
     /// Local diagnostic only: target verifier cost without loading a drafter.
-    public var qwenPairProbe: Bool?
     public init(
         gpuKeepAlive: Bool? = nil, familyPrefetch: Bool? = nil, familyPrefetchDepth: Int? = nil, familySpin: Bool? = nil,
         qwenPrefillScope: Int? = nil, familyPrefillSlices: Int? = nil, familyShortReadAhead: Bool? = nil
@@ -33,7 +32,7 @@ public struct TuneOverrides: Sendable, Equatable {
     public static let keys = [
         "gpu_keepalive", "family_prefetch", "family_prefetch_depth", "family_spin",
         "qwen_prefill_scope", "family_prefill_slices",
-        "qwen_pair_probe", "family_short_read_ahead",
+        "family_short_read_ahead",
     ]
     /// Removed switches: accepted with any value and ignored, so a request that still names one keeps working.
     public static let retiredKeys = [
@@ -64,7 +63,6 @@ public struct TuneOverrides: Sendable, Equatable {
         familyPrefetch = try flag("family_prefetch")
         familySpin = try flag("family_spin")
         familyShortReadAhead = try flag("family_short_read_ahead")
-        qwenPairProbe = try flag("qwen_pair_probe")
         if let value = object["family_prefetch_depth"] {
             if value as? String == "all" {
                 familyPrefetchDepth = -1
@@ -97,7 +95,6 @@ public struct TuneOverrides: Sendable, Equatable {
         if let familyShortReadAhead { object["family_short_read_ahead"] = familyShortReadAhead }
         if let qwenPrefillScope { object["qwen_prefill_scope"] = qwenPrefillScope }
         if let familyPrefillSlices { object["family_prefill_slices"] = familyPrefillSlices }
-        if let qwenPairProbe { object["qwen_pair_probe"] = qwenPairProbe }
         return object
     }
 }
