@@ -1036,7 +1036,7 @@ needs W1i)
   `OrigamiPlan.swift`, then the same two-day comparison.
 - **Expected,** for automatic users at +1 GB: Qwen 2–4%, the Coder about 7%, the 1214 1–2.5%. Nothing for this Mac
   while its limit is hand-set.
-- **State:** running from 2026-12-18 08:12: production (3.4.0) serves the 1214 in automatic mode (the owner allowed it for less than two days); the poll is `~/origami-335-kit/tools/memory_poll.py`, writing to `~/origami-335-kit/w19/`. Compare against the explicit 25 GB days once there is enough traffic.
+- **State:** running from 2026-12-18 08:12: production (3.4.0) serves the 1214 in automatic mode (the owner allowed it for less than two days); the poll is `~/origami-335-kit/tools/memory_poll.py`, writing to `~/origami-335-kit/w19/`. Compare against the explicit 25 GB days once there is enough traffic. Used on 2026-12-26 for 3.6.0.2: automatic mode follows free memory (`MemoryGovernorPolicy.automatic`), replayed on the poll's eight days (13.6 → 19.5 GB held). The floor itself was not lowered: free memory sat at 2.5–3.5 GB for about half of the loaded time with macOS warning in under 1% of it, so 1 GB less is the next thing to try, after a few days on the new rules.
 
 **W20 · The release steps** (~1 h after the last build)
 

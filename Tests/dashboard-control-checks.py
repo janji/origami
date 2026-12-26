@@ -1090,14 +1090,14 @@ with tempfile.TemporaryDirectory(prefix='origami-drive-') as temporary:
             log.close()
             detach()
 
-# Slowed by: a stub model whose status says (in a server's own fields) memory started at a learned budget, its drive reads slowly and the hot copy is being built;
+# Slowed by: a stub model whose status says (in a server's own fields) memory started small, its drive reads slowly and the hot copy is being built;
 # the front turns that into `slowed_by` (with this Mac's largest apps), in /v1/status, /health and the dashboard, and
 # `origami status` prints each with its fix, the costliest first.
 SLOW = WORKER.replace("{'status': 'ready', 'queue': {'busy': False, 'queued': 0}}", """{'status': 'ready', 'queue': {'busy': False, 'queued': 0},
     'memory': {'available_bytes': 10121428992, 'budget_bytes': 14679362304, 'budget_mode': 'automatic', 'cap_bytes': 24051816858, 'floor_bytes': 4294967296,
-        'footprint_bytes': 11620984456, 'last_cut': None, 'recovery_target_bytes': 24051816858, 'learned_start_bytes': 14679362304, 'reserved_bytes': 12565218464, 'start_bytes': 17589764720,
+        'footprint_bytes': 11620984456, 'last_cut': None, 'recovery_target_bytes': 24051816858, 'reserved_bytes': 12565218464, 'start_bytes': 17589764720,
         'target_bytes': 24051816858, 'temporarily_reduced': True},
-    'memory_learned': {'applied': True, 'bytes': 14679362304, 'cap_bytes': 24051816858, 'days': 12.28, 'minimum_bytes': 15679362304, 'regrowths': 292, 'trims': 129,
+    'memory_learned': {'bytes': 14679362304, 'cap_bytes': 24051816858, 'days': 12.28, 'minimum_bytes': 15679362304, 'regrowths': 292, 'trims': 129,
         'in_force': 'memory: automatic; this Mac has changed since the memory limit was measured (cut on 3 days since): run `origami tune --memory`',
         'limit_advice': {'applied': False, 'limit_bytes': None, 'measured': '2026-11-16T23:29:01Z', 'stale': 'cut on 3 days since', 'suggested_bytes': 25500000000, 'text': 'Chosen: 25.5GB'}},
     'experts_from': {'sources': [
@@ -1132,10 +1132,10 @@ with tempfile.TemporaryDirectory(prefix='origami-slowed-') as temporary:
         check(ids == ['memory_low', 'model_drive_slow', 'hot_copy_building'] and all(item.get('since') for item in status['slowed_by']),
               'the status lists memory, the slow drive and the hot copy, costliest first, each with since: ' + repr(status.get('slowed_by')))
         memory = status['slowed_by'][0]
-        check(memory['text'] == "Memory: Origami holds itself to 14.7 GB of the 24.1 GB it may use: it started at what this Mac usually had free over the last 12 days and grows as memory frees"
-              and memory['fix'].startswith('Other apps hold ') and 'grows by up to 2 GB a step' in memory['fix'] and len(status.get('memory_holders') or []) >= 1
+        check(memory['text'] == "Memory: Origami holds itself to 14.7 GB of the 24.1 GB it may use: it started small because little memory was free"
+              and memory['fix'].startswith('Other apps hold ') and 'about 10 s after it is free' in memory['fix'] and len(status.get('memory_holders') or []) >= 1
               and isinstance(status.get('mac_now', {}).get('low_power'), bool),
-              'memory started at a learned budget says it grows as memory frees and names the apps that hold the most; the status keeps memory_holders and mac_now: ' + repr(memory))
+              'memory that started small says it grows as memory frees and names the apps that hold the most; the status keeps memory_holders and mac_now: ' + repr(memory))
         check([item['id'] for item in get('health').get('slowed_by', [])] == [item['id'] for item in status['slowed_by']]
               and [item['id'] for item in get('v1/dashboard').get('slowed_by', [])] == [item['id'] for item in status['slowed_by']],
               '/health and the dashboard carry the same list')

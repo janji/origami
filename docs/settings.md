@@ -142,15 +142,12 @@ The dashboard's **Setup** tab shows these as dials, with this Mac's memory answe
 ### Memory
 
 Origami sizes itself from the memory that is free when it starts, leaves room for your other apps, and gives memory
-back when macOS runs short: it shrinks its expert cache instead of letting the Mac swap, and grows again when memory
-frees up, one step every few minutes once the squeeze has gone. Without `memory_limit` it also learns from two
-weeks of this Mac's memory use where to start (the dashboard's Setup shows "Starts at … learned from this Mac's
-memory use", `memory.learned_start_bytes` in `/v1/status`): a start, not a ceiling. Once memory has stayed free for
-a minute (no pressure, no fresh swap, and the step leaves macOS its share and 1 GB), the budget grows past it by at
-most 2 GB or half the way to the ceiling, whichever is smaller, another minute later the next step, up to what
-Origami may use (`memory.target_bytes`). A cut within 10 minutes of such a step doubles the next wait (up to four
-minutes); an hour without a cut restores the minute. Cuts are recorded as always, so the learned start stays honest.
-**Forget the learned start** on Setup's Memory limit line, `origami tune --memory` and `memory_limit` change where it starts.
+back when macOS runs short: it shrinks its expert cache instead of letting the Mac swap. Without `memory_limit` it follows
+your other apps both ways: it starts with all the memory that is free but what macOS needs (an eighth of the Mac's memory,
+at least 3 GB), gives back what another app takes, and takes it again in one step about 10 seconds after that app frees it.
+If memory it just took is asked back within two minutes, it stays at the lower level for five minutes before it tries again.
+The model, its experts and the conversation (GLM, DeepSeek and Mistral 5) are wired, so macOS does not compress or swap them.
+With a `memory_limit` it aims for that limit and climbs back to it more slowly after a cut.
 
 Without `memory_limit`, a limit measured by `origami tune --memory`
 ([dashboard.md](dashboard.md#the-fastest-memory-limit)) for this model and context on this Mac is used

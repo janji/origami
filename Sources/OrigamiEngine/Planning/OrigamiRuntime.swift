@@ -82,7 +82,7 @@ public enum OrigamiRuntime {
         allowFast: Bool, promptCacheRoot: URL, version: String, routingFile: URL? = nil,
         mtpWeights: URL? = nil, promptCacheEntries: Int = PromptCache.defaultEntries, gpuKeepAlive: Bool? = nil,
         qwenPrefillScope: Int? = nil,
-        memoryHistory: MemoryHistory? = nil, learnsMemory: Bool = false, keepsMemory: Bool = false, memoryStart: UInt64? = nil,
+        memoryHistory: MemoryHistory? = nil, keepsMemory: Bool = false, memoryStart: UInt64? = nil,
         stage: @escaping @Sendable (String?) -> Void = { _ in }, log: @escaping @Sendable (String) -> Void
     ) async throws -> Loaded {
         let initialSwapouts = swapoutBytes()
@@ -193,7 +193,7 @@ public enum OrigamiRuntime {
         backend.log = log
         let governor = MemoryGovernor(
             ledger: ledger, memory: plan.memory, trim: { backend.trimToMemoryBudget() }, log: log,
-            history: memoryHistory, learns: learnsMemory, keeps: keepsMemory, initialSwapouts: initialSwapouts, settles: 120,
+            history: memoryHistory, keeps: keepsMemory, initialSwapouts: initialSwapouts, settles: 120,
             start: memoryStart, grow: { backend.growToMemoryBudget() })
         governor.start()
         try backend.prepareReadiness()

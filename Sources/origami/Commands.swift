@@ -559,7 +559,7 @@ enum Commands {
             }
             report["tuning"] = tuning.report
             report["memory_learned"] = history.summary(
-                cap: loaded.plan.memory.cap, minimum: loaded.plan.memory.minimum, applied: memoryLimit == nil,
+                cap: loaded.plan.memory.cap, minimum: loaded.plan.memory.minimum,
                 advice: measuredMemory ?? loaded.governor.limitAdvice
             ).merging([
                 // As a memory_limit (`tune --memory` tries it), not the owners' budget the governor keeps.
@@ -665,7 +665,7 @@ enum Commands {
                     version: version, routingFile: settings.routingFile(model),
                     mtpWeights: settings.mtpWeights, promptCacheEntries: settings.promptCacheEntries,
                     gpuKeepAlive: settings.gpuKeepAlive,
-                    memoryHistory: history, learnsMemory: memoryLimit == nil, keepsMemory: settings.memoryLimit == nil,
+                    memoryHistory: history, keepsMemory: settings.memoryLimit == nil,
                     memoryStart: memoryStart, stage: { deferred.stage = $0 }, log: log)
                 // Names this build in its saved prompts' folder, as the family engines' do: `origami cache` and the
                 // storage map tell this build's folder from another build's by it (`SavedPrompts.whyUnreadable`).
@@ -974,21 +974,8 @@ enum Commands {
         backend.keepAliveSetting = settings.gpuKeepAlive
         backend.keepAlive =
             backend.keepAliveSetting != false ? try RequestGPUKeepAlive(ledger: ledger) : try? RequestGPUKeepAlive(ledger: ledger)
-        // Automatic mode only: the budget this Mac's memory use taught (`MemoryHistory`); the pool starts there. A limit
-        // (memory_limit or measured) always starts at itself.
-        let learnsMemory = memoryLimit == nil
         let measured = settings.memoryLimit == nil && memoryLimit != nil
         let leastBytes = (model as? FamilyRunner)?.minimumLimit ?? 0
-        if let runner = model as? FamilyRunner, learnsMemory,
-            let learned = history.budget(cap: min(ceiling, ledger.maximumUsableBytes), minimum: leastBytes, ceiling: ceiling),
-            learned + 250_000_000 < ledger.usableBytes
-        {
-            event(
-                "Memory: starting at \(OrigamiPlan.gigabytes(learned)) instead of \(OrigamiPlan.gigabytes(ledger.usableBytes)), learned from this Mac's memory use."
-            )
-            ledger.setUsable(learned)
-            runner.fitExperts()
-        }
         // A measured limit under the automatic ceiling: the pool starts there (`Tuning.memoryStart`), before the warm-up.
         if let runner = model as? FamilyRunner, let memoryStart, memoryStart + 250_000_000 < ledger.usableBytes {
             ledger.setUsable(memoryStart)
@@ -1057,8 +1044,8 @@ enum Commands {
                 memory: OrigamiMemory(
                     cap: ceiling, start: ledger.usableBytes, floor: ledger.availableFloorBytes,
                     minimum: leastBytes),
-                trim: { backend.trimExperts() }, log: log, history: history, learns: learnsMemory,
-                keeps: settings.memoryLimit == nil, initialSwapouts: initialSwapouts, settles: 120, start: memoryStart)
+                trim: { backend.trimExperts() }, log: log, history: history, keeps: settings.memoryLimit == nil,
+                initialSwapouts: initialSwapouts, settles: 120, start: memoryStart)
         }
         governor?.start()
         var http = LocalHTTPConfiguration()
@@ -1107,7 +1094,7 @@ enum Commands {
             report["memory_admission"] = memoryAdmissionReport(memory)
             report["tuning"] = tuning.report
             report["memory_learned"] = history.summary(
-                cap: ceiling, minimum: leastBytes, applied: learnsMemory, advice: measuredMemory ?? governor?.limitAdvice
+                cap: ceiling, minimum: leastBytes, advice: measuredMemory ?? governor?.limitAdvice
             ).merging([
                 "in_force": Tuning.memoryLine(settings, advice: measuredMemory, automatic: automatic),
                 "auto_measure": Tuning.autoMeasureLine(settings) ?? NSNull(),
@@ -1289,14 +1276,12 @@ enum Commands {
     // MARK: status
 
     /// A cut in either mode for `/v1/status`'s `memory`: `temporarily_reduced` when the budget is below what the governor
-    /// climbs back to (`recovery_target_bytes`: the learned budget in automatic mode, else the cap), and the last cut's
+    /// climbs back to (`recovery_target_bytes`), and the last cut's
     /// reason and time (`last_cut`).
     static func cutReport(_ governor: MemoryGovernor?, usable: UInt64?) -> [String: Any] {
         guard let governor, let usable else { return [:] }
         return [
             "recovery_target_bytes": governor.target, "temporarily_reduced": usable < governor.target,
-            // Automatic mode: where the budget started, learned from this Mac's memory use (it grows past it as memory frees).
-            "learned_start_bytes": governor.learned.map { $0 as Any } ?? NSNull(),
             "last_cut": governor.lastCut.map { ["reason": $0.reason, "at": ISO8601DateFormatter().string(from: $0.at)] } ?? NSNull(),
         ]
     }
@@ -1423,7 +1408,7 @@ enum Commands {
         // The loaded model's own line when a server answers (it may not be the configured model).
         let auto = (live["memory_learned"] as? [String: Any])?["auto_measure"] as? String ?? Tuning.autoMeasureLine(settings)
         let learned = history.summary(
-            cap: .max, minimum: 0, applied: Tuning.memoryLimit(settings, advice: measured) == nil,
+            cap: .max, minimum: 0,
             advice: measured ?? settings.memoryLimit.flatMap { history.limitAdvice(limit: $0, cap: $0, minimum: 0) }
         ).merging(["in_force": line, "auto_measure": auto ?? NSNull()]) { $1 }
         report["memory_learned"] = learned

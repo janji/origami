@@ -767,26 +767,20 @@ check(tuneLine({ key: "tune-key" }) === "Incomplete · settings unchanged"
   && element("st-note").textContent === "Two measurements per mode are needed.", "the tuning panel keeps the incomplete outcome and reason");
 run("dashboard = savedTuneDashboard; revision = savedTuneRevision;");
 const learned = (m) => { run(`showLearned(${JSON.stringify({ memory_learned: m })})`); return element("ml-text").textContent; };
-check(learned({ bytes: null, days: 0, trims: 0, applied: false }) === "" || element("ml").hidden, "nothing recorded yet: no line");
-learned({ bytes: null, days: 0.125, trims: 2, applied: false });
+check(learned({ bytes: null, days: 0, trims: 0 }) === "" || element("ml").hidden, "nothing recorded yet: no line");
+learned({ bytes: null, days: 0.125, trims: 2 });
 check(element("ml").hidden, "unused learned memory does not crowd the dashboard");
-learned({ bytes: 21474836480, days: 2.5, trims: 205, applied: false });
-check(element("ml").hidden, "an explicit memory limit hides the unused learned budget");
-// Setup's Memory limit line says who decided the limit as Health > Memory does, and the learned start as a start.
+// Setup's Memory limit line says who decided the limit as Health > Memory does.
 const memStates = JSON.parse(readFileSync(new URL("Fixtures/status/memory-states.json", import.meta.url), "utf8")), keptDashboard = run("JSON.stringify(dashboard)");
 const setupLine = (name) => {
   const st = memStates.find((x) => x.state.startsWith(name));
   run("dashboard = { ...(dashboard || {}), saved_settings: " + JSON.stringify(st.saved_settings) + " }; showLearned(" + JSON.stringify(st.status) + ")");
   return element("ml").hidden ? null : element("ml-text").textContent;
 };
-check(setupLine("automatic, started at the learned start") === "Memory limit: Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then). Origami starts at 14.7 GB, what this Mac usually had free over the last 12 days, and grows while memory stays free."
-  && !element("ml-reset").hidden && element("ml-reset").textContent !== "Reset", "Setup: automatic, a stale measurement, and the learned start as a start, with the button that forgets it");
-check(setupLine("the measured limit") === "Memory limit: Automatic uses the 22.6 GB Origami measured on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back."
-  && element("ml-reset").hidden, "Setup: the measured limit says what measured means");
+check(setupLine("automatic, started small") === "Memory limit: Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then).", "Setup: automatic, a stale measurement");
+check(setupLine("the measured limit") === "Memory limit: Automatic uses the 22.6 GB Origami measured on 22 Nov by itself while the Mac was idle. It is the most memory this Mac kept for Origami without macOS taking any back.", "Setup: the measured limit says what measured means");
 check(setupLine("your limit, which this Mac does not keep") === "Memory limit: You set this limit yourself.", "Setup: your own limit");
 run("dashboard = " + keptDashboard);
-routes["v1/memory/learned"] = { reset: true }; await fire("ml-reset"); await settle();
-check(sent.some((r) => r.path === "v1/memory/learned" && r.method === "POST") && /^Forgotten/.test(element("ml-text").textContent), "Forget the learned start forgets it");
 // The page itself: Storage and folders is one closed section; the drive buttons the card replaced are gone.
 const html = readFileSync(process.argv[2], "utf8");
 // A quality comparison's time limit starts at 8 min (the memory search sets its own); the memory search is the first choice.
@@ -981,9 +975,9 @@ const health = element("health").innerHTML;
   check(/Origami uses 17\.8 GB/.test(mem) && /free 5\.8 GB/.test(mem) && /other apps and macOS 10\.8 GB/.test(mem) && /May still grow by 2\.5 GB within its budget of 20\.2 GB/.test(mem)
     && /3\.8 GB of its 24\.1 GB limit held back: macOS took memory back 3 h ago because free memory had run low/.test(mem) && !/may still grow by 6/.test(mem),
     "the memory flow splits the old 'may still grow by' into growth within the budget, what is held back and why, and what the Mac has free" + (/held back/.test(mem) ? "" : ": " + mem));
-  delete c7.memory.last_cut; c7.memory.learned_start_bytes = 20e9;
+  delete c7.memory.last_cut;
   run("showNow(" + JSON.stringify(c7) + ")");
-  check(/held back: Origami started at what this Mac usually had free/.test(element("flow-mem").innerHTML), "held back after a learned start says so");
+  check(/held back: little memory was free/.test(element("flow-mem").innerHTML), "held back without a cut says so");
 }
 run("showNow(" + JSON.stringify(nowStatus) + ")");
 run('live({ status: "loading", model: "first", loading: { seconds: 42, line: "reading the dense weights" } })');

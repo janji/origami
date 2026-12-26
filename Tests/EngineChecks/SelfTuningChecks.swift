@@ -117,9 +117,9 @@ func memoryBudgetLearnedFromHistory() throws {
     try require(reread.budget(cap: 24 * gb, minimum: 0, now: now) == 18 * gb, "written and read back")
     try require(
         MemoryHistory(file: file, identity: "Mac15,1 64").budget(cap: 24 * gb, minimum: 0, now: now) == nil, "another Mac starts over")
-    let summary = reread.summary(cap: 24 * gb, minimum: 0, applied: true)
+    let summary = reread.summary(cap: 24 * gb, minimum: 0)
     try require(
-        summary["trims"] as? Int == 7 && summary["applied"] as? Bool == true && (summary["days"] as? Double ?? 0) > 0, "summary \(summary)")
+        summary["trims"] as? Int == 7 && (summary["days"] as? Double ?? 0) > 0, "summary \(summary)")
     reread.reset()
     try require(!FileManager.default.fileExists(atPath: file.path) && reread.budget(cap: 24 * gb, minimum: 0, now: now) == nil, "reset")
 }

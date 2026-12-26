@@ -193,7 +193,8 @@ llama-swap, API keys and other devices on your network: [integration.md](integra
 
 ## Memory
 
-Memory is automatic: with no `memory_limit` set, Origami sizes itself to this Mac and leaves room for your other apps.
+Memory is automatic: with no `memory_limit` set, Origami uses what your other apps leave, gives back what they take, and
+takes it again about 10 seconds after they free it.
 
 - **Measured.** `origami tune --memory` (or **Measure the best limit** on the dashboard) reloads the running model at a few
   limits and suggests the highest one macOS kept without cuts or swap: about 4 minutes for Qwen, 6 for GLM, 10 for
@@ -202,9 +203,8 @@ Memory is automatic: with no `memory_limit` set, Origami sizes itself to this Ma
   once a day).
 - **A cut.** When macOS runs short of memory, Origami shrinks its expert cache instead of letting the Mac swap. Replies
   slow down but stay the same. The dashboard's memory line says "macOS took memory back … because …" and that it grows back by itself.
-- **Recovery.** Once memory is free again, the budget climbs back by half the gap (at least 1 GB) every 40 s, up to
-  the limit. Past where it learned to start (two weeks of this Mac's memory use) it keeps growing while memory stays
-  free: up to 2 GB a step, a minute apart. A limit cut on three different days gets a suggestion of the level this Mac kept.
+- **Recovery.** Under a limit of yours, or a measured one, the budget climbs back by half the gap (at least 1 GB) every
+  40 s once memory is free again. A limit cut on three different days gets a suggestion of the level this Mac kept.
 
 `origami config set memory_limit 24GB` sets your own ceiling. Details: [settings.md](settings.md#memory).
 

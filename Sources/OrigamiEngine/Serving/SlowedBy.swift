@@ -53,8 +53,7 @@ public enum SlowedBy {
             [
                 "memory.budget_bytes", "memory.cap_bytes", "memory.target_bytes", "memory.recovery_target_bytes", "memory.budget_mode",
                 "memory.last_cut",
-                "memory.last_cut.reason", "memory.last_cut.at", "memory_learned.applied", "memory_learned.bytes",
-                "memory_learned.days", "memory_holders[].name", "memory_holders[].bytes",
+                "memory.last_cut.reason", "memory.last_cut.at", "memory_holders[].name", "memory_holders[].bytes",
             ], memoryLow
         ),
         (
@@ -139,10 +138,8 @@ public enum SlowedBy {
         return (number(m["recovery_target_bytes"]) ?? may) - budget >= 1e9 && budget < 0.85 * may
     }
 
-    /// The budget short (`memoryShort`), in one of three cases (`MemoryGovernor`): cut below what it
-    /// climbs back to (`last_cut`, `recovery_target_bytes`), which it regains by itself; started at the budget learned
-    /// from this Mac's memory use (`memory_learned`; automatic mode), which it grows past by itself as memory frees; or
-    /// started small because little memory was free, which it grows out of too.
+    /// The budget short (`memoryShort`), in one of two cases (`MemoryGovernor`): cut below what it climbs back to
+    /// (`last_cut`, `recovery_target_bytes`), or started small because little memory was free; it grows out of both by itself.
     static func memoryLow(_ s: [String: Any]) -> Found? {
         guard memoryShort(s), let m = s["memory"] as? [String: Any], let budget = number(m["budget_bytes"]),
             let may = number(m["target_bytes"])
@@ -156,7 +153,6 @@ public enum SlowedBy {
         let have = "Memory: Origami holds itself to \(size(budget)) of the \(size(number(m["cap_bytes"]) ?? may)) it may use"
         let back = number(m["recovery_target_bytes"]) ?? may
         let cut = m["last_cut"] as? [String: Any]
-        let learned = s["memory_learned"] as? [String: Any]
         let explicit = m["budget_mode"] as? String == "explicit"
         let toLimit =
             "it climbs back to your limit by itself, half the remaining way every 20 s while macOS is not short of memory; no reload needed"
@@ -165,26 +161,16 @@ public enum SlowedBy {
             let grows =
                 back + 2.5e8 < may
                 ? "it grows back to \(size(back)) by itself as memory frees, then tries more, about 1 GB an hour; no reload needed"
-                : explicit ? toLimit : "it grows back by itself as memory stays free, a step every 20 to 60 s; no reload needed"
+                : explicit ? toLimit : "it takes the memory back by itself, about 10 s after it is free; no reload needed"
             return (
                 have + ": macOS took memory back" + ((cut["reason"] as? String).map { " because " + SlowReason.cutWhy($0) } ?? ""),
                 apps + "Quit what you do not need: " + grows + ".", cut["at"] as? String
             )
         }
-        // Started at the budget learned from this Mac's memory use, at or past it: it grows past it by itself as memory
-        // stays free (`MemoryGovernorPolicy.pastLearned`: a minute quiet before each step of up to 2 GB).
-        if learned?["applied"] as? Bool == true, let bytes = number(learned?["bytes"]), bytes + 1e9 <= may, budget + 2.5e8 >= bytes {
-            let days = Int((number(learned?["days"]) ?? 0).rounded())
-            return (
-                have + ": it started at what this Mac usually had free over the last \(days) days and grows as memory frees",
-                apps + "Quitting them helps: once memory stays free for a minute it grows by up to 2 GB a step, a minute or more apart;"
-                    + " no reload needed.", nil
-            )
-        }
         return (
             have + ": it started small because " + (explicit ? "macOS reported memory pressure" : "little memory was free"),
             apps + "Quit what you do not need: "
-                + (explicit ? toLimit : "it grows into free memory by itself about 20 s later; no reload needed") + ".", nil
+                + (explicit ? toLimit : "it takes free memory by itself, about 10 s after it is free; no reload needed") + ".", nil
         )
     }
 

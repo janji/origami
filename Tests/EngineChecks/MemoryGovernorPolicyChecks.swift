@@ -13,7 +13,7 @@ func memoryExplicitTargetPolicy() throws {
     for time in [0.0, 2, 19.99, 20, 20.25, 40] {
         let decision = policy.step(
             now: time, available: 0, reserved: 24 * gb, usable: cap,
-            swapouts: 0, pressure: .normal, learned: 10 * gb)
+            swapouts: 0, pressure: .normal)
         if time == 20 || time == 40 {
             try memoryPolicyRequire(
                 decision?.target == cap && decision?.reason == .growthRetry,
@@ -29,7 +29,7 @@ func memoryExplicitTargetPolicy() throws {
     try memoryPolicyRequire(
         policy.step(
             now: 110, available: 0, reserved: usable, usable: usable,
-            swapouts: 0, pressure: .normal, learned: 10 * gb) == nil, "Recovery skipped quiet interval")
+            swapouts: 0, pressure: .normal) == nil, "Recovery skipped quiet interval")
     try memoryPolicyRequire(
         policy.step(
             now: 129.9, available: 0, reserved: usable, usable: usable,
@@ -203,27 +203,18 @@ func memorySwapRecoveryPolicy() throws {
 func memoryAutomaticAndLedgerPolicy() throws {
     let gb: UInt64 = 1_000_000_000
     var automatic = MemoryGovernorPolicy(mode: .automatic, cap: 26 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
-    let low = automatic.step(now: 0, available: 3 * gb, reserved: 24 * gb, usable: 26 * gb, swapouts: 0, pressure: .normal)
-    try memoryPolicyRequire(low?.target == 22_750_000_000 && low?.reason == .available, "Automatic lost its headroom policy")
-    // One 3 MB increment with memory free cuts nothing; a second within the window is a burst and does.
+    let low = automatic.step(now: 0, available: gb, reserved: 24 * gb, usable: 26 * gb, swapouts: 0, pressure: .normal)
+    try memoryPolicyRequire(low?.target == 21 * gb && low?.reason == .available, "Automatic lost its headroom policy")
+    // Other apps' pages going out while memory is free cost nothing; without that they cost what is short.
     var blip = MemoryGovernorPolicy(mode: .automatic, cap: 26 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
     _ = blip.step(now: 0, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 0, pressure: .normal)
     let one = blip.step(now: 1, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 3 << 20, pressure: .normal)
     let two = blip.step(now: 2, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 6 << 20, pressure: .normal)
     try memoryPolicyRequire(
-        one?.reason != .swap && two?.reason == .swap,
-        "Automatic swap: \(String(describing: one)) then \(String(describing: two))")
-    var learned = MemoryGovernorPolicy(mode: .automatic, cap: 26 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
-    _ = learned.step(now: 0, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb, swapouts: 0, pressure: .normal, learned: 22 * gb)
+        one == nil && two == nil, "Automatic swap with memory free: \(String(describing: one)) then \(String(describing: two))")
+    let short = blip.step(now: 20, available: 2 * gb, reserved: 20 * gb, usable: 20 * gb, swapouts: 500_000_000, pressure: .normal)
     try memoryPolicyRequire(
-        learned.step(
-            now: 20, available: 10 * gb, reserved: 18 * gb, usable: 20 * gb,
-            swapouts: 0, pressure: .normal, learned: 22 * gb)?.target == 22 * gb,
-        "Automatic recovery ignored learned allowance")
-    try memoryPolicyRequire(
-        learned.step(
-            now: 40, available: 5 * gb, reserved: 22 * gb, usable: 22 * gb,
-            swapouts: 0, pressure: .normal) == nil, "Automatic recovery spent its free-memory cushion")
+        short?.reason == .swap && short.map { $0.target == 18 * gb - $0.freshSwap } == true, "Automatic swap: \(String(describing: short))")
     try memoryPolicyRequire(
         MemoryGovernorPolicy.fit(reserved: .max, available: 1, floor: 4, slack: 1) == .max - 5
             && MemoryGovernorPolicy.fit(reserved: 1, available: 1, floor: 3) == 0, "Fit arithmetic overflowed or underflowed")
@@ -323,7 +314,7 @@ func memoryHardFootprintPolicy() throws {
 
 /// An explicit limit is the ceiling: after a swap-forced cut, regrowth stops at the level that held, probes half way
 /// to the limit after 40 s quiet with free memory to spare (floor + 2 GB), and backs off again on fresh swap.
-/// Without a cut it still reaches the full limit; automatic mode holds and probes the same way; history seeds the start.
+/// Without a cut it still reaches the full limit.
 func memoryExplicitHeldLevelPolicy() throws {
     let gb: UInt64 = 1_000_000_000
     let cap = 30 * gb
@@ -388,46 +379,6 @@ func memoryExplicitHeldLevelPolicy() throws {
     _ = plain.quiet(from: 0, until: 120, above: cap - 1)
     try memoryPolicyRequire(plain.usable == cap, "Explicit mode without a cut did not reach its limit: \(plain.usable)")
 
-    // (4) Automatic mode holds too. Another app takes memory: the budget drops to what free memory fits, and stays
-    // there while the app runs (no bounce on brief quiet). Once the app has gone for good it comes back one step per
-    // 40 s quiet, slower again after a reversal, and never above the cap.
-    var automatic = Host(
-        policy: MemoryGovernorPolicy(mode: .automatic, cap: cap, floor: 4 * gb, minimum: 8 * gb, swapouts: 0), usable: 24 * gb)
-    _ = automatic.step(0, available: 10 * gb)
-    let squeezed = automatic.step(1, available: 2 * gb)
-    try memoryPolicyRequire(
-        squeezed?.reason == .available && squeezed?.target == 21_750_000_000,
-        "Automatic did not drop for another app: \(String(describing: squeezed))")
-    // The app keeps its memory: what the cut freed is free, nothing more.
-    for time in stride(from: 2.0, through: 300, by: 1) { _ = automatic.step(time, available: 4_250_000_000) }
-    try memoryPolicyRequire(
-        automatic.usable == 21_750_000_000, "Automatic bounced while the other app held its memory: \(automatic.usable)")
-    // The app quits: plenty is free, but regrowth waits 40 s quiet at the held level, then takes one step (20 s later).
-    var time = 301.0
-    while time < 340, automatic.usable == 21_750_000_000 {
-        _ = automatic.step(time, available: 12 * gb)
-        time += 1
-    }
-    try memoryPolicyRequire(automatic.usable == 21_750_000_000, "Automatic regrew at once after the pressure went: \(automatic.usable)")
-    while time < 380, automatic.usable == 21_750_000_000 {
-        _ = automatic.step(time, available: 12 * gb)
-        time += 1
-    }
-    // Half the 8.25 GB gap to the cap: 25.875 GB (free memory, 12 GB, holds that with 1 GB above the 4 GB floor).
-    try memoryPolicyRequire(automatic.usable == 25_875_000_000, "Automatic did not probe one step up: \(automatic.usable)")
-    // A warning right after that probe cuts and slows the next one; quiet probes then climb to the cap and stop there.
-    let backAgain = time + 5
-    try memoryPolicyRequire(
-        automatic.step(backAgain, available: 12 * gb, pressure: .warning)?.target == 24_875_000_000, "A warning after a probe was not cut")
-    try memoryPolicyRequire(
-        automatic.quiet(from: backAgain + 1, until: backAgain + 150, above: 24_875_000_000, available: 12 * gb) == nil,
-        "A warning after a probe did not slow the next probe")
-    _ = automatic.quiet(from: backAgain + 151, until: backAgain + 5_000, above: cap - 1, available: 40 * gb)
-    // Automatic keeps its 0.5 GB hysteresis: within it of the cap is back.
-    try memoryPolicyRequire(automatic.usable + gb / 2 >= cap, "Automatic never came back to the cap: \(automatic.usable)")
-    for time in stride(from: backAgain + 5_001, through: backAgain + 6_000, by: 1) { _ = automatic.step(time, available: 40 * gb) }
-    try memoryPolicyRequire(automatic.usable <= cap, "Automatic passed its cap: \(automatic.usable)")
-
     // (5) History never lowers a limit's start; it only sets the level its advice suggests (`limitAdvice`).
     let now = Date()
     func cuts(under limit: UInt64?) -> [MemoryHistory.Trim] {
@@ -472,7 +423,7 @@ func memoryExplicitHeldLevelPolicy() throws {
     let old = folder.appendingPathComponent("old.json")
     try Data(#"{"identity":"fixture","buckets":[],"trims":[{"t":1,"to":2}]}"#.utf8).write(to: old)
     try memoryPolicyRequire(
-        MemoryHistory(file: old, identity: "fixture").summary(cap: 29 * gb, minimum: 0, applied: false)["trims"] as? Int == 1,
+        MemoryHistory(file: old, identity: "fixture").summary(cap: 29 * gb, minimum: 0)["trims"] as? Int == 1,
         "A history file without ceilings did not load")
     let ledger = try MemoryLedger(ceiling: 30 * gb, transientMargin: gb, availableFloor: 4 * gb, budgetMode: .explicit)
     let lines = HeldCheckLines()
@@ -583,31 +534,37 @@ func memoryKeptLevelCapsRegrowth() throws {
     try memoryPolicyRequire(back == 23 * gb && waiting == 22 * gb, "After a squeeze: \(back) with a kept level, \(waiting) without")
 }
 
-/// Time below target counts against `target`: automatic mode at a learned budget below the cap, with no cut, has no
-/// deficit; after a cut it grows by (target - budget) per second.
-func memoryDeficitAgainstLearnedTarget() throws {
+/// What a request reports as cut memory: automatic mode under its cap with no cut has no deficit; after a cut it grows by
+/// what was cut per second until the budget is back.
+func memoryDeficitCountsCuts() throws {
     let gb: UInt64 = 1_000_000_000
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("origami-deficit-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: folder) }
-    let history = MemoryHistory(file: folder.appendingPathComponent("memory-history.json"), identity: "fixture")
-    let now = Date()
-    for bucket in 0...6 { history.observe(fit: 22 * gb, now: now.addingTimeInterval(-Double(6 - bucket) * MemoryHistory.bucketSeconds)) }
     let ledger = try MemoryLedger(ceiling: 30 * gb, transientMargin: gb, availableFloor: 4 * gb, budgetMode: .automatic)
     let governor = MemoryGovernor(
-        ledger: ledger, memory: OrigamiMemory(cap: 29 * gb, start: 29 * gb, floor: 4 * gb, minimum: 8 * gb),
-        trim: { 0 }, log: { _ in }, history: history, learns: true, initialSwapouts: 0)
-    try memoryPolicyRequire(
-        governor.learned == 22 * gb && governor.target == 29 * gb,
-        "No learned start below the cap, or the cap is not the target: \(governor.target)")
+        ledger: ledger, memory: OrigamiMemory(cap: 29 * gb, start: 22 * gb, floor: 4 * gb, minimum: 8 * gb),
+        trim: { 0 }, log: { _ in }, initialSwapouts: 0)
+    var policy = MemoryGovernorPolicy(mode: .automatic, cap: 29 * gb, floor: 4 * gb, minimum: 8 * gb, swapouts: 0)
+    /// A check with the caches full and `free` memory left, carried out.
+    func check(at now: TimeInterval, free: UInt64) {
+        let usable = ledger.usableBytes
+        if let change = policy.step(now: now, available: free, reserved: usable, usable: usable, swapouts: 0, pressure: .normal) {
+            governor.apply(change, usable: usable, available: free, footprint: 0, reserved: usable)
+        }
+    }
     let uptime = ProcessInfo.processInfo.systemUptime
     ledger.setUsable(22 * gb)
     governor.markDeficit(now: uptime - 20)
     try memoryPolicyRequire(
-        governor.budgetDeficitGBSeconds() == 0, "At its learned target the budget counted a deficit: \(governor.budgetDeficitGBSeconds())")
-    ledger.setUsable(20 * gb)
+        governor.target == 29 * gb && governor.budgetDeficitGBSeconds() == 0,
+        "Under the cap with no cut the budget counted a deficit: \(governor.budgetDeficitGBSeconds())")
+    check(at: 0, free: gb)  // 3 GB short: down to 19 GB
     governor.markDeficit(now: uptime - 10)
     let deficit = governor.budgetDeficitGBSeconds()
-    try memoryPolicyRequire(deficit >= 20 && deficit < 21, "A 2 GB cut for about 10 s counted \(deficit) GB-seconds")
+    try memoryPolicyRequire(deficit >= 30 && deficit < 31, "A 3 GB cut for about 10 s counted \(deficit) GB-seconds")
+    for now in [20.0, 30] { check(at: now, free: 9 * gb) }  // back up to 23 GB
+    governor.markDeficit(now: uptime)
+    let after = governor.budgetDeficitGBSeconds()
+    try memoryPolicyRequire(
+        ledger.usableBytes == 23 * gb && after >= 30 && after < 31, "The deficit went on after the budget was back: \(after)")
 }
 
 private final class HeldCheckLines: @unchecked Sendable {
@@ -764,16 +721,6 @@ func memoryHeldLevelQuietRecovery() throws {
         try memoryPolicyRequire(measured.usable <= 21_700_000_000, "Passed the measured limit: \(measured.usable)")
     }
     try memoryPolicyRequire(measured.usable == 21_700_000_000, "Measured limit: no climb back: \(measured.usable)")
-    // Plain automatic mode shares the rule when free memory fits more than the held level.
-    var automatic = host(.automatic)
-    _ = automatic.step(0, available: 12 * gb)
-    _ = automatic.step(1, available: 12 * gb, under: 2 * gb, pressure: .warning)
-    let held = automatic.usable
-    for time in stride(from: 2.0, through: 120, by: 1) { _ = automatic.step(time, available: 12 * gb, under: 2 * gb) }
-    try memoryPolicyRequire(
-        held == 22 * gb && automatic.rises.count == 2 && automatic.rises[1].time - automatic.rises[0].time == 40,
-        "Automatic: \(held) \(automatic.rises.map { "\(Int($0.time)) s \(Double($0.to) / 1e9)" })")
-
     // (7) From 14.7 GB back to a 24 GB limit with free memory to spare: five quiet intervals of 40 s (19.35, 21.675,
     // 22.84, 23.84, 24 GB), the first 40 s after the cut; it was nine 1 GB steps. Free memory 1 byte under the floor + 2 GB
     // stops it; a new cut during the climb starts it over from the new level.

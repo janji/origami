@@ -4,6 +4,21 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.6.0.2 (2026-12-26)
+
+Replies at temperature 0 are unchanged. The family engines' arithmetic digest changed (a file it covers was edited): GLM's,
+DeepSeek's and Mistral 5's saved prompts are read again once; Qwen's are kept.
+
+- **Automatic memory takes what is free, and takes it back at once.** Without a `memory_limit`, Origami now starts with all
+  the memory your other apps leave (but what macOS needs), gives back what another app takes and no more, and has it again
+  about 10 seconds after it is free. Before, it started at a level learned from two weeks of use and, after a cut, grew by
+  about 1 GB an hour. Replayed on eight days of a 32 GB Mac's recorded memory, it holds 19.5 GB on average instead of 13.6.
+  It cuts more often (4.6 times an hour instead of about once), a few seconds of reading an hour. If memory it just took is
+  asked back, it stays lower for five minutes. "Forget the learned start" is gone from the dashboard.
+- **A `memory_limit` or a measured limit behaves as before.**
+- **The conversation stays in memory** with GLM, DeepSeek and Mistral 5: it is wired like the model, so macOS no longer
+  compresses parts of a long one. Qwen's is unchanged.
+
 ## 3.6.0.1 (2026-12-26)
 
 Replies at temperature 0 are unchanged, but the arithmetic digests changed (files they cover were edited): every model's

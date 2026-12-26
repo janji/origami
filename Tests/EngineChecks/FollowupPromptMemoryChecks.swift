@@ -109,7 +109,7 @@ private struct FollowupMemoryHost {
     mutating func step(_ time: TimeInterval, swap: UInt64 = 0, pressure: MemoryPressureLevel = .normal) -> MemoryGovernorPolicy.Decision? {
         let result = policy.step(
             now: time, available: available, reserved: usable, usable: usable,
-            swapouts: swap, pressure: pressure, learned: Self.gb)
+            swapouts: swap, pressure: pressure)
         if let result { usable = result.target }
         return result
     }

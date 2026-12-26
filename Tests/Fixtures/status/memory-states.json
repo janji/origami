@@ -20,7 +20,6 @@
     "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": "memory: measured automatically while idle: 22.6 GB",
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -81,7 +80,6 @@
     "temporarily_reduced": true
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": "memory: measured automatically while idle: 25.4 GB",
     "bytes": 14679362304,
     "cap_bytes": 25400000000,
@@ -139,7 +137,6 @@
     "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": "memory: measured automatically while idle: 11.6 GB",
     "bytes": 14679362304,
     "cap_bytes": 24051816858,
@@ -200,7 +197,6 @@
     "temporarily_reduced": true
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": null,
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -241,7 +237,7 @@
   }
  },
  {
-  "state": "automatic, started at the learned start and growing, measurement stale",
+  "state": "automatic, started small: little memory was free",
   "status": {
    "memory": {
     "available_bytes": 5840519168,
@@ -255,11 +251,9 @@
     "reserved_bytes": 15860526304,
     "start_bytes": 21600000000,
     "target_bytes": 24051816858,
-    "temporarily_reduced": true,
-    "learned_start_bytes": 14679362304
+    "temporarily_reduced": true
    },
    "memory_learned": {
-    "applied": true,
     "auto_measure": "memory: not measured yet: a request came within 30 minutes since 2:31",
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -292,7 +286,7 @@
   "words": {
    "mark": "warn",
    "title": "Origami uses 11.6 GB. It may use up to 24.1 GB but holds itself to 14.7 GB for now.",
-   "text": "Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then). Origami started at 14.7 GB, what this Mac usually had free over the last 12 days. It grows by itself while memory stays free.",
+   "text": "Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then). Little memory was free when the model loaded, so Origami started lower. It grows by itself while memory stays free.",
    "buttons": [
     "Measure again",
     "Stop measuring by itself",
@@ -321,7 +315,6 @@
     "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": null,
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -377,7 +370,6 @@
     "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": null,
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -438,7 +430,6 @@
     "temporarily_reduced": true
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": null,
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -495,7 +486,6 @@
     "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "auto_measure": "memory: measuring automatically while idle; a request stops it",
     "bytes": 14679362304,
     "cap_bytes": 22600000000,
@@ -550,11 +540,9 @@
     "reserved_bytes": 15860526304,
     "start_bytes": 21600000000,
     "target_bytes": 24051816858,
-    "temporarily_reduced": false,
-    "learned_start_bytes": null
+    "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "bytes": null,
     "days": 0.2,
     "trims": 0,
@@ -603,11 +591,9 @@
     "reserved_bytes": 15860526304,
     "start_bytes": 21600000000,
     "target_bytes": 24051816858,
-    "temporarily_reduced": true,
-    "learned_start_bytes": null
+    "temporarily_reduced": true
    },
    "memory_learned": {
-    "applied": false,
     "bytes": null,
     "days": 0.2,
     "trims": 0,
@@ -656,11 +642,9 @@
     "reserved_bytes": 15860526304,
     "start_bytes": 21600000000,
     "target_bytes": 24051816858,
-    "temporarily_reduced": false,
-    "learned_start_bytes": null
+    "temporarily_reduced": false
    },
    "memory_learned": {
-    "applied": false,
     "bytes": null,
     "days": 0.2,
     "trims": 0,
@@ -718,7 +702,6 @@
     "temporarily_reduced": true
    },
    "memory_learned": {
-    "applied": false,
     "bytes": null,
     "days": 0.2,
     "trims": 0,

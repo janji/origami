@@ -1110,13 +1110,21 @@ package class FamilyRunner: @unchecked Sendable {
         return buffer
     }
 
-    /// A zeroed f32 buffer that lives with the conversation (not reused).
+    /// A zeroed f32 buffer that lives with the conversation (not reused). A large one is wired as the weights are
+    /// (`wiredBuffer`): every token reads it, and gigabytes of a long conversation compressed by macOS would come back a page
+    /// at a time. Its length stays exact, as saved states take it, so a last partial page is not wired; a wire that fails
+    /// leaves it usable, and macOS unwires the pages when it is freed.
     func zeros(_ count: Int) throws -> MTLBuffer {
         try weights.startupAdmission?.reserve(bytes: UInt64(max(16, count * 4)))
         guard let buffer = weights.device.makeBuffer(length: max(16, count * 4), options: .storageModeShared) else {
             throw EngineError("Out of memory for the conversation state", code: "insufficient_memory")
         }
         memset(buffer.contents(), 0, buffer.length)
+        if buffer.length >= 1 << 20 {
+            let page = Int(getpagesize())
+            var pages: UInt64 = 0
+            _ = origami_wire_pages(buffer.contents(), buffer.length / page * page, page, &pages)
+        }
         return buffer
     }
 

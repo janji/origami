@@ -54,7 +54,7 @@ extension Tuning {
         let learned = status["memory_learned"] as? [String: Any] ?? [:]
         let held =
             ((learned["limit_advice"] as? [String: Any])?["suggested_bytes"] as? NSNumber)?.uint64Value
-            ?? (learned["applied"] as? Bool == true ? (learned["bytes"] as? NSNumber)?.uint64Value : nil)
+            ?? (settings.memoryLimit == nil ? (learned["bytes"] as? NSNumber)?.uint64Value : nil)
         let host = try OrigamiHost.current()
         let automatic = OrigamiPlan.automaticMemory(host: host)
         let ceiling = max(automatic, OrigamiPlan.memoryCeiling(host: host))

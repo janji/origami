@@ -4,7 +4,7 @@ import Synchronization
 
 /// Keeps Origami a good neighbour. It watches the Mac's free memory and macOS memory-pressure
 /// events and fresh swap. An explicit limit stays the target until those real pressure
-/// signals or a hard physical-ceiling overrun require relief; automatic also follows estimated headroom.
+/// signals or a hard physical-ceiling overrun require relief; automatic follows what the other apps leave, both ways.
 /// After pressure clears the cache recovers (Qwen: its trimmed slabs return mid-reply).
 public final class MemoryGovernor: @unchecked Sendable {
     private let ledger: MemoryLedger
@@ -30,11 +30,11 @@ public final class MemoryGovernor: @unchecked Sendable {
     /// Boundary pokes arrive up to hundreds of times a second while the host is short: at most one check per 0.25 s.
     private var lastPoke = Date.distantPast
     private let gb: UInt64 = 1_000_000_000
-    /// This Mac's memory over time (`MemoryHistory`): each check and trim is recorded. `learns`: its learned budget
-    /// caps the start and every regrowth (false when the user's memory_limit sets the budget).
-    private let history: MemoryHistory?, learns: Bool
-    /// The level this Mac kept lately (`MemoryHistory.kept`) caps the start and every regrowth: true unless the user's
-    /// own memory_limit sets the budget (that one always starts at itself).
+    /// This Mac's memory over time (`MemoryHistory`): each check and trim is recorded, for `limitAdvice`, `kept` and
+    /// `origami tune --memory`.
+    private let history: MemoryHistory?
+    /// The level this Mac kept lately (`MemoryHistory.kept`) caps the start and every regrowth of a measured limit: not of the
+    /// user's own memory_limit (that one always starts at itself), nor of automatic mode, which follows what is free now.
     private let keeps: Bool
     /// The budget's ceiling: the cap, within the ledger's hard limit.
     private let budgetCap: UInt64
@@ -47,9 +47,8 @@ public final class MemoryGovernor: @unchecked Sendable {
         let value = lowestCutTo.load(ordering: .relaxed)
         return value == .max ? nil : value
     }
-    /// What the budget climbs to now: the cap, in either mode (in automatic mode past a learned start too, more carefully:
-    /// `MemoryGovernorPolicy.pastLearned`), or the level this Mac kept lately while that is lower (`kept`). A budget
-    /// below it is temporarily reduced.
+    /// What the budget climbs to now: the cap, or under a measured limit the level this Mac kept lately while that is lower
+    /// (`kept`). A budget below it is temporarily reduced.
     /// From a measured start (`startLevel`) the budget rests there, or where free memory has let it grow since.
     public var target: UInt64 {
         let top = min(budgetCap, kept ?? budgetCap)
@@ -60,16 +59,22 @@ public final class MemoryGovernor: @unchecked Sendable {
     private let startLevel: UInt64?
     /// The level macOS left Origami lately, or nil: no recent cut, or the user's memory_limit sets the budget.
     /// Nor from a measured start: growth past a held level waits for free memory there, so the kept level only lifts it.
-    public var kept: UInt64? { keeps && startLevel == nil ? history?.kept(cap: budgetCap, ceiling: memory.cap) : nil }
+    public var kept: UInt64? {
+        keeps && startLevel == nil && ledger.budgetMode == .explicit ? history?.kept(cap: budgetCap, ceiling: memory.cap) : nil
+    }
     /// Under the user's memory_limit: the level its last cuts left, rising about 1 GB an hour, which the budget climbs
     /// back to once the squeeze is over without waiting for memory to spare (`MemoryGovernorPolicy.step`).
     private var regain: UInt64? { keeps && startLevel == nil ? nil : history?.kept(cap: budgetCap, ceiling: memory.cap) }
-    /// What a cut is counted against (`budgetDeficitGBSeconds`, a request's "memory was cut"): the learned start in
-    /// automatic mode when there is one, else what the budget climbs to; a budget still growing past its learned start
-    /// was not cut.
-    private var deficitLevel: UInt64 { learned.map { min($0, target) } ?? target }
+    /// What a cut is counted against (`budgetDeficitGBSeconds`, a request's "memory was cut"): what the budget climbs to; in
+    /// automatic mode the budget its cuts began at, until it is back there (`apply`): under the cap otherwise is no cut.
+    private var deficitLevel: UInt64 {
+        guard ledger.budgetMode == .automatic else { return target }
+        return cutLock.withLock { cutFrom } ?? ledger.usableBytes
+    }
     private let cutLock = NSLock()
     private var lastCutSaid: (reason: String, at: Date)?
+    /// Automatic mode: the budget before the cuts it has not made up for yet.
+    private var cutFrom: UInt64?
     /// The last cut's reason and time, or nil (none since load), for `/v1/status`.
     public var lastCut: (reason: String, at: Date)? { cutLock.withLock { lastCutSaid } }
 
@@ -102,7 +107,7 @@ public final class MemoryGovernor: @unchecked Sendable {
     private let remembersFrom: TimeInterval
     public init(
         ledger: MemoryLedger, memory: OrigamiMemory, trim: @escaping @Sendable () -> UInt64,
-        log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, learns: Bool = false, keeps: Bool = false,
+        log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, keeps: Bool = false,
         initialSwapouts: UInt64? = nil, settles: TimeInterval = 0, start: UInt64? = nil,
         grow: @escaping @Sendable () -> Void = {}
     ) {
@@ -112,14 +117,13 @@ public final class MemoryGovernor: @unchecked Sendable {
         self.trim = trim
         self.log = log
         self.history = history
-        self.learns = learns
         self.keeps = keeps
         self.grow = grow
         let cap = min(memory.cap, ledger.maximumUsableBytes)
         budgetCap = cap
         startLevel = start.flatMap { $0 < cap ? $0 : nil }
-        // A limit (memory_limit or measured) always starts at itself: earlier cuts only make advice (`limitAdvice`) or
-        // a measured limit stale, so one evening of pressure does not slow the next two weeks.
+        // Every mode starts at what it may have now: earlier cuts only make advice (`limitAdvice`) or a measured limit
+        // stale, so one evening of pressure does not slow the next two weeks.
         policy = MemoryGovernorPolicy(
             mode: ledger.budgetMode, cap: cap,
             floor: memory.floor, minimum: memory.minimum, swapouts: initialSwapouts ?? swapoutBytes(),
@@ -129,22 +133,7 @@ public final class MemoryGovernor: @unchecked Sendable {
     public var limitAdvice: [String: Any]? {
         ledger.budgetMode == .explicit ? history?.limitAdvice(limit: memory.cap, cap: budgetCap, minimum: memory.minimum) : nil
     }
-    /// The learned budget in force, or nil.
-    public var learned: UInt64? {
-        learns && ledger.budgetMode == .automatic
-            ? history?.budget(cap: min(memory.cap, ledger.maximumUsableBytes), minimum: memory.minimum, ceiling: memory.cap) : nil
-    }
-
     public func start() {
-        if let start = learned, start + gb / 4 < ledger.usableBytes {
-            let from = ledger.usableBytes
-            ledger.setUsable(start)
-            ledger.recordCacheReliefRequest(targetBytes: start)
-            _ = trim()
-            log(
-                "memory: starting at \(OrigamiPlan.gigabytes(start)) instead of \(OrigamiPlan.gigabytes(from)), learned from this Mac's memory use (`memory_limit` sets it instead)"
-            )
-        }
         if let start = startLevel, start + gb / 4 < ledger.usableBytes {
             ledger.setUsable(start)
             ledger.recordCacheReliefRequest(targetBytes: start)
@@ -223,8 +212,7 @@ public final class MemoryGovernor: @unchecked Sendable {
         history?.observe(fit: MemoryGovernorPolicy.fit(reserved: reserved, available: available, floor: memory.floor))
         let change = policy.step(
             now: ProcessInfo.processInfo.systemUptime, available: available, reserved: reserved,
-            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, learned: learned, kept: kept,
-            regain: regain)
+            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, kept: kept, regain: regain)
         ledger.setOptionalGrowthAllowed(!policy.optionalGrowthInhibited)
         ledger.setOptionalReadsAllowed(!policy.optionalReadsPaused)
         guard let change else {
@@ -245,12 +233,15 @@ public final class MemoryGovernor: @unchecked Sendable {
         apply(change, usable: usable, available: available, footprint: footprint, reserved: reserved)
     }
 
-    /// A policy decision carried out: the budget set, a cut recorded in the history (the learned start learns from it,
-    /// also after growth past it) and trimmed, a growth handed to the engine; each logged.
+    /// A policy decision carried out: the budget set, a cut recorded in the history and trimmed, a growth handed to the
+    /// engine; each logged.
     package func apply(
         _ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64, reserved: UInt64? = nil
     ) {
         ledger.setUsable(change.target)
+        cutLock.withLock {
+            if change.target < usable { cutFrom = max(cutFrom ?? 0, usable) } else if change.target >= cutFrom ?? 0 { cutFrom = nil }
+        }
         if change.target < usable {
             // A cut while the load settles (`settles`: the cache filling beside the first prompt) is the load's own
             // squeeze, not the level this Mac keeps; nor is one that takes nothing (`reserved` at or under the new
@@ -286,8 +277,7 @@ public final class MemoryGovernor: @unchecked Sendable {
                     ? startLevel.map { change.target > $0 } == true
                         ? "memory has stayed free; growing past the measured start"
                         : "memory pressure is clear; recovering toward the requested limit"
-                    : learned.map { change.target > $0 } == true
-                        ? "memory has stayed free; growing past the learned start" : "memory is free again",
+                    : "memory is free",
                 from: usable, to: change.target)
         }
     }

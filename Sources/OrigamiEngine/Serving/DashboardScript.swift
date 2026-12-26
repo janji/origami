@@ -606,9 +606,8 @@ enum DashboardScript {
           w.lines.push(w.who);
           const cutAgo = m.last_cut ? (Date.now() - new Date(m.last_cut.at).getTime()) / 1000 : Infinity;
           if (lower && m.last_cut) w.lines.push("macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + ". Origami grows back by itself once memory is free again.");
-          else if (lower && m.learned_start_bytes && !explicit) w.lines.push("Origami started at " + gb(m.learned_start_bytes) + ", what this Mac usually had free over the last " + Math.max(1, Math.round(ml.days || 0)) + " days. It grows by itself while memory stays free.");
           else if (lower) w.lines.push(explicit ? "macOS was short of memory when the model loaded, so Origami started lower. It grows back to your limit by itself." : "Little memory was free when the model loaded, so Origami started lower. It grows by itself while memory stays free.");
-          else if (keeps && !startsAt) w.lines.push("Other apps are using memory, so Origami keeps to " + gb(m.budget_bytes) + " for now" + (m.last_cut ? " (macOS took memory back " + ago(m.last_cut.at) + ")" : "") + ". It tries more by itself, about 1 GB an hour.");
+          else if (keeps && !startsAt) w.lines.push("Other apps are using memory, so Origami keeps to " + gb(m.budget_bytes) + " for now" + (m.last_cut ? " (macOS took memory back " + ago(m.last_cut.at) + ")" : "") + (explicit ? ". It tries more by itself, about 1 GB an hour." : ". It takes more by itself as soon as memory is free."));
           else if (cutAgo < 3600) w.lines.push("macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + ". Origami has grown back since.");
           if (a && !testing) {
             if (!measuredKind && sugg && yours) {
@@ -630,16 +629,12 @@ enum DashboardScript {
           if (lower || w.use) w.mark = "warn";
           return w;
         }
-        // Setup's Memory limit line: who decided the limit, and the start Origami learned from this Mac's memory use with
-        // the button that forgets it (`memory_learned`).
+        // Setup's Memory limit line: who decided the limit.
         function showLearned(s) {
           const m = s.memory_learned, advice = m && m.limit_advice;
-          $("ml").hidden = !(m && m.in_force) && !advice && (!m || !m.days || !m.applied);
+          $("ml").hidden = !(m && m.in_force) && !advice;
           if ($("ml").hidden) return;
-          const start = !m.days || !m.applied ? "" : m.bytes == null ? "Origami is still learning how much memory this Mac usually has free."
-            : "Origami starts at " + gb(m.bytes) + ", what this Mac usually had free over the last " + Math.max(1, Math.round(m.days)) + " days, and grows while memory stays free.";
-          $("ml-text").textContent = ["Memory limit: " + memoryWords(s).who, start].filter(Boolean).join(" ");
-          $("ml-reset").hidden = !(m.days && m.applied);
+          $("ml-text").textContent = "Memory limit: " + memoryWords(s).who;
         }
         let tuneBy = null;
         // What a moved dial does to speed here, as a step from much slower (-3) to much faster (+3), judged from this Mac's
@@ -778,7 +773,6 @@ enum DashboardScript {
           hold($("reset"), !changed() || starting || !!applying, false, !changed() ? "Nothing changed" : "");
           hold($("measure"), measuring || !serving, measuring, liveState === "stopped" ? "The model is stopped: Start it first" : "The model is not ready");
           hold($("st-go"), running() || !!jobPost || !serving || !front, jobFor("tune") && tuneBy === "st-go");
-          hold($("ml-reset"), !!applying, applying === "ml-reset");
           hold($("notice-retry"), !!applying || reloading || liveState === "stopping", by("notice-retry"));
           // Stop and unload, Start once stopped, Try again after a failed start: it turns while the model unloads or loads
           // again (by this page or another).
@@ -1775,7 +1769,7 @@ enum DashboardScript {
           const m = ready && s.memory, ram = ready && s.mac && s.mac.memory_bytes, use = m ? m.footprint_bytes || 0 : 0, free = m ? Math.max(0, Math.min(ram - use, m.available_bytes || 0)) : 0;
           const budget = m ? m.budget_bytes || m.cap_bytes : 0, grow = Math.max(0, budget - use), held = m ? Math.max(0, m.cap_bytes - Math.max(budget, use)) : 0;
           const heldWhy = !m ? "" : m.last_cut ? "macOS took memory back " + ago(m.last_cut.at) + " because " + cutWhy(m.last_cut.reason) + "; it returns once memory is free again"
-            : m.learned_start_bytes ? "Origami started at what this Mac usually had free and grows while memory stays free" : "little memory was free; it returns while memory stays free";
+            : "little memory was free; it returns while memory stays free";
           // Two marks stand on the bar: how far Origami may grow now (dashed), and its limit.
           const at = (bytes, kind, said) => '<i data-t="' + kind + '" style="left:' + share(bytes, ram) + '" title="' + esc(said) + '"></i>';
           const memNote = '<div class="why"><details class="more"><summary>Room to grow</summary><p>May still grow by <b>' + gb(grow) + "</b> within its budget of " + gb(budget) + "</p>" +
@@ -2412,13 +2406,6 @@ enum DashboardScript {
           const mode = $("st-mode").value || "memory";
           if (mode === "memory" && !(await ask(MEMORY_ASK, "Find the limit"))) return;
           tuneBy = "st-go"; $("st-note").textContent = ""; startJob({ kind: "tune", mode, minutes: +$("st-budget").value || undefined, quality_floor: $("st-floor").value || undefined }, $("st-go"), $("st-note"));
-        });
-        $("ml-reset").addEventListener("click", async () => {
-          applying = "ml-reset"; gate();
-          let ok = false;
-          try { const r = await post("v1/memory/learned", {}); ok = r.ok; $("ml-text").textContent = ok ? "Forgotten: Origami learns this Mac's memory use again." : "Not reset."; }
-          catch (error) { $("ml-text").textContent = "Could not reach Origami."; }
-          finally { applying = null; failed($("ml-reset"), !ok); gate(); }
         });
         $("add-browse").addEventListener("click", async () => {
           const chosen = await browse("Choose a model: a .gguf file or a model folder", { models: true });

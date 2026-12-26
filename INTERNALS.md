@@ -2848,16 +2848,14 @@ free memory now, so repeated checks do not compound:
 
 If the target is at least 0.25 GB below the budget and the governor is not settling (8 s after a shrink, 2 s while
 swap is fresh, never on a critical event), it lowers the budget and calls the runtime's trim, which resizes the expert
-cache to `max(528 slots, allocated − (reserved − usable))` and releases (and unwires) cold slabs at once. When the
-budget that would leave 1 GB above the floor has stayed at least 0.5 GB above the current one for 20 s with no fresh
-swap, it raises the budget in one step to that value (at most the cap). An explicit `memory_limit` is the cap and the
+cache to `max(528 slots, allocated − (reserved − usable))` and releases (and unwires) cold slabs at once. Automatic mode
+has rules of its own, below. An explicit `memory_limit` is the cap and the
 start; after a cut, the cut's target is the level that held, and that 20 s regrowth stops there (a cut that takes
 nothing, its target at or above what is reserved because the model has just loaded, holds no level and stays out of
 the history: the budget returns to the limit once the pressure is over). Under the user's own limit the held level
 lifts to the level its cuts left (`MemoryHistory.kept`, `regain`) after 40 s of calm with half the floor free.
-Automatic mode holds the same way. After 40 s with no
-pressure, fresh swap or overrun, while free memory is at least the floor + 2 GB (automatic: and fits more than the
-level), the governor raises that level by half its gap to the ceiling, at least 1 GB and at most the free memory above
+After 40 s with no
+pressure, fresh swap or overrun, while free memory is at least the floor + 2 GB, the governor raises that level by half its gap to the ceiling, at least 1 GB and at most the free memory above
 the floor + 1 GB (`MemoryGovernorPolicy.raised`), full or not (caches refill slowly), and again every 40 s while that
 lasts, up to the ceiling (14.7 → 24 GB: five raises, 200 s; it was nine, 360 s); a new cut starts it over from its
 own level; fresh pressure
@@ -2865,7 +2863,7 @@ within 40 s of a growth doubles the waits (`recoveryBackoff`, at most twice), an
 before the next raise. A level the Mac cannot hold stays down: each raise is cut again, and short free memory stops them.
 
 Two ledger flags gate optional work. `optionalGrowthAllowed` (new slabs: cache growth, the family pools,
-startup preparation) closes on any distress and reopens after 20 s quiet (×2 per backoff step).
+startup preparation) closes on any distress and reopens after 20 s quiet (×2 per backoff step; automatic: 10 s).
 `optionalReadsAllowed` (Qwen prompt read-ahead; the family engines' guesses and read-ahead only fill existing slots and
 do not read it) closes only while pressure is live:
 an elevated level, a swap relief, a hard-ceiling overrun or (automatic) short free memory at this check, or a cut still
@@ -2877,25 +2875,27 @@ show what pressure still refused. It logs at most one line per 10 s; a change
 held back by that limit is never lost: it merges with the next change in the same direction ("budget 24.1 GB -> 17.1 GB
 in 2 steps"), prints at once before a change in the other direction, and otherwise prints at the first check 10 s on.
 
-**The learned budget.** Each check also feeds `MemoryHistory` (`<data_dir>/memory-history.json`, per Mac model and
-memory size): the least `reserved + free − floor` per 10 minutes, and every trim's target. A budget just after a
-regrowth overstates what fits (reserved bytes not yet resident), so the 10-minute minima and the trims, taken when the
-cache is full, are what count: with six buckets or more the learned budget is the 10th percentile of the minima of the
-last 14 days and, with three trims or more, at most the 20th percentile of their targets, at least the minimum to run
-and only when 0.25 GB or more under the cap. Unless `memory_limit` is set it is the start (Qwen: the governor's first
-trim; the family engines: the pool before its warm-up) and caps the regrowth after a cut below it; it is not a
-ceiling. At or past it, with nothing below it left to regain, `MemoryGovernorPolicy.pastLearned` grows the budget
-toward the cap (`target`, and `recovery_target_bytes`) more carefully than below it: 60 s with no pressure, fresh swap
-or overrun and with free memory that keeps the floor + 1 GB after the step, then a step of at most 2 GB or half the
-gap to the cap (at least 0.5 GB or the rest of the gap), the next after another 60 s (14.7 → 24 GB: seven steps,
-about seven minutes). A cut within 600 s of such a step doubles that wait (`pastBackoff`, at most four times), and
-3,600 s without a cut restore it. The history is the worst tenth of two weeks, not now, so growing past it when memory
-is really free is right; the cuts that follow are recorded as before (`MemoryGovernor.apply`), so the learned start
-stays honest. The deficit a request reports ("memory was cut by …") still counts against the learned start, so a
-budget growing past it was not cut; `memory.learned_start_bytes` gives the start. The user's `memory_limit`
+**Automatic mode** (`MemoryGovernorPolicy.automatic`) follows what the other apps leave: `reserved + free − floor`, which does
+not move when Origami's own memory does. *Down*, to that figure, when free memory stays more than 1 GB (`dip`) under the
+floor for 4 s, at once under half the floor, or when macOS warns or fresh swap appears; so a cut is as large as what the
+others took. A warning with the floor still free costs 1 GB after 4 s (critical: 3 GB at once), and no such cut follows
+another before that one has left the caches (30 s at most). *Up*, after 10 s without any of these, to all of it but 1 GB
+in one step, by the least room seen in those 10 s. The history has no say in it; only the brake does: a cut within 120 s of
+a growth keeps the budget at that cut's level for 5 minutes (10, then 20 when it happens again; an hour without a cut
+forgets it). Until 3.6.0.2 the start was learned from two weeks of memory use and growth after a cut was held to 1 GB an
+hour. Both rules replayed on eight days of one 32 GB Mac's memory (a sample every 1.6 s, 68 h with a model loaded, other
+apps as recorded): 13.6 GB held on average before, 19.5 GB now, 11.0 and 18.9 GB in a load's first five minutes; about one
+squeeze an hour before, 4.6 now, each cheap (about 15 GB an hour read again); free memory under 3 GB for 0.9% of the time.
+Check: `memory_automatic_follows_free_memory`. A request reports "memory was cut by …" against the budget the cuts began
+at, until it is back there.
+
+**The memory history.** Each check also feeds `MemoryHistory` (`<data_dir>/memory-history.json`, per Mac model and
+memory size): the least `reserved + free − floor` per 10 minutes, and every trim's target. `origami tune --memory` tries the
+level it gives (the 10th percentile of the minima of the last 14 days and, with three trims or more, at most the 20th
+percentile of their targets), `limitAdvice` and `kept` below read the trims. The user's `memory_limit`
 always starts at itself: history never lowers it, so one evening of pressure (other jobs at once) cannot slow the
 next two weeks. Within a session it keeps its ceiling, the level that held after a cut and the 1 GB raises back up.
-A limit the user did not set (measured or automatic) also follows **the level this Mac kept lately**
+A measured limit also follows **the level this Mac kept lately**
 (`MemoryHistory.kept`, `MemoryGovernor.kept`): each squeeze (cuts within 60 s of each other) leaves the level half way
 between the budget it began at and the budget it ended at, which rises 1 GB an hour since, in 0.5 GB steps; the least
 of them caps the start of a load and every regrowth (`MemoryGovernorPolicy.step`'s `kept`), and is what
@@ -3960,7 +3960,7 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
   moving.json                    copies a move is writing beside their targets
   former-folders.json            folders settings named before, for the storage map and `uninstall`
   volumes.json                   each named folder's volume UUID, for `origami relink`
-  memory-history.json            the governor's 10-minute fits and trims (the learned memory budget), per Mac
+  memory-history.json            the governor's 10-minute fits and trims (`MemoryHistory`), per Mac
   presets.json                   the dashboard's presets: each name's settings as `config set` takes them (`Presets.keys`)
   store/                         the home store
   prompt-cache/                  the prompt cache unless context_dir is set (section 9)

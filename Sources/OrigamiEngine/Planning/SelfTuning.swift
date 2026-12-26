@@ -345,7 +345,7 @@ public final class MemoryHistory: @unchecked Sendable {
 
     /// For /v1/status and the dashboard: the learned budget (nil: none yet), the days it is learned from, the trims in them;
     /// and `limit_advice` (`limitAdvice`) when a memory_limit could not be held.
-    public func summary(cap: UInt64, minimum: UInt64, applied: Bool, advice: [String: Any]? = nil) -> [String: Any] {
+    public func summary(cap: UInt64, minimum: UInt64, advice: [String: Any]? = nil) -> [String: Any] {
         let learned = budget(cap: cap, minimum: minimum)
         return lock.withLock {
             let all = buckets + (open.map { [$0] } ?? [])
@@ -353,7 +353,7 @@ public final class MemoryHistory: @unchecked Sendable {
             return [
                 "bytes": learned.map { $0 as Any } ?? NSNull(), "days": days, "trims": trims.count,
                 "regrowths": all.reduce(0) { $0 + $1.grows },
-                "applied": applied && learned != nil, "cap_bytes": cap == .max ? NSNull() : cap as Any, "minimum_bytes": minimum,
+                "cap_bytes": cap == .max ? NSNull() : cap as Any, "minimum_bytes": minimum,
                 "limit_advice": advice ?? NSNull(),
             ]
         }

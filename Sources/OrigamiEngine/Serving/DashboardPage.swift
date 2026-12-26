@@ -11,7 +11,7 @@ import Foundation
 /// (and `v1/models` for Connect an app), `v1/models/found`, `v1/models/check`, `v1/fs` (its one folder browser), `v1/storage`
 /// (where Origami's files are), `v1/prompts/<id>` (a saved prompt's text), `v1/lan` (who can reach it) and `v1/jobs`, and writes
 /// `v1/config` then `v1/reload` (or `v1/restart` for access), `v1/fs/mkdir`, `v1/prompts` (rename, keep, delete, a system prompt edited into a new one),
-/// `v1/presets` (save, update, rename, delete or use a preset of the Setup settings), `v1/memory/learned` (forgets the learned memory budget), `v1/memory/wired` (saves the budget and raises its macOS ceiling)
+/// `v1/presets` (save, update, rename, delete or use a preset of the Setup settings), `v1/memory/learned` (forgets the memory cuts recorded on this Mac), `v1/memory/wired` (saves the budget and raises its macOS ceiling)
 /// and `v1/jobs` (preparing smaller experts, adding a model or a low-bit variant, moving or removing a stored item, tuning).
 public enum DashboardPage {
     /// The CSP `script-src` for the page's one inline script, by its SHA-256: a script injected into the page
@@ -165,7 +165,7 @@ public enum DashboardPage {
               <div class="effects" id="effects" hidden><p class="overall" id="overall"></p><div id="effect-rows"></div></div>
               <div class="mem hud" id="mem"><span class="label" id="mem-label">This Mac's memory</span><canvas id="memstrip" role="img" aria-label="This Mac's memory"></canvas><div class="keys" id="keys"></div>
                 <p class="fits" id="fits"></p>
-                <p class="basis" id="ml" hidden><span id="ml-text"></span> <button type="button" class="measure" id="ml-reset">Forget the learned start</button></p></div>
+                <p class="basis" id="ml" hidden><span id="ml-text"></span></p></div>
             </div>
           </section>
           <details class="block hud" id="selftune" hidden><summary><h2>Tune for this Mac</h2><span class="sum-hint" id="st-line"></span></summary>
