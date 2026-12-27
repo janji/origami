@@ -66,7 +66,16 @@ the same weights and a smaller table), a 30 GB hot copy, automatic memory (about
 | First word, a new 4,900-token document | 27 s (one run) |
 | First word, three follow-ups on that document | 1.2 to 1.4 s |
 
-The README's picture is from the same day, during a 500-token reply that ended at 12.2 tokens a second.
+Mistral 5 Nano (NemoChonk 95B, ISTA-DASLab's IQ3_S, 43 GB), the same day, a person's real session on 3.7.0 and 3.7.0.1: a 15 GB hot copy filling up,
+automatic memory, exact, thinking at high effort, one conversation of 27,000 to 33,000 tokens:
+
+| | Result |
+|---|---|
+| Writing, 10 replies of 27 to 632 tokens | 13.5 to 15.4 tokens a second, median 14.5 |
+| First word, five follow-ups with under 300 new tokens | 1.1 to 7.1 s, median 1.9 |
+| First word, the first message (27,081 tokens, nothing saved) | 131 s |
+
+The README's picture is from the Qwen test, during a 500-token reply that ended at 12.2 tokens a second.
 
 **GLM-5.3-Flash** has no recent result: on 28 November (3.2.1, Unsloth's UD-IQ3_XXS) it wrote 2.0 tokens a second and
 answered a 4,000-token prompt after 63 s, one run.

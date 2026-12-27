@@ -11,8 +11,8 @@
 **Run a 300 GB AI model on a 32 GB Mac.** Origami keeps the busy part of a model in memory and streams the rest from your SSD
 at the moment it is needed. You get models built for servers, private and free, on the Mac you already own.
 
-- **Fast enough to work with.** Qwen3.8-Flash-Next, a 110 GB model, writes up to 12 tokens a second on an M2 Pro Mac mini with 32 GB.
-  That is faster than most people read.
+- **Fast enough to work with.** On an M2 Pro Mac mini with 32 GB, Mistral 5 Nano writes up to 15 tokens a second, deep into a
+  30,000-token conversation, and Qwen3.8-Flash-Next, a 110 GB model, up to 12. Both are faster than most people read.
 - **Follow-ups start in about a second.** Origami remembers what it has read, even after a restart.
 - **Works with the apps you use.** Claude Code, Codex, Open WebUI and anything made for OpenAI, Anthropic or Ollama.
 - **The model's own answers.** By default Origami takes no shortcuts with the model you chose.
@@ -66,7 +66,7 @@ devices on your network and more: [Connecting apps](docs/integration.md).
 | Model | Choose it for | Download |
 |---|---|---|
 | **Qwen3.8-Flash-Next** | Everyday chat, coding and images. **Start here.** | 85 GB |
-| **Mistral 5 Nano** (NemoChonk 95B) | The smallest download, and about as quick as Qwen. Text and images. | 43 GB |
+| **Mistral 5 Nano** (NemoChonk 95B) | The fastest, and the smallest download. Text and images. [Add it with two commands](docs/models.md#mistral-5-nano-nemochonk-95b). | 43 GB |
 | **DeepSeek-V4.1-Flash** | The biggest that setup offers, for when the answer matters more than the wait. Text and images. | 224 GB |
 | **GLM-5.3-Flash** | A second opinion on hard questions, at its own pace. Text only. | 120 GB |
 
