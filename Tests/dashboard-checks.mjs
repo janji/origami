@@ -989,6 +989,9 @@ check(/data-b="differs"[^>]*><b>Low-bit experts<\/b> · replies differ from exac
   "a low-bit variant says its replies differ from exact, beside the model's name");
 check(/First word<\/dt><dd>12\.0/.test(element("figures").innerHTML) && /Prompt reused<\/dt><dd>25/.test(element("figures").innerHTML) && /reading the prompt 10\.0 s/.test(element("flow-time").innerHTML)
   && /from the hot copy 30%/.test(element("flow-reads").innerHTML) && /Origami uses <b>16\.0 GB<\/b>/.test(element("flow-mem").innerHTML) && !/Memory<\/span>/.test(element("health").innerHTML), "Now shows the first word, the reuse, and where time, reads and memory went");
+const readings = (rows) => { run("showNow(" + JSON.stringify({ ...nowStatus, requests: { ...nowStatus.requests, recent: rows.map(([prompt_tokens, cached_tokens, prefill_tps]) => ({ ...nowStatus.requests.recent[0], prompt_tokens, cached_tokens, prefill_tps })) } }) + ")"); return element("figures").innerHTML; };
+check(!/Prompt reading/.test(readings([[25, 0, 12], [9000, 8900, 40]])) && /Prompt reading<\/dt><dd>150</.test(readings([[5000, 0, 150], [25, 0, 12], [26, 0, 13], [24, 0, 11], [25, 0, 12], [22, 0, 12]])),
+  "the reading speed counts only prompts with 500 new tokens or more: a short one's wait is the start of the reply");
 run('showNow({ status: "stopped" })');
 check(element("health").innerHTML === "" && element("health-block").hidden && element("figures").innerHTML === "" && element("badges").innerHTML === "", "stopped, Now keeps none of the last model's numbers");
 // The measured limit is saved as its advice names it, after a confirm, then the model reloads.

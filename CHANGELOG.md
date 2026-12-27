@@ -4,6 +4,13 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.0.1 (2026-12-27)
+
+Replies are unchanged.
+
+- **The dashboard's prompt reading speed counts long prompts only** (500 new tokens or more). After a few short questions it showed about
+  12 tokens a second, which was the fixed start of a reply, not reading.
+
 ## 3.7.0 (2026-12-27)
 
 Qwen runs on another engine, so its replies at temperature 0 may change once. GLM's, DeepSeek's and Mistral 5's are unchanged. The

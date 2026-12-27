@@ -47,7 +47,7 @@ Where these come from:
 | Mistral 5 Nano (NemoChonk 95B) | LM Studio's MXFP4_MOE, nearly always with a hot copy | 3.5.0 to 3.5.3.1 | 19–24 December | 98 |
 | DeepSeek-V4.1-Flash-1214 | Unsloth's UD-IQ1_M, with a hot copy | 3.5.0 to 3.5.2.2 | 19–22 December | 402 |
 
-Qwen runs on another engine since 3.7.0, from whole GGUFs only: its figures on this page are the earlier engine's.
+Qwen runs on another engine since 3.7.0, from whole GGUFs only: its figures in the tables above are the earlier engine's.
 
 They are an agent's and a person's real requests, with other apps open. They vary for the reasons [below](#what-decides-it).
 
@@ -55,6 +55,18 @@ They are an agent's and a person's real requests, with other apps open. They var
 24 GB hot copy, 21 GB memory limit), 154 requests. A follow-up began after 1.8 s, a 5,000-token prompt after 27 s and a
 16,400-token one after 92 s; it wrote 10 to 11 tokens a second. Without a hot copy, two days before and in everyday use, the
 same build wrote about 3.
+
+**On 3.7.0**, 27 December 2026: Qwen3.8-Flash-Next (ISTA-DASLab's IQ3_S with a Q8_0 n-gram table, 110 GB; the build setup downloads has
+the same weights and a smaller table), a 30 GB hot copy, automatic memory (about 19 GB, other apps open), exact, thinking off:
+
+| | Result |
+|---|---|
+| Writing, 16 replies of 200 to 300 tokens | 7.8 to 12.1 tokens a second, median 10.6 |
+| First word, short questions and follow-ups | 1.0 to 1.6 s |
+| First word, a new 4,900-token document | 27 s (one run) |
+| First word, three follow-ups on that document | 1.2 to 1.4 s |
+
+The README's picture is from the same day, during a 500-token reply that ended at 12.2 tokens a second.
 
 **GLM-5.3-Flash** has no recent result: on 28 November (3.2.1, Unsloth's UD-IQ3_XXS) it wrote 2.0 tokens a second and
 answered a 4,000-token prompt after 63 s, one run.

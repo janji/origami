@@ -8,30 +8,18 @@
   </picture>
 </p>
 
-**Run AI models that are far bigger than your Mac's memory.** Origami keeps the busy part of a model in memory and reads
-the rest from the SSD as it is needed. A 224 GB model runs on a 32 GB Mac.
+**Run a 300 GB AI model on a 32 GB Mac.** Origami keeps the busy part of a model in memory and streams the rest from your SSD
+at the moment it is needed. You get models built for servers, private and free, on the Mac you already own.
 
-Everything stays on your Mac. The apps you already use connect to it as they would to OpenAI, Anthropic or Ollama.
+- **Fast enough to work with.** Qwen3.8-Flash-Next, a 110 GB model, writes up to 12 tokens a second on an M2 Pro Mac mini with 32 GB.
+  That is faster than most people read.
+- **Follow-ups start in about a second.** Origami remembers what it has read, even after a restart.
+- **Works with the apps you use.** Claude Code, Codex, Open WebUI and anything made for OpenAI, Anthropic or Ollama.
+- **The model's own answers.** By default Origami takes no shortcuts with the model you chose.
 
-**Made for older Macs.** Origami is developed on an M2 Pro Mac mini with 32 GB and tuned first for machines like it, where it
-arguably gives the best performance of any engine of its kind. In our [November 2026 comparison](docs/performance.md#next-to-other-engines-november-2026)
-on that Mac it read a long prompt about as fast as Splash, which wrote a little faster, and more than twice as fast as Strata
-and Slotstream.
+![Origami's dashboard while Qwen3.8-Flash-Next writes: 11.5 tokens a second, first word after 1.4 seconds, 167 tokens a second read](docs/images/dashboard-now.png)
 
-![The dashboard's Now tab: the model, its writing speed, where the last request's time went, memory, health and the requests](docs/images/dashboard-now.png)
-
-*The dashboard in Origami 3.6, showing an example coding session.*
-
-## Will it run on my Mac?
-
-You need:
-
-- **Apple Silicon** (M1 or later) with **macOS 15** or later;
-- **32 GB of memory** recommended, 24 GB at least. 16 GB starts, but is very slow;
-- **a fast SSD** with room for the model: about 120 GB free for the default one.
-
-Tested on an M2 Pro (32 GB), an M4 Max (128 GB, by a user) and an M1 MacBook Air (16 GB). Other Macs should work;
-if you try one, please [tell us how it went](https://github.com/janji/origami/issues) with the output of `origami report`.
+*A real session: Qwen3.8-Flash-Next (110 GB) on an M2 Pro Mac mini with 32 GB, Origami 3.7.*
 
 ## Get started
 
@@ -73,49 +61,48 @@ Keep the folder: the link points into it. If the build stops with `Could not ini
 For coding agents, allow longer conversations first: `origami config set context 32k`. Recipes for Codex, Pi, other
 devices on your network and more: [Connecting apps](docs/integration.md).
 
-## Which models?
+## Pick a model
 
-| Model | Good to know | Download | Tokens a second, M2 Pro 32 GB |
-|---|---|---|---|
-| **Qwen3.8-Flash-Next** | The one to start with. Text and images. | 85 GB | about 9 (without a hot copy) |
-| **Mistral 5 Nano** (NemoChonk 95B) | Text and images. | 43 GB, or 55 GB (the one measured) | 7 to 12 |
-| **DeepSeek-V4.1-Flash** | Text and images. | 224 GB | about 4 |
-| **GLM-5.3-Flash** | Text only. | 120 GB | about 2 |
+| Model | Choose it for | Download |
+|---|---|---|
+| **Qwen3.8-Flash-Next** | Everyday chat, coding and images. **Start here.** | 85 GB |
+| **Mistral 5 Nano** (NemoChonk 95B) | The smallest download, and about as quick as Qwen. Text and images. | 43 GB |
+| **DeepSeek-V4.1-Flash** | The biggest that setup offers, for when the answer matters more than the wait. Text and images. | 224 GB |
+| **GLM-5.3-Flash** | A second opinion on hard questions, at its own pace. Text only. | 120 GB |
 
 `origami setup` offers Qwen, GLM and DeepSeek. Mistral 5 Nano, the much larger Mistral 5 Flash (422B) and other builds
 are added by hand: [Models](docs/models.md).
 
-A token is about three quarters of a word: 10 a second is faster than most people read. DeepSeek and GLM are
-the 2- and 3-bit builds that setup recommends.
+## Made for the Mac you have
 
-## How fast is it?
+You do not need a new Mac or a lot of memory. Origami is developed on an M2 Pro with 32 GB and tuned
+for machines like it. In our [November 2026 comparison](docs/performance.md#next-to-other-engines-november-2026) on that Mac it read
+a long prompt more than twice as fast as Strata and Slotstream.
 
-How long Qwen takes to start answering, on an M2 Pro with 32 GB (typical times from everyday use in December 2026, with
-Origami 3.3 to 3.6 and a similar build):
+With more memory it flies: on an M4 Max with 128 GB, a user saw about 30 tokens a second.
 
-| New text to read | Wait for the first word |
-|---|---|
-| A short question or follow-up | about 3 s |
-| 1,500 tokens (2 pages) | 13 s |
-| 5,600 tokens (8 pages) | 37 s |
-| 14,400 tokens (20 pages) | 88 s |
+A long document takes a moment the first time (about 27 s for 5,000 tokens, some 7 pages); after that, questions about it start in
+one to two seconds. DeepSeek and GLM are slower than Qwen. [Every measurement, model by model](docs/performance.md).
 
-Only new text counts: what it has read before in a conversation comes back in seconds. The first replies after a start are the
-slowest. More memory helps most: on an M4 Max with 128 GB, a user saw about 30 tokens a second.
+## What you get
 
-These numbers were recorded on different days and with different versions, so take them as a guide.
-[More measurements](docs/performance.md).
-
-## What else it does
-
-- **Remembers what it has read.** Follow-up questions and repeated prompts start fast, even after a restart.
-- **True to the model by default.** Origami's shortcuts for more speed are optional and always labelled.
-- **Shorter waits on long texts, if you want** (new in 3.6). A small second model picks the parts that matter for your
-  question: 34 s to the first word instead of 91 on a 16,000-token text. The model does not see the rest.
+- **A dashboard that explains itself.** It shows the speed, says why a reply was slow, and what to do about it.
+- **A good neighbour.** Origami gives memory back when other apps need it. `origami stop` frees all of it.
+- **Everything agents need.** Tool calls, images, JSON output and thinking controls work in all three APIs.
+- **Even shorter waits on long texts, if you want.** A small second model picks the parts that matter for your question:
+  34 s to the first word instead of 91 on a 16,000-token text. The main model does not see the rest.
   [How to turn it on](docs/integration.md#shorter-long-texts).
-- **Shares your Mac.** It gives memory back when other apps need it. `origami stop` frees all of it.
-- **Tells you what is wrong.** The dashboard explains why a reply was slow, and `origami doctor` says what to fix.
-- **Works with tools.** Tool calls, images, JSON output and thinking controls work in all three APIs.
+
+## Will it run on my Mac?
+
+You need:
+
+- **Apple Silicon** (M1 or later) with **macOS 15** or later;
+- **32 GB of memory** recommended, 24 GB at least. 16 GB starts, but is very slow;
+- **a fast SSD** with room for the model: about 120 GB free for Qwen.
+
+Tested on an M2 Pro (32 GB), an M4 Max (128 GB, by a user) and an M1 MacBook Air (16 GB). Other Macs should work;
+if you try one, please [tell us how it went](https://github.com/janji/origami/issues) with the output of `origami report`.
 
 ## Updating
 
@@ -124,7 +111,7 @@ Origami tells you on the dashboard when there is a new version; it installs noth
 
 ## Privacy
 
-Your prompts and replies stay on your Mac. Origami goes online only to download a model you ask for, to fetch an image a
+Your prompts and replies stay on your Mac: no account, no cloud. Origami goes online only to download a model you ask for, to fetch an image a
 request links to, and once a day to look for a new version (`origami config set update_check false` turns that off).
 
 ## Learn more

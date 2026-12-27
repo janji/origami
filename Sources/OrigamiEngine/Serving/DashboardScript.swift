@@ -1738,11 +1738,11 @@ enum DashboardScript {
           const headline = nowSpeed();
           trace = { speeds, count: headline ? headline.count : 0, live: writing && writing.completion_tokens >= 16 && writing.decode_tps > 0 ? writing.decode_tps : 0 };
           $("trace").title = said; $("trace").setAttribute("aria-label", said); drawTrace();
-          const few = recent.filter((r) => r.ttft_s != null).slice(-5), reading = recent.filter((r) => r.prefill_tps > 0).slice(-5).map((r) => r.prefill_tps);
+          const few = recent.filter((r) => r.ttft_s != null).slice(-5), reading = recent.filter((r) => r.prefill_tps > 0 && r.prompt_tokens - (r.cached_tokens || 0) >= 500).slice(-5).map((r) => r.prefill_tps); // a short prompt's wait is the start of a reply, not reading
           const asked = few.reduce((n, r) => n + (r.prompt_tokens || 0), 0), reused = few.reduce((n, r) => n + (r.cached_tokens || 0), 0);
           const figure = (name, value, unit, title) => '<div title="' + esc(title) + '"><dt>' + name + "</dt><dd>" + value + "<small>" + unit + "</small></dd></div>";
           const figures = !few.length ? "" : figure("First word", one.format(median(few.map((r) => r.ttft_s))), "s", "How long a reply takes to start: the middle of the last " + few.length) +
-            (reading.length ? figure("Prompt reading", fmt.format(Math.round(median(reading))), "tok/s", "How fast a new prompt is read: the middle of the last " + reading.length) : "") +
+            (reading.length ? figure("Prompt reading", fmt.format(Math.round(median(reading))), "tok/s", "How fast new text is read: the middle of the last " + reading.length + " prompts with 500 new tokens or more") : "") +
             (asked ? figure("Prompt reused", Math.round(100 * reused / asked), "%", "The share of the last prompts that came from a saved one instead of being read again") : "");
           if ($("figures").innerHTML !== figures) $("figures").innerHTML = figures;
           const last = recent.filter(timeParts).slice(-1)[0];
