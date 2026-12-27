@@ -12,12 +12,66 @@ pays (2026-12-16).
 - Qwen's `dynamic` and `fast` levels have not been measured on the family engine; only `exact` has.
 - Score Qwen's vetted build with its own n-gram table (B2's 12 tasks; about 30 GB to download): setup offers it on the score
   taken with a larger table. Then put the new score in `VettedBuilds.swift` and docs/models.md.
+- Offer Mistral 5 Nano (ISTA-DASLab's IQ3_S, 43 GB) in `origami setup`: the fastest model measured on 3.7 (B2's 12 tasks first).
 - Locate… on the dashboard for a GGUF moved by hand.
 - A setting saved while a reload waits for a reply: the reload loads the right model, but `/health` keeps the name the
   model setting had when the reload was asked for (`ModelFront.reload` fixes the id too early).
 - `ORIGAMI_EXECUTION` and `ORIGAMI_NO_BFLOAT_MATRICES`: remove them if nothing uses them any more.
 - `docs/settings.md`: check the `context`, `memory_limit` and `context_on_disk` rows against Qwen on this engine.
 - Setup's advice for Macs with 16 GB.
+
+**Next, on the owner's order of 2026-12-27.** N1 and N2 belong to 3.7.1; N3 is a study, and nothing is built before its gate passes.
+
+**N1 · Why Nano is hardly faster than Qwen, and make it faster**
+
+- **Seen (3.7.0, M2 Pro 32 GB, everyday use):** Nano, 43 GB, writes 13.5–15.4 tok/s in a 30K conversation. Qwen, 110 GB, writes 7.8–12.2
+  in short ones. The owner expects much more from a model less than half the size.
+- **First clue, one reply (242 tokens, 85K context, 12.9 tok/s, 77 ms a token):** GPU busy 59 ms (76%), waiting for reads 7 ms, the rest
+  7 ms; 94% of the experts were in memory. So here the GPU is the limit, not the drive or the hot copy.
+- **Likely reason, to prove:** the file's size does not set the work of a token. Both models run 10 of 512 experts a layer, of
+  about the same size (1–2 MiB); Nano has 40 layers and Qwen 48. That alone predicts about 1.2 times Qwen's speed, not 2.5.
+- **Measure first:** milliseconds a token by part (attention or recurrent, experts, dense, head, sampler, host) for both models, in the
+  same run, warm, at 1K, 30K and 85K context; and Nano's no-miss floor. Compare with the records in NC4 and window 5 below: they
+  are from the MXFP4 build, and the IQ3_S build uses other kernels.
+- **Then try, largest part first:** the IQ3_S expert kernel, wider dispatches (NC4 d), fewer command buffers and waits between
+  layers, what grows with the context. Drafting stays closed unless the floor shows that a checking step became cheaper.
+- **Pass:** at least 10% faster at 30K with the same tokens. If the floor is within 10% of today's speed, close it and say so.
+
+**N2 · The memory warnings that never go away: use the memory, or cut the warning**
+
+- **Seen:** with ordinary apps open the dashboard says all day that Origami "holds itself to 18.8 GB of the 24.1 GB it may use": in the
+  *Slowed by* banner, on the Memory card, and as "Slower than usual" on the last request. Nobody can act on it.
+- **Why:** the 24.1 GB is what this Mac could give with little else open. Other apps and macOS held about 11.6 GB of 32, so it was out
+  of reach. The banner shows when the budget is under 85% of that ceiling (`SlowedBy.memoryShort`, and `lower` in
+  `DashboardScript.swift`), which is the normal state here. `memoryShort`'s own comment says a normal state is not to be reported.
+- **Do, in this order:**
+  1. *Use it.* Whatever is really free above the floor is taken (3.6.0.2 does this after 10 s). Check on a day of `budget` lines that no
+     free memory is left unused, and settle W19's floor (1 GB lower).
+  2. *Compare with what is reachable,* not with the ceiling: total memory less what other apps hold less the floor. At that level the
+     state is normal: no banner, no mark, no "for now".
+  3. *Warn only when it can be acted on and matters:* a cut in the last few minutes that made replies measurably slower, or one app that
+     alone holds several GB more than usual. Say it once, in one place, and let it go away by itself.
+- **Pass:** a normal working day with apps open shows no memory warning; a test that takes 6 GB away shows one, and it clears within a
+  minute of the memory coming back. `origami status` and `doctor` say the same as the page.
+
+**N3 · One model over several Origamis (and Origami-PS5): a study**
+
+- **Question:** can two or more machines at home run one model faster, or a larger one than any of them can alone? The candidates are Macs with
+  Origami and a console with Origami-PS5, the owner's engine for the PS5.
+- **Ways to split, cheapest first:**
+  1. *Whole requests:* each machine holds the model, and a front sends each request to a free one, a conversation always to the same
+     one. No faster for one person; useful for agents that work side by side. Nearly no new engine code.
+  2. *Layers:* each machine runs a part of the layers and passes on the state (some KB a token, one trip a machine). The memories add up,
+     so fewer experts come from a drive. The machines still work one after the other, so it helps where reads dominate
+     (DeepSeek, GLM, Qwen with little memory), and hardly where the GPU does (Nano, see N1).
+  3. *Experts:* the other machine is a faster place to read or run experts than the drive. It needs a trip at every layer, 40 or more a
+     token, so the network's delay decides.
+  4. *Reading prompts* on the faster machine and handing over the conversation's state, which is gigabytes long at large contexts.
+- **Open:** the two engines compute differently (Metal and Vulkan), so a split over both is not exact and saved prompts are not
+  shared; different builds of a model; one machine leaving in the middle of a reply; an API key and encryption between them.
+- **Gate, on paper and with one small script, before any engine work:** the round trip and throughput between the machines, wired and
+  Wi-Fi; then a token's time predicted for each split from the recorded reads and GPU times. Go on only if one split predicts at least
+  1.5 times one Mac's speed for a model we support, or runs one that no single machine here can. Otherwise only the first way stays.
 
 **Second, since 2026-12-18, on the owner's order: NemoChonk** (Mistral 5 Nano and Flash), the section
 after the rules. What is still open in sections 2 and 3 waits behind it: W14's scripts, W16b's rerun, W21's rest and
