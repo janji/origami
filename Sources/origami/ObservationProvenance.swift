@@ -11,7 +11,6 @@ enum ObservationProvenance {
     static let schema = 3
     /// Actual execution environment parsers, not an ORIGAMI_* prefix capture (which could ingest credentials).
     static let executionEnvironmentKeys = [
-        "ORIGAMI_EXECUTION", "ORIGAMI_NO_BFLOAT_MATRICES",
         "ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS",
         "ORIGAMI_FAMILY_PHASE_TIMING",
         "ORIGAMI_FAMILY_ROUTE_TRACE",

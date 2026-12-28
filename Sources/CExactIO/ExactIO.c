@@ -161,6 +161,19 @@ uint64_t origami_available_memory(void) {
                                               info.purgeable_count, info.external_page_count, page_size);
 }
 
+uint64_t origami_file_backed_memory(void) {
+    // The pageable file-backed pages `origami_available_memory` counts as reclaimable.
+    vm_statistics64_data_t info = {0};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    kern_return_t page_result = host_page_size(host, &page_size);
+    kern_return_t result = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&info, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (page_result != KERN_SUCCESS || result != KERN_SUCCESS || count < HOST_VM_INFO64_REV1_COUNT) return 0;
+    return (uint64_t)info.external_page_count * page_size;
+}
+
 uint64_t origami_swapout_bytes(void) {
     vm_statistics64_data_t info;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;

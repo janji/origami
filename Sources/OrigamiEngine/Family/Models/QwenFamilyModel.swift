@@ -301,7 +301,7 @@ package final class QwenFamilyModel: FamilyRunner, @unchecked Sendable {
         (capacity * kvHeads * headDim / 2, (capacity + 3) / 4 * indexDim)
     }
     override package func positionStateBytes(at capacity: Int) -> UInt64 {
-        guard contextFolder == nil else { return 0 }
+        guard contextFolder == nil || countsFileState else { return 0 }
         let counts = positionCounts(capacity)
         return UInt64(layers.filter { $0.qsa != nil }.count * (2 * max(16, counts.rows * 4) + max(16, counts.pooled * 4)))
     }

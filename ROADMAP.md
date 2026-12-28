@@ -8,6 +8,10 @@ pays (2026-12-16).
 
 **3.7.0, one engine for every model, is done (2026-12-27).** First in the queue now: **3.7.1**, its leftovers.
 
+**3.7.0.2 (2026-12-28)** fixed replies crawling at 0.1 to 1 tok/s with the context in files (Qwen at 256K): the files were not counted
+in the memory plan and read as free memory between requests. It also removed `ORIGAMI_EXECUTION` and `ORIGAMI_NO_BFLOAT_MATRICES`
+and brought `docs/settings.md`'s `context_on_disk` rows up to date.
+
 - New abilities: drafting for GLM, experts queued before routing, rewinding inside a conversation.
 - Qwen's `dynamic` and `fast` levels have not been measured on the family engine; only `exact` has.
 - Score Qwen's vetted build with its own n-gram table (B2's 12 tasks; about 30 GB to download): setup offers it on the score
@@ -16,8 +20,10 @@ pays (2026-12-16).
 - Locate… on the dashboard for a GGUF moved by hand.
 - A setting saved while a reload waits for a reply: the reload loads the right model, but `/health` keeps the name the
   model setting had when the reload was asked for (`ModelFront.reload` fixes the id too early).
-- `ORIGAMI_EXECUTION` and `ORIGAMI_NO_BFLOAT_MATRICES`: remove them if nothing uses them any more.
-- `docs/settings.md`: check the `context`, `memory_limit` and `context_on_disk` rows against Qwen on this engine.
+- `context_on_disk` `auto` (owner's call, open since 3.7.0.2): a context in files now counts its whole size against the experts,
+  while one in memory takes only what the conversation has used. So `auto` costs Qwen at 256K on a 32 GB Mac 6.8 GB of experts
+  where `false` costs about 1.9 GB at 70K tokens. Either raise the rule (a quarter of Origami's memory today) to what cannot fit,
+  or let files grow with the conversation as the state in memory does. Measure both on a 70K agent turn first.
 - Setup's advice for Macs with 16 GB.
 
 **Next, on the owner's order of 2026-12-27.** N1 and N2 belong to 3.7.1; N3 is a study, and nothing is built before its gate passes.
@@ -72,6 +78,14 @@ pays (2026-12-16).
 - **Gate, on paper and with one small script, before any engine work:** the round trip and throughput between the machines, wired and
   Wi-Fi; then a token's time predicted for each split from the recorded reads and GPU times. Go on only if one split predicts at least
   1.5 times one Mac's speed for a model we support, or runs one that no single machine here can. Otherwise only the first way stays.
+
+**N4 · Saved prompts: how much each one is used** (owner, 2026-12-28)
+
+- **Today:** a saved prompt shows its tokens, its size, whether it is kept and when it was last used (`last_used` in `/v1/prompts`,
+  on the dashboard and in `origami prompts`). Nothing counts its uses.
+- **Add:** the number of times it was restored, in the index beside `used`, shown wherever `last_used` is. Other figures (when it
+  was saved, the reading time it spared) only if they cost nothing extra.
+- **Pass:** two requests that restore the same saved prompt raise its count by two, and the count is still there after a restart.
 
 **Second, since 2026-12-18, on the owner's order: NemoChonk** (Mistral 5 Nano and Flash), the section
 after the rules. What is still open in sections 2 and 3 waits behind it: W14's scripts, W16b's rerun, W21's rest and

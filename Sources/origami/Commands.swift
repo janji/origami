@@ -386,6 +386,11 @@ enum Commands {
                 return contextFolder
             }, ledger: ledger, halfState: halfState, log: log)
         if halfState { event("context: keys and values kept in half (state_precision f16); replies differ slightly from f32's") }
+        if let runner = model as? FamilyRunner, runner.contextOnDisk, !runner.countsFileState {
+            event(
+                "context: its files do not fit in memory beside the model, so macOS pages them in and out and replies are slow; a smaller context is faster"
+            )
+        }
         // The hot copy: the most-missed expert records (counted while serving, kept per model in the data folder) copied
         // to the data folder's drive (or `hot_copy_dir`), read alongside the model's (`HotCopy.place` sizes it). Nothing is
         // built before the server listens: a finished copy is attached now, and `HotCopyKeeper` builds or grows one in the
@@ -546,7 +551,9 @@ enum Commands {
                     cap: ceiling, start: ledger.usableBytes, floor: ledger.availableFloorBytes,
                     minimum: leastBytes),
                 trim: { backend.trimExperts() }, log: log, history: history, keeps: settings.memoryLimit == nil,
-                initialSwapouts: initialSwapouts, settles: 120, start: memoryStart)
+                initialSwapouts: initialSwapouts, settles: 120, start: memoryStart,
+                // A context in files: the GPU driver lets its pages go between requests, and they then read as free.
+                ownFileMemory: { [weak backend, weak runner] in backend?.idle == true ? runner?.fileStateBytes ?? 0 : 0 })
         }
         governor?.start()
         var http = LocalHTTPConfiguration()

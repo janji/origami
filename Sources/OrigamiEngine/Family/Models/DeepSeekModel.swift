@@ -404,7 +404,7 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
     }
     /// The per-position buffers for `capacity` positions (`regrown`; allocated once by `reset`).
     override package func positionStateBytes(at capacity: Int) -> UInt64 {
-        guard contextFolder == nil else { return 0 }
+        guard contextFolder == nil || countsFileState else { return 0 }
         return UInt64(
             layers.reduce(0) { bytes, layer in
                 guard layer.compressor != nil else { return bytes }

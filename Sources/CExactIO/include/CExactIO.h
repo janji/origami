@@ -50,6 +50,8 @@ uint64_t origami_available_memory_from_pages(uint64_t free_pages, uint64_t specu
                                             uint64_t purgeable_pages, uint64_t external_pages,
                                             uint64_t page_size);
 /// Cumulative bytes the system swapped out since boot.
+/// The Mac's pageable file-backed memory in bytes (part of `origami_available_memory`), or 0.
+uint64_t origami_file_backed_memory(void);
 uint64_t origami_swapout_bytes(void);
 // Process task_events_info counters (each a 32-bit kernel counter widened). 0 or a kern_return_t.
 int origami_task_events(uint64_t *faults, uint64_t *pageins, uint64_t *cow_faults);

@@ -257,7 +257,7 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
         if keys.isEmpty { try allocatePositionState(stateCapacity) }
     }
     override package func positionStateBytes(at capacity: Int) -> UInt64 {
-        guard contextFolder == nil else { return 0 }
+        guard contextFolder == nil || countsFileState else { return 0 }
         return UInt64(
             layers.filter { $0.attention != nil }.count
                 * (2 * max(16, capacity * headDim * stateScalar) + max(16, capacity * indexDim * stateScalar)))

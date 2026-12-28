@@ -245,7 +245,9 @@ func qwenFamilyState() throws {
 }
 
 /// The memory governor's ledger, the state's growth past 4,096 positions and the context kept in a file change no bit; the
-/// state's planned bytes are the ones allocated; a file whose matrix has another size is refused.
+/// state's planned bytes are the ones allocated; a context in files is counted in the ledger and comes out of the expert
+/// slots, unless the model would then not start (it starts with them uncounted); the governor does not take Origami's own file
+/// pages for free memory; a file whose matrix has another size is refused.
 func qwenFamilyMemory() throws {
     let c = try QwenCheck()
     defer { try? FileManager.default.removeItem(at: c.folder) }
@@ -282,11 +284,34 @@ func qwenFamilyMemory() throws {
         let rows = UInt64(16_384 * 2 * 1_024 + 4_096 * 512)
         if onDisk {
             try c.require(asked == rows, "the context file was asked for \(asked) bytes, not \(rows)")
+            // The files count: reserved as state, and the slots are planned without them.
+            try c.require(model.countsFileState && model.fileStateBytes == rows, "file state \(model.fileStateBytes)")
+            let state = ledger.snapshot().categories["family-state"] ?? 0
+            try c.require(state >= rows, "\(state) bytes of state reserved for \(rows) in files")
+            try c.require(model.poolMaximum + rows <= limit, "the slots may hold \(model.poolMaximum) beside \(rows) in files")
+            // A limit the model starts at only without them: the files are left to macOS, as before they were counted.
+            let tight = model.minimumLimit - rows / 2
+            let small = try MemoryLedger(ceiling: tight + 1, transientMargin: 1, availableFloor: 1)
+            let paged =
+                try makeFamilyModel(
+                    try c.weights(url), expertBudget: nil, memoryLimit: tight, context: 16_384, contextFile: { _ in c.folder },
+                    ledger: small
+                ) { _ in } as! QwenFamilyModel
+            small.setUsable(tight)
+            paged.fitExperts()
+            try c.require(paged.contextOnDisk && !paged.countsFileState && paged.fileStateBytes == rows, "a context that does not fit")
+            try c.require((small.snapshot().categories["family-state"] ?? 0) < rows, "uncounted files were reserved")
+            try c.require(small.reservedBytes <= small.maximumUsableBytes, "reserved \(small.reservedBytes) at a tight limit")
         } else {
             try c.require(UInt64(held) == model.positionStateBytes(at: 8_192), "\(held) bytes held")
         }
         try c.require(ledger.reservedBytes <= ledger.maximumUsableBytes, "reserved \(ledger.reservedBytes)")
     }
+    // Between requests a context's files read as reclaimable file memory: not free, and never more than the Mac's file memory.
+    let gb: UInt64 = 1_000_000_000
+    try c.require(MemoryGovernor.withoutOwn(available: 10 * gb, fileBacked: 8 * gb, own: 6 * gb) == 4 * gb, "own file pages counted free")
+    try c.require(MemoryGovernor.withoutOwn(available: 2 * gb, fileBacked: gb, own: 6 * gb) == gb, "more than the file memory taken off")
+    try c.require(MemoryGovernor.withoutOwn(available: gb, fileBacked: 3 * gb, own: 6 * gb) == 0, "available memory below zero")
     let gguf = try GGUFSource(url)
     let weights = try FamilyWeights(gguf: gguf, device: c.device)
     weights.substitutes["blk.0.attn_gate.weight"] = .init(shape: [16, 256], type: 0) { Data(count: 16 * 256 * 4) }

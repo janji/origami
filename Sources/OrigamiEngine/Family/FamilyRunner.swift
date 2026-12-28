@@ -146,7 +146,20 @@ package class FamilyRunner: @unchecked Sendable {
     /// `ledger` (the memory governor's), the weights and working buffers, the state and every slab are reserved in it.
     /// Automatic mode fits free memory; explicit mode targets the chosen allowance unless macOS already reports
     /// pressure. Returns free memory before the pool.
+    /// A context kept in files counts as held state (`countsFileState`); when the model would then not start, it starts
+    /// with that context left to macOS's paging, uncounted, as a context larger than memory always was.
     func makeExperts(budget: UInt64?, memoryLimit: UInt64?, ledger: MemoryLedger?) throws -> UInt64 {
+        do { return try planExperts(budget: budget, memoryLimit: memoryLimit, ledger: ledger) } catch let error as EngineError
+            where error.code == "insufficient_memory" && contextFolder != nil && countsFileState && self.ledger == nil
+        {
+            // Nothing is held yet: every reservation of a failed plan was released, and the pool is rebuilt.
+            uncountedFileState = positionStateBytes(at: contextLimit)
+            stateBytes -= uncountedFileState
+            countsFileState = false
+            return try planExperts(budget: budget, memoryLimit: memoryLimit, ledger: ledger)
+        }
+    }
+    private func planExperts(budget: UInt64?, memoryLimit: UInt64?, ledger: MemoryLedger?) throws -> UInt64 {
         // Startup reserves one real one-row forward plan and the mandatory expert floor, not the largest prompt step.
         // Larger requests admit their actual geometry before any scratch allocation (`prepareScratch`).
         let counts =
@@ -202,8 +215,9 @@ package class FamilyRunner: @unchecked Sendable {
                 throw error
             }
             if ledger.usesAvailableMemoryFloor {
-                // Working buffers are not allocated yet: free memory reaches the floor once they are.
-                let held = UInt64(weights.residentBytes) + heldState
+                // Working buffers are not allocated yet: free memory reaches the floor once they are. Nor are a
+                // context file's pages in memory yet: they come out of what is free.
+                let held = UInt64(weights.residentBytes) + heldState - (countsFileState ? fileStateBytes : 0)
                 ledger.setUsable(held + free > ledger.availableFloorBytes ? held + free - ledger.availableFloorBytes : 0)
             } else if MemoryPressureLevel.current()?.isElevated == true {
                 ledger.setUsable(fixed + experts.leastAllocatedBytes)
@@ -519,7 +533,8 @@ package class FamilyRunner: @unchecked Sendable {
     /// The model's conversation state at `position` (`FamilyModel.stateParts`; each model's own).
     package func stateParts(at position: Int) -> [(buffer: MTLBuffer, bytes: Int)] { [] }
     package func stateBytes(at tokens: Int) -> UInt64 { UInt64(stateParts(at: tokens).reduce(0) { $0 + $1.bytes }) }
-    /// Resident per-position allocation bytes, including padding rows; file-backed buffers contribute no resident loan.
+    /// Per-position allocation bytes, including padding rows. A context in files counts in full (`countsFileState`):
+    /// it is never lent to the expert slots, and the GPU driver keeps its buffers in memory whole while it works.
     package func positionStateBytes(at capacity: Int) -> UInt64 { 0 }
     /// Publish replacement buffers only after every allocation and prefix copy succeeds.
     func allocatePositionState(_ capacity: Int) throws { try allocatePositionState(capacity, grow: regrown) }
@@ -1079,6 +1094,17 @@ package class FamilyRunner: @unchecked Sendable {
     /// Where the per-position conversation state lives when kept on disk (a context too large for memory here): a file
     /// per buffer, mapped and unlinked at once, which macOS writes out and reads back like any file. nil: in memory.
     package internal(set) var contextFolder: URL?
+    /// Whether a context kept in files counts in the memory plan like one in memory. The GPU driver holds a bound
+    /// buffer's pages whole while it works, so slots sized as if the files took no memory push them out again at every
+    /// token (0.1 to 1 tok/s where 10 were written). False only when the model would not start with them counted
+    /// (`makeExperts`): that context is paged by macOS, and slow.
+    package internal(set) var countsFileState = true
+    private var uncountedFileState: UInt64 = 0
+    /// The context's files in bytes, or 0 in memory. While no request runs macOS shows their pages as reclaimable file
+    /// memory, which the memory governor must not take for free (`MemoryGovernor.withoutOwn`).
+    package var fileStateBytes: UInt64 {
+        contextFolder == nil ? 0 : countsFileState ? positionStateBytes(at: contextLimit) : uncountedFileState
+    }
     /// A zeroed f32 buffer of per-position state: in memory, or in `contextFolder`. The same bytes either way, so replies
     /// are unchanged (BITWISE); only where the pages live differs.
     func stateBuffer(_ count: Int) throws -> MTLBuffer {

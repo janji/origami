@@ -4,6 +4,24 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.0.2 (2026-12-28)
+
+Replies are unchanged. The arithmetic digest changed (files it covers were edited): every model's saved prompts are read again once.
+
+- **A context kept in files no longer makes replies crawl.** With the context in files (`context_on_disk`, or automatically when it
+  would take more than a quarter of Origami's memory: Qwen at 256K on a 32 GB Mac), Origami planned its memory as if the files took
+  none. They do: while a reply is made the GPU holds their pages. The experts grew into that memory, macOS pushed the context out,
+  and every token read it back: replies fell from about 10 tokens a second to between 0.1 and 1, then recovered when the budget
+  was cut, again and again. Between requests the same pages looked like free memory, so the budget grew straight back. Now the
+  files count like a context in memory (the experts get that much less, 6.8 GB for Qwen at 256K), and the memory governor no
+  longer takes Origami's own file pages for free memory. A context too large to fit beside the model still starts, paged by
+  macOS and slow, and the start-up line says so. `context_on_disk false` keeps a context that fits in memory, where it takes
+  only what the conversation has used.
+- **`process_pageins` in a reply's figures** (the log's `reply:` line and `/v1/status`): pages the model's process read back from
+  disk since it started. It stays flat while replies are written unless macOS pushed out memory the model needs.
+- The dashboard's "Context on disk" setting no longer says it is for GLM and DeepSeek only: it is for every model.
+- `ORIGAMI_NO_BFLOAT_MATRICES` and `ORIGAMI_EXECUTION` are gone: nothing read their effect any more.
+
 ## 3.7.0.1 (2026-12-27)
 
 Replies are unchanged.

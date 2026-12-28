@@ -1159,6 +1159,13 @@ sizes, size-class pools, the hot copy, counts, saved prompts) follows the tensor
 `contextFile` decides from the per-position bytes (`context_on_disk`, else more than a quarter of
 `OrigamiPlan.memoryCeiling`), and `FamilyStatus` reports it as a paged context.
 
+The files count as held state (`FamilyRunner.countsFileState`, `positionStateBytes`): the GPU driver keeps a bound
+buffer's pages in memory whole while it works, so slots planned as if the files took nothing push them out and every
+token pages them back in (seen as `gpu_wait_seconds` far above `gpu_seconds`, and as `process_pageins` rising while a
+reply is written). When the model would not start with them counted, `makeExperts` plans again without them and the
+context is left to macOS's paging. Between requests the driver lets the pages go and macOS shows them as reclaimable
+file memory: `MemoryGovernor.withoutOwn` takes them off the free memory the budget follows.
+
 ---
 
 ## 5. The life of a request

@@ -12,6 +12,16 @@ public final class MemoryGovernor: @unchecked Sendable {
     private let trim: @Sendable () -> UInt64
     /// After the budget grows back: the engine prepares the cache it trimmed, mid-reply (Qwen; nothing by default).
     private let grow: @Sendable () -> Void
+    /// Bytes of Origami's own state in mapped files that macOS shows as reclaimable file memory now: a context kept in
+    /// files while no request runs (the GPU driver holds it otherwise). 0 by default.
+    private let ownFileMemory: @Sendable () -> UInt64
+    /// Free memory without Origami's own file pages: counted as free, the budget grew into them after every idle gap
+    /// and the next reply paged them back in. Never more than the Mac's file memory is taken off.
+    // shortcut: pages macOS already dropped are taken off other apps' file memory instead (growth waits a little
+    // longer); count the mapping's resident pages if that ever matters.
+    package static func withoutOwn(available: UInt64, fileBacked: UInt64, own: UInt64) -> UInt64 {
+        available - min(available, fileBacked, own)
+    }
     private let log: @Sendable (String) -> Void
     private let queue = DispatchQueue(label: "origami.memory-governor", qos: .utility)
     private var timer: DispatchSourceTimer?
@@ -109,8 +119,9 @@ public final class MemoryGovernor: @unchecked Sendable {
         ledger: MemoryLedger, memory: OrigamiMemory, trim: @escaping @Sendable () -> UInt64,
         log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, keeps: Bool = false,
         initialSwapouts: UInt64? = nil, settles: TimeInterval = 0, start: UInt64? = nil,
-        grow: @escaping @Sendable () -> Void = {}
+        grow: @escaping @Sendable () -> Void = {}, ownFileMemory: @escaping @Sendable () -> UInt64 = { 0 }
     ) {
+        self.ownFileMemory = ownFileMemory
         remembersFrom = ProcessInfo.processInfo.systemUptime + settles
         self.ledger = ledger
         self.memory = memory
@@ -205,7 +216,11 @@ public final class MemoryGovernor: @unchecked Sendable {
             ledger.setOptionalReadsAllowed(false)
             ledger.setOptionalGrowthAllowed(false)
         }
-        let available = availableMemoryBytes()
+        let own = ownFileMemory()
+        let available =
+            own == 0
+            ? availableMemoryBytes()
+            : Self.withoutOwn(available: availableMemoryBytes(), fileBacked: fileBackedMemoryBytes(), own: own)
         let reserved = ledger.reservedBytes
         let usable = ledger.usableBytes
         let footprint = processFootprintBytes()

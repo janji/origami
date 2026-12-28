@@ -255,7 +255,7 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
     }
     /// The per-position buffers for `capacity` positions (`regrown`; allocated once by `reset`).
     override package func positionStateBytes(at capacity: Int) -> UInt64 {
-        guard contextFolder == nil else { return 0 }
+        guard contextFolder == nil || countsFileState else { return 0 }
         var bytes = 0
         for l in 0..<g.layers where g.mixers[l] != .recurrent {
             bytes += max(16, capacity * kvRank * 4)

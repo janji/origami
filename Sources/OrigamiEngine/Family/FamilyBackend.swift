@@ -1,3 +1,4 @@
+import CExactIO
 import CryptoKit
 import Foundation
 import Metal
@@ -124,6 +125,12 @@ extension FamilyRunner {
             "gpu_seconds_by_command_label": t.gpuByCommandLabels, "gpu_time_attribution": "command_buffer_open_label_not_exclusive_phase",
         ]
         notes.merge(readCounterNotes()) { $1 }
+        // Pages this process read back from disk since start: near zero while replies are written, unless macOS pushed
+        // out memory the model needs (a context in files, or state that was not wired).
+        var faults: UInt64 = 0
+        var pageins: UInt64 = 0
+        var copies: UInt64 = 0
+        if origami_task_events(&faults, &pageins, &copies) == 0 { notes["process_pageins"] = pageins }
         notes["prefetch_observations"] = experts.observationNotes
         // Since start: decode's drive activity, guesses per drive, router-to-read times and the split rule's state.
         notes["family_overlap"] = DriveActivity.notes(experts.driveActivity.snapshot).merging(c.overlapTiming) { $1 }

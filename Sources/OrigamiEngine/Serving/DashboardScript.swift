@@ -3115,7 +3115,7 @@ enum DashboardScript {
               help: "Caps the memory kept for experts. Less leaves more to other apps and makes replies slower." },
             { key: "gpu_keepalive", label: "Keep the GPU awake", kind: "choice", options: [["auto", "Automatic (on)"], ["true", "On"], ["false", "Off"]], def: "Automatic",
               help: "A tiny GPU task keeps the GPU clocked up while a reply is made, also while experts are read. Off saves a little power." },
-            { key: "context_on_disk", label: "Context on disk (GLM, DeepSeek)", kind: "choice", options: [["auto", "Automatic"], ["true", "On disk"], ["false", "In memory"]], def: "Automatic",
+            { key: "context_on_disk", label: "Context on disk", kind: "choice", options: [["auto", "Automatic"], ["true", "On disk"], ["false", "In memory"]], def: "Automatic",
               help: "Where GLM and DeepSeek keep a conversation's context: files on the context drive, or memory. Automatic uses disk when memory would not hold it." },
             { key: "state_precision", label: "Context precision (NemoChonk)", kind: "choice", options: [["f32", "Full (f32)"], ["f16", "Half (f16)"]], def: "Full",
               help: "Half keeps Mistral 5 Nano and Flash's attention keys and values in half precision: half the memory a token of context, so more experts stay cached on long chats. Replies differ slightly." },

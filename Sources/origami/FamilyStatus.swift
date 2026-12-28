@@ -244,16 +244,18 @@ final class FamilyStatus: @unchecked Sendable {
         let m = snapshot.memory
         let ram = host?.physicalMemory ?? ProcessInfo.processInfo.physicalMemory
         let context = min(changed.context, m.maximumContext)
-        // The state in memory: all of it, or without its per-position part when that goes to disk.
+        // The state's memory: all of it, also in files (the GPU driver keeps a context file's pages in memory while it
+        // works); without its per-position part only where the model started with files it could not count.
         let fixedState = model.stateBytes(at: 0)
+        let uncounted = snapshot.contextOnDisk && (model as? FamilyRunner)?.countsFileState == false
         func inMemory(_ tokens: Int) -> (bytes: UInt64, paged: Bool) {
             let all = model.stateBytes(at: tokens)
-            return (settings.contextOnDisk ?? Self.contextOnDisk(all - fixedState)) ? (fixedState, true) : (all, false)
+            return (all, settings.contextOnDisk ?? Self.contextOnDisk(all - fixedState))
         }
-        let stateNow = snapshot.contextOnDisk ? fixedState : model.stateBytes(at: snapshot.contextLimit)
+        let stateNow = uncounted ? fixedState : model.stateBytes(at: snapshot.contextLimit)
         let (state, paged) = context == snapshot.contextLimit ? (stateNow, snapshot.contextOnDisk) : inMemory(context)
         // The slots hold the state lent to them now; the plan counts the whole context's state.
-        let heldNow = snapshot.contextOnDisk ? fixedState : model.stateBytes(at: snapshot.stateCapacity)
+        let heldNow = uncounted ? fixedState : model.stateBytes(at: snapshot.stateCapacity)
         // The longest context whose per-position state stays in memory here.
         let perToken = Double(model.stateBytes(at: snapshot.contextLimit) - fixedState) / Double(max(1, snapshot.contextLimit))
         let inMemoryUpTo = min(m.maximumContext, perToken > 0 ? Int(Double(Self.diskThreshold) / perToken) : m.maximumContext)
@@ -268,7 +270,12 @@ final class FamilyStatus: @unchecked Sendable {
         if changed.context > m.maximumContext {
             notes.append("\(family.displayName) takes up to \(m.maximumContext / 1024)K tokens of context")
         }
-        if held < 2 * snapshot.routedExperts { notes.append("that leaves too little memory for the experts: this model would not start") }
+        if held < 2 * snapshot.routedExperts {
+            notes.append(
+                paged
+                    ? "the context's files would not fit in memory beside the model: macOS would page them and replies would be slow"
+                    : "that leaves too little memory for the experts: this model would not start")
+        }
         let split: [[String: Any]] = [
             ["part": "fixed", "label": "Model, always loaded", "bytes": m.fixed],
             ["part": "experts", "label": "Experts held", "bytes": experts],

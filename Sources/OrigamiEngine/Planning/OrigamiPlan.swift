@@ -16,13 +16,8 @@ public struct OrigamiHost: Sendable {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw EngineError("No Metal GPU found; Origami needs an Apple-silicon Mac", code: "device_unsupported")
         }
-        var notes = try ModelContract.validate(device: device)
-        var bfloat = ModelContract.supportsBFloatMatrices(device)
-        // Runs the M1 kernels on a newer Mac, to compare or to rule the bfloat16 kernels out.
-        if bfloat, ProcessInfo.processInfo.environment["ORIGAMI_NO_BFLOAT_MATRICES"] != nil {
-            bfloat = false
-            notes.append("bfloat16 matrix kernels disabled by ORIGAMI_NO_BFLOAT_MATRICES")
-        }
+        let notes = try ModelContract.validate(device: device)
+        let bfloat = ModelContract.supportsBFloatMatrices(device)
         let physical = ProcessInfo.processInfo.physicalMemory
         // Metal may cache its recommendation in a long-lived front process. An explicit sysctl ceiling is read
         // fresh so an authorized increase becomes usable after model reload; zero keeps the advertised default.
@@ -82,5 +77,7 @@ public enum OrigamiPlan {
 
 /// This Mac's free memory, this process's physical footprint, and what macOS has swapped out so far.
 public func availableMemoryBytes() -> UInt64 { origami_available_memory() }
+/// The file-backed part of `availableMemoryBytes`.
+public func fileBackedMemoryBytes() -> UInt64 { origami_file_backed_memory() }
 public func processFootprintBytes() -> UInt64 { origami_physical_footprint() }
 public func swapoutBytes() -> UInt64 { origami_swapout_bytes() }
