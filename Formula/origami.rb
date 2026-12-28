@@ -2,8 +2,8 @@
 class Origami < Formula
   desc "SSD-streaming inference server for large mixture-of-experts models on Apple Silicon"
   homepage "https://github.com/janji/origami"
-  url "https://github.com/janji/origami/archive/refs/tags/v3.7.0.1.tar.gz"
-  sha256 "4e4253805cebf46c52a30b282fb9e0754059cb61958bd0097bc2d387d9caa9ba"
+  url "https://github.com/janji/origami/archive/refs/tags/v3.7.0.2.tar.gz"
+  sha256 "784922f0f9779da8fe41cf1bcd7de2b34e42fb13b244d27d277d5a68491a427b"
   license "Apache-2.0"
 
   depends_on arch: :arm64
