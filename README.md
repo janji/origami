@@ -84,6 +84,12 @@ With more memory it flies: on an M4 Max with 128 GB, a user saw about 30 tokens 
 A long document takes a moment the first time (about 27 s for 5,000 tokens, some 7 pages); after that, questions about it start in
 one to two seconds. DeepSeek and GLM are slower than Qwen. [Every measurement, model by model](docs/performance.md).
 
+DeepSeek is quicker at `dynamic`, the [quality level](docs/models.md#quality-dial) that takes shortcuts only where the model is sure
+of the next word. On that Mac in December 2026 it wrote 5.7 to 7.6 tokens a second, against 3.4 for its exact replies,
+and every answer it finished was right: 14 of 14 checkable coding, tool and arithmetic tasks (exact: 15 of 15). `fast` wrote
+6.9 on the first nine tasks and got two of them wrong. A small check: 16 tasks, one run each, thinking off, no hot copy.
+Turn it on with `origami config set quality dynamic`.
+
 ## What you get
 
 - **A dashboard that explains itself.** It shows the speed, says why a reply was slow, and what to do about it.
