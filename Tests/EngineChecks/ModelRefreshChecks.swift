@@ -312,7 +312,8 @@ private func modelRefreshResumes() throws {
     let hashes = try files.map(sha)
     let store = where_.folders[0].appendingPathComponent("family-\(old)")
     _ = try HotCopy.write(
-        source: PatternSource(), keys: Array(0..<8), folder: store.appendingPathComponent("hot"), identity: LocalModelIdentity.familyRepresentation(source: old))
+        source: PatternSource(), keys: Array(0..<8), folder: store.appendingPathComponent("hot"),
+        identity: LocalModelIdentity.familyRepresentation(source: old))
     struct Stop: Error {}
     var hooks = ModelRefresh.Hooks()
     hooks.afterFile = { if $0 == 0 { throw Stop() } }
@@ -355,7 +356,8 @@ private func modelRefreshResumes() throws {
     let new = identity()
     try refreshRequire(third.old == old && third.new == new && files.map(sha) == hashes, "bytes or identities wrong")
     let moved = where_.folders[0].appendingPathComponent("family-\(new)/hot")
-    try refreshRequire(try hotRecord(moved, identity: LocalModelIdentity.familyRepresentation(source: new)) == 4, "hot copy not re-bound after the reruns")
+    try refreshRequire(
+        try hotRecord(moved, identity: LocalModelIdentity.familyRepresentation(source: new)) == 4, "hot copy not re-bound after the reruns")
     try refreshRequire(ModelRefresh.unfinished(data: where_.data) == nil, "the journal stayed")
 }
 
@@ -484,7 +486,8 @@ private func modelRefreshReplacedFileNotRebound() throws {
     var hooks = ModelRefresh.Hooks()
     hooks.afterFile = { if $0 == 0 { throw Stop() } }
     do {
-        _ = try ModelRefresh.run(model: folder, family: true, files: files, identity: identity, places: where_, epochs: epochs, hooks: hooks)
+        _ = try ModelRefresh.run(
+            model: folder, family: true, files: files, identity: identity, places: where_, epochs: epochs, hooks: hooks)
     } catch is Stop {}
     let date = try FileManager.default.attributesOfItem(atPath: files[0].path)[.modificationDate]!
     let other = folder.appendingPathComponent("other")

@@ -37,12 +37,4 @@ extension QwenShape {
     /// The shape of a qwen4exp GGUF, when its kernels are checked (`ModelContract.shape`; a pruned GGUF keeps its full
     /// expert count); else throws naming the first key that differs.
     package init(gguf: GGUFSource) throws { self = try ModelContract.shape(text: Self.ggufText(gguf), ggufExperts: true) }
-
-    /// An n-gram table row's three parts as a checkpoint stores them: 4-bit codes, a bf16 scale and a bf16 bias per 32
-    /// values (Flash: 80, 10 and 10 bytes).
-    package var pleRowParts: [(part: String, bytes: Int)] {
-        [("weight", pleRowValues / 2), ("scales", pleRowValues / 16), ("biases", pleRowValues / 16)]
-    }
-    /// The expert keys (layer * `ModelContract.experts` + expert) this shape has, in order: all of the key space for Flash.
-    package var expertKeys: [Int] { (0..<layers).flatMap { layer in (0..<experts).map { layer * ModelContract.experts + $0 } } }
 }

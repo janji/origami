@@ -6,8 +6,10 @@ import Foundation
 /// expert a layer routes before the layer runs, so every expert not in memory is a late miss: `skip` drops them (the
 /// heaviest is kept), `substitute` runs the resident expert with the highest selection score in place of each.
 package enum FamilyRouting {
-    /// Whether `select` needs the layer's experts in memory (the miss knobs).
-    package static func needsResidency(_ dial: QualityDial) -> Bool { dial.tailSkipMissesOnly || dial.lateMiss != .wait }
+    /// Whether `select` needs the layer's experts in memory (the miss knobs and `prefer`).
+    package static func needsResidency(_ dial: QualityDial) -> Bool {
+        dial.tailSkipMissesOnly || dial.lateMiss != .wait || dial.preferMargin != nil
+    }
     /// `probs` weigh, `probs + bias` select; `k` is the trained count. `resident` is the layer's experts in memory
     /// (needed by the miss knobs, `needsResidency`). `sum` turns the chosen probabilities' sum into the normaliser (GLM clamps it,
     /// DeepSeek adds 1e-20). With `logits`, `logits + bias` select instead (NemoChonk's `router_bias_space` logit).
@@ -19,7 +21,10 @@ package enum FamilyRouting {
         let n = probs.count
         let count = max(1, min(k, dial.expertsPerToken ?? k))
         let base = logits ?? probs
-        let scores = bias.isEmpty ? probs : (0..<n).map { base[$0] + bias[$0] }
+        var scores = bias.isEmpty ? probs : (0..<n).map { base[$0] + bias[$0] }
+        if let margin = dial.preferMargin.map(Float.init), let resident {
+            for i in 0..<n where !resident.contains(i) { scores[i] -= margin }
+        }
         // Score descending, the lower index first on ties: the normaliser sums the chosen in this order.
         func before(_ a: Int, _ b: Int) -> Bool { scores[a] != scores[b] ? scores[a] > scores[b] : a < b }
         // Substitution needs the whole order; otherwise the first `count` of it, kept sorted as each index arrives.

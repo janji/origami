@@ -2,10 +2,10 @@ import Foundation
 import Metal
 import OrigamiEngine
 
-/// `encode` of 2 to 8 rows of Q8_0 and F32 (`kernel_mul_mv_multi*`, each weight read once for all rows) against one
-/// one-row `encode` (mul_mv) per row, byte for byte: Q8_0 at decode's widths and a short one, F32 at the router's width
-/// and with a tail past the last 32 (the `_4` kernel's scalar loop), output counts that are not a multiple of the rows a
-/// threadgroup makes, at odd offsets.
+/// `encode` of 2 to 8 rows of every type with a many-row kernel (`kernel_mul_mv_multi*`, each weight read once for all
+/// rows) against one one-row `encode` (mul_mv) per row, byte for byte: at decode's widths and a short one, the floats
+/// also with a tail past the last 32 (the `_4` kernel's scalar loop), output counts that are not a multiple of the rows a
+/// threadgroup makes, at odd offsets; and that every block ran on a many-row kernel.
 func ggmlMatrixMultiRowsMatchSingle() throws {
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
         throw EngineError("Missing Metal device")
@@ -18,9 +18,23 @@ func ggmlMatrixMultiRowsMatchSingle() throws {
         return b
     }
     var problems: [String] = []
-    for (type, width, outputs) in [(8, 3072, 67), (8, 4096, 130), (8, 768, 33), (8, 96, 5), (0, 3072, 67), (0, 100, 9), (0, 36, 3)] {
+    var many = 0
+    kernels.willDispatch = { encoder, name in
+        if name.hasPrefix("mvmulti_") { many += 1 }
+        return encoder
+    }
+    // Every width the served NemoChonk and DeepSeek files hold in these types (outputs cut short), and odd edges.
+    let shapes = [
+        (8, 3072, 67), (8, 4096, 130), (8, 768, 33), (8, 96, 5), (8, 12288, 20), (8, 5120, 64), (0, 3072, 67), (0, 3072, 512),
+        (0, 100, 9), (0, 36, 3), (30, 5120, 67), (30, 5120, 384), (30, 5120, 512),
+        (12, 3072, 67), (12, 1536, 34), (12, 256, 5), (12, 3072, 96), (12, 1536, 64), (12, 4096, 36), (13, 5120, 67), (13, 1280, 33),
+        (13, 256, 3), (13, 4096, 1024), (13, 8192, 36), (13, 2304, 64), (13, 6144, 32), (13, 1280, 128), (23, 3072, 67),
+        (23, 1536, 34), (23, 256, 5), (23, 3072, 96), (23, 1536, 64), (23, 4096, 36),
+    ]
+    for (type, width, outputs) in shapes {
         let weights = buffer([UInt8](repeating: 0, count: 48) + randomGGMLBlocks(type, values: width * outputs, &random))
         for rows in 2...8 {
+            many = 0
             let input = buffer(
                 [UInt8](repeating: 0, count: 32) + (0..<rows * width).map { _ in random.unit() }.withUnsafeBytes { Array($0) })
             let length = 16 + rows * ((outputs * 4 + 15) / 16 * 16)
@@ -54,6 +68,10 @@ func ggmlMatrixMultiRowsMatchSingle() throws {
                 single.contents() + 16 + r * ((outputs * 4 + 15) / 16 * 16), multi.contents() + 16 + r * outputs * 4, outputs * 4) != 0
             {
                 problems.append("\(GGUFQuant.name(type)) \(outputs) x \(width), row \(r) of \(rows)")
+            }
+            // On a many-row kernel, whole or in parts (a part's output must start at a multiple of 16 bytes).
+            if many == 0, rows == 2 || outputs % 4 == 0 {
+                problems.append("\(GGUFQuant.name(type)) \(outputs) x \(width): \(rows) rows ran a row each")
             }
         }
     }
@@ -203,36 +221,66 @@ func verifyProblems(_ model: FamilyVerifying, prompt: [Int], tokens: [Int], roll
     return problems
 }
 
-/// NemoChonk decode with the block's routed experts read before the mixer (`FamilyRunner.demandsEarly`) against without,
-/// on the tiny fixture with the smallest expert pool (so decode reads): 24 greedy tokens after a prompt, every step's
-/// logits byte for byte, and the early reads counted.
-func nemochonkEarlyDemandMatchesDecode() throws {
+/// NemoChonk decode routes a block once, before its mixer, and reads the routed experts while the mixer runs, on the tiny
+/// fixture: 24 greedy tokens with the smallest expert pool (so decode reads) and with every expert in memory give the
+/// same logits byte for byte (`nemochonk_verify_matches_decode` holds them to the order of a verify block, which routes
+/// after the mixer); a token without a miss takes three command buffers a MoE block, one more for a guess at the next, and one
+/// for the head; and a GPU
+/// failure at any wait of a token fails that token, the guess's wait included (its buffer ran the mixer too). All of it
+/// with the waits spun and slept (Low Power Mode's way).
+func nemochonkDecodeRoutesOnce() throws {
     let path =
         ProcessInfo.processInfo.environment["ORIGAMI_NEMOCHONK_TINY"] ?? NSHomeDirectory() + "/nemochonk-work/fixture/tiny-nemochonk.gguf"
     guard FileManager.default.fileExists(atPath: path) else {
         throw FixtureUnavailable(description: "set ORIGAMI_NEMOCHONK_TINY to the tiny NemoChonk GGUF")
     }
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
-    let saved = FamilyRunner.demandsEarly
-    defer { FamilyRunner.demandsEarly = saved }
-    func decode(early: Bool) throws -> (logits: [[Float]], early: Int, misses: Int) {
-        FamilyRunner.demandsEarly = early
-        let weights = try FamilyWeights(gguf: GGUFSource(URL(fileURLWithPath: path)), device: device)
-        let model =
-            try makeFamilyModel(weights, expertBudget: try FamilyExperts.startBytes(weights), context: 512) { _ in } as! NemoChonkModel
-        var logits = [try model.forward([1, 1300, 1401, 1502, 1033])]
-        for _ in 0..<24 { logits.append(try model.forward([logits.last!.indices.max { logits.last![$0] < logits.last![$1] }!])) }
+    let weights = try FamilyWeights(gguf: GGUFSource(URL(fileURLWithPath: path)), device: device)
+    let prompt = [1, 1300, 1401, 1502, 1033]
+    func decode(_ model: NemoChonkModel) throws -> (logits: [[Float]], misses: Int, buffers: Set<Int>) {
+        var logits = [try model.forward(prompt)]
+        var buffers: Set<Int> = []
+        let before = model.experts.counters.misses
+        for _ in 0..<24 {
+            let (misses, commits) = (model.experts.counters.misses, model.timing.commits)
+            logits.append(try model.forward([logits.last!.indices.max { logits.last![$0] < logits.last![$1] }!]))
+            if model.experts.counters.misses == misses { buffers.insert(model.timing.commits - commits) }
+        }
         model.experts.waitForReads()
-        return (logits, model.experts.counters.earlyDemandReads, model.experts.counters.misses)
+        return (logits, model.experts.counters.misses - before, buffers)
     }
-    let off = try decode(early: false)
-    let on = try decode(early: true)
+    let spins = FamilyExperts.spins
+    defer { FamilyExperts.spins = spins }
+    let spun = try decode(try tinyNemoChonk()).logits
+    FamilyExperts.spins = false
+    let small = try makeFamilyModel(weights, expertBudget: try FamilyExperts.startBytes(weights), context: 512) { _ in } as! NemoChonkModel
+    let reading = try decode(small)
+    let model = try tinyNemoChonk()
+    _ = try decode(model)  // the second time every expert is in memory, none still read as a guess
+    try model.reset()
+    let resident = try decode(model)
     func same(_ a: [Float], _ b: [Float]) -> Bool { a.withUnsafeBytes { x in b.withUnsafeBytes { y in x.elementsEqual(y) } } }
-    let differ = off.logits.indices.filter { !same(off.logits[$0], on.logits[$0]) }
-    guard differ.isEmpty else { throw EngineError("early expert reads change decode at steps \(differ)") }
-    guard off.early == 0, on.early > 0, off.misses > 0 else {
-        throw EngineError("early reads \(off.early) off, \(on.early) on; \(off.misses) misses without them")
+    let differ = reading.logits.indices.filter { !same(reading.logits[$0], resident.logits[$0]) }
+    guard differ.isEmpty else { throw EngineError("expert reads change decode at steps \(differ)") }
+    guard zip(spun, resident.logits).allSatisfy(same) else { throw EngineError("a spun wait changes decode") }
+    guard reading.misses > 0 else { throw EngineError("the smallest pool never missed") }
+    let moe = weights.geometry.moe
+    let expected = 3 * moe.filter { $0 }.count + zip(moe, moe.dropFirst()).filter { $0 && $1 }.count + 1
+    guard resident.buffers == [expected] else {
+        throw EngineError("a token without a miss took \(resident.buffers.sorted()) command buffers, expected \(expected)")
     }
+    for wait in 0... {
+        try model.reset()
+        _ = try model.forward(prompt)
+        model.interruptWait = wait
+        guard (try? model.forward([1100])) == nil else {
+            guard model.interruptWait != nil, wait > 0 else { throw EngineError("a GPU failure at wait \(wait) of a token was lost") }
+            model.interruptWait = nil
+            break
+        }
+    }
+    try model.reset()
+    guard same(try model.forward(prompt), resident.logits[0]) else { throw EngineError("the prompt differs after the failures") }
 }
 
 /// Proposes the given continuation (the oracle's), with every `wrong`-th draft replaced: rounds accept some drafts and

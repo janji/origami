@@ -554,8 +554,10 @@ private func hotCopyInPlaceGiveBackOwnsSlots() throws {
 
 /// Swaps as the keeper's `follow` makes them (vacate, drain, replace with that ownership) against give-backs from a
 /// second thread on the same few slots, while a third thread reads every mapped key: every read the copy serves is the
-/// model's bytes for that key (never zeros, never another record's), over 2,000 rounds of each; at the end the copy
-/// opened again from disk maps the same keys on their own bytes.
+/// model's bytes for that key (never zeros, never another record's), over 250 rounds of each; at the end the copy
+/// opened again from disk maps the same keys on their own bytes. Every round flushes to the disk (2,000 took 152 s), so
+/// the long form runs only under the Thread Sanitizer (`Tests/tsan-checks.sh`, on a change to the copy's locking); the
+/// interleaving that once served zeros has its own fixed check, `hot_copy_inplace_give_back_owns_its_slots`.
 private func hotCopyInPlaceSwapGiveBackHammer() throws {
     let folder = inPlaceFolder()
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -566,7 +568,7 @@ private func hotCopyInPlaceSwapGiveBackHammer() throws {
         var served = 0, wrong: [Int] = [], swaps = 0, freed = 0, taken = 0, writers = 2, errors: [String] = []
     }
     let tally = Tally()
-    let rounds = 2000
+    let rounds = ProcessInfo.processInfo.environment["TSAN_OPTIONS"] == nil ? 250 : 2000
     let group = DispatchGroup()
     func run(writer: Bool, _ body: @escaping @Sendable () -> Void) {
         group.enter()

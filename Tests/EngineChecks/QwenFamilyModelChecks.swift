@@ -140,6 +140,53 @@ private struct QwenCheck {
     }
 }
 
+/// Decode that spins for the router's signal and asks for the guessed experts while the next layer is encoded gives the
+/// replies, the state and the guesses of the order it replaces (the guess in the router's buffer, every wait asleep), byte
+/// for byte; a GPU failure at any wait of a token fails that token, with the signal seen or not.
+func qwenDecodeWaits() throws {
+    let c = try QwenCheck()
+    defer { try? FileManager.default.removeItem(at: c.folder) }
+    let saved = (QwenFamilyModel.guessesBehindRouter, FamilyExperts.spins)
+    defer { (QwenFamilyModel.guessesBehindRouter, FamilyExperts.spins) = saved }
+    let model = try c.model(try qwenFamilyFixture(in: c.folder, little: false))
+    var rng = MatrixRandom(state: 0x371)
+    let prompt = (0..<40).map { _ in Int(rng.next()) % model.vocabulary }
+    let next = (0..<24).map { _ in Int(rng.next()) % model.vocabulary }
+    func decode(behind: Bool, spins: Bool) throws -> (reply: [Data], predicted: Int, right: Int) {
+        (QwenFamilyModel.guessesBehindRouter, FamilyExperts.spins) = (behind, spins)
+        try model.reset()
+        _ = try c.read(prompt, model)
+        let before = model.experts.counters
+        let reply = try c.reply(model, next)
+        let after = model.experts.counters
+        return (reply, after.predicted - before.predicted, after.predictedRight - before.predictedRight)
+    }
+    let expected = try decode(behind: false, spins: false)
+    try c.require(expected.predicted > 0, "decode guessed no expert")
+    for (behind, spins) in [(true, true), (true, false), (false, true)] {
+        let got = try decode(behind: behind, spins: spins)
+        try c.require(got.reply == expected.reply, "the reply differs (guess behind the router \(behind), spins \(spins))")
+        try c.require(
+            got.predicted == expected.predicted && got.right == expected.right,
+            "\(got.right) of \(got.predicted) guesses right, not \(expected.right) of \(expected.predicted)")
+    }
+    for spins in [true, false] {
+        (QwenFamilyModel.guessesBehindRouter, FamilyExperts.spins) = (true, spins)
+        for wait in 0... {
+            try model.reset()
+            _ = try c.read(prompt, model)
+            model.beginDecode()
+            model.interruptWait = wait
+            guard (try? model.forward([next[0]])) == nil else {
+                try c.require(model.interruptWait != nil && wait > 0, "a GPU failure at wait \(wait) of a token was lost")
+                model.interruptWait = nil
+                break
+            }
+        }
+    }
+    try c.require(try decode(behind: true, spins: true).reply == expected.reply, "the reply differs after the failures")
+}
+
 /// Both head counts, a prompt with an image past the indexer's 2,048 positions: the conversation written back from a tool
 /// anchor and from a saved file (in the same model and in a new one) gives the reply's logits and state bit for bit; a damaged
 /// file is refused; decode agrees with one prompt pass; image rows and their positions count.

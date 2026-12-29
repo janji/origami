@@ -209,6 +209,7 @@ public final class HTTPAuthLimiter: @unchecked Sendable {
 /// counts as leaving unless `endOfInputLeaves` is false: a stream, which writes all the time, then still answers a client
 /// that half-closed after its request, and one that closed is known by a reset, a socket error or a failed send. A
 /// reply written only once complete keeps the rule, so a client that gave up never keeps the model generating.
+/// `forwarded` gets the bytes the client took.
 public enum BoundedHTTPRelay {
     public enum Outcome: Equatable { case finished, clientLeft, clientStalled, cancelled }
 
@@ -225,7 +226,7 @@ public enum BoundedHTTPRelay {
 
     public static func relay(
         upstream: Int32, client: Int32, bound: Int = 1 << 20, stall: TimeInterval = 30, endOfInputLeaves: Bool = true,
-        cancelled: () -> Bool = { false }, forwarded: () -> Void = {}
+        cancelled: () -> Bool = { false }, forwarded: ([UInt8]) -> Void = { _ in }
     ) -> Outcome {
         precondition(bound > 0 && stall > 0)
         let flags = fcntl(client, F_GETFL)
@@ -263,6 +264,7 @@ public enum BoundedHTTPRelay {
             if inputEnded || fds[1].revents & Int16(POLLOUT) != 0, head < pending.count {
                 let sent = pending.withUnsafeBytes { send(client, $0.baseAddress! + head, pending.count - head, 0) }
                 if sent > 0 {
+                    forwarded(Array(pending[head..<head + sent]))
                     head += sent
                     waiting = DispatchTime.now().uptimeNanoseconds
                     if head == pending.count || head >= bound {
@@ -277,7 +279,6 @@ public enum BoundedHTTPRelay {
                 let count = read(upstream, &chunk, min(chunk.count, bound - (pending.count - head)))
                 if count > 0 {
                     pending += chunk[0..<count]
-                    forwarded()
                 } else if count == 0 || (errno != EINTR && errno != EAGAIN) {
                     open = false
                 }
@@ -365,7 +366,9 @@ public enum BoundedHTTPIngress {
         }
     }
 
-    /// The front owns the correlation ID; remove any supplied value so one request has one unambiguous ID.
+    /// The front tells the model's server how long the request waited for the model to load.
+    public static let loadHeader = "x-origami-load-seconds"
+    /// The front owns the correlation ID and the load time; remove any supplied value so one request has one unambiguous ID.
     public static func forwarded(_ request: BoundedHTTPRequest, requestID: String) -> Data {
         precondition(
             !requestID.isEmpty && requestID.utf8.count <= 64
@@ -373,7 +376,9 @@ public enum BoundedHTTPIngress {
                     (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
                 })
         var lines = ["\(request.method) \(request.target) HTTP/1.1"]
-        lines += request.headers.filter { $0.key != "x-origami-request-id" }.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }
+        lines += request.headers.filter { !["x-origami-request-id", loadHeader].contains($0.key) }.sorted { $0.key < $1.key }.map {
+            "\($0.key): \($0.value)"
+        }
         lines.append("X-Origami-Request-ID: \(requestID)")
         return (lines.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1)! + request.body
     }

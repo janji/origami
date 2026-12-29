@@ -26,23 +26,6 @@ from native_compare import (OwnedProcess, host_boundary_delta, host_boundary_sna
 from origami_compare import BUNDLES, validate_status
 
 
-def normalize_variants(family, variants):
-    """Qwen no_store alone permits live prefix reuse; an explicit scope isolates every arm."""
-    normalized = {name: dict(arm) for name, arm in variants.items()}
-    if family == "qwen":
-        for arm in normalized.values():
-            # This harness loads the default C256/R8192 plan in a fresh data directory with ORIGAMI_* removed.
-            # Keep explicit prefill experiments intact; the decode experiment receives the same scope on all arms.
-            arm.setdefault("qwen_prefill_scope", 8192)
-    return normalized
-
-
-def arithmetic_class(family, variants):
-    different_scopes = family == "qwen" and len({arm["qwen_prefill_scope"] for arm in variants.values()}) > 1
-    return ("NUMERIC for Qwen prefill grouping; exact output IDs are a conservative promotion diagnostic."
-            if different_scopes else "BITWISE intended; exact generated token ID parity is measured, not assumed.")
-
-
 def validate_prompt_isolation(usage, encoded):
     if usage.get("prompt_tokens_details", {}).get("cached_tokens") != 0:
         raise ValueError("prefix reuse entered the feature batch")
@@ -303,8 +286,6 @@ def main():
             parser.error("variants must contain control and 1..7 named origami_tune objects")
     else:
         parser.error("--variants-file is required")
-    requested_variants = variants
-    variants = normalize_variants(args.family, variants)
     if not 2 <= args.tokens <= 256 or not 1024 <= args.port <= 65535 or args.port == 11439 or min(args.load_deadline, args.request_deadline) <= 0:
         parser.error("tokens must be 2..256, port private, and deadlines positive")
     binary = args.candidate.resolve()
@@ -341,16 +322,13 @@ def main():
     sequence = ["control"] + [name for name in variants if name != "control"] + ["control"]
     plan = {"family": args.family, "binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "model": model, "argv": argv, "sequence": sequence, "variants": variants,
-            "requested_variants": requested_variants, "score_metric": args.metric,
+            "score_metric": args.metric,
             "requested_tokens": args.tokens, "context": 8192, "memory_limit_bytes": memory_limit,
             "host_memory_controls": host_memory_controls(), "speculation": "off", "hot_copy": "off",
             "comparison_class": "single_loaded_process_feature_screen", "eligible_for_strict_gold_comparison": False,
             "cache_condition": "No prompt reuse; expert and OS caches may warm across serial requests. Initial/final controls bracket order effects.",
-            "prompt_isolation": ("Every Qwen arm has an explicit prefill scope, disabling live/disk prefix reuse and capture. "
-                                 "Unspecified scopes use this harness plan's default 8192; expert and OS caches are not reset. "
-                                 "Every response must report cached_tokens = 0."
-                                 if args.family == "qwen" else "Every response must report cached_tokens = 0; expert and OS caches are not reset."),
-            "arithmetic_class": arithmetic_class(args.family, variants),
+            "prompt_isolation": "Every response must report cached_tokens = 0; expert and OS caches are not reset.",
+            "arithmetic_class": "BITWISE intended; exact generated token ID parity is measured, not assumed.",
             "confirm_promising": args.confirm_promising}
     save(output / "launch.json", plan)
     receipt = {**plan, "started_utc": utc(), "requests": []}

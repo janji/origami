@@ -64,6 +64,8 @@ final class ModelFront: @unchecked Sendable {
     private var failureText: String? {
         failure.map { driveWatch == nil ? $0 : $0 + " (waiting for \(unmounted?.drive ?? "the drive"); it starts once connected)" }
     }
+    /// When the last model that started began to load and was ready (`load_seconds` of the requests that waited).
+    private var lastLoad: (began: Date, ended: Date)?
     /// The starting model's output, for its progress (`loadingProgress`).
     private var startingLog: LastError?
     /// The loaded model's drive seen gone at this many checks in a row (`checkModelDrive`): from the second it is
@@ -102,6 +104,10 @@ final class ModelFront: @unchecked Sendable {
     static let unloadWait: TimeInterval = 30
     /// How long a model's process may take to listen (others listen only once loaded): as long as a request waits.
     static let startWait: TimeInterval = LocalHTTPConfiguration().queueTimeout
+    /// And how long it may say nothing meanwhile: a load that hangs (a drive that stopped answering) then fails the
+    /// requests that wait for it, with its last line, instead of holding them for `startWait`.
+    static let startSilence: TimeInterval =
+        ProcessInfo.processInfo.environment["ORIGAMI_TEST_START_SILENCE"].flatMap(TimeInterval.init) ?? 600
     static let stoppedFailure = ServingFailure(
         "Origami is stopped; press Start on its dashboard (this server's address in a browser) or run origami start on its Mac",
         status: 503, type: "server_unavailable", code: "stopped")
@@ -251,22 +257,32 @@ final class ModelFront: @unchecked Sendable {
         do { fresh = try Settings.load(flags: flags) } catch { throw ServingFailure("The settings cannot be read: \(error)") }
         let why = trial.map { "to measure a memory limit of \(OrigamiPlan.gigabytes($0))" } ?? why
         let running = scheduler.current?.id
-        let id = try lock.withLock { () throws -> String in
+        let (id, kept) = try lock.withLock { () throws -> (String, Bool) in
             if trial != nil, trialEnded {
                 throw ServingFailure("A request arrived, so the memory search stops; your saved limit is back", status: 409)
             }
             // A memory search measures the model loaded when it began, and its end reloads that model.
+            let kept = trial != nil || memoryTrial != nil || model != nil
             let id = trial != nil || memoryTrial != nil ? trialModel ?? running ?? Self.servedID(fresh) : model ?? Self.servedID(fresh)
             loaded = (fresh, Self.servedID(fresh))
             pendingReload = Self.pendingText + " " + why
             memoryTrial = trial
             trialModel = trial == nil ? nil : id
             reloadsUnderway += 1
-            return id
+            return (id, kept)
         }
         log("reloading \(id) \(why), once the running requests end")
         Thread.detachNewThread { [self] in
-            do { try scheduler.reload(id) } catch { log("reload: \(ServingFailure.from(error).description)") }
+            // The model reads the settings as it starts, so a setting saved while the reply ran on names the model too; a
+            // memory search's model, or one named by the caller, stays that one.
+            let target = { [self] () -> String? in
+                guard let now = try? Settings.load(flags: flags) else { return id }
+                return lock.withLock {
+                    loaded = (now, Self.servedID(now))
+                    return id == Self.servedID(fresh) && model == nil && !kept ? loaded.firstID : id
+                }
+            }
+            do { try scheduler.reload(target) } catch { log("reload: \(ServingFailure.from(error).description)") }
             lock.withLock {
                 pendingReload = nil
                 reloadsUnderway -= 1
@@ -521,13 +537,18 @@ final class ModelFront: @unchecked Sendable {
                 let probe = Self.connect(port: port)
                 if probe >= 0 {
                     close(probe)
+                    lock.withLock { lastLoad = (said.started, Date()) }
                     return Child(process, port: port, configuration: launchConfiguration)
                 }
-                guard Date() < deadline else {
+                let silent = Date().timeIntervalSince(said.at) >= Self.startSilence
+                guard Date() < deadline, !silent else {
                     // Stuck while loading: it holds memory the next start would need.
                     kill(process.processIdentifier, SIGKILL)
                     throw ServingFailure(
-                        "\(id) did not start within \(Int(Self.startWait / 60)) minutes and was stopped"
+                        "\(id) "
+                            + (silent
+                                ? "said nothing for \(Int(Self.startSilence / 60)) minutes while loading"
+                                : "did not start within \(Int(Self.startWait / 60)) minutes") + " and was stopped"
                             + (said.recent.map { " (its last line: \($0))" } ?? "") + "; see the server log",
                         status: 503, type: "engine_unavailable")
                 }
@@ -599,15 +620,17 @@ final class ModelFront: @unchecked Sendable {
     /// loading state's progress.
     final class LastError: @unchecked Sendable {
         private let lock = NSLock()
-        private var text: String?, latest: String?
+        private var text: String?, latest: String?, saidAt = Date()
         let started = Date()
+        /// When it last said anything.
+        var at: Date { lock.withLock { saidAt } }
         var line: String? {
             get { lock.withLock { text } }
             set { lock.withLock { text = newValue } }
         }
         var recent: String? {
             get { lock.withLock { latest } }
-            set { lock.withLock { latest = newValue } }
+            set { lock.withLock { (latest, saidAt) = (newValue, Date()) } }
         }
     }
 
@@ -747,7 +770,7 @@ final class ModelFront: @unchecked Sendable {
             lifecycle.fields(["http_status": failure.status, "outcome": "rejected", "error_code": failure.code])
             guard anthropic else { return Self.reply(client, failure) }
             let body = WireWriter(format: .anthropic, id: "", created: 0, model: "", includeUsage: false).error(failure)
-            Self.reply(client, status: failure.status, body, extra: failure.code == "stopped" ? ["X-Should-Retry: false"] : [])
+            Self.reply(client, status: failure.status, body, extra: failure.retryHeaders)
         }
         let busy = ServingFailure("Request buffers are busy; try again in a moment", status: 503, type: "server_busy")
         /// The client's address when it is another device (a trusted proxy's `X-Forwarded-For`, else the peer's), and
@@ -829,30 +852,40 @@ final class ModelFront: @unchecked Sendable {
         }
         let cancelled = { [self] in lock.withLock { cancelling } }
         func pass(_ want: String?) {
-            // `start_on_request`: a request to a stopped server starts the model, as `origami start` does, and waits for it.
-            if isUnloaded, (try? Settings.load(flags: flags))?.startOnRequest == true, (try? resume()) != nil {
-                log("a request arrived while stopped: starting the model (start_on_request)")
-            }
-            guard !isUnloaded else { return reject(Self.stoppedFailure) }
             let arrived = Date()
-            lock.withLock { activeAt = Date() }
-            // An app's request during a memory search (not one of the search's own, which carry `origami_tune`): the saved
-            // limit is loaded again before it is admitted, so it is never served at a trial limit nor met by the reload.
-            if !TuneOverrides.requested(in: request.body) { endTrialForRequest() }
-            // A stream that waits (a switch, a load, the queue) gets its headers and a keepalive every 10 s, as the model's
+            // A stream that waits (a switch, a load, the queue) gets its headers and a keepalive every 2 s, as the model's
             // own server sends them; what fails after that arrives as a stream error event in the request's format.
-            let format =
-                (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["stream"] as? Bool == true
-                ? ["/v1/chat/completions": WireFormat.openAI, "/v1/messages": .anthropic, "/v1/responses": .responses][path] : nil
-            let waiting = format.map { _ in StreamWait(client) }
+            // Ollama's lines have no keepalive, so its streams wait without headers.
+            let wire = WireFormat.replies[path]
             // A stream writes all the time, so a client that half-closed after its request still gets it; a reply sent
             // only once complete takes an end of input as the client leaving (Ollama's paths stream unless told not to).
             let streamed =
                 ((try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["stream"] as? Bool) ?? path.hasPrefix("/api/")
+            let format = streamed && wire != .ollama ? wire : nil
+            let waiting = format.map { _ in StreamWait(client) }
             func fail(_ failure: ServingFailure) {
                 guard let format, waiting?.finish() == true else { return reject(failure) }
                 Self.streamError(client, failure, format: format, lifecycle: lifecycle)
             }
+            // `start_on_request`: a request to a stopped server starts the model, as `origami start` does, and waits for
+            // it; one that arrives while a stop still unloads the model waits for that to end first.
+            if isUnloaded, (try? Settings.load(flags: flags))?.startOnRequest == true {
+                while lock.withLock({ unloading && !stopped }) {
+                    if waiting?.lost ?? Self.left(client) {
+                        _ = waiting?.finish()
+                        return lifecycle.fields(["outcome": "disconnected_queue"])
+                    }
+                    usleep(100_000)
+                }
+                if isUnloaded, (try? resume()) != nil {
+                    log("a request arrived while stopped: starting the model (start_on_request)")
+                }
+            }
+            guard !isUnloaded else { return fail(Self.stoppedFailure) }
+            lock.withLock { activeAt = Date() }
+            // An app's request during a memory search (not one of the search's own, which carry `origami_tune`): the saved
+            // limit is loaded again before it is admitted, so it is never served at a trial limit nor met by the reload.
+            if !TuneOverrides.requested(in: request.body) { endTrialForRequest() }
             do {
                 lifecycle.mark("queue_start")
                 // Waiting: once the stream's headers went out its keepalives tell; before, an end of input is leaving.
@@ -862,14 +895,22 @@ final class ModelFront: @unchecked Sendable {
                 guard !isUnloaded else { return fail(Self.stoppedFailure) }  // stopped while it waited
                 // `origami_time_limit` counts from the request's arrival here, not from the model's: the wait for a
                 // switch, a load or the queue comes off it, and a limit that passed meanwhile is the 408 it promises.
-                guard let sent = Self.limitFromArrival(raw, body: request.body, waited: Date().timeIntervalSince(arrived)) else {
+                guard var sent = Self.limitFromArrival(raw, body: request.body, waited: Date().timeIntervalSince(arrived)) else {
                     return fail(ServingFailure.timeLimit())
+                }
+                // The part of the wait that was a model loading, which the model's own row cannot know.
+                let load = lock.withLock { lastLoad }.map { min(Date(), $0.ended).timeIntervalSince(max(arrived, $0.began)) } ?? 0
+                if load > 0 {
+                    lifecycle.fields(["load_seconds": load])
+                    if let line = sent.range(of: Data("\r\n".utf8)) {
+                        sent.insert(contentsOf: Data("\(BoundedHTTPIngress.loadHeader): \(load)\r\n".utf8), at: line.upperBound)
+                    }
                 }
                 let streaming = waiting?.finish() == true ? format : nil
                 if streaming != nil { lifecycle.fields(["http_status": 200]) }
                 Self.pipe(
-                    sent, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle, streaming: streaming,
-                    endOfInputLeaves: !streamed)
+                    sent, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle, format: wire,
+                    streaming: streaming, endOfInputLeaves: !streamed)
             } catch is ModelScheduler<Child>.Gone {
                 _ = waiting?.finish()
                 lifecycle.fields(["outcome": "disconnected_queue"])
@@ -2150,17 +2191,29 @@ final class ModelFront: @unchecked Sendable {
         return (head.joined(separator: "\r\n") + "\r\n\r\n").data(using: .isoLatin1)! + sent
     }
 
+    /// `format`: the wire format of the path's reply: a stream that breaks off (the model's process died, or a stop
+    /// cancelled it) is ended with an error event in it, so no client takes the part it got for the whole reply.
     private static func pipe(
-        _ request: Data, client: Int32, port: UInt16, cancelled: () -> Bool, lifecycle: HTTPRequestLifecycle, streaming: WireFormat? = nil,
-        endOfInputLeaves: Bool = true
+        _ request: Data, client: Int32, port: UInt16, cancelled: () -> Bool, lifecycle: HTTPRequestLifecycle, format: WireFormat? = nil,
+        streaming: WireFormat? = nil, endOfInputLeaves: Bool = true
     ) {
         lifecycle.mark("service_start")
         lifecycle.fields(["outcome": "upstream_unavailable"])
         defer { lifecycle.mark("service_end") }
+        var ending = format.map { StreamEnding(format: $0, body: streaming != nil) }
+        let died = ServingFailure(
+            "The model's process stopped while answering; see the server log. The next request starts it again",
+            status: 502, type: "engine_unavailable")
         func localFailure(_ failure: ServingFailure) {
             lifecycle.fields(["http_status": failure.status, "error_code": failure.code])
             if let streaming { return streamError(client, failure, format: streaming, lifecycle: lifecycle) }
             reply(client, failure)
+        }
+        func breakOff(_ ending: StreamEnding, _ failure: ServingFailure) {
+            guard ending.brokeOff else { return }
+            // What was cut inside a frame is closed first, so the error event stands on lines of its own.
+            if ending.insideFrame { _ = send(client, Data("\n\n".utf8)) }
+            streamError(client, failure, format: ending.format, lifecycle: lifecycle)
         }
         let upstream = connect(port: port)
         guard upstream >= 0 else {
@@ -2178,7 +2231,7 @@ final class ModelFront: @unchecked Sendable {
                 var ready = pollfd(fd: upstream, events: Int16(POLLIN), revents: 0)
                 if poll(&ready, 1, 500) == 0 {
                     if cancelled() { return localFailure(stoppedFailure) }
-                    if left(client, endOfInputLeaves: endOfInputLeaves) { return lifecycle.fields(["outcome": "disconnected_queue"]) }
+                    if left(client, endOfInputLeaves: endOfInputLeaves) { return lifecycle.fields(["outcome": "cancelled"]) }
                     continue
                 }
                 let count = read(upstream, &chunk, chunk.count)
@@ -2201,24 +2254,27 @@ final class ModelFront: @unchecked Sendable {
                         type: error?["type"] as? String ?? "engine_unavailable", code: error?["code"] as? String))
             }
             lifecycle.fields(["outcome": "proxied_response"])
-            guard send(client, body) else { return lifecycle.fields(["outcome": "client_left"]) }
+            guard send(client, body) else { return lifecycle.fields(["outcome": "cancelled"]) }
+            ending?.add(body)
         }
         var forwarded = streaming != nil
         let outcome = BoundedHTTPRelay.relay(upstream: upstream, client: client, endOfInputLeaves: endOfInputLeaves, cancelled: cancelled) {
+            ending?.add($0)
             forwarded = true
             lifecycle.fields(["outcome": "proxied_response"])
         }
         if outcome == .cancelled {
             lifecycle.fields(["outcome": "cancelled_proxy"])
-            if !forwarded { localFailure(stoppedFailure) }
+            if !forwarded { localFailure(stoppedFailure) } else if let ending { breakOff(ending, stoppedFailure) }
+        } else if outcome == .clientLeft {
+            lifecycle.fields(["outcome": "cancelled"])  // the model's own row says the same
         } else if outcome == .clientStalled {
             lifecycle.fields(["outcome": "client_stalled"])
         } else if outcome == .finished && !forwarded {
             // It closed without a byte: the model's process ended under this request (the log names its signal).
-            localFailure(
-                ServingFailure(
-                    "The model's process stopped while answering; see the server log. The next request starts it again",
-                    status: 502, type: "engine_unavailable"))
+            localFailure(died)
+        } else if outcome == .finished, let ending {
+            breakOff(ending, died)
         }
     }
 
@@ -2231,14 +2287,16 @@ final class ModelFront: @unchecked Sendable {
     }
 
     /// A streamed request waiting for its model (`pass`): after 10 s it gets the stream's headers and then a keepalive
-    /// every 10 s until `finish`, which says whether the headers went out (nothing is written after it returns).
+    /// every 2 s until `finish`, which says whether the headers went out (nothing is written after it returns).
     final class StreamWait: @unchecked Sendable {
         private let lock = NSLock()
         private let done = DispatchSemaphore(value: 0)
         private var finished = false, started = false, failed = false
         init(_ client: Int32) {
             Thread.detachNewThread { [self] in
-                while done.wait(timeout: .now() + 10) == .timedOut {
+                var silence = 10.0
+                while done.wait(timeout: .now() + silence) == .timedOut {
+                    silence = LocalHTTPConfiguration().keepAliveInterval
                     let alive = lock.withLock {
                         guard !finished else { return false }
                         if !started {
@@ -2291,9 +2349,8 @@ final class ModelFront: @unchecked Sendable {
         }
     }
 
-    /// A stop does not end by itself: `X-Should-Retry: false` keeps the OpenAI SDKs from retrying it.
     private static func reply(_ fd: Int32, _ failure: ServingFailure) {
-        reply(fd, status: failure.status, ["error": failure.wire], extra: failure.code == "stopped" ? ["X-Should-Retry: false"] : [])
+        reply(fd, status: failure.status, ["error": failure.wire], extra: failure.retryHeaders)
     }
     /// The dashboard page or one of its files, with the one-model server's headers: it loads nothing from elsewhere.
     private static func page(_ fd: Int32, head: Bool, asset: (type: String, body: Data)?) {

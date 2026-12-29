@@ -56,7 +56,8 @@ public final class HTTPRequestLifecycle: @unchecked Sendable {
         if row["outcome"] == nil { row["outcome"] = outcome }
         for name in ["queue", "load", "service"] {
             if let start = marks[name + "_start"] {
-                row[name + "_seconds"] = max(0, (marks[name + "_end"] ?? total) - start)
+                // A field of the same name is time already spent before this process saw the request.
+                row[name + "_seconds"] = max(0, (marks[name + "_end"] ?? total) - start) + (values[name + "_seconds"] as? Double ?? 0)
             }
         }
         return row

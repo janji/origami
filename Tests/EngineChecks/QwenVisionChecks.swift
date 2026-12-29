@@ -165,7 +165,7 @@ private func qwenPromptFromGGUF() throws {
 
 /// The tokenizer Origami writes from a small Qwen GGUF with the model's own template, and its stop tokens: bytes, then
 /// `<|endoftext|>` (257) to `</tool_call>` (266), then fillers up to `vocabulary`.
-func qwenTokenizer(vocabulary: Int = 267) throws -> (TokenizerStack, Set<Int>) {
+func qwenTokenizer(vocabulary: Int = 267, merge: String = "a b") throws -> (TokenizerStack, Set<Int>) {
     let folder = CheckFixtures.scratch.appendingPathComponent("qwen-tokenizer-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -184,7 +184,8 @@ func qwenTokenizer(vocabulary: Int = 267) throws -> (TokenizerStack, Set<Int>) {
     try familyGGUF(
         [
             ("general.architecture", "qwen4exp"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "qwen4"),
-            ("tokenizer.ggml.tokens", alphabet + ["ab"] + specials + fillers), ("tokenizer.ggml.merges", ["a b"]),
+            ("tokenizer.ggml.tokens", alphabet + [merge.replacingOccurrences(of: " ", with: "")] + specials + fillers),
+            ("tokenizer.ggml.merges", [merge]),
             (
                 "tokenizer.ggml.token_type",
                 [Int](repeating: 1, count: 257) + [Int](repeating: 3, count: specials.count) + [Int](repeating: 1, count: fillers.count)

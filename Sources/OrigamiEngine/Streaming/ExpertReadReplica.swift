@@ -10,7 +10,6 @@ public struct ExpertReplicaSnapshot: Codable, Sendable {
     public let leasedRecords, highWaterRecords: Int
     public let primaryRecords, replicaRecords, internalWinners, externalWinners: UInt64
     public let replicaWinners: UInt64?
-    public let consumerPins: Int?
 }
 
 /// Associated with the arena's MTLBuffer so the ledger charge is released only when the last
@@ -28,8 +27,8 @@ private enum ReplicaAllocationAssociation { nonisolated(unsafe) static var key: 
 
 /// Staging for hedge reads: one shared MTLBuffer of `capacity` records of up to `recordStride` bytes each (a 16 KiB
 /// multiple), zeroed once. A replica read lands here, never in the cache slot the primary may still be writing.
-/// The Metal resource carries the ledger charge even if it escapes the arena. Records stay leased while requests,
-/// writers or explicitly pinned GPU consumers live. A `lazily` made arena charges and allocates nothing until its
+/// The Metal resource carries the ledger charge even if it escapes the arena. Records stay leased while requests
+/// or writers live. A `lazily` made arena charges and allocates nothing until its
 /// first `acquire` (which returns nil if the ledger refuses it).
 package final class ExpertReplicaArena: @unchecked Sendable {
     /// Records, the bytes from one record to the next, and the bytes charged to the ledger once allocated.
@@ -46,7 +45,6 @@ package final class ExpertReplicaArena: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var free: [Int]
-    private var consumers: [Int: (lease: ExpertReplicaLease, count: Int)] = [:]
     private var highWater = 0
     private var primaries: UInt64 = 0, replicas: UInt64 = 0
     private var internalWins: UInt64 = 0, externalWins: UInt64 = 0, replicaWins: UInt64 = 0
@@ -98,22 +96,8 @@ package final class ExpertReplicaArena: @unchecked Sendable {
     fileprivate func release(_ index: Int) {
         lock.lock()
         defer { lock.unlock() }
-        precondition(!free.contains(index) && consumers[index] == nil)
+        precondition(!free.contains(index))
         free.append(index)
-    }
-    fileprivate func pin(_ lease: ExpertReplicaLease) {
-        lock.lock()
-        defer { lock.unlock() }
-        precondition(!free.contains(lease.index))
-        consumers[lease.index] = (lease, (consumers[lease.index]?.count ?? 0) + 1)
-    }
-    fileprivate func unpin(_ lease: ExpertReplicaLease) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let current = consumers[lease.index], current.lease === lease else {
-            throw EngineError("Replica consumer has no live GPU pin")
-        }
-        if current.count == 1 { consumers.removeValue(forKey: lease.index) } else { consumers[lease.index] = (lease, current.count - 1) }
     }
     package func didPublish(_ source: IOSource, replica: Bool) {
         lock.lock()
@@ -127,13 +111,11 @@ package final class ExpertReplicaArena: @unchecked Sendable {
         return .init(
             arenaBytes: buffer == nil ? 0 : chargedBytes, leasedRecords: capacity - free.count,
             highWaterRecords: highWater, primaryRecords: primaries, replicaRecords: replicas,
-            internalWinners: internalWins, externalWinners: externalWins, replicaWinners: replicaWins,
-            consumerPins: consumers.values.reduce(0) { $0 + $1.count })
+            internalWinners: internalWins, externalWinners: externalWins, replicaWinners: replicaWins)
     }
 }
 
-/// One arena record of `length` bytes at `offset` in `metalBuffer`, owned until the lease is dropped and no consumer
-/// pin remains.
+/// One arena record of `length` bytes at `offset` in `metalBuffer`, owned until the lease is dropped.
 package final class ExpertReplicaLease: @unchecked Sendable {
     private let arena: ExpertReplicaArena
     fileprivate let index: Int
@@ -149,10 +131,6 @@ package final class ExpertReplicaLease: @unchecked Sendable {
         self.index = index
         self.length = length
     }
-    package func pinConsumer() { arena.pin(self) }
-    package func retireConsumer() throws { try arena.unpin(self) }
-    // A live consumer pin retains this lease in the arena. Dropping a caller's
-    // unretired LoadedExpert cannot silently recycle GPU-visible data.
     deinit { arena.release(index) }
 }
 

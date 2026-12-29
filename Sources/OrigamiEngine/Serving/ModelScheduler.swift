@@ -156,7 +156,10 @@ public final class ModelScheduler<Child: AnyObject>: @unchecked Sendable {
     /// Restarts with `id` (the same model or another) once the running requests finish, as a switch does, so the model
     /// re-reads its settings; requests that arrive meanwhile wait for it. `between` runs while no model does (a move of
     /// the files the running one reads); with no `id` none starts after it, and the next request starts its own.
-    public func reload(_ id: String?, between: () -> Void = {}) throws {
+    public func reload(_ id: String?, between: () -> Void = {}) throws { try reload({ id }, between: between) }
+    /// `id` is asked only once the old model has stopped: the wait can be minutes, and the model that starts reads the
+    /// settings as they are then.
+    public func reload(_ id: () -> String?, between: () -> Void = {}) throws {
         condition.lock()
         defer { condition.unlock() }
         pendingReloads += 1
@@ -176,7 +179,7 @@ public final class ModelScheduler<Child: AnyObject>: @unchecked Sendable {
         condition.unlock()
         if let old { stop(old.child) }
         between()
-        let started = id.map { id in Result { (id, try start(id)) } }
+        let started = id().map { id in Result { (id, try start(id)) } }
         condition.lock()
         switching = false
         condition.broadcast()

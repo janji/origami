@@ -157,7 +157,8 @@ enum Storage {
         // the front lists it (`servedID`), so a move of its files stops it while it runs.
         if ModelRegistry.entry(settings.model, settings: settings) == nil {
             let spec = settings.model.map(Settings.expand)
-            if let spec, Models.isGGUF(spec) {
+            // One moved by hand is listed too, as missing: Locate finds it again.
+            if let spec, spec.hasPrefix("/") && spec.lowercased().hasSuffix(".gguf") || Models.isGGUF(spec) {
                 if !registered.contains(spec) {
                     add(
                         reachable(spec) ? ModelFront.servedID(settings) : Models.displayName(URL(fileURLWithPath: spec)), path: spec,
@@ -1137,26 +1138,27 @@ enum Storage {
         let report = try ModelCompatibility.check(local: url)
         guard report.verdict == .runs else { throw ServingFailure("That location does not contain a supported model") }
         let entries = try ModelRegistry.entries(settings)
-        guard let index = entries.firstIndex(where: { $0["name"] as? String == item.model }) else {
-            throw ServingFailure("Add this model to the library first")
-        }
-        if let why = ModelRegistry.refusal(entries[index]) { throw ServingFailure(why) }
-        if let family = entries[index]["family"] as? String, let gguf = try? GGUFSource(url),
+        // The model setting may name a file that was never added: then only the setting changes.
+        let entry = entries.first { $0["name"] as? String == item.model && $0["path"] as? String == item.path }
+        let followsPath = settings.model.map(Settings.expand) == item.path
+        guard entry != nil || followsPath else { throw ServingFailure("Add this model to the library first") }
+        if let why = entry.flatMap(ModelRegistry.refusal) { throw ServingFailure(why) }
+        if let family = entry?["family"] as? String, let gguf = try? GGUFSource(url),
             ModelFamily.detect(gguf: gguf.metadata)?.rawValue != family
         {
             throw ServingFailure("This location holds a different model family")
         }
-        // What is keyed on the identity it had (its key as recorded) moves to the identity it has here.
-        if let old = entries[index]["key"] as? String {
+        // What is keyed on the identity it had (its key as recorded, else as noted at its old place) moves to the one it has here.
+        if let old = entry?["key"] as? String ?? (noted(settings)[item.path] as? [String: Any])?["own"] as? String {
             var probe = settings
-            probe.model = item.model
+            probe.model = entry == nil ? real : item.model
             _ = try Refresh.rebind(url, before: old, relatedBefore: [:], settings: probe)
         }
-        let followsPath = settings.model.map(Settings.expand) == item.path
         if followsPath { try Settings.write(["model": real], to: settings.configFile) }
         do {
             try ModelRegistry.update(settings) { entries in
-                for i in entries.indices where entries[i]["name"] as? String == item.model { entries[i]["path"] = real }
+                // Every name registered for that path, as in a move: a low-bit variant reads its base's files.
+                for i in entries.indices where entries[i]["path"] as? String == item.path { entries[i]["path"] = real }
             }
         } catch {
             if followsPath { try? Settings.write(["model": settings.model], to: settings.configFile) }

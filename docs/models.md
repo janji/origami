@@ -221,8 +221,9 @@ Other builds than unsloth's load the same way, including these layouts:
   height), which arrive in the reply's text.
 - **GLM-5.3 safetensors** (FP8 or BF16) convert once into a GGUF with 2-bit experts:
   `origami model add <folder>`; add `--expert-bits 4` or `8` for Q4_K or Q8_0 experts.
-- **Context in memory or on disk.** The context stays in memory while it takes up to a quarter of what Origami may
-  use, else it goes to files on the context drive (`context_dir`), which macOS pages like any file.
+- **Context in memory or on disk.** The context stays in memory when all of it fits beside the model (with room for
+  the copy a growing conversation makes), else it goes to files on the context drive (`context_dir`), which macOS pages
+  like any file.
   `context_on_disk` `true` or `false` decides it instead. Replies are the same either way.
 - **Hot copy.** A copy of the most-used experts (counted while serving) on a second drive, read alongside the
   model's drive. It is automatic (20–40 GB to start, grown while it pays) when the GGUF is on another drive than the data folder, built in the

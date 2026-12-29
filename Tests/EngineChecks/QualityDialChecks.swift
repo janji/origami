@@ -13,8 +13,6 @@ func qualityDialChecks() -> [(String, () throws -> Void)] {
         ("quality_dial_ladder", qualityDialLadder),
         ("quality_dial_dynamic_steps", qualityDialDynamicSteps),
         ("quality_dial_tool_call_opener", qualityDialToolCallOpener),
-        ("quality_dial_kept_ranks_and_gates", qualityDialKeptRanksAndGates),
-        ("quality_dial_substitute_choice", qualityDialSubstituteChoice),
         ("quality_dial_request_surfaces", qualityDialRequestSurfaces),
         ("streamed_text_extends_last_character", streamedTextExtendsLastCharacter),
     ]
@@ -82,10 +80,10 @@ private func qualityDialLevelsAndKnobs() throws {
     try require(
         names == ["exact", "dynamic", "fast", "fastest", "dynamic-fastest"] && Set(names).count == names.count,
         "Levels differ: \(names)")
-    // `faster` names `fast`; v1's late-miss skip is an internal dial without a name.
+    // `faster` names `fast`; a late-miss skip alone has no name.
     try require(
         QualityDial.level("exact") == .exact && QualityDial.exact.isExact && QualityDial.level("faster") == QualityDial.level("fast")
-            && QualityDial.lateMissSkip == QualityDial(lateMiss: .skip) && QualityDial.lateMissSkip.name == "custom"
+            && QualityDial(lateMiss: .skip).name == "custom"
             && QualityDial.level("FAST") == nil && QualityDial.level("custom") == nil, "Level lookup differs")
     try require(QualityDial.levels.dropFirst().allSatisfy { !$0.dial.isExact }, "A non-exact level is exact")
     try require(QualityDial.levels.allSatisfy { $0.dial.name == $0.name }, "A level's dial does not name it")
@@ -97,7 +95,7 @@ private func qualityDialLevelsAndKnobs() throws {
     let custom = QualityDial(expertsPerToken: 6, tailSkip: 0.05, tailSkipMissesOnly: true, lateMiss: .substitute)
     try require(
         custom.name == "custom" && custom.signature == "k6-t0.05m-substitute" && custom.dropsExperts
-            && !QualityDial.lateMissSkip.dropsExperts && QualityDial.exact.signature.isEmpty,
+            && !QualityDial(lateMiss: .skip).dropsExperts && QualityDial.exact.signature.isEmpty,
         "Custom dial name or signature differs: \(custom.signature)")
     try require(
         custom.knobs == [
@@ -127,7 +125,8 @@ private func qualityDialOfferedPerModel() throws {
     let custom = QualityDial(expertsPerToken: 6, lateMiss: .skip)
     let fastest = QualityDial.level("fastest")!
     try require(
-        custom.offered(by: .glm) == custom && fastest.offered(by: .glm) == QualityDial.level("fast")! && fastest.offered(by: .qwen) == fastest
+        custom.offered(by: .glm) == custom && fastest.offered(by: .glm) == QualityDial.level("fast")!
+            && fastest.offered(by: .qwen) == fastest
             && custom.name(.deepseek) == "custom" && fastest.name(.glm) == "fast",
         "Custom knobs or a model's own level changed")
     try require(
@@ -209,66 +208,6 @@ private func qualityDialDynamicSteps() throws {
     try require(
         try JSONDecoder().decode(QualityDial.self, from: Data(saved.utf8)) == fastest
             && JSONDecoder().decode(QualityDial.self, from: JSONEncoder().encode(dynamic)) == dynamic, "Dial JSON differs")
-}
-
-private func qualityDialKeptRanksAndGates() throws {
-    let weights: [Float] = [0.30, 0.20, 0.12, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02]
-    func sum(_ values: [Float]) -> Float { values.reduce(0, +) }
-    try require(
-        QualityDial.exact.keptRanks(weights) == Array(0..<10) && QualityDial.lateMissSkip.keptRanks(weights) == Array(0..<10),
-        "Exact or the late-miss skip dropped a routed expert")
-    let five = QualityDial(expertsPerToken: 5)
-    try require(five.keptRanks(weights) == [0, 1, 2, 3, 4], "Top-5 keeps \(five.keptRanks(weights))")
-    // Ranks need not arrive heaviest first: the heaviest are kept wherever they sit.
-    let shuffled: [Float] = [0.02, 0.30, 0.04, 0.20, 0.05, 0.12, 0.03, 0.10, 0.06, 0.08]
-    try require(five.keptRanks(shuffled) == [1, 3, 5, 7, 9], "Top-5 of unordered ranks keeps \(five.keptRanks(shuffled))")
-    let gates = QualityDial.gates(weights, kept: five.keptRanks(weights))
-    try require(
-        abs(sum(gates) - sum(weights)) < 1e-6 && gates[5...].allSatisfy { $0 == 0 }
-            && abs(gates[0] / gates[1] - 1.5) < 1e-5, "Top-5 gates are not renormalised over the kept: \(gates)")
-    // Tail skip by share of the routed mass (here the mass is 1): under 5.5% dropped, the heaviest always kept.
-    let tail = QualityDial(tailSkip: 0.055)
-    try require(tail.keptRanks(weights) == [0, 1, 2, 3, 4, 5], "Tail skip keeps \(tail.keptRanks(weights))")
-    try require(QualityDial(tailSkip: 0.5).keptRanks(weights) == [0], "A tail skip above the heaviest dropped it")
-    let scaled = weights.map { $0 * 4 }
-    try require(tail.keptRanks(scaled) == tail.keptRanks(weights), "Tail skip depends on the gate scale")
-    // Misses only: experts in memory under the threshold stay.
-    let misses = QualityDial(tailSkip: 0.055, tailSkipMissesOnly: true)
-    try require(
-        misses.keptRanks(weights) { [7, 9].contains($0) } == [0, 1, 2, 3, 4, 5, 7, 9], "Misses-only tail skip dropped a resident expert")
-    // Both: the top five, then the tail among them.
-    try require(
-        QualityDial(expertsPerToken: 5, tailSkip: 0.09).keptRanks(weights) == [0, 1, 2, 3], "Top-k and tail skip combine differently")
-    let active: [Float] = [0.30, 0, 0.12, 0.10, 0, 0, 0, 0, 0, 0.01]
-    let renormalised = QualityDial.gates(weights, active: active)
-    try require(
-        abs(sum(renormalised) - 1) < 1e-6 && renormalised[1] == 0 && abs(renormalised[0] / renormalised[9] - 30) < 1e-3,
-        "Active gates are not renormalised to the routed mass: \(renormalised)")
-}
-
-private func qualityDialSubstituteChoice() throws {
-    var logits = [Float](repeating: -10, count: 512)
-    let routed = [40, 3, 17, 250, 9, 11, 500, 64, 128, 7]
-    for (rank, id) in routed.enumerated() { logits[id] = 5 - Float(rank) * 0.5 }
-    logits[300] = 0.4
-    logits[301] = 0.3
-    logits[302] = 0.2
-    logits[17] = 3.9
-    let weights: [Float] = [0.30, 0.20, 0.12, 0.10, 0.08, 0.06, 0.05, 0.04, 0.03, 0.02]
-    // Late ranks 9 and 6: the heavier (6) takes the best resident unrouted expert (300), 9 the next (301); routed and
-    // non-resident experts are never chosen.
-    let chosen = QualityDial.substitutes(
-        late: [9, 6], weights: weights, routed: routed, logits: logits, resident: [17, 301, 300, 40, 999])
-    try require(chosen == [6: 300, 9: 301], "Substitutes differ: \(chosen)")
-    try require(
-        QualityDial.substitutes(late: [9, 6, 8], weights: weights, routed: routed, logits: logits, resident: [302]) == [6: 302],
-        "Each substitute must be used once")
-    try require(
-        QualityDial.substitutes(late: [9], weights: weights, routed: routed, logits: logits, resident: routed).isEmpty,
-        "A routed expert was offered as a substitute")
-    // Its weight is the router's softmax weight beside the replaced expert: w * exp(l_sub - l_late).
-    let weight = QualityDial.substituteWeight(0.05, replacedLogit: logits[500], substituteLogit: logits[300])
-    try require(abs(weight - 0.05 * expf(0.4 - 2.0)) < 1e-7 && weight < 0.05, "Substitute weight differs: \(weight)")
 }
 
 private func qualityDialRequestSurfaces() throws {

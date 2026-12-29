@@ -202,8 +202,8 @@ package func makeFamilyModel(
 
 /// Serves every model through one server, wires, think and tool splitting. One conversation state: a prompt that extends
 /// what the model has read continues from it; any other starts from the longest saved prompt it begins with
-/// (`promptCache`: the end of a system prompt, and of each whole prompt with its logits), else from nothing (recurrent
-/// layers cannot rewind). The quality dial acts on decode rows only: a prompt is read exactly, and a conversation
+/// (`promptCache`: the end of a system prompt, where the next prompt leaves this one, else the whole prompt with its
+/// logits), else from nothing (recurrent layers cannot rewind). The quality dial acts on decode rows only: a prompt is read exactly, and a conversation
 /// continues, live or from a save (which records its level), only from rows of the same level (or from an exact one).
 /// Value-only telemetry captured while the backend exclusively owns an idle model. The dictionary contains
 /// scalar/String/Array/Dictionary values, never live cache owners. Copy-on-write preserves each published value.
@@ -256,17 +256,23 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     private var historyQuality = QualityDial.exact
     /// Whether the request that left `history` saves prompts (not `no_store`, nor teacher-forced, and saves on).
     private var historySaves = false
-    /// One reply's tool boundary. Only fixed-size mutable state is copied: append-only rows stay in the live model
-    /// until the following request consumes or drops this anchor, before any reset or branch can overwrite them.
+    /// Whether the point the next prompt goes back to (`sharedEnds`) is saved for the prompt in `history`: the reply after
+    /// it is then saved only in a free slot, since the save it would replace is worth more.
+    private var historyEndSaved = false
+    /// A point the conversation can go back to in memory. Only fixed-size mutable state is copied: append-only rows stay
+    /// in the live model until a request goes back below the point or leaves the conversation, which drops it first.
     private final class ToolAnchor {
         let tokens: [Int], parts: [(index: Int, data: Data)], bytes: UInt64, fed: Int?
+        /// Where the next prompt leaves this one (`sharedEnds`); else the reply's tool boundary, or a prompt read's last call.
+        let sharedEnd: Bool
         let ledger: MemoryLedger?, reservation: MemoryLedger.Reservation?
         init(
-            tokens: [Int], parts: [(buffer: MTLBuffer, bytes: Int)], bytes: UInt64, fed: Int?,
+            tokens: [Int], parts: [(buffer: MTLBuffer, bytes: Int)], bytes: UInt64, fed: Int?, sharedEnd: Bool,
             ledger: MemoryLedger?, reservation: MemoryLedger.Reservation?
         ) {
             self.tokens = tokens
             self.fed = fed
+            self.sharedEnd = sharedEnd
             self.bytes = bytes
             self.ledger = ledger
             self.reservation = reservation
@@ -276,7 +282,12 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         }
         deinit { if let reservation { try? ledger?.release(reservation) } }
     }
-    private var toolAnchor: ToolAnchor?, trimToolAnchor = false
+    /// At most one of each kind (`ToolAnchor.sharedEnd`), every one a prefix of `history`.
+    private var toolAnchors: [ToolAnchor] = [] {
+        didSet { (model as? FamilyRunner)?.toolAnchorBytes = toolAnchorBytes }
+    }
+    private var toolAnchorBytes: UInt64 { toolAnchors.reduce(0) { $0 + $1.bytes } }
+    private var trimToolAnchor = false
     package static let maximumToolAnchorBytes: UInt64 = 256 << 20
     public var log: (@Sendable (String) -> Void)?
     /// Checks: runs as a restore begins writing a saved state back into the model.
@@ -310,47 +321,16 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     private var held: Bool { tuning || ProcessInfo.processInfo.systemUptime < heldUntil }
     /// Builds and grows the hot copy while serving; told the counts after each reply.
     package var keeper: HotCopyPlaces?
-    /// The drafts of NemoChonk (`ORIGAMI_NEMOCHONK_DRAFTER`: `lookup`, or a DFlash2 drafter's folder) or DeepSeek
-    /// (`ORIGAMI_DEEPSEEK_DRAFTER`: `lookup`), loaded before the first prompt so it reads that prompt's taps; nil: no
-    /// speculative decode (GLM, unset, or failed to load).
-    private var drafts: FamilyDrafts?
-    private var draftsTried = false
-    fileprivate func loadDrafts() {
-        guard !draftsTried, let model = model as? FamilyVerifying else { return }
-        draftsTried = true
-        let nemo = model as? NemoChonkModel
-        let environment = ProcessInfo.processInfo.environment
-        guard let setting = environment[nemo == nil ? "ORIGAMI_DEEPSEEK_DRAFTER" : "ORIGAMI_NEMOCHONK_DRAFTER"], !setting.isEmpty else {
-            return
-        }
-        do {
-            if setting == "lookup" {
-                drafts = FamilyLookupDrafts()
-            } else {
-                guard let model = nemo else { throw EngineError("DeepSeek drafts by `lookup` only") }
-                let drafter = try NemoChonkDrafter(
-                    folder: URL(fileURLWithPath: setting), device: model.weights.device, matrices: model.matrices)
-                drafter.embed = { [unowned model] in try model.embeddingRows($0) }
-                drafter.head = model.headMatrix
-                drafts = drafter
-                model.drafterBytes = drafter.bytes
-                model.fitExperts()
-            }
-            model.tapLayers = drafts!.tapLayers
-            model.tapRows = drafts!.tapRows
-            log?("speculative decode: drafts from \(setting)")
-        } catch {
-            log?("speculative decode off: the drafter did not load: \(error)")
-        }
-    }
-    /// One exact reply's speculative decode, when drafts are loaded.
+    /// Checks only: the most drafts a round (0: none) in place of the model's.
+    package var mostDrafts: Int?
+    /// One exact reply's speculative decode, its drafts copied from the conversation (`FamilyLookupDrafts`); nil: the
+    /// model has no verify block (Qwen, GLM).
     fileprivate func speculation() -> FamilySpeculation? {
-        guard let drafts, let model = model as? FamilyVerifying else { return nil }
-        let most =
-            model is NemoChonkModel
-            ? ProcessInfo.processInfo.environment["ORIGAMI_NEMOCHONK_DRAFTS"].flatMap { Int($0) } ?? 2
-            : ProcessInfo.processInfo.environment["ORIGAMI_DEEPSEEK_DRAFTS"].flatMap { Int($0) } ?? 1
-        return FamilySpeculation(model: model, drafts: drafts, maximum: most, stops: stops)
+        // Each verified row reads its own routed experts: DeepSeek, whose reads set the speed, drafts one token a round.
+        guard let verifying = model as? FamilyVerifying, case let most = mostDrafts ?? (model is NemoChonkModel ? 2 : 1), most > 0 else {
+            return nil
+        }
+        return FamilySpeculation(model: verifying, drafts: FamilyLookupDrafts(), maximum: most, stops: stops)
     }
     /// The model's vision projector (`DeepSeekVisionEncoder.find`, `NemoChonkVisionEncoder.find`, `QwenVisionEncoder.find`);
     /// nil: the model reads text only.
@@ -430,15 +410,18 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         var spans: [ImageSpan] = []
         var positions: RoPEPositionMap?
         let encodingStarted = ProcessInfo.processInfo.systemUptime
+        let rendered: [Int]
         do {
-            prompt = try ServingPrompt.encode(request, tokenizer: tokenizer, images: &images)
+            rendered = try ServingPrompt.encode(request, tokenizer: tokenizer, images: &images)
+            prompt = rendered
             if !images.isEmpty { (prompt, spans, positions) = try expandImages(prompt, urls: images, cancellation: cancellation) }
         } catch {
             throw ServingFailure.promptEncoding(error)
         }
-        let encodingSeconds = ProcessInfo.processInfo.systemUptime - encodingStarted
         request.maximumTokens = try request.outputBudget(promptTokens: prompt.count)
         let system = promptCache == nil ? nil : systemEnd(request, prompt: prompt)
+        let ends = sharedEnds(request, rendered: rendered, prompt: prompt)
+        let encodingSeconds = ProcessInfo.processInfo.systemUptime - encodingStarted
         do { try lockBounded() } catch { throw ServingFailure.from(error) }
         defer { lock.unlock() }
         guard !busy else { throw ServingFailure("Engine is busy", status: 503, type: "engine_busy") }
@@ -447,7 +430,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         tuning = request.tune != nil
         return Prepared(
             owner: self, prompt: prompt, spans: spans, positions: positions, request: request, cancellation: cancellation,
-            systemEnd: system,
+            systemEnd: system, sharedEnds: ends,
             encodingSeconds: encodingSeconds)
     }
 
@@ -608,7 +591,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         if busy {
             trimToolAnchor = true
         } else {
-            released = toolAnchor?.bytes ?? 0
+            released = toolAnchorBytes
             clearToolAnchor()
         }
         released += (model as? FamilyRunner)?.trimExperts(idle: !busy) ?? 0
@@ -618,12 +601,9 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
 
     /// Called on the request's thread (or under `lock` while idle). The reservation follows the immutable bytes'
     /// lifetime; the runner then lends their share of memory back to the expert pool at its next fitting boundary.
-    private func clearToolAnchor() {
-        toolAnchor = nil
-        (model as? FamilyRunner)?.toolAnchorBytes = 0
-    }
+    private func clearToolAnchor() { toolAnchors = [] }
     private func releaseToolAnchorIfTrimmed() {
-        guard toolAnchor != nil else { return }
+        guard !toolAnchors.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
         if trimToolAnchor {
@@ -635,11 +615,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
 
     /// At a token boundary after GPU completion. `stateParts(at: 0)` names whole recurrent/window buffers and zero
     /// bytes for append-only rows, so capture costs no context-sized copy and no disk I/O.
-    private func captureToolAnchor() {
+    /// It replaces the last point of its kind; a point already kept here stays.
+    private func captureToolAnchor(sharedEnd: Bool = false) {
+        if toolAnchors.contains(where: { $0.tokens.count == history.count && (!sharedEnd || $0.sharedEnd) }) { return }
+        toolAnchors.removeAll { $0.sharedEnd == sharedEnd }
         guard history.count >= GenerationDriver.minimumSavedTokens, history.count == model.position, historyQuality.isExact else { return }
         lock.lock()
         defer { lock.unlock() }
-        guard !trimToolAnchor else { return }
+        guard !trimToolAnchor else { return clearToolAnchor() }
         let parts = model.stateParts(at: 0)
         guard parts.allSatisfy({ $0.bytes >= 0 && $0.bytes <= $0.buffer.length }) else { return }
         let bytes = UInt64(parts.reduce(0) { $0 + $1.bytes }) + UInt64(history.count * MemoryLayout<Int>.stride)
@@ -648,7 +631,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         let ledger = runner?.ledger
         if let runner {
             guard runner.poolTarget() >= bytes + runner.experts.leastBytes else { return }
-            runner.toolAnchorBytes = bytes
+            runner.toolAnchorBytes = toolAnchorBytes + bytes
             runner.fitExperts()
         }
         let reservation: MemoryLedger.Reservation?
@@ -658,7 +641,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             guard held <= usable, bytes <= usable - held,
                 let charge = try? ledger.reserve(bytes: bytes, category: "family-tool-anchor")
             else {
-                runner?.toolAnchorBytes = 0
+                runner?.toolAnchorBytes = toolAnchorBytes
                 runner?.fitExperts()
                 return
             }
@@ -666,19 +649,27 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         } else {
             reservation = nil
         }
-        toolAnchor = ToolAnchor(tokens: history, parts: parts, bytes: bytes, fed: historyFed, ledger: ledger, reservation: reservation)
+        toolAnchors.append(
+            ToolAnchor(
+                tokens: history, parts: parts, bytes: bytes, fed: historyFed, sharedEnd: sharedEnd, ledger: ledger, reservation: reservation
+            ))
     }
 
     /// The first position a kept point may lie at after rows fed up to `fed`: no fed row within the model's tail of it.
     private func fedReach(_ fed: Int?) -> Int { fed.map { $0 + (model.promptTail ?? 0) } ?? 0 }
 
-    /// Restores only while the unchanged live prefix still backs this anchor, and only for a strict token prefix.
+    /// Restores the longest anchor the unchanged live prefix still backs, and only a strict token prefix; the anchors past
+    /// it go, and all of them when none serves. Its rows are exact whatever the rows after it are (`captureToolAnchor`).
     /// No logits are needed: at least the next prompt token is always run after the restored boundary.
-    private func restoreToolAnchor(_ prompt: [Int]) -> Int {
-        defer { clearToolAnchor() }
-        guard let anchor = toolAnchor, historyQuality.isExact, model.position == history.count,
-            anchor.tokens.count < prompt.count, history.starts(with: anchor.tokens), prompt.starts(with: anchor.tokens),
-            fedReach(anchor.fed) <= prompt.count
+    /// `saved`: the tokens of the longest saved prompt that begins this one; one that much longer is restored instead.
+    private func restoreToolAnchor(_ prompt: [Int], saved: Int = 0) -> Int {
+        var kept: [ToolAnchor] = []
+        defer { toolAnchors = kept }
+        guard model.position == history.count,
+            let anchor = toolAnchors.filter({
+                $0.tokens.count < prompt.count && history.starts(with: $0.tokens) && prompt.starts(with: $0.tokens)
+                    && fedReach($0.fed) <= prompt.count
+            }).max(by: { $0.tokens.count < $1.tokens.count }), saved <= anchor.tokens.count + Self.fewRows
         else { return 0 }
         let parts = model.stateParts(at: 0)
         guard
@@ -694,8 +685,11 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         history = anchor.tokens
         historyFed = anchor.fed
         historyQuality = .exact
+        kept = toolAnchors.filter { $0.tokens.count <= anchor.tokens.count }
         return anchor.tokens.count
     }
+    /// Rows read again sooner than a whole saved state is written or read back.
+    private static let fewRows = 64
 
     /// After a start, while no request has come: the empty slots of the model's `experts` filled with the records of
     /// `keys` (most wanted first, `FamilyExperts.warm`) on a utility thread, so the first reply's decode does not miss
@@ -785,6 +779,28 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         return shared > 0 ? shared : nil
     }
 
+    fileprivate typealias SharedEnds = (reply: Int?, turn: Int?)
+    /// Where the chat's next prompts leave `prompt`, found under any template by rendering the chat with a placeholder
+    /// reply (`reply`: the next call of a tool loop) and with a user message after that (`turn`: a template may drop the
+    /// reasoning of the replies before it). Always a strict token prefix of `prompt`: nil where the template refuses the
+    /// placeholder, where the whole prompt is shared, or where an image lies past the point.
+    private func sharedEnds(_ request: ServingRequest, rendered: [Int], prompt: [Int]) -> SharedEnds {
+        guard let cache = promptCache, cache.savesOff == nil, !request.noStore, request.teacherTokens == nil,
+            prompt.count >= GenerationDriver.minimumSavedTokens
+        else { return (nil, nil) }
+        var probe = request
+        func end(_ role: String) -> Int? {
+            probe.messages.append(["role": .string(role), "content": .string("\u{1}")])
+            guard let tokens = try? ServingPrompt.encode(probe, tokenizer: tokenizer) else { return nil }
+            // Counted from the end: images before the point take more tokens in `prompt` than in `rendered`.
+            let left = rendered.count - TokenizerStack.commonTokenPrefix(tokens, rendered)
+            guard left > 0, left < prompt.count, prompt.suffix(left) == rendered.suffix(left) else { return nil }
+            return prompt.count - left
+        }
+        let reply = end("assistant")
+        return (reply, end("user"))
+    }
+
     /// The longest saved prefix of `prompt` written back into the model: its tokens, for a whole prompt its logits, and
     /// whether its rows are exact. Only a save of `quality`'s level or an exact one is used (as live continuation); one of
     /// another level is passed over and kept. A saved state that fails its checks is removed, one that cannot be read now
@@ -861,7 +877,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
         defer { lock.unlock() }
         guard !busy, historySaves, historyFed == nil, model.position == history.count,
             history.count >= GenerationDriver.minimumSavedTokens, let cache = promptCache, cache.savesOff == nil,
-            case let ids = history.map(Int64.init), !cache.contains(ids[...])
+            !historyEndSaved || cache.hasFreeSlot, case let ids = history.map(Int64.init), !cache.contains(ids[...])
         else { return false }
         let bound = PrefixReuseController.saveBound(bytes: FamilyStateFile.bytes(model.stateParts(at: history.count), logits: nil))
         let control = GenerationControl()
@@ -925,7 +941,8 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             let probe = PromptCanary.familyProbe(vocabulary: model.vocabulary)
             try model.reset()
             let previous = model.shouldContinue
-            if yielding { model.shouldContinue = { [gate] in !gate.waiting } }
+            // Not the last request's: its control is cancelled once its client is closed, as every client is at the stop.
+            model.shouldContinue = yielding ? { [gate] in !gate.waiting } : { true }
             defer {
                 model.shouldContinue = previous
                 try? model.reset()
@@ -967,13 +984,14 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
     /// a stream that failed to start) releases it too.
     private final class Prepared: PreparedGeneration, @unchecked Sendable {
         let owner: FamilyServingBackend, prompt: [Int], request: ServingRequest, cancellation: GenerationControl, systemEnd: Int?
+        private let sharedEnds: SharedEnds
         private let spans: [ImageSpan], positions: RoPEPositionMap?
         private let lock = NSLock()
         private var consumed = false
         private let encodingSeconds: Double
         init(
             owner: FamilyServingBackend, prompt: [Int], spans: [ImageSpan], positions: RoPEPositionMap?, request: ServingRequest,
-            cancellation: GenerationControl, systemEnd: Int?, encodingSeconds: Double
+            cancellation: GenerationControl, systemEnd: Int?, sharedEnds: SharedEnds, encodingSeconds: Double
         ) {
             self.owner = owner
             self.prompt = prompt
@@ -982,6 +1000,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             self.request = request
             self.cancellation = cancellation
             self.systemEnd = systemEnd
+            self.sharedEnds = sharedEnds
             self.encodingSeconds = encodingSeconds
         }
         deinit { owner.finish() }
@@ -1053,7 +1072,6 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 }
             }
             model.shouldContinue = { [cancellation] in !cancellation.isCancelled }
-            owner.loadDrafts()
             (model as? FamilyRunner)?.routeTrace?.reset()
             defer { (model as? FamilyRunner)?.routeTrace?.capturesDecode = false }
             // The read counters move in status during the request, split by phase in its phase counters.
@@ -1079,18 +1097,28 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             // The per-position state holds the prompt and the reply's first 1,024 tokens (a longer reply grows it in the
             // forward pass), the rest lent to the expert slots; a restore writes at most the prompt's rows.
             let reach = min(model.contextLimit, prompt.count + min(request.maximumTokens, 1024))
-            let hadToolAnchor = owner.toolAnchor != nil
+            let hadToolAnchor = !owner.toolAnchors.isEmpty
             // The expert slots regrow to what the governor's budget leaves once memory is free again (`fitExperts`).
             (model as? FamilyRunner)?.fitExperts()
-            let continuesLive =
+            var continuesLive =
                 !owner.history.isEmpty && owner.history.count < prompt.count && model.position == owner.history.count
                 && (owner.historyQuality.isExact || owner.historyQuality == request.quality) && prompt.starts(with: owner.history)
                 && owner.fedReach(owner.historyFed) <= prompt.count
+            // A growing state copies its rows beside the old ones. Without room for both, the conversation goes through its
+            // saved state below, which needs one: never refused while the state itself fits.
+            if continuesLive, reach > model.stateCapacity {
+                do { try model.reserveState(reach) } catch let error as EngineError where error.code == "insufficient_memory" {
+                    owner.log?("the conversation's memory cannot grow in place (\(error)); continuing from its saved state")
+                    owner.clearToolAnchor()
+                    continuesLive = false
+                }
+            }
             if continuesLive {
-                owner.clearToolAnchor()
                 reused = owner.history.count
                 try model.reserveState(reach)
-            } else if case let anchored = owner.restoreToolAnchor(prompt), anchored > 0 {
+            } else if hadToolAnchor,
+                case let anchored = owner.restoreToolAnchor(prompt, saved: owner.promptCache?.longest(for: prompt) ?? 0), anchored > 0
+            {
                 reused = anchored
                 restored = true
                 try model.reserveState(reach)
@@ -1101,11 +1129,12 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 // it serves this prompt, and the branch left is not coming back.
                 if owner.historySaves, owner.historyFed == nil, model.position == owner.history.count,
                     owner.history.count >= GenerationDriver.minimumSavedTokens, let cache = owner.promptCache, cache.savesOff == nil,
-                    case let ids = owner.history.map(Int64.init), !cache.contains(ids[...])
+                    !owner.historyEndSaved || cache.hasFreeSlot, case let ids = owner.history.map(Int64.init), !cache.contains(ids[...])
                 {
-                    let extended = cache.extended(by: ids)
-                    if extended.map({ !prompt.starts(with: owner.history.prefix($0.tokens)) }) ?? true {
-                        try owner.save(owner.history, logits: nil, kind: nil, replacing: extended?.slot, cancellation: cancellation)
+                    let ends = [cache.extended(by: ids), cache.extended(by: ids, kind: PromptCache.turnKind)].compactMap { $0?.tokens }
+                    if ends.max().map({ !prompt.starts(with: owner.history.prefix($0)) }) ?? true {
+                        try owner.save(
+                            owner.history, logits: nil, kind: nil, replacing: cache.extended(by: ids)?.slot, cancellation: cancellation)
                     }
                 }
                 // A model that has read nothing is clean already.
@@ -1163,17 +1192,27 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             let started = Date()
             model.routing = .exact
             // What to save, each when long enough and not saved yet: the end of the system prompt (and the part a changed
-            // one shares with an earlier one), and the whole prompt. A teacher-forced or no-store request saves nothing.
+            // one shares with an earlier one), where the next prompt leaves this one, and the whole prompt. A
+            // teacher-forced or no-store request saves nothing.
             let cache = request.noStore || request.teacherTokens != nil ? nil : owner.promptCache.flatMap { $0.savesOff == nil ? $0 : nil }
             let minimum = GenerationDriver.minimumSavedTokens
-            var marks: [Int: String] = [:]
-            if let cache, let end = systemEnd {
-                let shared = cache.rememberSystemBlock(Array(prompt.prefix(end)))
+            var marks: [Int: String?] = [:]
+            if let cache {
                 // Not within the tail of rows fed before: those would hold a state some rows of which lack later layers.
-                for offset in [end, shared]
-                where offset > reused && offset >= minimum && offset < prompt.count && offset >= owner.fedReach(fedBefore)
-                    && !cache.contains(prompt.prefix(offset).map(Int64.init)[...])
-                { marks[offset] = "system" }
+                func unsaved(_ offset: Int) -> Bool {
+                    offset > reused && offset >= minimum && offset < prompt.count && offset >= owner.fedReach(fedBefore)
+                        && !cache.contains(prompt.prefix(offset).map(Int64.init)[...])
+                }
+                // The turn's point stays while a tool loop goes on (the next user message goes back to it); the loop's later
+                // ones replace each other, and one a few rows past the turn's is not worth a state of its own.
+                if let turn = sharedEnds.turn, unsaved(turn) { marks[turn] = PromptCache.turnKind }
+                if let reply = sharedEnds.reply, unsaved(reply), reply - (sharedEnds.turn ?? 0) > FamilyServingBackend.fewRows {
+                    marks[reply] = .some(nil)
+                }
+                if let end = systemEnd {
+                    let shared = cache.rememberSystemBlock(Array(prompt.prefix(end)))
+                    for offset in [end, shared] where unsaved(offset) { marks[offset] = "system" }
+                }
             }
             (model as? FamilyRunner)?.planPrompt(rows: prompt.count - reused)
             if prompt.count - reused > 1 { try (model as? FamilyRunner)?.beginPrefill() }
@@ -1195,8 +1234,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     guard first < prompt.count else { return }
                     owner.history = Array(prompt.prefix(first))
                     if owner.fedReach(fedTo) > first { owner.historyFed = fedTo }
-                    owner.clearToolAnchor()
-                    owner.captureToolAnchor()
+                    owner.captureToolAnchor(sharedEnd: first == sharedEnds.turn || first == sharedEnds.reply)
                 }
                 keep()
                 while first < prompt.count {
@@ -1231,8 +1269,10 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     cancellation.report { $0.completedPromptTokens = first }
                     live()
                     if let kind = marks[first] {
+                        let read = Array(prompt.prefix(first))
+                        let replacing = kind == "system" ? nil : cache?.extended(by: read.map(Int64.init), kind: kind)?.slot
                         try hostTiming.measure(.prefillSave) {
-                            try owner.save(Array(prompt.prefix(first)), logits: nil, kind: kind, cancellation: cancellation)
+                            try owner.save(read, logits: nil, kind: kind, replacing: replacing, cancellation: cancellation)
                         }
                     }
                 }
@@ -1245,6 +1285,9 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 if cancellation.isCancelled || ServingFailure.isTimeLimit(error), !GPURetry.isInterruption(error),
                     owner.restoreToolAnchor(prompt) > 0
                 {
+                    // What was read outlives the process too: a stop, or leaving it for another prompt, saves it.
+                    owner.historySaves = cache != nil
+                    owner.historyEndSaved = false
                     (model as? FamilyRunner)?.fitExperts()
                     throw ServingFailure.from(error)
                 }
@@ -1252,8 +1295,8 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 owner.history = []
                 throw GPURetry.isInterruption(error) ? error : ServingFailure.from(error)
             }
-            if owner.toolAnchor != nil {
-                owner.clearToolAnchor()
+            if owner.toolAnchors.contains(where: { !$0.sharedEnd }) {
+                owner.toolAnchors.removeAll { !$0.sharedEnd }
                 (model as? FamilyRunner)?.fitExperts()
             }
             owner.history = prompt
@@ -1261,10 +1304,15 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             // Saved even when this prompt has an entry: this request read some of it, so the entry may hold other bits (a
             // turn continued live where an earlier one read the whole prompt), and a restart must continue this state.
             // With no slot free, in the slot of the saved end it extends (its conversation's), as the leave-save does.
-            if let cache, prompt.count >= minimum, reused < prompt.count {
+            // Not when the point the next prompt goes back to is saved a few rows before its end: the few are read again.
+            let saved = [sharedEnds.turn, sharedEnds.reply].compactMap { $0 }.filter { end in
+                cache?.contains(prompt.prefix(end).map(Int64.init)[...]) == true
+            }
+            owner.historyEndSaved = saved.contains { prompt.count - $0 <= FamilyServingBackend.fewRows }
+            if let cache, prompt.count >= minimum, reused < prompt.count, !owner.historyEndSaved || request.keep != nil {
                 // An entry for this very prompt (another process's bits) is overwritten in its own slot instead.
                 let ids = prompt.map(Int64.init)
-                let replacing = cache.contains(ids[...]) ? nil : cache.extended(by: ids)?.slot
+                let replacing = cache.contains(ids[...]) || !saved.isEmpty ? nil : cache.extended(by: ids)?.slot
                 try hostTiming.measure(.prefillSave) {
                     try owner.save(prompt, logits: logits, kind: nil, replacing: replacing, cancellation: cancellation)
                 }
@@ -1347,6 +1395,7 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
             let speculation = request.quality.isExact ? owner.speculation() : nil
             let speculatedBefore = (model as? FamilyRunner)?.speculationCounts
             try speculation?.begin()
+            defer { try? speculation?.settle() }
             let decodeStart = Date()
             // Closed when the reply ends, is cancelled or fails; every queued spin command is joined first.
             let keepsAlive = request.tune?.gpuKeepAlive ?? owner.keepAliveSetting ?? !owner.lowPowerMode()
@@ -1359,8 +1408,12 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     if forced.isEmpty, let closing = closer?.next(output) { forced = closing }
                     var picked: Int
                     if forced.isEmpty {
-                        picked = try sampler.next(
-                            logits: constraint?.masked(logits) ?? logits, parameters: sampling, generated: generated)
+                        var allowed = try constraint?.masked(logits) ?? logits
+                        // `tool_choice` none: the tools stay in the prompt, and the token that opens a call is never picked.
+                        if request.toolChoice == .none, !request.tools.isEmpty {
+                            for opener in tokenizer.toolCallOpeners where allowed.indices.contains(opener) { allowed[opener] = -.infinity }
+                        }
+                        picked = try sampler.next(logits: allowed, parameters: sampling, generated: generated)
                         // Teacher forcing: score this step's own pick, then continue from the teacher's token.
                         if let teacherTokens = request.teacherTokens, output.count < teacherTokens.count {
                             teacher?.record(picked, teacherTokens[output.count], position: output.count, logits: logits)
@@ -1402,7 +1455,13 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     if savesToolAnchor { hostTiming.measure(.toolAnchorCopy) { owner.captureToolAnchor() } }
                 }
                 let shown = hostTiming.measure(.stopFilter) { stops.push(delta) }
-                if !shown.isEmpty, try !hostTiming.measure(.emitCallback, { try emit(shown) }) {
+                // The next pass starts before this token's text is sent (`SendAhead`), unless the reply ends here or may end
+                // with this send (a request for one call), or host phases are timed.
+                let ahead =
+                    !shown.isEmpty && !stops.didStop && output.count < request.maximumTokens
+                    && !ServingFailure.pastTimeLimit(request) && (request.parallelToolCalls || request.definitions.isEmpty)
+                    && !owner.hostPhaseTiming
+                if !ahead, !shown.isEmpty, try !hostTiming.measure(.emitCallback, { try emit(shown) }) {
                     consumerStopped = true
                     finish = "tool_calls"
                     break
@@ -1412,10 +1471,11 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                     break
                 }
                 // The time limit ends the reply as `max_tokens` does: this token sent, not yet read.
-                guard output.count < request.maximumTokens, !ServingFailure.pastTimeLimit(request) else { break }
+                guard ahead || (output.count < request.maximumTokens && !ServingFailure.pastTimeLimit(request)) else { break }
                 // A dynamic dial picks each step's knobs from the confidence in the token just produced; a tool call
                 // decodes exact from its opener on.
                 model.routing = exactFrom == nil ? request.quality.step(after: logits) : .exact
+                let sending = ahead ? SendAhead { try emit(shown) } : nil
                 do {
                     logits = try hostTiming.measure(.decodeForward) {
                         try speculation?.read(
@@ -1425,11 +1485,18 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 } catch {
                     try? model.reset()
                     owner.history = []
+                    // A send that failed came first.
+                    _ = try sending?.wait()
                     throw GPURetry.isInterruption(error) ? error : ServingFailure.from(error)
                 }
                 owner.history.append(token)
                 owner.historyQuality = request.quality
                 if owner.hostPhaseTiming { decodeDigests.append(String(FamilyServingBackend.digest(logits).prefix(8))) }
+                if try sending?.wait() == false {
+                    consumerStopped = true
+                    finish = "tool_calls"
+                    break
+                }
             }
             try speculation?.settle()
             if owner.hostPhaseTiming {
@@ -1536,6 +1603,9 @@ public final class FamilyServingBackend: ServingBackendStopping, ServingPromptCo
                 let promptActivity = afterPrefillActivity ?? [:]
                 for (key, value) in DriveActivity.notes(runner.experts.driveActivity.snapshot) {
                     statistics.phaseCounters["decode." + key] = value - (promptActivity[key] ?? 0)
+                }
+                for (key, value) in prompt.promptActivity {
+                    statistics.phaseCounters["prefill." + key] = value - (before.promptActivity[key] ?? 0)
                 }
                 for (key, value) in runner.experts.splitPlannerNotes { statistics.phaseCounters["decode." + key] = value }
             }

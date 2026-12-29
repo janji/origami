@@ -43,20 +43,10 @@ public struct QwenShape: Sendable, Equatable {
 
     /// The residual streams side by side: the width hyper-connection rows and the PLE gate work on.
     public var wide: Int { streams * hidden }
-    public var attentionWidth: Int { heads * headDim }
-    public var kvWidth: Int { kvHeads * headDim }
-    public var headsPerKV: Int { heads / kvHeads }
-    public var gdnKeyWidth: Int { gdnKeyHeads * gdnKeyDim }
     public var gdnInner: Int { gdnValueHeads * gdnValueDim }
-    public var gdnValuesPerKey: Int { gdnValueHeads / gdnKeyHeads }
-    /// Channels of the GDN convolution: queries, keys and values.
-    public var gdnConv: Int { 2 * gdnKeyWidth + gdnInner }
-    /// Rows a token reads of the PLE table (two n-gram orders), the values in one and its bytes as stored (4-bit codes,
-    /// a bf16 scale and bias per 32 values).
+    /// Rows a token reads of the PLE table (two n-gram orders) and the values in one.
     public var pleHeads: Int { 2 * headsPerNgram }
     public var pleRowValues: Int { hidden / pleHeads }
-    public var pleRowBytes: Int { pleRowValues / 2 + pleRowValues / 32 * 4 }
-    public var pleRowsPerShard: Int { pleRows / pleShards }
     public var layerTypes: [String] {
         (0..<layers).map { $0 % fullAttentionInterval == fullAttentionInterval - 1 ? "full_attention" : "linear_attention" }
     }

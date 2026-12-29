@@ -21,22 +21,29 @@ struct ServingFailure {
     init(_ message: String, status: Int, type: String = "failure", code: String? = nil) { self.status = status; self.code = code ?? type }
 }
 enum WireFormat { case openAI }
+// Which streams broke off is engine-checks' stream_ending_tells_a_cut_stream; the event itself front-stream-checks.py's.
+struct StreamEnding {
+    let format: WireFormat, brokeOff = false, insideFrame = false
+    init(format: WireFormat, body: Bool) { self.format = format }
+    mutating func add(_ bytes: some Sequence<UInt8>) {}
+}
 struct Failure: Error { let message: String }
 // The relay's own behaviour (bound, stall, leave) is engine-checks' http_relay_*; here it copies the fixture's reads.
 enum BoundedHTTPRelay {
     enum Outcome: Equatable { case finished, clientLeft, clientStalled, cancelled }
-    static func relay(upstream: Int32, client: Int32, endOfInputLeaves: Bool, cancelled: () -> Bool, forwarded: () -> Void) -> Outcome {
+    static func relay(upstream: Int32, client: Int32, endOfInputLeaves: Bool, cancelled: () -> Bool, forwarded: ([UInt8]) -> Void) -> Outcome {
         var buffer = [UInt8](repeating: 0, count: 64)
+        if ProxyFixture.clientLeft { return .clientLeft }
         while true {
             if cancelled() { return .cancelled }
             guard ProxyFixture.read(upstream, &buffer, buffer.count) > 0 else { return .finished }
-            forwarded()
+            forwarded(buffer)
         }
     }
 }
 enum ProxyFixture {
     static let stoppedFailure = ServingFailure("stopped", status: 503, type: "server_unavailable")
-    static var connectOK = true, requestSendOK = true, reads = 0
+    static var connectOK = true, requestSendOK = true, clientLeft = false, reads = 0
     static var responseStatus: Int?
     static func connect(port: UInt16) -> Int32 { connectOK ? 3 : -1 }
     static func send(_ fd: Int32, _ data: Data) -> Bool { fd != 3 || requestSendOK }
@@ -56,11 +63,12 @@ enum ProxyFixture {
         return bytes.count
     }
     /* PRODUCTION_PIPE */
-    static func reset() { connectOK = true; requestSendOK = true; reads = 0; responseStatus = nil }
+    static func reset() { connectOK = true; requestSendOK = true; clientLeft = false; reads = 0; responseStatus = nil }
     static func run(_ name: String) throws -> [String: Any] {
         reset()
         if name == "connect_failure" { connectOK = false }
         if name == "request_send_failure" { requestSendOK = false }
+        if name == "client_left" { clientLeft = true }
         var calls = 0
         let lifecycle = HTTPRequestLifecycle(scope: "front")
         pipe(Data(), client: 4, port: 12345, cancelled: {
@@ -72,7 +80,7 @@ enum ProxyFixture {
         guard responseStatus == expected, row["http_status"] as? Int == expected else {
             throw Failure(message: "local wire status and recorded status disagree: " + name)
         }
-        let outcome = name.hasPrefix("cancel_") ? "cancelled_proxy" : name.contains("failure") ? "upstream_unavailable" : "proxied_response"
+        let outcome = name == "client_left" ? "cancelled" : name.hasPrefix("cancel_") ? "cancelled_proxy" : name.contains("failure") ? "upstream_unavailable" : "proxied_response"
         guard row["outcome"] as? String == outcome,
               let marks = row["marks_seconds"] as? [String: Double], marks["service_start"] != nil, marks["service_end"] != nil else {
             throw Failure(message: "outcome/service boundaries missing: " + name)
@@ -82,7 +90,7 @@ enum ProxyFixture {
 }
 @main enum Main {
     static func main() throws {
-        let results = try ["connect_failure", "request_send_failure", "cancel_before_response", "cancel_after_response", "forwarded_response"].map(ProxyFixture.run)
+        let results = try ["connect_failure", "request_send_failure", "cancel_before_response", "cancel_after_response", "client_left", "forwarded_response"].map(ProxyFixture.run)
         let encoded = try JSONSerialization.data(withJSONObject: ["checks": results], options: [.sortedKeys])
         print(String(decoding: encoded, as: UTF8.self))
     }

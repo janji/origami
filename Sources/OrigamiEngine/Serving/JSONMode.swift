@@ -111,6 +111,9 @@ private struct SchemaCompiler {
     static let annotations: Set<String> = [
         "title", "description", "default", "examples", "$schema", "$id", "$comment", "format", "deprecated", "readOnly", "writeOnly",
         "$defs", "definitions",
+        // Constraints on a value the grammar does not follow: the reply has the schema's shape, not always these.
+        "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minLength", "maxLength", "pattern", "uniqueItems",
+        "minProperties", "maxProperties",
     ]
     static let structural: Set<String> = [
         "type", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "enum", "const", "anyOf", "$ref",

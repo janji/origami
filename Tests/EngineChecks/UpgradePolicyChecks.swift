@@ -24,19 +24,9 @@ func upgradePolicyChecks() -> [(String, () throws -> Void)] {
                     } catch { return true }
                 }
                 let baseline = QualityDial.level("fast")!
-                // The delayed-expert experiment and its scope are gone; a request that still sends them runs its level.
-                let removed = try parse([
-                    "origami_mode": "fast", "origami_thinking_only": true,
-                    "origami_tune": ["delayed_experts": ["version": 2], "family_early_delayed_reads": 1],
-                ])
-                try require(removed.tune == TuneOverrides() && removed.quality == baseline, "Removed experiment fields were not ignored")
                 try require(
                     refuses(["origami_mode": "fast", "origami_tune": ["family_spin": true]]),
                     "Unqualified approximate timing combination was accepted")
-                let isolated = try parse(["origami_mode": "fast", "origami_tune": ["qwen_prefill_scope": 256]])
-                try require(
-                    isolated.tune?.qwenPrefillScope == 256 && isolated.quality == baseline,
-                    "Exact prefill isolation changed approximate decode arithmetic")
                 // Retired: accepted with any value and ignored, in any mode.
                 for (mode, value) in [("fast", "margin" as Any), ("exact", "invalid")] {
                     let request = try parse(["origami_mode": mode, "origami_tune": ["expert_admission": value]])
@@ -51,6 +41,6 @@ func upgradePolicyChecks() -> [(String, () throws -> Void)] {
                     refuses(["origami_teacher_tokens": [NSDecimalNumber(string: "184467440737095516160000")]]),
                     "Oversized decimal teacher ID accepted")
             }
-        ),
+        )
     ]
 }

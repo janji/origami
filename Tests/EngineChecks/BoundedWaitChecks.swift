@@ -17,7 +17,10 @@ func boundedWaitChecks() -> [(String, () throws -> Void)] {
         ("synthetic_read_stall_recovers", { try syntheticReadStall(.glm) }),
         ("synthetic_guess_stall_bounded", syntheticGuessStall),
         ("synthetic_background_read_stall_bounded", syntheticBackgroundReadStall),
-        ("synthetic_time_limit_keeps_conversation", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticTimeLimit(family) } }),
+        (
+            "synthetic_time_limit_keeps_conversation",
+            { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticTimeLimit(family) } }
+        ),
     ]
 }
 
@@ -232,9 +235,12 @@ final class SyntheticServer {
     let model: FamilyModel
     let runner: FamilyRunner
     let backend: FamilyServingBackend
-    init(_ weights: FamilyWeights, tokenizer: TokenizerStack, folder: URL) throws {
+    /// `evicting` false: a pool that holds every routed expert twice over.
+    init(_ weights: FamilyWeights, tokenizer: TokenizerStack, folder: URL, evicting: Bool = true) throws {
         let routed = weights.gguf.tensors.values.filter { $0.name.contains("_exps.") }.reduce(0) { $0 + Int($1.length) }
-        model = try makeFamilyModel(weights, expertBudget: evictingBudget(weights.geometry.family, routed), context: 8_192) { _ in }
+        model = try makeFamilyModel(
+            weights, expertBudget: evicting ? evictingBudget(weights.geometry.family, routed) : UInt64(2 * routed), context: 8_192
+        ) { _ in }
         runner = model as! FamilyRunner
         let ledger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)
         let cache = try PromptCache(

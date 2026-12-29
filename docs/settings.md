@@ -68,7 +68,7 @@ unless `--yes` is given.
 | `start_on_request` | `false` | after `origami stop` or an idle unload, a request starts the model instead of getting 503 `stopped` ([integration.md](integration.md#stop-and-start)) |
 | `idle_unload_minutes` | off | unload the model after this many minutes without a request, as `origami stop` does (saved as stopped) |
 | `expert_memory` | what `memory_limit` leaves | memory for cached experts, such as `12GB`; less leaves more to other apps and makes replies slower |
-| `context_on_disk` | `auto` | for every model: context in files on the context drive (`true`), in memory (`false`), or on disk when it would take more than a quarter of Origami's memory (`auto`). Files do not save memory while replies are made: their size comes out of the experts' share ([below](#context-what-stays-in-memory)) |
+| `context_on_disk` | `auto` | for every model: context in files on the context drive (`true`), in memory (`false`), or on disk only when it does not fit in memory beside the model (`auto`). Files do not save memory while replies are made: their size comes out of the experts' share ([below](#context-what-stays-in-memory)) |
 | `state_precision` | `f32` | Mistral 5 Nano and Flash: `f16` keeps the context's attention keys, values and indexer keys in half (llama.cpp's default cache type): half the memory a token (about 10 KB instead of 20 KB on Nano), so more is left for cached experts at long contexts, saved prompts about half the size, and the attention's key reads halved. Replies differ slightly from `f32`'s (the model's own). Kept per model; saves of the two never mix |
 | `prompt_cache_entries` | 3 | saved prompts and conversations kept on disk above an 8K context, 3 to 8 (8K always keeps 8); the dashboard sets it under Models › Drives and files › Folders Origami uses, applied at the next reload |
 | `gpu_keepalive` | `auto` (on) | A tiny spin command keeps the GPU clocked up while a reply is made, also while GLM and DeepSeek wait for expert reads (auto leaves it off for those two in Low Power Mode). Replies are the same either way; if replies are unusually slow on your Mac, try `false` (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max) |
@@ -199,8 +199,9 @@ the file's size, not measured:
 declares it (Qwen4-35B-A3B). A longer setting is refused when the model loads, in words that name its limit, and a longer
 request in the client's own wording. Origami
 keeps the context's key/value cache in memory up to the size `origami setup`, `origami status` and the dashboard
-show for this Mac: a quarter of what Origami may use, unless `context_on_disk` says otherwise. The rule is the same for
-every model.
+show for this Mac: as much as fits beside the model, unless `context_on_disk` says otherwise. To fit, there must be room
+for the model's always-loaded part, its smallest set of experts and the whole context twice, because a conversation that
+grows copies its cache into a larger one. The rule is the same for every model.
 
 A context that does not fit in memory is kept in a file on disk instead, and Origami says so when it starts.
 
@@ -208,8 +209,7 @@ A context in files is not free memory. While a reply is made the GPU holds the f
 experts' memory as if the context were in memory: for Qwen at 256K that is 6.8 GB less for experts. (Until 3.7.0.2 the
 files were not counted, and replies dropped from about 10 tokens a second to under 1 whenever the experts had grown into
 that memory.) Only a context too large to fit beside the model at all is left to macOS's paging: Origami says so when it
-starts, and replies are slow. With `context_on_disk false` a context that fits stays in memory, where it takes only what
-the conversation has used so far.
+starts, and replies are slow. A context in memory takes only what the conversation has used so far.
 
 Longer contexts write more slowly, and a context kept in a file is much slower than one in memory; reading a full
 256K prompt takes over an hour. The page [What to expect](performance.md#what-to-expect) gives the measured speeds
@@ -233,11 +233,13 @@ the figure for your context.
 
 Saved prompts are kept across an update when the new build computes the same bits: their folder is keyed on the
 engine's arithmetic, not on its build, and a new build checks a short fixed probe against the folder's before it reads
-a save (the log says how long it took, or that the bits differ and it starts its own folder). An update that changes the
-arithmetic, and the first update to a version that keeps them, start empty once.
+a save (the log says how long it took, or that the bits differ and it starts its own folder). When an
+update changes the arithmetic, its first load of the model runs the same probe against the earlier build's folder and
+keeps the saves if the bits are equal; if they differ, or that folder has no canary yet, it starts empty. Changing the
+context keeps them too, except to or from 8K.
 `origami cache` lists saved prompts per build and `origami cache prune` removes other builds' ones. A start removes
 saved prompts this build cannot read (another arithmetic, a canary that differed, or an earlier version that keyed them on its build) of the same
-model and context once unused for 14 days, and a save short of disk removes them first; another model's saved prompts, and a folder holding a kept session or a saved system prompt, are never removed
+model once unused for 14 days, and a save short of disk removes them first; another model's saved prompts, and a folder holding a kept session or a saved system prompt, are never removed
 automatically (a model file no model has any more: an earlier Origami version's identity, a replaced or rewritten model
 file, goes with `origami cache prune`); the storage map and `origami cache` list those as
 their own items, safe to delete. GLM's and DeepSeek's saved prompts are listed by the model, context and version each

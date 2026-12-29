@@ -193,7 +193,7 @@ softmax over those ten gives the weights, each expert computes `down(SiLU(gate·
 summed in a fixed order. The shared expert (2,560 → 640 → 2,560) is gated by
 `sigmoid(shared_expert_gate · x)`.
 
-**PLE (layer 1).** For each token, `PLEHash.rows` hashes the bigram (heads 0–7) and trigram (heads 8–15) of the token
+**PLE (layer 1).** For each token, `QwenFamilyModel.ngramRows` hashes the bigram (heads 0–7) and trigram (heads 8–15) of the token
 and its two predecessors into 16 rows of the 320M-row table (an EOS id resets the history). The 16 dequantized rows
 become a key, value and query against the residual; a sigmoid gate, an RMS norm, a width-4 convolution over the last 9
 rows and a SiLU produce a residual update. Only the two previous token IDs matter, so the state keeps two
@@ -509,7 +509,7 @@ The slice count:
   the expert pool starts that much larger; each call admits its actual scratch before allocating it.
 
 A prompt of more slices than m borrows the working memory for more (`planPrompt`, at the request's start): as many
-slices as the prompt has, while the extra working memory takes at most half of what the expert pool could hold with
+slices as the prompt has, up to 16 (32,768 rows: a cancel loses the call it is in), while the extra working memory takes at most half of what the expert pool could hold with
 none and leaves it its two-wave floor. Each call's actual scratch is admitted as before (`prepareScratch` shrinks the
 pool first, the ledger's limit holds), and `beginDecode` gives the pool its bytes back. A prompt longer than that takes
 the fewest calls that fit. Not with `expert_memory` (a fixed pool) or a smaller grouping chosen
@@ -543,7 +543,9 @@ in expert order).
 shared expert's, and only then waits for the router: the GPU runs the shared expert while the host wakes, picks and
 reads. Decode commits the routed experts as soon as they are encoded: the GPU runs them while the host encodes the
 next layer's attention and router. That makes three buffers a decode layer, with the same commands in the same order
-(`family_decode_overlap` compares it on and off bit for bit).
+(`family_decode_overlap` compares it on and off bit for bit). NemoChonk's router reads the block's input, so its decode commits
+the router before the mixer, once a block: the host picks and reads the experts while the GPU runs the mixer (with the next
+layer's guess, one buffer) and the shared expert (the next).
 
 **Cancellation.** A forward that throws resets the conversation, so a one-row decode step does not check
 cancellation: it finishes (a couple of seconds at most) and the request's check between tokens stops the reply with
@@ -570,6 +572,9 @@ spinning through the reads it stays at 101-104, and the reads also end sooner. S
 
 What did not help: a shorter spin (1 ms of a 3.5 ms read) keeps most of the loss, and polling the router's buffer
 instead of `waitUntilCompleted` makes it worse (GPU 173-196 ms; a thread blocked on the GPU is not the slow case).
+That was measured on DeepSeek, whose experts are read from drives. Qwen's and NemoChonk's router waits do spin (`spinsForRouter`, not in Low
+Power Mode): Qwen's thread slept twice a layer, and macOS then moved it to the efficiency cores for stretches of a reply, where the host's
+work took about three times as long and the GPU stood idle.
 User-interactive QoS or a real-time policy for the serving thread and another thread spinning throughout leave it slow
 (GPU 185-201 ms). The cause is the GPU's power-saving clock (`engine-checks --bench-gpu-gap`): after about 3 ms fully
 idle it steps down to a half or a third and needs about 15 ms of continuous work to come back, while a layer has 1-3
@@ -598,7 +603,7 @@ Long prompt work is cut into command buffers of at most `FamilyRunner.commitLimi
 where the code takes the encoder afresh, because macOS stopped a long buffer when the display needed the GPU
 (kIOGPUCommandBufferCallbackErrorImpactingInteractivity). The limit starts at 3×10¹⁰ (`commitWork`, about 17 ms of `mm`
 on an M2 Pro) and follows the GPU time completed buffers measure: one longer than 25 ms (`CommandBudget.seconds`: a slower
-GPU, or one another app is using) cuts it to fit, an abort halves it (so the retry runs smaller buffers), never below
+GPU, or one another app is using) cuts it to fit but not below `commitWork / 4` (`fitted`), an abort halves it (so the retry runs smaller buffers), never below
 `commitWork / 64`, and it doubles back when a prompt has been read (`beginDecode`). Buffers past the bound are counted
 (`Timing.overBound`; the prefill bench prints them and the longest per run). On the bench (M2 Pro) they are a few a
 prompt at 26-43 ms: GLM's four in "layer 0 KDA" whatever the limit (likely kernels the limit does not price, such as the
@@ -619,8 +624,8 @@ the start limit, all bitwise the same, and through a faked abort and `GPURetry`.
 
 The indexers' scoring and selection (DeepSeek's `index`, GLM's `indexSelect`) grow with the context, so they run in
 slices of rows (`FamilyRunner.sliced`), the buffer committed before a slice that would take it past the limit. Slices
-are priced per row by `indexWork`: index_scores cost about 30 `mm` multiply-adds per multiply-add, measured before it
-took eight heads at a time (about 6x faster), so the slices are now shorter than they need be. Each kernel is one
+are priced per row by `indexWork`: 8 `mm` multiply-adds per multiply-add of index_scores, 4 of the tiled kernels, both about
+twice their time. Each kernel is one
 dispatch over a slice's rows, the same arithmetic per row (`family_kernels_match_reference` compares them bit for bit
 with one row at a time, `family_command_split` the slicing). Before this, DeepSeek's candidate layer ran 256 one-row
 candidate_blocks dispatches a chunk and its buffer took 0.9 s at 21K tokens. To verify with a model, read a 20K-token
@@ -736,7 +741,8 @@ served). Nothing is built before the server listens: a finished copy is opened a
 - tops up (appends the chosen records it lacks, up to the size, once they reach 1 GB,
   `POST v1/hot-copy {"build": true}` asks, or they have waited an hour: the last experts of a model never come to
   1 GB, and without them a copy is never whole);
-- rebuilds (a new payload beside the copy in use, then the index) only when the size is lowered below the copy (by 10% and 1 GB, or
+- rebuilds (a new payload beside the copy in use, then the index) only when the size is lowered below the copy (space it lent and
+  the drive cannot give back yet is not a lowered size; by 10% and 1 GB, or
   with under 80% of its records still chosen); with no room beside it, the copy in use gives back its least-used
   records down to the new size instead (`giveBack`) and serves on; it is never deleted to make room for its rebuild;
 - otherwise follows usage in place (`HotCopyKeeper.swaps`, `HotCopy.replace`): each chosen record it lacks (that no
@@ -744,7 +750,8 @@ served). Nothing is built before the server listens: a finished copy is opened a
   the least-used record not chosen, an empty slot first, when its counts (misses, then uses, the ranking's order) are
   above the victim's by more than a fifth (the 80% the plan once required before a re-rank: two records of similar use
   never trade places). A batch runs a record at a time inside `withIdle`, ends at a request (after the record in
-  progress), and swaps read at most `topUpBytes` (1 GB) per hour from the model's drive. One log line per batch; the
+  progress), and swaps read at most `topUpBytes` (1 GB) per hour from the model's drive. A record a token waited for that is
+  still in memory is written from there (`copyHotCopyRecord`): no read, so it is outside that allowance. One log line per batch; the
   state's detail says "Following usage: N experts swapped today". The copy stays attached (its read share and `since`
   are not reset; the family pools pick up the new membership at the next request boundary).
 
@@ -907,10 +914,12 @@ a hot copy had a third fewer demand misses and took about 10% less time less the
 interleaved runs each), replies identical. Its guess routes on the next layer's own mix and norm, which costs a little
 GPU time (about 2 s per 200 tokens).
 
-- `moe(next:)` runs that layer's router, in the same waited buffer, on `next.input`: that layer's own FFN mix and
+- `moe(next:)` runs that layer's router, in the same waited buffer (Qwen behind the shared expert and NemoChonk behind the
+  mixer, in a buffer the pick does not wait for), on `next.input`: that layer's own FFN mix and
   `ffn_norm` of this layer's post-attention streams (GLM `hcPre`; DeepSeek the next attention's mixes and collapse,
   mirroring its FFN's lag), not this layer's input.
-- Once this layer's records are in, `FamilyExperts.prefetch` reads the guessed top-k that are not resident as
+- While this layer's records are read (`fetch`'s `reading`; else once its experts are committed and the guess has ended),
+  `FamilyExperts.prefetch` reads the guessed top-k that are not resident, behind the layer's own reads on each drive, as
   prefetch-priority jobs on the pool's scheduler (`reads`, the drive mapping of demand): a GGUF record's gate, up and
   down as three jobs as `fetch` reads them, at most as many running per drive as a token has experts, demand first, one
   FIFO for guesses and read-ahead (`guessDepth`, checks and tuning, reads only the best N not resident).
@@ -1116,13 +1125,19 @@ A model (`FamilyModel`) gives three hooks:
 With these hooks, saved prompts go into `PromptCache` (section 9). A slot holds `FamilyStateFile`'s `state.bin` and `state.json`: the tokens and every byte under one
 SHA-256 (with the level of a non-exact save), read straight into the buffers and checked before use.
 
-`FamilyServingBackend` saves two states, each at least 512 tokens, synchronously at the slice boundary:
+`FamilyServingBackend` saves these states, each at least 512 tokens, synchronously at the slice boundary:
 
 - the end of the system prompt, found under any template as the prefix the prompt shares with its system messages and
   a placeholder user turn (also the part a changed system prompt shares with an earlier one);
-- the whole prompt with its last logits, also over an entry for the same tokens when the request read any of them: a
+- where the chat's next prompts leave this one (`sharedEnds`), found under any template by rendering the chat with a
+  placeholder reply (a tool loop's next call) and with a user message after that (kind `turn`, which stays while a tool
+  loop's later ends replace each other). The point also stays in memory (`ToolAnchor.sharedEnd`), beside the tool-call one;
+- the whole prompt with its last logits, unless such a point is saved within 64 tokens of its end (`fewRows`), also over an entry for the same tokens when the request read any of them: a
   turn continued live can reach a prompt another server read whole, in other steps and so other bits, and a restart
   must continue what this server replied from (`family_glm_serving_restore_matches_live`).
+
+A read that is cancelled or stopped keeps the rows it finished as the conversation in memory, saved like any other one when a
+request leaves it or the server stops.
 
 It restores the longest saved prefix when a prompt does not extend the conversation in memory. Before that restore it
 saves the conversation it leaves (prompt and reply rows, no logits; only exact rows of a request that saves). That
@@ -1156,15 +1171,22 @@ sizes, size-class pools, the hot copy, counts, saved prompts) follows the tensor
 #### Context on disk
 
 `FamilyRunner.mappedBuffer` maps a file per per-position buffer (`MAP_SHARED`, unlinked at once) as a GPU buffer.
-`contextFile` decides from the per-position bytes (`context_on_disk`, else more than a quarter of
-`OrigamiPlan.memoryCeiling`), and `FamilyStatus` reports it as a paged context.
+`contextFile` decides from the per-position bytes (`context_on_disk`, else more than `OrigamiPlan.contextRoom`: half of
+what the budget leaves beside the dense weights, the working buffers and the smallest expert pool, since a growing state
+copies its rows beside the old ones), and `FamilyStatus` reports it as a paged context.
 
 The files count as held state (`FamilyRunner.countsFileState`, `positionStateBytes`): the GPU driver keeps a bound
 buffer's pages in memory whole while it works, so slots planned as if the files took nothing push them out and every
 token pages them back in (seen as `gpu_wait_seconds` far above `gpu_seconds`, and as `process_pageins` rising while a
 reply is written). When the model would not start with them counted, `makeExperts` plans again without them and the
-context is left to macOS's paging. Between requests the driver lets the pages go and macOS shows them as reclaimable
-file memory: `MemoryGovernor.withoutOwn` takes them off the free memory the budget follows.
+context is left to macOS's paging. Between requests, and while a prompt is read, the driver lets the pages go and macOS
+shows them as reclaimable file memory: `MemoryGovernor.free` takes them off the free memory growth goes by, and between
+requests off what cuts go by too.
+
+In memory, a state that cannot grow in place (`reserveState` denied with live rows) goes through its saved state:
+the conversation is saved, the buffers are allocated once at the new size and the save is restored. Only a state that does
+not fit once is refused, and the refusal names `context_on_disk true`. A reply that outgrows its state while it is
+written still needs both copies.
 
 ---
 
@@ -1198,7 +1220,7 @@ answered without the model (`ChatCommands`).
 
 Only one generation runs at a time. The slot queue is FIFO except that a person's message goes ahead of an agent's
 tool turn. A streamed request whose turn has not come, or that arrives while the model loads, gets its response
-headers at once and a `: keepalive` comment every 10 s.
+headers at once and a `: keepalive` comment every 2 s.
 
 ### Prepare
 
@@ -1381,9 +1403,7 @@ the slot) runs before the job's admission is released and before `join` returns.
 plain knobs, `expertsPerToken: Int?` (nil = all routed), `tailSkip: Double?` (share of the routed gate mass),
 `tailSkipMissesOnly: Bool`, `lateMiss: .wait | .skip | .substitute` and `confidentAbove: Double?` (nil = every decode
 step uses the others). A family backend reads the request's dial
-(`ServingRequest.quality`, `GenerationDriver.generate(quality:)`) and applies what it supports; `keptRanks` and
-`gates` give the kept routed ranks and their renormalised gates for one token, `substitutes` and `substituteWeight`
-the late-miss substitution. `exact` must stay the unchanged path, and `validated()` refuses impossible knobs.
+(`ServingRequest.quality`, `GenerationDriver.generate(quality:)`) and applies what it supports (`FamilyRouting.select`). `exact` must stay the unchanged path, and `validated()` refuses impossible knobs.
 
 Decode rows of a non-exact dial carry their own timeline epoch. The named knob sets are `exact`, `dynamic`, `fast`, `fastest` and `dynamic-fastest`
 (`QualityDial.levels`; `dynamic` and `dynamic-fastest` are `fast`'s and `fastest`'s knobs with `confidentAbove` 0.9);
@@ -1474,7 +1494,8 @@ input and output offset: `kernel_mul_mv_rows_<type>_f32` (`encodeFewRowsBatch`, 
 as `kernel_mul_mm_impl`, a threadgroup past its run's rows does nothing).
 
 **Profile.** `engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer]` reads a prompt through
-the engine's own prompt path on a few layers at the real model's widths (zero experts in a sparse file); with a profile
+the engine's own prompt path on a few layers at the real model's widths (zero experts in a sparse file; `nemochonk` and
+`qwen` read the GGUF `ORIGAMI_BENCH_GGUF` names); with a profile
 argument, `FamilyGPUProfile` gives each run of one kernel class its own timed compute encoder (counter samples at
 encoder boundaries), and prints GPU seconds, dispatches, host seconds and weight bytes by class. The commands and
 buffers are unchanged, so the output is too.
@@ -1559,17 +1580,20 @@ in 2 steps"), prints at once before a change in the other direction, and otherwi
 not move when Origami's own memory does. *Down*, to that figure, when free memory stays more than 1 GB (`dip`) under the
 floor for 4 s, at once under half the floor, or when macOS warns or fresh swap appears; so a cut is as large as what the
 others took. A warning with the floor still free costs 1 GB after 4 s (critical: 3 GB at once), and no such cut follows
-another before that one has left the caches (30 s at most). Its floor is three quarters of a limit's
+another before that one has left the caches (30 s at most). A second swap within 10 s of a cut costs what was swapped and
+1 GB of the budget, not of what is held, which is little just after a load. Its floor is three quarters of a limit's
 (`WiredMemoryPolicy.automaticFloor`: 3.2 GB on a 32 GB Mac, 2.4 on 16) since 3.7.0, which on the replay below adds another
 0.8 GB (20.2 held, 4.9 squeezes an hour, under 2 GB free for 0.6% of the time). *Up*, after 10 s without any of these, to all of it but 1 GB
-in one step, by the least room seen in those 10 s. The history has no say in it; only the brake does: a cut within 120 s of
+in one step, by the least room seen in those 10 s; in the first 30 s of a load that found little free memory, after two
+calm checks to the level this Mac kept lately. Otherwise the history has no say in it; only the brake does: a cut within 120 s of
 a growth keeps the budget at that cut's level for 5 minutes (10, then 20 when it happens again; an hour without a cut
 forgets it). Until 3.6.0.2 the start was learned from two weeks of memory use and growth after a cut was held to 1 GB an
 hour. Both rules replayed on eight days of one 32 GB Mac's memory (a sample every 1.6 s, 68 h with a model loaded, other
 apps as recorded): 13.6 GB held on average before, 19.5 GB now, 11.0 and 18.9 GB in a load's first five minutes; about one
 squeeze an hour before, 4.6 now, each cheap (about 15 GB an hour read again); free memory under 3 GB for 0.9% of the time.
-Check: `memory_automatic_follows_free_memory`. A request reports "memory was cut by …" against the budget the cuts began
-at, until it is back there.
+Checks: `memory_automatic_follows_free_memory`, `memory_cut_fits_the_signal`, `memory_start_regrows_at_once`. A request
+reports "memory was cut by …" against the budget the cuts began at, until it is back there or for 5 minutes after the last
+cut, and only when it also waited for a drive. `recovery_target_bytes` is what free memory allows now.
 
 **The memory history.** Each check also feeds `MemoryHistory` (`<data_dir>/memory-history.json`, per Mac model and
 memory size): the least `reserved + free − floor` per 10 minutes, and every trim's target. `origami tune --memory` tries the
@@ -1581,10 +1605,10 @@ A measured limit also follows **the level this Mac kept lately**
 (`MemoryHistory.kept`, `MemoryGovernor.kept`): each squeeze (cuts within 60 s of each other) leaves the level half way
 between the budget it began at and the budget it ended at, which rises 1 GB an hour since, in 0.5 GB steps; the least
 of them caps the start of a load and every regrowth (`MemoryGovernorPolicy.step`'s `kept`), and is what
-`recovery_target_bytes` reports. After a cut the budget returns to that level in one step once 40 s were quiet and
+`recovery_target_bytes` reports there. After a cut the budget returns to that level in one step once 40 s were quiet and
 half the floor stays free after it, without the 2 GB to spare that a raise past it asks for. So a level macOS cut is tried again an hour or two later, not a minute later, a
-squeeze is forgotten within hours, and the dashboard calls the budget short only under 85% of the limit and 1 GB
-under that level (`SlowedBy.memoryShort`).
+squeeze is forgotten within hours, and the dashboard calls the budget short only under 85% of `recovery_target_bytes` and
+1 GB below it (`SlowedBy.reduced`).
 Trims are written to the file at once, each with the
 ceiling in force (the limit, measured or automatic cap): a trim counts against a ceiling only if it happened under that
 one or a lower one, so cuts under a higher limit tried earlier never pull a lower one down. Trims from files written
@@ -1627,7 +1651,7 @@ log, `origami status` and `memory_learned.in_force` (the dashboard's memory line
 
 ```
 <context_dir>/                                   default <data_dir>/prompt-cache; must be private to this user
-    <epoch16>/                                   one per model, context, engine arithmetic and settings (see below)
+    <epoch16>/                                   one per model, engine arithmetic and settings (see below)
       .lock                                      flock held by the server that owns this folder
       origami-epoch.json                         marker: model, family_key, context, version, build (the tool's);
                                                  arithmetic, canary, builds[], refused? (PromptCanary's)
@@ -1645,10 +1669,11 @@ one free slot the prompt's image survives and `keep` can pin it. An image takes 
 only, so a shorter prompt takes less). Changing R moves the system slots: at start, entries outside their pool's slots
 and slot folders past the last slot are removed. An
 `Entry` records the token count, the SHA-256 of the little-endian Int64 IDs, the last use, its kind (`system`,
-`turn` or none), an optional name and pin, a mark of the `read` counter at its last use, and a digest of its images.
+`turn` or none), an optional name and pin, how often a request started from it (`restores`), a mark of the `read` counter at its last use, and a digest of its images.
 
 **Epoch.** The folder name is 16 hex digits of
-a SHA-256 of the arithmetic digest, the model's key, the tensor table, the context and the decode path (`familyEpoch`). The
+a SHA-256 of the arithmetic digest, the model's key, the tensor table, how many slots the context keeps (8K has its own
+number; every larger size shares one folder) and the state's precision (`familyEpoch`, `familySettings`). The
 arithmetic digest (`ArithmeticDigest.family`) is a SHA-256 over the sources that can change a saved
 state's or its logits' bits, so builds that change none of them share a folder. `scripts/arithmetic-digest.py` writes it and lists
 each covered and left-out path with why.
@@ -1688,6 +1713,11 @@ which it goes to directly at its next start. The same executable on a listed fol
 leaves saves off for that run. Cost: GLM's and DeepSeek's 18 tokens read at most 144
 and 108 records a layer. Checks: `prompt_cache_canary_shared_by_builds`, `prompt_cache_canary_at_stop`, `prompt_cache_canary_refused_and_older_folders`,
 `synthetic_family_canary` (the same bits at three expert budgets and run to run).
+
+**Another arithmetic's folder** (`PromptCanary.adopt` with a probe). When this build's folder does not exist, one beside it with
+saves, a canary, no server on it and a name that is the same settings' key under its own digest (also as builds before 3.7.1 keyed
+it, with the context's size) is a candidate. The probe runs once, before any saved prompt is read; the last used folder
+whose canary it reproduces is renamed to this build's key and lists this build. The others stay as they are.
 
 Folders this build cannot read (`PromptCanary.whyUnreadable`: another arithmetic, a canary it did not reproduce,
 another build's own folder, or a marker without canary fields, a folder of 3.1.4 or earlier; a folder of the same
@@ -1784,8 +1814,8 @@ request that leaves a save's tokens at K could not have restored it, whatever th
 this build cannot read: `saved_by_other_build`, with `reason_words` saying which (`PromptCanary.otherArithmetic`,
 `beforeUpgrades`);
 `prompt_cache.restore_fallbacks` counts them since load and `restore_lost_tokens` the tokens read again. Each row
-also carries `memory_budget_deficit_gb_seconds` (GB-seconds the memory budget spent below its target while it ran;
-`/v1/status` has the total since load).
+also carries `memory_budget_deficit_gb_seconds` (GB-seconds the memory budget spent below its target while it ran, in
+automatic mode below the budget its last cuts began at; `/v1/status` has the total since load).
 
 **System prompts.** After a request whose prompt starts with a system block, the frontier at the last 256-token
 boundary inside that block is saved as a system snapshot (no extra prefill work). Origami remembers the last 8 system
@@ -1871,12 +1901,12 @@ cannot starve another's, with one exception for alternating models: requests for
 go ahead of an earlier one for another (at most four per switch, and none once the other has waited 15 minutes:
 `ModelScheduler`'s `batch`), so a switch's reload and cold cache are paid once per batch. A name not listed, or none,
 uses the running model (switching by name happens only with `list_models`). A streamed request that waits (a switch,
-a load, the queue) gets its headers and a keepalive every 10 s from the front (`StreamWait`), and a failure after
+a load, the queue) gets its headers after 10 s and then a keepalive every 2 s from the front (`StreamWait`), and a failure after
 that arrives as a stream error event in its format; a client that half-closes after a streamed request still gets it,
 while for a reply sent whole an end of input means the client left. `origami_time_limit` counts from the request's
 arrival at the front: the wait comes off the limit the child sees, and a limit already passed is a 408. Errors the
 front answers itself on `/v1/messages` are in Anthropic's shape. With `start_on_request`, a request to a stopped
-server starts the model first; with `idle_unload_minutes`, the front's monitor thread (every 5 s at most) unloads a
+server starts the model first (once a stop still under way has unloaded it); with `idle_unload_minutes`, the front's monitor thread (every 5 s at most) unloads a
 model idle that long. `POST v1/reload` (the dashboard's Apply; JSON body, same-host Origin) reads the settings again and
 restarts the configured model once the running requests finish (`ModelScheduler.reload`). `POST v1/restart` (the
 dashboard's Access, to apply `listen`, which binds once) asks launchd to restart the front (`launchctl kickstart -k`,
@@ -1892,8 +1922,8 @@ from `LocalHTTPServer.ollamaDescription`) are the front's, with the API key chec
 stops when its parent is gone (`Commands.stopWithParent`: `getppid` changes, also while the model loads), as a dashboard
 job does, so a killed front never leaves a model loaded. A model that cannot
 start leaves the front up, `failed` with the reason: the child's standard error passes through the front, which keeps
-its last `origami: …` line for the page. A child that has not started listening within the queue's wait (an hour,
-`ModelFront.startWait`) is killed and the request gets a 503 that says so, so a load stuck on a drive does not hold the
+its last `origami: …` line for the page. A child that says nothing for 10 minutes while it loads (`ModelFront.startSilence`) or has
+not started listening within the queue's wait (an hour, `ModelFront.startWait`) is killed and the request gets a 503 that says so, so a load stuck on a drive does not hold the
 next start forever. The front's own JSON replies go through `ServingWire.json`, which refuses a value JSON cannot hold
 (a NaN) instead of aborting the process. A model under /Volumes is opened first with a 10 s limit
 (`Stores.answers`); a drive that does not answer (macOS waiting on removable-volume permission, a prompt a launchd
@@ -1906,7 +1936,8 @@ then answers at once: from then on `pass` refuses every request with `ModelFront
 stopped child's physical footprint read with `proc_pid_rusage` just before its SIGTERM, and `ram_bytes` for the
 dashboard's strip). A thread runs `ModelScheduler.unload(within: 30)`: it waits up to 30 s for the running requests;
 if some remain, the front sets `cancelling`, and each `pipe` (which polls every 500 ms) closes its child connection,
-which cancels the request there, answering `stoppedFailure` when nothing was forwarded yet; then the child stops as
+which cancels the request there, answering `stoppedFailure`, as an error event in the reply's format when part of a
+stream was forwarded already (as when the child dies mid-reply); then the child stops as
 on a switch. A child still starting is terminated. `POST v1/start` (refused while unloading) removes `stopped`, reads
 the settings again and starts the model that ran before the stop (else the configured one). A front started with
 `stopped` starts no model. `POST v1/reload` is refused while stopped (Start reads the saved settings anyway).
@@ -2058,7 +2089,7 @@ does.
 |---|---|
 | `origami.http.network` (serial) | every `NWListener`/`NWConnection` callback and each connection's decoder |
 | `origami.http.work` (concurrent, `autoreleaseFrequency: .workItem`, 512 KiB stacks) | one work item per connection, from routing to the last byte; the work item that holds the generation slot is **the serving thread** |
-| keepalive timer (per streamed request, utility queue) | `: keepalive` every 10 s of silence, status lines, progress frames |
+| keepalive timer (per streamed request, utility queue) | `: keepalive` every 2 s of silence, status lines, progress frames |
 | `origami.memory-governor` | budget checks and trims (section 8) |
 | shared-event listener queue | early-demand and pre-routing callbacks (section 6) |
 | IO scheduler queues, `SpanReadPool` threads, the read-ahead producer | reads |
@@ -2120,7 +2151,7 @@ start had to degrade, `X-Origami-Note`.
 | Unclassified connections from another device | 8 per address, 32 in all (503); this Mac's are not capped below the 66 |
 | Wrong keys from another device | 10 a minute per address (or trusted proxy's client), then 429 until the minute ends |
 | Wait for the slot or for the model to load | 3,600 s |
-| Keepalive | a comment after 10 s of silence |
+| Keepalive | a comment after 2 s of silence |
 
 The server reserves its buffers in the ledger up front:
 `(buffered + 1) × (1 MiB × 64 + header × 8) + output × 16 + 2 MiB` (4 MiB bodies at 256K), about 406 MB at the
@@ -2700,7 +2731,7 @@ table has what it measured). Rows marked
 | One drive | tested | the model file alone: no copy is kept on its own drive |
 | Two drives | tested | a hot copy on the second drive, each read on the drive that finishes first, hedged reads |
 | Three or more drives | checked on fixtures | `hot_copy_more` |
-| Contexts 8K to 256K | tested | in memory up to a quarter of what Origami may use, else in files (`context_on_disk`) |
+| Contexts 8K to 256K | tested | in memory when it fits beside the model, else in files (`context_on_disk`) |
 | Qwen3.8-Flash-Next GGUFs | checked on small models | see the changelog of 3.7.0 for runs of the real build |
 | GLM-5.3-Flash and DeepSeek-V4.1-Flash GGUFs | **tested** | on the M2 Pro, models on an external USB4 drive; figures under Measured figures |
 

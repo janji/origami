@@ -925,6 +925,7 @@ class H(http.server.BaseHTTPRequestHandler):
                               'experts_from': {'split': {'reads': 100, 'memory': .6, 'hot_copy': .3, 'model_drive': .1},
                                                'sources': [{'role': 'hot', 'drive': 'Fast', 'state': 'ready', 'bytes': 8e9, 'read_share': .3}]},
                               'requests': {'recent': [{'seconds': 40, 'memory_budget_deficit_gb_seconds': 100,
+                                                      'phase_counters': {'decode.drive_activity.model_drive.busy_seconds.reads': 12},
                                                       'prompt_restore': {'wanted': 7403, 'restored': 6912, 'reason': None}}]}}).encode())
 http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
 """

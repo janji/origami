@@ -24,8 +24,8 @@ public struct QualityDial: Codable, Sendable, Equatable {
         case substitute
     }
     /// Limit of routed experts per token, with gates renormalised over the kept ones (nil: all the model routes).
-    /// Selection follows the engine: family routing uses probability plus selection bias; keptRanks uses gate mass.
-    /// Those orders can differ. Dropped experts are neither read nor waited for.
+    /// Selection follows the engine: family routing uses probability plus selection bias. Dropped experts
+    /// are neither read nor waited for.
     public var expertsPerToken: Int?
     /// Routed experts whose share of the routed gate mass is below this are dropped (nil: none). The heaviest is kept.
     public var tailSkip: Double?
@@ -38,22 +38,27 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// at least this in the distribution it was sampled from (the model's own confidence, as a proxy for how hard the
     /// next token is); other steps decode exact. nil: every decode step uses the knobs.
     public var confidentAbove: Double?
+    /// `prefer`: before the top-k an expert not in memory loses this much of its router score (the score the family
+    /// selects by, bias included), so a close call goes to one in memory; the gates keep the model's own weights. nil: off.
+    /// Set by `origami_tune.prefer_margin` alone; no list of levels or knobs shows it yet.
+    public var preferMargin: Double?
 
     public init(
         expertsPerToken: Int? = nil, tailSkip: Double? = nil, tailSkipMissesOnly: Bool = false, lateMiss: LateMiss = .wait,
-        confidentAbove: Double? = nil
+        confidentAbove: Double? = nil, preferMargin: Double? = nil
     ) {
         self.expertsPerToken = expertsPerToken
         self.tailSkip = tailSkip
         self.tailSkipMissesOnly = tailSkipMissesOnly
         self.lateMiss = lateMiss
         self.confidentAbove = confidentAbove
+        self.preferMargin = preferMargin == 0 ? nil : preferMargin  // no margin is the exact rule
     }
 
+    /// Router scores are of the order of 1 (DeepSeek's reach a few units); a larger margin would only round them away.
+    static let preferMargins = 0.0...100
+
     public static let exact = QualityDial()
-    /// v1's fast mode, unchanged: late misses are skipped. Not a named level; the knob `late_miss skip` alone still
-    /// reaches it, and its decode rows keep v1's timeline epoch.
-    public static let lateMissSkip = QualityDial(lateMiss: .skip)
     /// Every named knob set, the names settings files and requests use (`offered(by:)` turns one into what a model
     /// runs). The knobs came from a screen of every knob (an M2 Pro with 32 GB, 8K context): the misses-only tail skip
     /// beat experts per token and substitution on speed and agreement at once.
@@ -123,7 +128,9 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// The dial drops routed experts before any read starts (experts per token or tail skip).
     public var dropsExperts: Bool { expertsPerToken != nil || tailSkip != nil }
     /// The knob set's name, as settings files store it, or "custom" for knobs set alone (`name(_:)` is the user's).
-    public var name: String { Self.levels.first { $0.dial == self }?.name ?? "custom" }
+    public var name: String {
+        self == QualityDial(preferMargin: preferMargin) && !isExact ? "prefer" : Self.levels.first { $0.dial == self }?.name ?? "custom"
+    }
     /// The knobs as `origami config` and /v1/status show them.
     public var knobs: [String: String] {
         [
@@ -137,6 +144,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
         [
             expertsPerToken.map { "k\($0)" }, tailSkip.map { "t\($0)" + (tailSkipMissesOnly ? "m" : "") },
             lateMiss == .wait ? nil : lateMiss.rawValue, confidentAbove.map { "c\($0)" },
+            preferMargin.map { "p\($0)" },
         ].compactMap { $0 }.joined(separator: "-")
     }
 
@@ -179,6 +187,9 @@ public struct QualityDial: Codable, Sendable, Equatable {
         if let confidentAbove, !(confidentAbove > 0 && confidentAbove < 1) {
             throw EngineError("confident above \(confidentAbove) is not a probability in (0, 1)", code: "invalid_configuration")
         }
+        if let preferMargin, !Self.preferMargins.contains(preferMargin) {
+            throw EngineError("prefer margin \(preferMargin) is not in 0...100", code: "invalid_configuration")
+        }
         var dial = self
         if expertsPerToken == routedExperts { dial.expertsPerToken = nil }
         if tailSkip == nil { dial.tailSkipMissesOnly = false }
@@ -187,47 +198,5 @@ public struct QualityDial: Codable, Sendable, Equatable {
         knobs.confidentAbove = nil
         if knobs.isExact { dial.confidentAbove = nil }
         return dial
-    }
-
-    /// The routed ranks one token keeps, ascending, from its routed gates (rank order, any positive scale).
-    /// `resident(rank)`: that rank's expert is in memory (asked only for a misses-only tail skip).
-    public func keptRanks(_ weights: [Float], resident: (Int) -> Bool = { _ in false }) -> [Int] {
-        let mass = weights.reduce(Float(0), +)
-        let order = weights.indices.sorted { weights[$0] > weights[$1] || (weights[$0] == weights[$1] && $0 < $1) }
-        let top = Set(order.prefix(max(1, expertsPerToken ?? weights.count)))
-        return weights.indices.filter { rank in
-            guard top.contains(rank) else { return false }
-            guard let tailSkip, rank != order.first else { return true }
-            return Double(weights[rank] / mass) >= tailSkip || (tailSkipMissesOnly && resident(rank))
-        }
-    }
-
-    /// The gates of the routed ranks: `active` weights (0 where an expert is dropped) scaled so they carry the routed
-    /// mass of `weights` again, as the trained top-k normalisation does over the experts that remain.
-    public static func gates(_ weights: [Float], active: [Float]) -> [Float] {
-        let mass = weights.reduce(Float(0), +)
-        let remaining = active.reduce(Float(0), +)
-        return active.map { $0 * (mass / remaining) }
-    }
-    /// `weights` with only the `kept` ranks, renormalised.
-    public static func gates(_ weights: [Float], kept: [Int]) -> [Float] {
-        gates(weights, active: weights.indices.map { kept.contains($0) ? weights[$0] : 0 })
-    }
-
-    /// Late-miss substitutes: for each late rank (heaviest first), the expert in memory outside `routed` with the
-    /// highest router logit, each used once. Returns rank → expert; ranks without a candidate are absent.
-    public static func substitutes(late ranks: [Int], weights: [Float], routed: [Int], logits: [Float], resident: [Int]) -> [Int: Int] {
-        var candidates = resident.filter { !routed.contains($0) && logits.indices.contains($0) }
-            .sorted { logits[$0] > logits[$1] || (logits[$0] == logits[$1] && $0 < $1) }
-        var chosen: [Int: Int] = [:]
-        for rank in ranks.sorted(by: { weights[$0] > weights[$1] || (weights[$0] == weights[$1] && $0 < $1) }) where !candidates.isEmpty {
-            chosen[rank] = candidates.removeFirst()
-        }
-        return chosen
-    }
-    /// A substitute's gate weight on the scale of the routed ones: the router's softmax weight it would have had beside
-    /// the replaced expert (whose weight is `weight`): weight * exp(substitute logit - replaced logit).
-    public static func substituteWeight(_ weight: Float, replacedLogit: Float, substituteLogit: Float) -> Float {
-        weight * expf(substituteLogit - replacedLogit)
     }
 }

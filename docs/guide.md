@@ -183,7 +183,7 @@ The model name can be anything: by default every request gets the model chosen i
 mode, images (Qwen, and DeepSeek with its vision projector) and thinking controls work on every API. One request runs at a time; others wait.
 
 **Use streaming.** A long prompt can take minutes before the first word. A streamed reply sends a keepalive every
-10 s, so the client knows the server is working. A non-streamed request whose client closes its sending side is
+2 s, so the client knows the server is working. A non-streamed request whose client closes its sending side is
 treated as gone and cancelled. Set client timeouts to 10 minutes or more.
 
 Coding agents (Claude Code, Codex) need `origami config set context 32k` or more. Recipes for Claude Code, Codex, Pi,
@@ -225,19 +225,19 @@ Details: [settings.md](settings.md#model-and-files).
 
 ## Saved prompts
 
-After each reply Origami saves the processed prompt on disk, so the next message of a chat, a repeated system prompt
-or a restart reads only what is new.
+Origami saves the processed prompt on disk up to the point where the chat's next message will still match it, so that message, a
+repeated system prompt or a restart reads only what is new. A prompt you stop while it is read is saved as far as it got.
 
 - **What is kept:** above an 8K context, 3 saved conversations by default (`prompt_cache_entries`, 3 to 8; 8K keeps
   8), plus 12 system prompts. Each takes up to 1 GB at 32K and 6.8 GB at 256K. Saves always leave 10 GB of the drive
   free, dropping the oldest first.
 - **Keeping one:** the header `X-Origami-Keep: <name>` pins a conversation; the chat command `origami save` pins a
   chat's system prompt.
-- **After an update:** saved prompts are kept when the new build computes the same bits. When saved prompts exist,
-  its first start with a model reads a short fixed probe (for Qwen about 600 tokens; for GLM and DeepSeek 18) and
-  compares its bits with the folder's (written while the server was idle after the first save); equal, it restores the old saves, else it says so in the log and starts its own. An update
-  that changes the engine's arithmetic (each engine has its own: a change to GLM's and DeepSeek's code keeps Qwen's
-  saves, and the other way round), and the first update to a version that keeps them, start empty once.
+- **After an update:** saved prompts are kept when the new build computes the same bits. Its first start with a model that has
+  saved prompts reads a short fixed probe (18 tokens) and compares the result with the one stored beside them (written
+  while the server was idle after a save, or when it stopped). If they are equal it keeps the prompts, also those an older version
+  saved with other arithmetic code; if not, it says so in the log and starts its own.
+- **Another context size** keeps them too, except to or from 8K, which has its own.
 - **When it is removed:** prompts this build cannot read go after 14 days unused, or sooner when disk runs short.
   Pinned or named ones, and other models' prompts, are never removed automatically.
 - **Cleaning up:** `origami cache` lists them; `origami cache prune` removes old builds' prompts and those of model
@@ -324,7 +324,7 @@ These are ideas waiting for a measurement, not promises. What is measured next i
 full list is section 7 of the [3.3.9 roadmap](https://github.com/janji/origami/blob/v3.3.9/ROADMAP.md).
 
 - Testing on other Macs: 16 and 24 GB under real load, M1, M5, 64 GB or more.
-- Mixing exact and low-bit experts in one reply, and speculative decoding, where they pay.
+- Mixing exact and low-bit experts in one reply, where it pays.
 - Smaller speed-ups that still need measuring: kernel fusions, GPU keep-alive power use.
 
 Also planned: a signed binary and a Homebrew tap, and built-in TLS

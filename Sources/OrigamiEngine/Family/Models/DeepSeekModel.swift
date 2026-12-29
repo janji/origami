@@ -933,29 +933,25 @@ package final class DeepSeekModel: FamilyRunner, FamilyVerifying, @unchecked Sen
         }
         let scores = try work("ds-scores", rows * heads * selected)
         let o = try work("ds-o", rows * heads * d)
-        // The heads-parallel kernels, bitwise the same as the row kernels: eight heads a thread where they divide (they keep
-        // the GPU busy on the few rows of a slice), else one head a thread for a few rows (decode).
-        let eights = heads % 8 == 0
-        let few = rows <= 8
-        let variant = eights ? "_heads8" : few ? "_heads" : ""
-        let depth = eights ? heads / 8 : few ? heads : 1
+        let kernel = Self.attendKernels(heads: heads, dim: d, selected: selected, rows: rows)
         // f32 scores and values in slices of rows that fit the open buffer (`sliced`): each row's arithmetic is its own.
         try sliced(rows, perRow: Self.attendWork(heads: heads, selected: selected, dim: d)) { t, m in
             let s = Ref(scores, t * heads * selected * 4)
             let picked = Ref(sel, t * selected * 4)
             try kernels.dispatch(
-                encoder, "attend_scores" + variant, [Ref(q, t * heads * d * 4), Ref(ringBuffer), Ref(second), picked, s],
+                encoder, kernel.scores.name, [Ref(q, t * heads * d * 4), Ref(ringBuffer), Ref(second), picked, s],
                 ints: [Int32(heads), Int32(d), Int32(selected), Int32(heads * d), Int32(d), 0, 0, Int32(ring)],
                 floats: [1 / Float(d).squareRoot()],
-                grid: MTLSize(width: (selected + 63) / 64, height: m, depth: depth), group: MTLSize(width: 64, height: 1, depth: 1))
+                grid: MTLSize(width: kernel.scores.groups, height: m, depth: kernel.scores.depth),
+                group: MTLSize(width: kernel.scores.threads, height: 1, depth: 1))
             try kernels.dispatch(
                 encoder, "softmax_rows", [s, Ref(layer.sinks)], ints: [Int32(selected), 1, Int32(heads)],
                 grid: MTLSize(width: m * heads, height: 1, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
             try kernels.dispatch(
-                encoder, "attend_values" + variant, [s, Ref(ringBuffer), Ref(second), picked, Ref(o, t * heads * d * 4)],
+                encoder, kernel.values.name, [s, Ref(ringBuffer), Ref(second), picked, Ref(o, t * heads * d * 4)],
                 ints: [Int32(heads), Int32(d), Int32(selected), 0, 0, Int32(heads * d), Int32(d), Int32(ring)], floats: [0],
-                grid: MTLSize(width: ((eights ? d / 4 : d) + 63) / 64, height: m, depth: depth),
-                group: MTLSize(width: 64, height: 1, depth: 1))
+                grid: MTLSize(width: kernel.values.groups, height: m, depth: kernel.values.depth),
+                group: MTLSize(width: kernel.values.threads, height: 1, depth: 1))
         }
         try ropeTail(Ref(o), layer: layer, dim: d, vectors: heads, rows: rows, first: start, inverse: true)
         // Grouped low-rank output: each group of heads through its own rows of wo_a, then wo_b.

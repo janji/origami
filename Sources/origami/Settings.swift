@@ -217,7 +217,7 @@ struct Settings {
         ),
         (
             "context",
-            "context length in tokens, up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most): 8k, 32k, 100000, 256k, 1024k… (default 8k). A context that would take more than a quarter of what Origami may use is kept in files on disk, which is slower (context_on_disk)"
+            "context length in tokens, up to the model's own (262144 for Qwen3.8-Flash-Next, 1048576 at most): 8k, 32k, 100000, 256k, 1024k… (default 8k). A context that does not fit in memory beside the model is kept in files on disk, which is slower (context_on_disk)"
         ),
         ("port", "HTTP port (default 11439), on 127.0.0.1, or on every interface with listen lan"),
         (
@@ -276,7 +276,7 @@ struct Settings {
         ("commands", "answer `origami <verb>` chat messages: true or false (default true)"),
         (
             "context_on_disk",
-            "keep the context in files on the context drive (true), in memory (false), or auto (the default: on disk when it would take more than a quarter of what Origami may use). The same for every model"
+            "keep the context in files on the context drive (true), in memory (false), or auto (the default: on disk only when it does not fit in memory beside the model). The same for every model"
         ),
         (
             "state_precision",

@@ -7,6 +7,76 @@ import Foundation
 public enum WireFormat: String, Sendable {
     case openAI = "openai"
     case anthropic, responses, ollama
+
+    /// The paths whose replies may stream, by path.
+    package static let replies: [String: Self] = [
+        "/v1/chat/completions": .openAI, "/v1/messages": .anthropic, "/v1/responses": .responses, "/api/chat": .ollama,
+        "/api/generate": .ollama,
+    ]
+}
+
+/// Follows a relayed reply line by line: whether it is a stream, and whether it reached the event its format ends with
+/// (the finish or an error). One that did not broke off, whatever its bytes look like.
+package struct StreamEnding {
+    package let format: WireFormat
+    private var line: [UInt8] = []
+    private var inBody: Bool
+    private var streams: Bool
+    /// The closing event began (SSE); the blank line after it ends the stream.
+    private var closing = false
+    private var ended = false
+    private var betweenEvents = true
+
+    /// `body`: the bytes start at a stream's body, its head already sent; else at the response's status line.
+    package init(format: WireFormat, body: Bool) {
+        self.format = format
+        inBody = body
+        streams = body
+    }
+    package var brokeOff: Bool { streams && inBody && !ended }
+    /// The last byte stands inside a line, or inside an event.
+    package var insideFrame: Bool { !line.isEmpty || !betweenEvents }
+
+    package mutating func add(_ bytes: some Sequence<UInt8>) {
+        for byte in bytes {
+            guard byte == UInt8(ascii: "\n") else {
+                line.append(byte)
+                continue
+            }
+            if line.last == UInt8(ascii: "\r") { line.removeLast() }
+            finish()
+            line.removeAll(keepingCapacity: true)
+        }
+    }
+    private mutating func finish() {
+        guard inBody else {
+            if line.isEmpty { inBody = true }
+            let head = String(decoding: line.prefix(128), as: UTF8.self).lowercased()
+            if head.hasPrefix("content-type: text/event-stream") || head.hasPrefix("content-type: application/x-ndjson") { streams = true }
+            return
+        }
+        guard streams else { return }
+        if format == .ollama {
+            // Every line is whole JSON; the word is looked for first, so only the last ones are parsed.
+            guard line.starts(with: Array("{\"error\"".utf8)) || Data(line).range(of: Data("\"done\":true".utf8)) != nil,
+                let object = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any]
+            else { return }
+            ended = object["error"] != nil || object["done"] as? Bool == true
+            return
+        }
+        betweenEvents = line.isEmpty
+        if line.isEmpty {
+            ended = ended || closing
+            return
+        }
+        guard !closing, line.count < 64 else { return }
+        let text = String(decoding: line, as: UTF8.self)
+        switch format {
+        case .openAI: closing = text == "data: [DONE]"
+        case .anthropic: closing = ["event: message_stop", "event: error"].contains(text)
+        default: closing = ["event: response.completed", "event: response.incomplete", "event: response.failed"].contains(text)
+        }
+    }
 }
 
 /// Request side of the wires: turns an Anthropic, Responses or Ollama body into the OpenAI chat body
@@ -16,6 +86,11 @@ package enum WireTranslation {
     static func failure(_ message: String) -> ServingFailure { ServingFailure(message) }
     /// What stands where an image was, in a prompt for a model that reads text only.
     static let imageLeftOut = "\n[an image was left out: this model reads text only]"
+    /// What stands where a user's content block of a `type` Origami does not read was: the block stays in the client's
+    /// history, so refusing it would refuse every later turn too.
+    static func leftOut(_ type: Any?) -> String {
+        "\n[content of type \((type as? String ?? "unknown").prefix(64)) was left out: Origami reads text and images only]"
+    }
 
     /// The OpenAI chat body for a request in `format` (`generate`: Ollama's `/api/generate`).
     /// `vision`: the model reads images (a tool result's images then reach it; else the result says one was left out).
@@ -26,9 +101,13 @@ package enum WireTranslation {
         }
         let translated: [String: Any]
         switch format {
-        case .anthropic: translated = try anthropic(body, vision: vision)
+        case .anthropic:
+            translated = try anthropic(body, vision: vision, inputs: rawValues(data, at: ["messages", "*", "content", "*", "input"]))
         case .responses: translated = try responses(body)
-        case .ollama: translated = try ollama(generate ? ollamaGenerate(body) : body)
+        case .ollama:
+            translated = try ollama(
+                generate ? ollamaGenerate(body) : body,
+                arguments: rawValues(data, at: ["messages", "*", "tool_calls", "*", "function", "arguments"]))
         case .openAI: translated = body
         }
         return try JSONSerialization.data(withJSONObject: translated)
@@ -48,22 +127,94 @@ package enum WireTranslation {
         return chat
     }
 
-    private static func json(_ value: Any?) throws -> String {
+    /// `raw`: the client's own text for `value`, whose key order the reply it echoes had, so the prompt repeats what the
+    /// model wrote and its saved state still matches.
+    private static func json(_ value: Any?, raw: String? = nil) throws -> String {
         guard let value, JSONSerialization.isValidJSONObject(value) else { return "{}" }
+        if let raw, let same = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? NSObject, same.isEqual(value) {
+            return JSONValue.compact(raw)
+        }
         return String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
+    }
+    /// The text of each value at `path` in valid JSON (`*`: every element of a list), by the list indices on the way. A key
+    /// spelled with an escape is not found.
+    package static func rawValues(_ data: Data, at path: [String]) -> [[Int]: String] {
+        let bytes = [UInt8](data)
+        let quote = UInt8(ascii: "\"")
+        var at = 0
+        var found: [[Int]: String] = [:]
+        func space() { while at < bytes.count, bytes[at] == 0x20 || (0x09...0x0d).contains(bytes[at]) { at += 1 } }
+        func skipString() {
+            at += 1
+            while at < bytes.count, bytes[at] != quote { at += bytes[at] == UInt8(ascii: "\\") ? 2 : 1 }
+            at += 1
+        }
+        func skipValue() {
+            var depth = 0
+            repeat {
+                space()
+                guard at < bytes.count else { return }
+                switch bytes[at] {
+                case quote: skipString()
+                case UInt8(ascii: "{"), UInt8(ascii: "["):
+                    depth += 1
+                    at += 1
+                case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                    depth -= 1
+                    at += 1
+                case UInt8(ascii: ","), UInt8(ascii: ":"): at += 1
+                default:  // a number or a word (a byte of its own, so no input stops the scan)
+                    at += 1
+                    while at < bytes.count, bytes[at] > 0x20, !",:]}".utf8.contains(bytes[at]) { at += 1 }
+                }
+            } while depth > 0
+        }
+        func walk(_ rest: ArraySlice<String>, _ indices: [Int]) {
+            space()
+            let start = at
+            guard let step = rest.first else {
+                skipValue()
+                if at <= bytes.count { found[indices] = String(decoding: bytes[start..<at], as: UTF8.self) }
+                return
+            }
+            let list = step == "*"
+            guard at < bytes.count, bytes[at] == UInt8(ascii: list ? "[" : "{") else { return skipValue() }
+            at += 1
+            var index = 0
+            while true {
+                space()
+                guard at < bytes.count, bytes[at] != UInt8(ascii: "]"), bytes[at] != UInt8(ascii: "}") else { break }
+                if bytes[at] == UInt8(ascii: ",") {
+                    at += 1
+                } else if list {
+                    walk(rest.dropFirst(), indices + [index])
+                    index += 1
+                } else {
+                    let key = at
+                    skipString()
+                    let matches = at <= bytes.count && bytes[key..<at].elementsEqual("\"\(step)\"".utf8)
+                    space()
+                    at += 1  // the colon
+                    if matches { walk(rest.dropFirst(), indices) } else { skipValue() }
+                }
+            }
+            at += 1
+        }
+        walk(path[...], [])
+        return found
     }
     private static func text(_ content: Any?) -> String {
         if let text = content as? String { return text }
         return (content as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined()
     }
     /// An Anthropic image block as a chat image part.
-    private static func imagePart(_ block: [String: Any]) throws -> [String: Any] {
+    private static func imagePart(_ block: [String: Any]) -> [String: Any] {
         let source = block["source"] as? [String: Any] ?? [:]
         let url: String
         switch source["type"] as? String {
         case "base64": url = "data:\(source["media_type"] as? String ?? "image/png");base64,\(source["data"] as? String ?? "")"
         case "url": url = source["url"] as? String ?? ""
-        default: throw failure("Images are base64 or url sources")
+        default: return ["type": "text", "text": leftOut("image \(source["type"] as? String ?? "source")")]
         }
         return ["type": "image_url", "image_url": ["url": url]]
     }
@@ -71,12 +222,12 @@ package enum WireTranslation {
         for key in keys { if let value = body[key] { out[key] = value } }
     }
 
-    static func anthropic(_ body: [String: Any], vision: Bool = false) throws -> [String: Any] {
+    static func anthropic(_ body: [String: Any], vision: Bool = false, inputs: [[Int]: String] = [:]) throws -> [String: Any] {
         var out: [String: Any] = [:]
         var messages: [[String: Any]] = []
         if let system = body["system"] { messages.append(["role": "system", "content": text(system)]) }
         guard let list = body["messages"] as? [[String: Any]] else { throw failure("messages must be an array") }
-        for message in list {
+        for (index, message) in list.enumerated() {
             guard let role = message["role"] as? String, ["user", "assistant", "system"].contains(role) else {
                 throw failure("Message roles are user, assistant or system")
             }
@@ -96,20 +247,19 @@ package enum WireTranslation {
                 var content = ""
                 var reasoning = ""
                 var calls: [[String: Any]] = []
-                for block in blocks {
+                for (place, block) in blocks.enumerated() {
                     switch block["type"] as? String {
                     case "text": content += block["text"] as? String ?? ""
                     case "thinking": reasoning += block["thinking"] as? String ?? ""
-                    case "redacted_thinking": break
                     case "tool_use":
                         guard let id = block["id"] as? String, let name = block["name"] as? String else {
                             throw failure("tool_use needs an id and a name")
                         }
                         calls.append([
                             "id": id, "type": "function",
-                            "function": ["name": name, "arguments": try json(block["input"] ?? [String: Any]())],
+                            "function": ["name": name, "arguments": try json(block["input"], raw: inputs[[index, place]])],
                         ])
-                    default: throw failure("Unsupported assistant content block \(block["type"] ?? "?")")
+                    default: break  // redacted thinking, or a block another server wrote: nothing the model can read
                     }
                 }
                 var turn: [String: Any] = ["role": "assistant", "content": calls.isEmpty || !content.isEmpty ? content : NSNull()]
@@ -121,14 +271,14 @@ package enum WireTranslation {
                 for block in blocks {
                     switch block["type"] as? String {
                     case "text": parts.append(["type": "text", "text": block["text"] as? String ?? ""])
-                    case "image": parts.append(try imagePart(block))
+                    case "image": parts.append(imagePart(block))
                     case "tool_result":
                         guard let id = block["tool_use_id"] as? String else { throw failure("tool_result needs a tool_use_id") }
                         var result = text(block["content"])
                         // A tool message holds text: its images follow the results as the user's, when the model sees them.
                         for image in (block["content"] as? [[String: Any]] ?? []) where image["type"] as? String == "image" {
                             if vision {
-                                parts.append(try imagePart(image))
+                                parts.append(imagePart(image))
                             } else {
                                 result += imageLeftOut
                             }
@@ -136,7 +286,7 @@ package enum WireTranslation {
                         messages.append([
                             "role": "tool", "tool_call_id": id, "content": block["is_error"] as? Bool == true ? "Error: " + result : result,
                         ])
-                    default: throw failure("Unsupported content block \(block["type"] ?? "?")")
+                    default: parts.append(["type": "text", "text": leftOut(block["type"])])
                     }
                 }
                 if !parts.isEmpty { messages.append(["role": "user", "content": parts]) }
@@ -186,15 +336,15 @@ package enum WireTranslation {
         func parts(_ content: Any?) throws -> Any {
             if let text = content as? String { return text }
             guard let list = content as? [[String: Any]] else { throw failure("Message content must be text or parts") }
-            return try list.map { part -> [String: Any] in
+            return list.map { part -> [String: Any] in
                 switch part["type"] as? String {
                 case "input_text", "output_text", "text": return ["type": "text", "text": part["text"] as? String ?? ""]
                 case "refusal": return ["type": "text", "text": part["refusal"] as? String ?? ""]
                 case "input_image":
                     let url = (part["image_url"] as? String) ?? ((part["image_url"] as? [String: Any])?["url"] as? String)
-                    guard let url else { throw failure("input_image needs an image_url (files are not supported)") }
+                    guard let url else { return ["type": "text", "text": leftOut("image file")] }
                     return ["type": "image_url", "image_url": ["url": url]]
-                default: throw failure("Unsupported content part \(part["type"] ?? "?")")
+                default: return ["type": "text", "text": leftOut(part["type"])]
                 }
             }
         }
@@ -244,7 +394,9 @@ package enum WireTranslation {
                     reasoning +=
                         (pieces.isEmpty ? (item["summary"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String } : pieces)
                         .joined(separator: "\n")
-                default: throw failure("Unsupported input item \(item["type"] ?? "?")")
+                case "item_reference":
+                    throw failure("item_reference is not supported: Origami keeps no responses; send the whole conversation as input")
+                default: break  // an item another server's own tools left in the history
                 }
             }
         } else {
@@ -293,13 +445,13 @@ package enum WireTranslation {
         return out
     }
 
-    static func ollama(_ body: [String: Any]) throws -> [String: Any] {
+    static func ollama(_ body: [String: Any], arguments texts: [[Int]: String] = [:]) throws -> [String: Any] {
         var out: [String: Any] = [:]
         var messages: [[String: Any]] = []
         var pending: [String] = []
         var calls = 0
         guard let list = body["messages"] as? [[String: Any]] else { throw failure("messages must be an array") }
-        for message in list {
+        for (index, message) in list.enumerated() {
             guard let role = message["role"] as? String else { throw failure("Messages need a role") }
             var turn: [String: Any] = ["role": role, "content": message["content"] as? String ?? ""]
             if let images = message["images"] as? [String], !images.isEmpty {
@@ -310,14 +462,14 @@ package enum WireTranslation {
             if let thinking = message["thinking"] as? String, role == "assistant" { turn["reasoning_content"] = thinking }
             if let list = message["tool_calls"] as? [[String: Any]], role == "assistant" {
                 // Ollama's calls carry no ids; tool results answer them in order.
-                turn["tool_calls"] = try list.map { call -> [String: Any] in
+                turn["tool_calls"] = try list.enumerated().map { place, call -> [String: Any] in
                     let function = call["function"] as? [String: Any] ?? [:]
                     let id = "call_\(calls)"
                     calls += 1
                     pending.append(id)
                     let arguments =
                         function["arguments"] is String
-                        ? function["arguments"] as! String : try json(function["arguments"] ?? [String: Any]())
+                        ? function["arguments"] as! String : try json(function["arguments"], raw: texts[[index, place]])
                     return ["id": id, "type": "function", "function": ["name": function["name"] ?? "", "arguments": arguments]]
                 }
                 if (turn["content"] as? String)?.isEmpty ?? false { turn["content"] = NSNull() }

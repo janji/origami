@@ -20,7 +20,6 @@ INCLUDED = [
     "Sources/OrigamiEngine/Models/",  # tensor locations, model layout and geometry
     "Sources/OrigamiEngine/Conversation/",  # the saved state's format, its capture and restore
     "Sources/OrigamiEngine/Family/",  # every model's kernels and forward pass
-    "Sources/OrigamiEngine/Streaming/PLEHash.swift",  # which n-gram rows a token reads
     "Sources/OrigamiEngine/Streaming/QualityDial.swift",  # which rows are exact
 ]
 EXCLUDED = [

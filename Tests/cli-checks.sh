@@ -727,6 +727,14 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' $por
     mkdir -p "$tmp/context/dddddddddddddddd"
     echo "{\"family_key\": \"$key\", \"context\": 8192, ${mine%%, \"builds\"*}, \"builds\": [\"another build\"]}" > "$tmp/context/dddddddddddddddd/origami-epoch.json"
     check 0 "not checked yet: the build that saved these has not written their canary" "$bin" cache
+    # One of another arithmetic with a canary waits for this build's load of the model, unless this build has a folder.
+    echo "{\"family_key\": \"$key\", \"context\": 8192, \"arithmetic\": \"another\", \"canary\": \"0\", \"builds\": [\"another build\"]}" > "$tmp/context/dddddddddddddddd/origami-epoch.json"
+    check 0 "dddddddddddddddd (?, 8192 context, version ?)  0.0 GB  unusable: made by another Origami build" "$bin" cache
+    mv "$tmp/context/aaaaaaaaaaaaaaaa" "$tmp/kept-epoch"
+    check 0 "not checked yet: this build's next load of the model runs the canary first" "$bin" cache
+    check 0 "" "$bin" cache prune
+    [ -e "$tmp/context/dddddddddddddddd" ] || { echo "FAIL  cache prune removed saved prompts this build may still keep"; failures=$((failures + 1)); }
+    mv "$tmp/kept-epoch" "$tmp/context/aaaaaaaaaaaaaaaa"
     rm -rf "$tmp/context/dddddddddddddddd"
     # `setup --model <file>.gguf` makes it the model: `status` then names it.
     rm -f "$tmp/data/models.json"
@@ -926,6 +934,28 @@ if command -v python3 > /dev/null; then
     check 0 "$tmp/data/models/lq-moved/lq.gguf" "$bin" model list
     "$bin" model remove lq > /dev/null 2>&1; rm -rf "$tmp/data/models/lq-moved" "$tmp/other"
 else echo "skip  Locate of a moved Qwen model (no python3)"; fi
+# Locate… on a model the `model` setting names by its path, never added: the setting names the new place. Added since, with a
+# low-bit variant on the same file: a second Locate moves the setting and both entries.
+if command -v python3 > /dev/null; then
+    lod=$(mkdir -p "$tmp/lo" && cd "$tmp/lo" && pwd -P); qwen_fixture "$lod/models/old/lp.gguf"
+    printf '{"model":"%s"}' "$lod/models/old/lp.gguf" > "$lod/config.json"
+    env -u ORIGAMI_MODEL ORIGAMI_DATA_DIR="$lod" ORIGAMI_CONFIG="$lod/config.json" ORIGAMI_STOPPED=true "$bin" serve --port $port_h > "$tmp/serve-lo.log" 2>&1 & lofront=$!
+    for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_h/health > /dev/null && break; sleep 0.5; done
+    located() { # located <from> <to>: the file moved by hand, then Locate
+        mkdir -p "$(dirname "$2")"; mv "$1" "$2"
+        curl -s -m 10 -X POST 127.0.0.1:$port_h/v1/jobs -H "Content-Type: application/json" -d "{\"kind\":\"relink\",\"path\":\"$1\",\"to\":\"$2\"}"
+        for _ in $(seq 60); do curl -s -m 2 127.0.0.1:$port_h/v1/jobs | grep -q '"running"' || break; sleep 0.5; done; curl -s -m 5 127.0.0.1:$port_h/v1/jobs
+    }
+    named() { python3 -c 'import json, sys; d = sys.argv[1]; print([json.load(open(d + "/config.json"))["model"]] + [m["path"] for m in json.load(open(d + "/models.json"))["models"]])' "$lod"; }
+    check 0 '"Location updated' located "$lod/models/old/lp.gguf" "$lod/models/new/lp.gguf"
+    echo '{"models":[]}' > "$lod/models.json"
+    check 0 "['$lod/models/new/lp.gguf']" named
+    printf '{"models":[{"name":"lp","family":"qwen","path":"%s"},{"name":"lplow","family":"qwen","base":"lp","path":"%s","experts":"%s"}]}' \
+        "$lod/models/new/lp.gguf" "$lod/models/new/lp.gguf" "$lod/none.gguf" > "$lod/models.json"
+    check 0 '"Location updated' located "$lod/models/new/lp.gguf" "$lod/models/last/lp.gguf"
+    check 0 "['$lod/models/last/lp.gguf', '$lod/models/last/lp.gguf', '$lod/models/last/lp.gguf']" named
+    kill $lofront 2>/dev/null; wait $lofront 2>/dev/null; rm -rf "$lod"
+else echo "skip  Locate of a model named by its path (no python3)"; fi
 # Delete on a model (an MLX folder an earlier version registered) removes only its own files: a folder that also holds the user's files stays with them (and says
 # so); a folder left empty goes.
 if command -v python3 > /dev/null; then

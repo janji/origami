@@ -15,14 +15,15 @@ package final class GGMLMatrixKernels {
     /// IQ4_NL 20, IQ4_XS 23, MXFP4 39. Q2_0 comes from llama.cpp commit `889f2ec9` (MIT), its kernels ported as the others.
     package static let types: Set<Int> = Set(kernels.keys)
     /// ggml's kernel name and its mul_mv simdgroups, rows per simdgroup and threadgroup memory (ggml-metal-device.cpp
-    /// `get_pipeline_mul_mv`; the float types choose theirs by width). IQ2_XXS, IQ2_XS, IQ3_XXS and IQ3_S must keep 2
-    /// simdgroups: their kernels load the codebook into threadgroup memory as `(32 * sgitg + tiisg) * nval`.
+    /// `get_pipeline_mul_mv`; the float types choose theirs by width). IQ2_XXS, IQ3_XXS and IQ3_S must keep 2
+    /// simdgroups: their kernels load the codebook into threadgroup memory as `(32 * sgitg + tiisg) * nval`. IQ2_XS
+    /// takes 4 (ggml: 2), the first two loading: 5% faster, a row's bits the same; the others gain nothing by more.
     private static let kernels: [Int: (name: String, simdgroups: Int, rows: Int, memory: Int)] = [
         0: ("f32", 0, 0, 0), 1: ("f16", 0, 0, 0), 30: ("bf16", 0, 0, 0),
         2: ("q4_0", 2, 4, 0), 3: ("q4_1", 2, 4, 0), 42: ("q2_0", 2, 8, 0), 6: ("q5_0", 2, 4, 0), 7: ("q5_1", 2, 4, 0),
         8: ("q8_0", 4, 2, 256),
         10: ("q2_K", 2, 4, 0), 11: ("q3_K", 2, 2, 0), 12: ("q4_K", 2, 2, 0), 13: ("q5_K", 2, 1, 0), 14: ("q6_K", 2, 2, 0),
-        16: ("iq2_xxs", 2, 4, 256 * 8 + 128), 17: ("iq2_xs", 2, 4, 512 * 8 + 128), 22: ("iq2_s", 2, 4, 0),
+        16: ("iq2_xxs", 2, 4, 256 * 8 + 128), 17: ("iq2_xs", 4, 4, 512 * 8 + 128), 22: ("iq2_s", 2, 4, 0),
         18: ("iq3_xxs", 2, 4, 256 * 4 + 128), 21: ("iq3_s", 2, 4, 512 * 4), 19: ("iq1_s", 2, 4, 0), 29: ("iq1_m", 2, 4, 0),
         20: ("iq4_nl", 2, 2, 32 * 4), 23: ("iq4_xs", 2, 2, 32 * 4), 39: ("mxfp4", 2, 2, 32 * 4),
     ]
@@ -60,6 +61,16 @@ package final class GGMLMatrixKernels {
         try check(
             shape, weights: weights, weightOffset: weightOffset, input: input, inputOffset: inputOffset, output: output,
             outputOffset: outputOffset)
+        let most = mm || rows == 1 || !Self.multiRows ? 0 : manyRows(type: type, width: width)
+        if most > 1, rows > most, most * width % 4 == 0, most * outputs % 4 == 0 {  // `most` rows at a time
+            for first in stride(from: 0, to: rows, by: most) {
+                try encode(
+                    encoder, type: type, weights: weights, weightOffset: weightOffset, width: width, outputs: outputs, input: input,
+                    inputOffset: inputOffset + first * width * 4, rows: min(most, rows - first), output: output,
+                    outputOffset: outputOffset + first * outputs * 4)
+            }
+            return
+        }
         let pipeline: MTLComputePipelineState
         let args: [UInt8]
         let memory: Int
@@ -81,7 +92,8 @@ package final class GGMLMatrixKernels {
             (pipeline, args, memory, groups, simdgroups) = try mulMV(
                 shape, type: type, width: width, outputs: outputs, rows: rows, variant: "")
         }
-        if !mm, (2...8).contains(rows), Self.multiRows, let name = multiName(type: type, width: width) {
+        if rows > 1, rows <= most {
+            let name = type == 0 ? "f32_4" : type == 30 ? "bf16_4" : shape.kernel.name
             // The same constants and threadgroups as mul_mv above, all rows in one threadgroup row.
             let sg = simdgroups
             let state = try self.pipeline(
@@ -93,7 +105,8 @@ package final class GGMLMatrixKernels {
             encoder.setBuffer(weights, offset: weightOffset, index: 1)
             encoder.setBuffer(input, offset: inputOffset, index: 2)
             encoder.setBuffer(output, offset: outputOffset, index: 3)
-            encoder.setThreadgroupMemoryLength(rows * memory, index: 0)
+            // Q8_0 and the floats sum each row through it; IQ4_XS keeps its codebook in it, one for all rows.
+            encoder.setThreadgroupMemoryLength(max(16, shape.block == 1 || type == 8 ? rows * memory : memory), index: 0)
             encoder.dispatchThreadgroups(
                 MTLSize(width: groups.width, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 32, height: sg, depth: 1))
             return
@@ -110,11 +123,20 @@ package final class GGMLMatrixKernels {
         encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: MTLSize(width: 32, height: simdgroups, depth: 1))
     }
 
-    /// Whether `encode` runs 2 to 8 rows of Q8_0 or F32 (width a multiple of 4, at least 32) with each weight read once
-    /// for all rows (`kernel_mul_mv_multi*`, each row mul_mv's bits); off only to compare with mul_mv in benchmarks.
+    /// Whether `encode` runs 2 to 8 rows of the types `manyRows` names with each weight read once for several rows
+    /// (`kernel_mul_mv_multi*`, each row mul_mv's bits); off only to compare with mul_mv in benchmarks.
     nonisolated(unsafe) package static var multiRows = true
-    private func multiName(type: Int, width: Int) -> String? {
-        type == 8 ? "q8_0" : type == 0 && width >= 32 && width % 4 == 0 ? "f32_4" : nil
+    /// The most rows one `kernel_mul_mv_multi*` dispatch takes of a type and width, 0 for none: the counts at which it is
+    /// faster than mul_mv a row (past them the rows' sums leave the registers; IQ3 is slower at every count).
+    private func manyRows(type: Int, width: Int) -> Int {
+        switch type {
+        case 8: 8
+        case 0: width >= 32 && width % 4 == 0 ? 8 : 0
+        case 30: width >= 5120 && width % 4 == 0 ? 8 : 0
+        case 12, 13: 2
+        case 23: 4
+        default: 0
+        }
     }
 
     /// Most matrices one `encodeBatch` dispatch takes (`ORIGAMI_MV_TABLE`).
@@ -146,6 +168,15 @@ package final class GGMLMatrixKernels {
             try check(
                 shape, weights: matrix.buffer, weightOffset: matrix.offset, input: input, inputOffset: inputOffset + z * inputStride,
                 output: output, outputOffset: outputOffset + z * outputStride)
+        }
+        // A stacked tensor's few heads over a verify block's rows: each weight read once for all rows, a dispatch a head.
+        if (2...8).contains(rows), matrices.count <= 8, Self.multiRows, manyRows(type: type, width: width) > 1 {
+            for (z, matrix) in matrices.enumerated() {
+                try encode(
+                    encoder, type: type, weights: matrix.buffer, weightOffset: matrix.offset, width: width, outputs: outputs, input: input,
+                    inputOffset: inputOffset + z * inputStride, rows: rows, output: output, outputOffset: outputOffset + z * outputStride)
+            }
+            return
         }
         let (pipeline, args, memory, groups, simdgroups) = try mulMV(
             shape, type: type, width: width, outputs: outputs, rows: rows, variant: "batch_")
@@ -457,7 +488,9 @@ package final class GGMLMatrixKernels {
             smem = smem / nr0 * wide
             nr0 = wide
         }
-        if variant.hasPrefix("gather") || (variant == "batch_" && rows == 1 && type == 20 && Self.tilesBatches), !split, let tile = Self.gatherTiles[type], tile.rows != nr0 || tile.simdgroups != sg {
+        if variant.hasPrefix("gather") || (variant == "batch_" && rows == 1 && type == 20 && Self.tilesBatches), !split,
+            let tile = Self.gatherTiles[type], tile.rows != nr0 || tile.simdgroups != sg
+        {
             if tile.rows != nr0 { name = "kernel_mul_mv_\(variant)\(shape.kernel.name)_r\(tile.rows)_f32" }
             (sg, nr0) = (tile.simdgroups, tile.rows)
         }
@@ -2785,15 +2818,15 @@ package final class GGMLMatrixKernels {
 
             threadgroup uint64_t * svalues = (threadgroup uint64_t *)(shmem);
             threadgroup uint8_t  * ssigns  = (threadgroup uint8_t  *)(svalues + 512);
-            {
+            if (sgitg < 2) {  // Origami: two simdgroups fill it, any number read it
                 int nval = 8;
                 int pos  = (32*sgitg + tiisg)*nval;
                 for (int i = 0; i < nval; ++i) svalues[pos + i] = iq2xs_grid[pos + i];
                 nval = 2;
                 pos  = (32*sgitg + tiisg)*nval;
                 for (int i = 0; i < nval; ++i) ssigns[pos+i] = ksigns_iq2xs[pos+i];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
             device const float * y4 = y + 32 * ix;
 
@@ -4429,7 +4462,7 @@ package final class GGMLMatrixKernels {
             }
         }
 
-        template<short NR0, short R>
+        template<short NR0, short R, typename T0 = float, typename T04 = float4>
         void kernel_mul_mv_multi_f32_f32_4_impl(
                 constant ggml_metal_kargs_mul_mv & args,
                 device const char * src0,
@@ -4449,12 +4482,12 @@ package final class GGMLMatrixKernels {
             const int nb = args.ne00/NB;
             const int r0 = tgpig.x*NR0;
 
-            device const float  * ax [NR0];
-            device const float4 * ax4[NR0];
+            device const T0  * ax [NR0];
+            device const T04 * ax4[NR0];
             FOR_UNROLL (short row = 0; row < NR0; ++row) {
                 const uint64_t offset0 = MIN(r0 + row, args.ne01 - 1)*args.nb01;
-                ax [row] = (device const float  *) (src0 + offset0);
-                ax4[row] = (device const float4 *) (src0 + offset0);
+                ax [row] = (device const T0  *) (src0 + offset0);
+                ax4[row] = (device const T04 *) (src0 + offset0);
             }
 
             float sumf[R][NR0];
@@ -4474,9 +4507,9 @@ package final class GGMLMatrixKernels {
             for (int ib = ib0; ib < nb; ib += NSG*NF) {
                 float4 x[NR0][NF4];
                 FOR_UNROLL (short row = 0; row < NR0; row++) {
-                    device const float4 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
+                    device const T04 * xb4 = ax4[row] + (ib*NB + il*NF)/4;
                     FOR_UNROLL (short i = 0; i < NF4; ++i) {
-                        x[row][i] = xb4[i];
+                        x[row][i] = float4(xb4[i]);
                     }
                 }
 
@@ -4515,6 +4548,335 @@ package final class GGMLMatrixKernels {
             }
         }
 
+        template<short NR0, short R>
+        void kernel_mul_mv_multi_bf16_f32_4_impl(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem,
+                uint3  tgpig,
+                ushort tiisg,
+                ushort sgitg) {
+            kernel_mul_mv_multi_f32_f32_4_impl<NR0, R, bfloat, bfloat4>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+        }
+
+        // The kernels below give each simdgroup its own output rows (`first_row`), as ggml's do: no threadgroup sum.
+        template<short NR0, short R>
+        static inline void multi_write(
+                constant ggml_metal_kargs_mul_mv & args, device char * dst, thread float (&sumf)[R][NR0], int first_row, ushort tiisg) {
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                device float * dst_f32 = (device float *) dst + (uint64_t)r*args.ne0;
+                for (short row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
+                    const float tot = simd_sum(sumf[r][row]);
+                    if (tiisg == 0) {
+                        dst_f32[first_row + row] = tot;
+                    }
+                }
+            }
+        }
+
+        template<short NR0, short R>
+        void kernel_mul_mv_multi_q4_K_f32_impl(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem,
+                uint3  tgpig,
+                ushort tiisg,
+                ushort sgitg) {
+            const short NSG = FC_mul_mv_nsg;
+
+            constexpr uint16_t kmask1 = 0x3f3f;
+            constexpr uint16_t kmask2 = 0x0f0f;
+            constexpr uint16_t kmask3 = 0xc0c0;
+
+            const short ix = tiisg/8;
+            const short it = tiisg%8;
+            const short iq = it/4;
+            const short ir = it%4;
+
+            const int nb = args.ne00/QK_K;
+            const int first_row = (tgpig.x * NSG + sgitg) * NR0;
+
+            device const block_q4_K * x = (device const block_q4_K *) (src0 + first_row*args.nb01);
+            device const float * y4 = (device const float *) src1 + ix * QK_K + 64 * iq + 8 * ir;
+
+            float sumf[R][NR0];
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    sumf[r][row] = 0.f;
+                }
+            }
+
+            // Bytes to each output row's weights: past the last row, the last row's again (summed, never written).
+            uint64_t ro[NR0];
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                ro[row] = MIN(row, args.ne01 - 1 - first_row)*args.nb01;
+            }
+
+            for (int ib = ix; ib < nb; ib += 4) {
+                device const char * xb = (device const char *) (x + ib);
+
+                uint16_t q1[NR0][4], q2[NR0][4], sc16[NR0][4];
+                half d0[NR0], d1[NR0];
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    device const block_q4_K * xr = (device const block_q4_K *) (xb + ro[row]);
+                    device const uint16_t * sc = (device const uint16_t *)xr->scales + iq;
+                    device const uint16_t * qs = (device const uint16_t *)xr->qs + 16 * iq + 4 * ir;
+                    device const half     * dh = &xr->d;
+
+                    sc16[row][0] = sc[0] & kmask1;
+                    sc16[row][1] = sc[2] & kmask1;
+                    sc16[row][2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+                    sc16[row][3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+                    FOR_UNROLL (short i = 0; i < 4; ++i) {
+                        q1[row][i] = qs[i];
+                        q2[row][i] = qs[i + 32];
+                    }
+                    d0[row] = dh[0];
+                    d1[row] = dh[1];
+                }
+
+                FOR_UNROLL (short r = 0; r < R; ++r) {
+                    device const float * yr = (device const float *) ((device const char *) y4 + r*args.nb11);
+                    float yl[16], yh[16];
+                    float4 sumy = {0.f, 0.f, 0.f, 0.f};
+                    FOR_UNROLL (short i = 0; i < 8; ++i) {
+                        yl[i+0] = yr[i+  0]; sumy[0] += yl[i+0];
+                        yl[i+8] = yr[i+ 32]; sumy[1] += yl[i+8];
+                        yh[i+0] = yr[i+128]; sumy[2] += yh[i+0];
+                        yh[i+8] = yr[i+160]; sumy[3] += yh[i+8];
+                    }
+
+                    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                        thread const uint8_t * sc8 = (thread const uint8_t *)sc16[row];
+                        float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+                        float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+
+                        FOR_UNROLL (short i = 0; i < 4; ++i) {
+                            acc1[0] += yl[2*i + 0] * (q1[row][i] & 0x000F);
+                            acc1[1] += yl[2*i + 1] * (q1[row][i] & 0x0F00);
+                            acc1[2] += yl[2*i + 8] * (q1[row][i] & 0x00F0);
+                            acc1[3] += yl[2*i + 9] * (q1[row][i] & 0xF000);
+                            acc2[0] += yh[2*i + 0] * (q2[row][i] & 0x000F);
+                            acc2[1] += yh[2*i + 1] * (q2[row][i] & 0x0F00);
+                            acc2[2] += yh[2*i + 8] * (q2[row][i] & 0x00F0);
+                            acc2[3] += yh[2*i + 9] * (q2[row][i] & 0xF000);
+                        }
+
+                        sumf[r][row] += d0[row] * ((acc1[0] + 1.f/256.f * acc1[1]) * sc8[0] +
+                                                   (acc1[2] + 1.f/256.f * acc1[3]) * sc8[1] * 1.f/16.f +
+                                                   (acc2[0] + 1.f/256.f * acc2[1]) * sc8[4] +
+                                                   (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
+                                        d1[row] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+                    }
+                }
+
+                y4 += 4 * QK_K;
+            }
+
+            multi_write<NR0, R>(args, dst, sumf, first_row, tiisg);
+        }
+
+        template<short NR0, short R>
+        void kernel_mul_mv_multi_q5_K_f32_impl(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem,
+                uint3  tgpig,
+                ushort tiisg,
+                ushort sgitg) {
+            const short NSG = FC_mul_mv_nsg;
+
+            const int nb = args.ne00/QK_K;
+            const int first_row = (tgpig.x * NSG + sgitg) * NR0;
+
+            device const block_q5_K * x = (device const block_q5_K *) (src0 + first_row*args.nb01);
+
+            float sumf[R][NR0];
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    sumf[r][row] = 0.f;
+                }
+            }
+
+            constexpr uint16_t kmask1 = 0x3f3f;
+            constexpr uint16_t kmask2 = 0x0f0f;
+            constexpr uint16_t kmask3 = 0xc0c0;
+
+            const short tid = tiisg/4;
+            const short ix  = tiisg%4;
+            const short iq  = tid/4;
+            const short ir  = tid%4;
+
+            const short l0 = 8*ir;
+            const short q_offset = 32*iq + l0;
+            const short y_offset = 64*iq + l0;
+
+            const uint8_t hm1 = 1u << (2*iq);
+            const uint8_t hm2 = hm1 << 1;
+            const uint8_t hm3 = hm1 << 4;
+            const uint8_t hm4 = hm2 << 4;
+
+            device const float * y1 = (device const float *) src1 + ix*QK_K + y_offset;
+
+            // Bytes to each output row's weights: past the last row, the last row's again (summed, never written).
+            uint64_t ro[NR0];
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                ro[row] = MIN(row, args.ne01 - 1 - first_row)*args.nb01;
+            }
+
+            const uchar4 hm = {hm1, hm2, hm3, hm4};
+            for (int i = ix; i < nb; i += 4) {
+                device const char * xb = (device const char *) (x + i);
+
+                float4 sumy[R], acc1[R][NR0], acc2[R][NR0];
+                FOR_UNROLL (short r = 0; r < R; ++r) {
+                    sumy[r] = 0.f;
+                    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                        acc1[r][row] = 0.f;
+                        acc2[r][row] = 0.f;
+                    }
+                }
+
+                // The weights outermost, so that only the sums stay in registers; each sum adds in the one-row order.
+                FOR_UNROLL (short l = 0; l < 8; ++l) {
+                    float4 w[NR0];
+                    bool4 h[NR0];
+                    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                        device const block_q5_K * xr = (device const block_q5_K *) (xb + ro[row]);
+                        const uint8_t qa = xr->qs[q_offset + l], qb = xr->qs[q_offset + l + 64];
+                        w[row] = float4(uchar4(qa & 0x0F, qa & 0xF0, qb & 0x0F, qb & 0xF0));
+                        h[row] = (uchar4(xr->qh[l0 + l]) & hm) != 0;
+                    }
+                    FOR_UNROLL (short r = 0; r < R; ++r) {
+                        device const float * yr = (device const float *) ((device const char *) y1 + r*args.nb11) + l;
+                        const float4 y = {yr[0], yr[32], yr[128], yr[160]};
+                        sumy[r] += y;
+                        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                            acc1[r][row] += y * w[row];
+                            acc2[r][row] += select(float4(0.f), y, h[row]);
+                        }
+                    }
+                }
+
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    device const block_q5_K * xr = (device const block_q5_K *) (xb + ro[row]);
+                    device const uint16_t * a = (device const uint16_t *)xr->scales + iq;
+                    device const half * dh = &xr->d;
+                    const uchar2 s0 = as_type<uchar2>(uint16_t(a[0] & kmask1));
+                    const uchar2 s1 = as_type<uchar2>(uint16_t(a[2] & kmask1));
+                    const uchar2 s2 = as_type<uchar2>(uint16_t(((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2)));
+                    const uchar2 s3 = as_type<uchar2>(uint16_t(((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2)));
+                    const half d0 = dh[0], d1 = dh[1];
+                    FOR_UNROLL (short r = 0; r < R; ++r) {
+                        const float4 a1 = acc1[r][row], a2 = acc2[r][row], sy = sumy[r];
+                        sumf[r][row] += d0 * (s0[0] * (a1[0]      + 16.f*a2[0]) +
+                                              s0[1] * (a1[1]/16.f + 16.f*a2[1]) +
+                                              s2[0] * (a1[2]      + 16.f*a2[2]) +
+                                              s2[1] * (a1[3]/16.f + 16.f*a2[3])) -
+                                        d1 * (sy[0] * s1[0] + sy[1] * s1[1] + sy[2] * s3[0] + sy[3] * s3[1]);
+                    }
+                }
+
+                y1 += 4 * QK_K;
+            }
+
+            multi_write<NR0, R>(args, dst, sumf, first_row, tiisg);
+        }
+
+        template<short NR0, short R>
+        void kernel_mul_mv_multi_iq4_xs_f32_impl(
+                constant ggml_metal_kargs_mul_mv & args,
+                device const char * src0,
+                device const char * src1,
+                device       char * dst,
+                threadgroup  char * shmem,
+                uint3  tgpig,
+                ushort tiisg,
+                ushort sgitg) {
+            const short NSG = FC_mul_mv_nsg;
+
+            threadgroup float * shmem_f32 = (threadgroup float *) shmem;
+
+            const int first_row = (tgpig.x * NSG + sgitg) * NR0;
+
+            device const block_iq4_xs * x = (device const block_iq4_xs *) (src0 + first_row*args.nb01);
+
+            const int nb   = args.ne00/QK_K;
+            const int ns01 = args.nb01/args.nb00;
+
+            const short ix = tiisg/16;
+            const short it = tiisg%16;
+            const short ib = it/2;
+            const short il = it%2;
+
+            shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float sumf[R][NR0];
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    sumf[r][row] = 0.f;
+                }
+            }
+
+            device const float * yb = (device const float *) src1 + ix * QK_K + ib * 32 + il * 8;
+
+            // Bytes to each output row's weights: past the last row, the last row's again (summed, never written).
+            uint64_t ro[NR0];
+            FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                ro[row] = MIN(row, args.ne01 - 1 - first_row)*args.nb01;
+            }
+
+            for (int ibl = ix; ibl < nb && ibl < ns01; ibl += 2) {
+                float4 qf[NR0][4];
+                float d[NR0];
+                int ls[NR0];
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    device const block_iq4_xs & xb = *(device const block_iq4_xs *) ((device const char *) (x + ibl) + ro[row]);
+                    device const uint32_t * q4 = (device const uint32_t *)(xb.qs + 16*ib + 8*il);
+                    uint32_t aux32[2];
+                    thread const uint8_t * q8 = (thread const uint8_t *)aux32;
+
+                    FOR_UNROLL (short i = 0; i < 2; ++i) {
+                        aux32[0] = (q4[i]     ) & 0x0f0f0f0f;
+                        aux32[1] = (q4[i] >> 4) & 0x0f0f0f0f;
+                        qf[row][2*i + 0] = {shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]};
+                        qf[row][2*i + 1] = {shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]};
+                    }
+                    ls[row] = (((xb.scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((xb.scales_h >> 2*ib) & 3) << 4)) - 32;
+                    d[row] = xb.d;
+                }
+
+                FOR_UNROLL (short r = 0; r < R; ++r) {
+                    device const float4 * y4 = (device const float4 *) ((device const char *) yb + r*args.nb11);
+                    const float4 y0 = y4[0], y1 = y4[4], y2 = y4[1], y3 = y4[5];
+
+                    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                        float4 acc1 = {0.f}, acc2 = {0.f};
+
+                        acc1 += y0 * qf[row][0];
+                        acc2 += y1 * qf[row][1];
+                        acc1 += y2 * qf[row][2];
+                        acc2 += y3 * qf[row][3];
+
+                        acc1 += acc2;
+
+                        sumf[r][row] += d[row] * ls[row] * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
+                    }
+                }
+
+                yb += 2 * QK_K;
+            }
+
+            multi_write<NR0, R>(args, dst, sumf, first_row, tiisg);
+        }
+
         #define ORIGAMI_MV_MULTI(NAME, IMPL, NR0, R) \
         [[host_name("kernel_mul_mv_multi" #R "_" #NAME "_f32")]] \
         kernel void kernel_mul_mv_multi##R##_##NAME##_f32( \
@@ -4534,5 +4896,11 @@ package final class GGMLMatrixKernels {
         ORIGAMI_MV_MULTI(NAME, IMPL, NR0, 8)
         ORIGAMI_MV_MULTI_ALL(q8_0, kernel_mul_mv_multi_q8_0_f32_impl, N_R0_Q8_0)
         ORIGAMI_MV_MULTI_ALL(f32_4, kernel_mul_mv_multi_f32_f32_4_impl, 2)
+        ORIGAMI_MV_MULTI_ALL(bf16_4, kernel_mul_mv_multi_bf16_f32_4_impl, 2)
+        ORIGAMI_MV_MULTI(q4_K, kernel_mul_mv_multi_q4_K_f32_impl, N_R0_Q4_K, 2)
+        ORIGAMI_MV_MULTI(q5_K, kernel_mul_mv_multi_q5_K_f32_impl, N_R0_Q5_K, 2)
+        ORIGAMI_MV_MULTI(iq4_xs, kernel_mul_mv_multi_iq4_xs_f32_impl, N_R0_IQ4_XS, 2)
+        ORIGAMI_MV_MULTI(iq4_xs, kernel_mul_mv_multi_iq4_xs_f32_impl, N_R0_IQ4_XS, 3)
+        ORIGAMI_MV_MULTI(iq4_xs, kernel_mul_mv_multi_iq4_xs_f32_impl, N_R0_IQ4_XS, 4)
         """#
 }

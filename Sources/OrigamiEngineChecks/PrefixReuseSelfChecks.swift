@@ -1051,7 +1051,8 @@ package enum PrefixReuseSelfChecks {
         // Another arithmetic keys another folder; its prompts read as another build's.
         let other = parent.appendingPathComponent(String(PromptCanary.epoch("settings", arithmetic: "other").prefix(16)))
         try require(
-            PromptCanary.epoch("settings", arithmetic: "other") != PromptCanary.epoch("settings", arithmetic: ArithmeticDigest.family.value),
+            PromptCanary.epoch("settings", arithmetic: "other")
+                != PromptCanary.epoch("settings", arithmetic: ArithmeticDigest.family.value),
             "The arithmetic digest does not key the folder")
         try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
         try require(
@@ -1172,5 +1173,118 @@ package enum PrefixReuseSelfChecks {
         let own = PromptCanary.adopt(target.url, epoch: target.epoch, model: "m", arithmetic: "now", from: [(held.epoch, "m")])
         try require(
             own == (target.epoch, "m") && FileManager.default.fileExists(atPath: held.url.path), "An existing key's folder was replaced")
+    }
+
+    /// An entry counts the requests that started from it, over a restart and over a new save of the same prompt; an index
+    /// from before the count reads as none.
+    package static func restoreCount() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let parent = try folder()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let root = parent.appendingPathComponent("0123456789abcdef", isDirectory: true)
+        let ids = (1...600).map(Int64.init)
+        func counts(_ cache: PromptCache) -> [Int] { cache.entries.map(\.restores) }
+        try autoreleasepool {
+            let cache = try canaryCache(root, ledger, build: "build-a")
+            cache.settle(probe: noProbe)
+            try saveState(cache, ids)
+            try require(counts(cache) == [0], "A new entry counts \(counts(cache)) restores")
+            for _ in 0..<2 { cache.touch(cache.candidates(for: ids)[0].slot) }
+            try saveState(cache, ids)
+            try require(
+                counts(cache) == [2] && PromptCache.wire(cache.entries[0])["restores"] as? Int == 2, "Two restores count \(counts(cache))")
+        }
+        try autoreleasepool {
+            let cache = try canaryCache(root, ledger, build: "build-a")
+            cache.settle(probe: noProbe)
+            try require(counts(cache) == [2], "After a restart two restores count \(counts(cache))")
+        }
+        let old = try JSONDecoder().decode(PromptCache.Entry.self, from: Data(#"{"tokens":600,"prefix":"x","used":1}"#.utf8))
+        try require(old.restores == nil, "An entry from before the count has one")
+    }
+
+    /// With every slot taken, a tool loop's end replaces the loop's earlier one and leaves the turn's; the next turn's end
+    /// replaces the turn's.
+    package static func turnEnds() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = try canaryCache(root, ledger, build: "build-a")
+        cache.settle(probe: noProbe)
+        let chat = (1...3_000).map(Int64.init)
+        func save(_ count: Int, kind: String?) throws {
+            let (ids, logits) = (Array(chat.prefix(count)), [Float](repeating: 0.5, count: 1024))
+            try cache.writeState(
+                tokens: ids.map(Int.init), kind: kind, replacing: cache.extended(by: ids, kind: kind)?.slot,
+                bytes: FamilyStateFile.bytes([], logits: logits)
+            ) { try FamilyStateFile.write([], logits: logits, tokens: ids.map(Int.init), epoch: "fixture", to: $0) }
+        }
+        func kept() -> [String] { cache.entries.sorted { $0.tokens < $1.tokens }.map { "\($0.kind) \($0.tokens)" } }
+        try save(600, kind: PromptCache.turnKind)
+        try require(cache.hasFreeSlot, "One entry of two slots leaves none free")
+        try save(800, kind: nil)
+        try require(!cache.hasFreeSlot, "Two entries of two slots leave one free")
+        try save(1_000, kind: nil)
+        try require(kept() == ["turn 600", "prompt 1000"], "The loop's next end left \(kept())")
+        try save(2_000, kind: PromptCache.turnKind)
+        try require(kept() == ["prompt 1000", "turn 2000"], "The next turn's end left \(kept())")
+        try require(
+            cache.longest(for: chat.map(Int.init)) == 2_000 && cache.longest(for: chat.prefix(1_500).map(Int.init)) == 1_000
+                && cache.longest(for: [7]) == 0, "The longest saved prefix is not the one kept")
+    }
+
+    /// A build of another arithmetic digest keeps an earlier build's folder when it reproduces the canary, under this
+    /// build's key and with the saves readable. One it does not reproduce, one without a canary and one of other settings
+    /// stay byte for byte as they are, the last two without a probe.
+    package static func adoptsReproducedCanary() throws {
+        let ledger = try MemoryLedger(ceiling: 2_000_000_000, transientMargin: 0)
+        let saved = (1...600).map(Int64.init)
+        let now = PromptCanary.epoch("settings", arithmetic: "now")
+        for (what, probed, hasCanary, from, adopted) in [
+            ("reproduced", canary(), true, "settings", true), ("reproduced, an earlier form of the key", canary(), true, "older", true),
+            ("not reproduced", canary(perturbed: true), true, "settings", false), ("no canary", canary(), false, "settings", false),
+            ("other settings", canary(), true, "another model", false),
+        ] {
+            let parent = try folder()
+            let made = try folder()
+            defer { for url in [parent, made] { try? FileManager.default.removeItem(at: url) } }
+            let old = PromptCanary.epoch(from, arithmetic: "before")
+            let source = parent.appendingPathComponent(String(old.prefix(16)), isDirectory: true)
+            let target = parent.appendingPathComponent(String(now.prefix(16)), isDirectory: true)
+            // Saved by another process (`adoptsEarlierKey`): a copy, its marker naming that build's arithmetic.
+            try autoreleasepool {
+                let a = try canaryCache(made.appendingPathComponent("0123456789abcdef"), ledger, build: "build-a", epoch: old)
+                try saveState(a, saved, epoch: old)
+                if hasCanary { idleCanary(a) }
+                try FileManager.default.copyItem(at: a.root, to: source)
+            }
+            guard var marker = PromptCanary.marker(source) else { throw EngineError("\(what): the fixture has no marker") }
+            marker.arithmetic = "before"
+            try require(PromptCanary.write(marker, to: source) && (marker.canary != nil) == hasCanary, "\(what): the fixture's marker")
+            let before = snapshot(source)
+            var probes = 0
+            let written = PromptCanary.adopt(
+                target, epoch: now, arithmetic: "now", build: "build-b", settings: { _ in ["settings", "older"] }, log: { _ in }
+            ) {
+                probes += 1
+                return probed
+            }
+            try require(probes == (hasCanary && from != "another model" ? 1 : 0), "\(what): \(probes) probes")
+            guard adopted else {
+                try require(
+                    written == now && !before.isEmpty && snapshot(source) == before && !FileManager.default.fileExists(atPath: target.path),
+                    "\(what): the earlier folder was changed or taken")
+                continue
+            }
+            let mine = PromptCanary.marker(target)
+            try require(
+                written == old && !FileManager.default.fileExists(atPath: source.path) && mine?.arithmetic == "now"
+                    && mine?.builds == ["build-a", "build-b"], "\(what): the folder was not kept: \(String(describing: mine))")
+            try autoreleasepool {
+                let b = try canaryCache(target, ledger, build: "build-b", epoch: written)
+                b.settle(probe: noProbe)
+                try require(try b.savesOff == nil && restores(b, saved, epoch: written), "\(what): the kept save was not restored")
+            }
+        }
     }
 }

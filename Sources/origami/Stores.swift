@@ -50,10 +50,6 @@ enum Stores {
             uuid: (try? probe.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString)
     }
 
-    /// The problem a store reports when its drive did not answer (macOS waiting on removable-volume permission).
-    static let noAnswer =
-        "drive did not answer within 10 s (macOS may be waiting for permission to read removable volumes; see Troubleshooting in the README)"
-
     /// Whether `url` (a file or folder) can be opened within `seconds`. Off /Volumes it always can; on a removable volume
     /// without macOS's permission, opening waits on a prompt nobody may see (a server started by launchd), so the
     /// attempt runs on its own thread and is abandoned after the timeout. Opening it is also what makes macOS ask.

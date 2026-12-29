@@ -12,9 +12,19 @@ public final class MemoryGovernor: @unchecked Sendable {
     private let trim: @Sendable () -> UInt64
     /// After the budget grows back: the engine prepares the cache it trimmed, mid-reply (Qwen; nothing by default).
     private let grow: @Sendable () -> Void
-    /// Bytes of Origami's own state in mapped files that macOS shows as reclaimable file memory now: a context kept in
-    /// files while no request runs (the GPU driver holds it otherwise). 0 by default.
-    private let ownFileMemory: @Sendable () -> UInt64
+    /// Origami's own state in mapped files that macOS may show as reclaimable file memory now: a context kept in files,
+    /// while no request runs (`idle`) and while a prompt is read; not while a reply is written, when the GPU driver holds
+    /// it. 0 by default.
+    public typealias OwnFiles = (bytes: UInt64, idle: Bool)
+    private let ownFileMemory: @Sendable () -> OwnFiles
+    /// The free memory cuts and growth go by. Growth never takes what the context's files need back. Cuts leave them out
+    /// between requests only: a prompt's quick passes keep some of the files held, and those are in neither count.
+    package static func free(_ available: UInt64, fileBacked: UInt64, own: OwnFiles) -> (now: UInt64, growable: UInt64) {
+        (
+            own.idle ? withoutOwn(available: available, fileBacked: fileBacked, own: own.bytes) : available,
+            available > own.bytes ? available - own.bytes : 0
+        )
+    }
     /// Free memory without Origami's own file pages: counted as free, the budget grew into them after every idle gap
     /// and the next reply paged them back in. Never more than the Mac's file memory is taken off.
     // shortcut: pages macOS already dropped are taken off other apps' file memory instead (growth waits a little
@@ -57,10 +67,15 @@ public final class MemoryGovernor: @unchecked Sendable {
         let value = lowestCutTo.load(ordering: .relaxed)
         return value == .max ? nil : value
     }
-    /// What the budget climbs to now: the cap, or under a measured limit the level this Mac kept lately while that is lower
-    /// (`kept`). A budget below it is temporarily reduced.
+    /// Automatic mode: what free memory left Origami at the last check, less the 1 GB a growth keeps free.
+    private let room = Atomic<UInt64>(.max)
+    /// What the budget climbs to now: in automatic mode what free memory allows at this moment, never under the budget; else
+    /// the cap, or under a measured limit the level this Mac kept lately while that is lower (`kept`).
     /// From a measured start (`startLevel`) the budget rests there, or where free memory has let it grow since.
     public var target: UInt64 {
+        if ledger.budgetMode == .automatic {
+            return MemoryGovernorPolicy.reachable(room: room.load(ordering: .relaxed), usable: ledger.usableBytes, cap: budgetCap)
+        }
         let top = min(budgetCap, kept ?? budgetCap)
         return startLevel.map { min(top, max($0, ledger.usableBytes)) } ?? top
     }
@@ -76,15 +91,20 @@ public final class MemoryGovernor: @unchecked Sendable {
     /// back to once the squeeze is over without waiting for memory to spare (`MemoryGovernorPolicy.step`).
     private var regain: UInt64? { keeps && startLevel == nil ? nil : history?.kept(cap: budgetCap, ceiling: memory.cap) }
     /// What a cut is counted against (`budgetDeficitGBSeconds`, a request's "memory was cut"): what the budget climbs to; in
-    /// automatic mode the budget its cuts began at, until it is back there (`apply`): under the cap otherwise is no cut.
-    private var deficitLevel: UInt64 {
+    /// automatic mode the budget its cuts began at, until it is back there (`apply`) or for five minutes after the last one:
+    /// under the cap otherwise is no cut, and memory another app keeps is not Origami's any more.
+    private func deficitLevel(now: TimeInterval) -> UInt64 {
         guard ledger.budgetMode == .automatic else { return target }
-        return cutLock.withLock { cutFrom } ?? ledger.usableBytes
+        return cutLock.withLock {
+            if now - cutAt >= MemoryGovernorPolicy.brakeSeconds { cutFrom = nil }
+            return cutFrom
+        } ?? ledger.usableBytes
     }
     private let cutLock = NSLock()
     private var lastCutSaid: (reason: String, at: Date)?
-    /// Automatic mode: the budget before the cuts it has not made up for yet.
+    /// Automatic mode: the budget before the cuts it has not made up for yet, and the uptime of the last of them.
     private var cutFrom: UInt64?
+    private var cutAt: TimeInterval = -.infinity
     /// The last cut's reason and time, or nil (none since load), for `/v1/status`.
     public var lastCut: (reason: String, at: Date)? { cutLock.withLock { lastCutSaid } }
 
@@ -92,7 +112,7 @@ public final class MemoryGovernor: @unchecked Sendable {
     private let deficitLock = NSLock()
     private var deficitMarks: [(at: TimeInterval, total: Double, gap: Double)] = []
     package func markDeficit(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        let target = deficitLevel
+        let target = deficitLevel(now: now)
         let gap = Double(target - min(target, ledger.usableBytes)) / 1e9
         deficitLock.withLock {
             guard deficitMarks.last?.gap != gap else { return }
@@ -119,7 +139,7 @@ public final class MemoryGovernor: @unchecked Sendable {
         ledger: MemoryLedger, memory: OrigamiMemory, trim: @escaping @Sendable () -> UInt64,
         log: @escaping @Sendable (String) -> Void, history: MemoryHistory? = nil, keeps: Bool = false,
         initialSwapouts: UInt64? = nil, settles: TimeInterval = 0, start: UInt64? = nil,
-        grow: @escaping @Sendable () -> Void = {}, ownFileMemory: @escaping @Sendable () -> UInt64 = { 0 }
+        grow: @escaping @Sendable () -> Void = {}, ownFileMemory: @escaping @Sendable () -> OwnFiles = { (0, true) }
     ) {
         self.ownFileMemory = ownFileMemory
         remembersFrom = ProcessInfo.processInfo.systemUptime + settles
@@ -138,7 +158,7 @@ public final class MemoryGovernor: @unchecked Sendable {
         policy = MemoryGovernorPolicy(
             mode: ledger.budgetMode, cap: cap,
             floor: memory.floor, minimum: memory.minimum, swapouts: initialSwapouts ?? swapoutBytes(),
-            hardCeiling: ledger.ceiling, start: startLevel)
+            hardCeiling: ledger.ceiling, start: startLevel, regrows: history?.kept(cap: cap, ceiling: memory.cap) ?? cap)
     }
     /// Under memory_limit: the suggestion when this Mac could not hold it (`MemoryHistory.limitAdvice`), or nil.
     public var limitAdvice: [String: Any]? {
@@ -217,17 +237,16 @@ public final class MemoryGovernor: @unchecked Sendable {
             ledger.setOptionalGrowthAllowed(false)
         }
         let own = ownFileMemory()
-        let available =
-            own == 0
-            ? availableMemoryBytes()
-            : Self.withoutOwn(available: availableMemoryBytes(), fileBacked: fileBackedMemoryBytes(), own: own)
+        let (available, growable) = Self.free(
+            availableMemoryBytes(), fileBacked: own.bytes == 0 ? 0 : fileBackedMemoryBytes(), own: own)
         let reserved = ledger.reservedBytes
         let usable = ledger.usableBytes
         let footprint = processFootprintBytes()
-        history?.observe(fit: MemoryGovernorPolicy.fit(reserved: reserved, available: available, floor: memory.floor))
+        measured(reserved: reserved, available: available, growable: growable)
         let change = policy.step(
             now: ProcessInfo.processInfo.systemUptime, available: available, reserved: reserved,
-            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, kept: kept, regain: regain)
+            usable: usable, swapouts: swapoutBytes(), pressure: pressureLevel, footprint: footprint, kept: kept, regain: regain,
+            growable: growable)
         ledger.setOptionalGrowthAllowed(!policy.optionalGrowthInhibited)
         ledger.setOptionalReadsAllowed(!policy.optionalReadsPaused)
         guard let change else {
@@ -248,14 +267,29 @@ public final class MemoryGovernor: @unchecked Sendable {
         apply(change, usable: usable, available: available, footprint: footprint, reserved: reserved)
     }
 
+    /// What a check found free: kept for the history (at the floor) and for `target` (1 GB above it, as growth leaves).
+    package func measured(reserved: UInt64, available: UInt64, growable: UInt64? = nil) {
+        history?.observe(fit: MemoryGovernorPolicy.fit(reserved: reserved, available: available, floor: memory.floor))
+        room.store(
+            MemoryGovernorPolicy.fit(
+                reserved: reserved, available: growable ?? available, floor: memory.floor, slack: MemoryGovernorPolicy.growthSlack),
+            ordering: .relaxed)
+    }
+
     /// A policy decision carried out: the budget set, a cut recorded in the history and trimmed, a growth handed to the
     /// engine; each logged.
     package func apply(
-        _ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64, reserved: UInt64? = nil
+        _ change: MemoryGovernorPolicy.Decision, usable: UInt64, available: UInt64, footprint: UInt64, reserved: UInt64? = nil,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         ledger.setUsable(change.target)
         cutLock.withLock {
-            if change.target < usable { cutFrom = max(cutFrom ?? 0, usable) } else if change.target >= cutFrom ?? 0 { cutFrom = nil }
+            if change.target < usable {
+                cutFrom = max(cutFrom ?? 0, usable)
+                cutAt = now
+            } else if change.target >= cutFrom ?? 0 {
+                cutFrom = nil
+            }
         }
         if change.target < usable {
             // A cut while the load settles (`settles`: the cache filling beside the first prompt) is the load's own

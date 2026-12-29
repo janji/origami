@@ -128,14 +128,16 @@ public enum SlowedBy {
         return ("\(title) is running: \(what)", "Nothing to do: it ends by itself; Cancel on the dashboard stops it.", since)
     }
 
-    /// Whether the memory budget is short: under 85% of what Origami may use (`memory.target_bytes`: the cap, or your
-    /// limit) and at least 1 GB under what it climbs back to now (`recovery_target_bytes`). The front then names the
-    /// largest other apps (`memory_holders`). A budget a little lower because other apps hold the rest, or resting at
-    /// the level this Mac kept lately, is this Mac's normal state, not a slowdown to report.
+    /// The one rule for "lower for now", in `/v1/status` (`temporarily_reduced`), `origami status`, `doctor` and the page:
+    /// at least 1 GB and 15% under what the budget climbs back to now (`recovery_target_bytes`). A budget lower because
+    /// other apps hold the rest, or resting at the level this Mac kept lately, is this Mac's normal state, not a slowdown.
+    public static func reduced(budget: Double, target: Double) -> Bool { target - budget >= 1e9 && budget < 0.85 * target }
+    /// Whether the memory budget is short (`reduced`). The front then names the largest other apps (`memory_holders`).
     public static func memoryShort(_ s: [String: Any]) -> Bool {
-        guard let m = s["memory"] as? [String: Any], let budget = number(m["budget_bytes"]), let may = number(m["target_bytes"])
+        guard let m = s["memory"] as? [String: Any], let budget = number(m["budget_bytes"]),
+            let target = number(m["recovery_target_bytes"]) ?? number(m["target_bytes"])
         else { return false }
-        return (number(m["recovery_target_bytes"]) ?? may) - budget >= 1e9 && budget < 0.85 * may
+        return reduced(budget: budget, target: target)
     }
 
     /// The budget short (`memoryShort`), in one of two cases (`MemoryGovernor`): cut below what it climbs back to
@@ -150,8 +152,11 @@ public enum SlowedBy {
             return "\(name) \(size(bytes))"
         }
         let apps = holders.isEmpty ? "" : "Other apps hold " + holders.joined(separator: ", ") + ". "
-        let have = "Memory: Origami holds itself to \(size(budget)) of the \(size(number(m["cap_bytes"]) ?? may)) it may use"
         let back = number(m["recovery_target_bytes"]) ?? may
+        let limit = size(number(m["cap_bytes"]) ?? may)
+        let have =
+            "Memory: Origami holds itself to \(size(budget)) of the "
+            + (back + 2.5e8 < may ? "\(size(back)) it may use now (its limit is \(limit))" : "\(limit) it may use")
         let cut = m["last_cut"] as? [String: Any]
         let explicit = m["budget_mode"] as? String == "explicit"
         let toLimit =
@@ -159,9 +164,9 @@ public enum SlowedBy {
         if let cut, back - budget >= 1e9 {
             // Under the level this Mac kept lately (`MemoryHistory.kept`), the budget returns to that level first.
             let grows =
-                back + 2.5e8 < may
+                explicit && back + 2.5e8 < may
                 ? "it grows back to \(size(back)) by itself as memory frees, then tries more, about 1 GB an hour; no reload needed"
-                : explicit ? toLimit : "it takes the memory back by itself, about 10 s after it is free; no reload needed"
+                : explicit ? toLimit : "it takes the memory back by itself, seconds to minutes after it is free; no reload needed"
             return (
                 have + ": macOS took memory back" + ((cut["reason"] as? String).map { " because " + SlowReason.cutWhy($0) } ?? ""),
                 apps + "Quit what you do not need: " + grows + ".", cut["at"] as? String

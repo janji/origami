@@ -34,14 +34,8 @@ These are read by the engine every model runs on (`Sources/OrigamiEngine/Family/
 
 | Name | Default | What it does | Status |
 |---|---|---|---|
-| `ORIGAMI_NEMOCHONK_DRAFTER` | unset | NemoChonk only, exact replies only: speculative decode. A DFlash2 drafter's folder (`config.json` and `model.safetensors` of TensorFold's NemoChonk-Nano-95B-A7B-DFlash2; about 2.2 GB with its 4,096-position context, taken from the expert cache), or `lookup` (drafts copied from earlier in the conversation, no weights). Each round reads the emitted token and its drafts in one verify block whose every row has one-row decode's bits, and keeps the rows the sampler then reproduces, so replies are plain decode's token for token, greedy or sampled; drafting pauses while it does not pay. Status `speculation` (rounds, drafted, accepted, paused); request counters `decode.speculation_*` (rounds, drafted, accepted, paused, draft and round seconds). Decided by the real-model window (acceptance and tok/s against plain decode): the default with a drafter path setting, or deleted, by 3.6. | experiment |
-| `ORIGAMI_NEMOCHONK_EARLY_READS` | on | `0`: NemoChonk decode reads a block's missing routed experts only after its mixer, as before. On (the default), each MoE block's router runs on the block's input before the mixer, and the experts it picks are read while the GPU runs the mixer (the same bits: `moe` routes again to the same picks). Bench: hides about 1 ms of a 1 ms read a layer. Kept only for the real-model window's old arm; deleted after it, by 3.6. | experiment |
-| `ORIGAMI_NEMOCHONK_DRAFTS` | `2` | With `ORIGAMI_NEMOCHONK_DRAFTER`: most drafted tokens a round (1–7). Each verified row reads its own routed experts, so on a Mac that streams experts more drafts cost reads. Goes with that switch. | experiment |
-| `ORIGAMI_DEEPSEEK_DRAFTER` | unset | DeepSeek-V4.1-Flash only, exact replies only: `lookup` turns on speculative decode with drafts copied from earlier in the conversation (no weights; the GGUFs carry no MTP or DSpark tensors). The same verify blocks and pay-or-stop rounds as `ORIGAMI_NEMOCHONK_DRAFTER`, so replies are plain decode's token for token; a block reads every row's experts, so it pays only where drafts are mostly accepted (estimated from production's read-bound tokens: under +10% at prompt lookup's acceptance). Same status and counters. Decided by the real-model window (tok/s against plain decode on the 1214): the default or deleted by 3.6. GLM has no verify block. | experiment |
-| `ORIGAMI_DEEPSEEK_DRAFTS` | `1` | With `ORIGAMI_DEEPSEEK_DRAFTER`: most drafted tokens a round (1–7). Goes with that switch. | experiment |
 | `ORIGAMI_FAMILY_PHASE_TIMING` | off | `1`: time each host-side phase of a request and report it in the status; log the SHA-256 digests of the state and logits a reply starts from and of each decode step's logits and the state it ends at, to compare runs. | debug |
 | `ORIGAMI_FAMILY_ROUTE_TRACE` | off | `1`: record which experts each token was routed to (bounded), with their weights, the next layer's guess and which experts were in memory, and report it in the status. | debug |
-| `ORIGAMI_KERNEL_PROFILE` | off | `1`: GPU time per kernel (each compute encoder timed by counter samples at its start and end), its encoders, dispatches and the weight and state bytes it reads and writes, and GPU time per command-buffer label, in the request's phase counters (`kernel_seconds.<kernel>`, `kernel_bytes.<kernel>`, `command_seconds.<label>`, …). Output and arithmetic are unchanged; small kernels read a few microseconds slower each. | debug |
 | `ORIGAMI_FAMILY_PREFETCH_OBSERVATIONS` | off | `1`: record how guessed reads turned out and report it in the status, with the last 256 hedge decisions (`hedge_trace`). | debug |
 
 ## Variables read only by the checks
@@ -61,7 +55,7 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_READER_TOKENS` | With `ORIGAMI_PROMPT_READER`: a JSON list of texts and token ids; that check then compares only the tokenizer, without the GPU. |
 | `ORIGAMI_IMAGE_LINK` | An image URL, to check fetching a real image link. |
 | `ORIGAMI_FAMILY_GGUF` | A GGUF (Qwen, GLM, DeepSeek or NemoChonk) for `family_reference_logits`. |
-| `ORIGAMI_BENCH_GGUF` | The real-width NemoChonk GGUF `--bench-family-prefill nemochonk` reads. |
+| `ORIGAMI_BENCH_GGUF` | The real-width GGUF `--bench-family-prefill nemochonk` or `qwen` reads. |
 | `ORIGAMI_NEMOCHONK_TINY` | The tiny NemoChonk GGUF for `nemochonk_verify_matches_decode`, `nemochonk_speculation_matches_decode` and `nemochonk_half_state_close_to_f32` (default `~/nemochonk-work/fixture/tiny-nemochonk.gguf`). |
 | `ORIGAMI_NEMOCHONK_TINY_TOKENS` | The prompt for `nemochonk_half_state_close_to_f32`, a JSON array of token ids (default `~/nemochonk-work/fixture/seq40.tokens.json`). |
 | `ORIGAMI_NEMOCHONK_TINY_FLASH` | The tiny NemoChonk Flash GGUF for `nemochonk_quality_levels`, beside `ORIGAMI_NEMOCHONK_TINY` (default `~/nemochonk-work/fixture-flash/tiny-nemochonk-flash.gguf`). |
@@ -79,6 +73,7 @@ These are read by `engine-checks` and the scripts in `Tests/`, never by the serv
 | `ORIGAMI_SYNTHETIC_WRITE_REFERENCE` | `1`: `synthetic_glm_end_to_end`, `synthetic_deepseek_end_to_end` and `synthetic_qwen_end_to_end` write their reference (`Tests/Fixtures/synthetic/`) instead of comparing; only after a change meant to alter output. |
 | `ORIGAMI_TUNING_HOST` | Set by `Tests/tuning-flow-checks.py` and `Tests/tune-memory-checks.py` and read by `origami tune`: a JSON object of fixed host readings (`memory_bytes`, `swapout_bytes`, `memory_pressure`, `thermal_state`, `low_power`) in place of the Mac's, so the check does not depend on the swapping of the machine running it; `minute_seconds` shortens a minute of the tuning time limit, so the time-limit checks take seconds, and `reported_timing` makes it take each reply's first-token and writing seconds from the fixture (`usage.check_timing`) instead of the clock. |
 | `ORIGAMI_TEST_WORKER` | A program `origami serve` starts in place of the model process, with the same arguments. `Tests/dashboard-control-checks.py` sets it to a stub that answers as a loaded model, to check what the dashboard says about a running model without one. |
+| `ORIGAMI_TEST_START_SILENCE` | Seconds a starting model process may print nothing before the front gives it up (600 otherwise). `Tests/front-stream-checks.py` sets it. |
 | `ORIGAMI_TEST_MOVE_PAUSE` | A file name: while that file exists, a move that copies stops after its copy (before the originals are compared) and creates `<file>.copied`, for at most 30 s. `Tests/dashboard-control-checks.py` sets it to write a source file during a move. |
 | `ORIGAMI_TEST_CANARY_AT_LOAD` | `1`: the saved prompts' canary probe runs at every load, also for a new or empty folder (whose canary is otherwise written while idle once something is saved), and a folder without a canary takes this build's at once. For the real-model check that two loads give the same canary; never for serving. |
 | `ORIGAMI_TEST_HOST` | A synthetic Mac for `origami setup`: a JSON object of `memory_gb`, `gpu` and `drives` (each `id`, `name`, `path`, `kind` internal, thunderbolt, usb or other, `free_gb`, `total_gb`, `ownership`) in place of this Mac's. With it, setup never installs a login service. `Tests/setup-wizard-checks.py` and `Tests/cli-checks.sh` set it. |
@@ -97,9 +92,7 @@ to huggingface.co. `Tests/setup-wizard-checks.py` points it at its stub.
 
 ## Names that look like variables but are not
 
-`ORIGAMI_EXACT_IO_H`, `ORIGAMI_DEVICE_PROBE_H`, `ORIGAMI_KV_ARGS`, `ORIGAMI_KV_NEW_KEYS`, `ORIGAMI_KV_NEW_VALUES`,
-`ORIGAMI_KV_OFFSET`, `ORIGAMI_KV_PAGES`, `ORIGAMI_MM_TABLE`, `ORIGAMI_MV_BATCH`, `ORIGAMI_MV_GATHER`, `ORIGAMI_MV_MULTI`,
-`ORIGAMI_MV_MULTI_ALL`, `ORIGAMI_MV_ROWS`, `ORIGAMI_MV_TABLE`, `ORIGAMI_PAGED_KV`, `ORIGAMI_FRAG`, `ORIGAMI_ROUND_WORDS`,
-`ORIGAMI_UNALIGNED_READ_PIECE`, `ORIGAMI_UNALIGNED_PIECE_ALIGN` and the `ORIGAMI_PV_*` and `ORIGAMI_QK_*` names are C and
-Metal macros inside the sources. `ORIGAMI_TUNING_OUTCOME`
+`ORIGAMI_EXACT_IO_H`, `ORIGAMI_DEVICE_PROBE_H`, `ORIGAMI_MM_TABLE`, `ORIGAMI_MV_BATCH`, `ORIGAMI_MV_GATHER`,
+`ORIGAMI_MV_MULTI`, `ORIGAMI_MV_MULTI_ALL`, `ORIGAMI_MV_ROWS`, `ORIGAMI_MV_TABLE`, `ORIGAMI_UNALIGNED_READ_PIECE` and
+`ORIGAMI_UNALIGNED_PIECE_ALIGN` are C and Metal macros inside the sources. `ORIGAMI_TUNING_OUTCOME`
 is a marker line that a tuning run prints for the dashboard to read.

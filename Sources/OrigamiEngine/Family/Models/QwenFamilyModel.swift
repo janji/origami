@@ -38,6 +38,7 @@ package final class QwenFamilyModel: FamilyRunner, @unchecked Sendable {
     /// Decode rows with the joined kernels (`qw_inject_norm`, `qw_gdn_conv`, `qw_gdn_step`, `qw_attend_step`); off to compare.
     nonisolated(unsafe) package static var fused = true
     nonisolated(unsafe) package static var guessesBehindRouter = true
+    override var spinsForRouter: Bool { true }
     /// The n-gram table's rows of one pass.
     private final class RowRead: @unchecked Sendable {
         let done = DispatchGroup()
@@ -694,11 +695,16 @@ package final class QwenFamilyModel: FamilyRunner, @unchecked Sendable {
             let scores = try work("idx-scores", rows * entries)
             try sliced(rows, perRow: 4 * Double(entries * indexHeads * indexDim) + 2560 * Double(entries)) { done, m in
                 let s = Ref(scores, done * entries * 4)
+                // A decode row takes index_scores (the same bits): the tile would compute sixteen.
+                let one = rows == 1
                 try kernels.dispatch(
-                    encoder, "index_scores_tiled4", [Ref(iq, done * indexHeads * indexDim * 4), Ref(pooled[l]!), Ref(indexWeight), s],
-                    ints: [Int32(indexHeads), Int32(indexDim), Int32(entries), 4, Int32(start + done), Int32(m)],
-                    grid: MTLSize(width: (m + 15) / 16, height: (entries + 31) / 32, depth: 1),
-                    group: MTLSize(width: 256, height: 1, depth: 1))
+                    encoder, one ? "index_scores" : "index_scores_tiled4",
+                    [Ref(iq, done * indexHeads * indexDim * 4), Ref(pooled[l]!), Ref(indexWeight), s],
+                    ints: [Int32(indexHeads), Int32(indexDim), Int32(entries), 4, Int32(start + done)] + (one ? [] : [Int32(m)]),
+                    grid: one
+                        ? MTLSize(width: (entries + 63) / 64, height: 1, depth: 1)
+                        : MTLSize(width: (m + 15) / 16, height: (entries + 31) / 32, depth: 1),
+                    group: MTLSize(width: one ? 64 : 256, height: 1, depth: 1))
                 try kernels.dispatch(
                     encoder, "index_select", [s, Ref(sel, done * selected * 4)],
                     ints: [Int32(entries), 4, Int32(Self.indexTop), Int32(selected), Int32(start + done), 1, 4, 0, Int32(selected)],
@@ -714,14 +720,17 @@ package final class QwenFamilyModel: FamilyRunner, @unchecked Sendable {
                 ints: [Int32(heads), Int32(heads / kvHeads), Int32(headDim), Int32(selected)], floats: [1 / 16],
                 grid: MTLSize(width: heads, height: 1, depth: 1), group: MTLSize(width: 1024, height: 1, depth: 1))
         } else {
+            // A prompt's scores: all twelve heads of a key/value head in one thread, which reads each key once for them.
+            let scoreGroup = heads / kvHeads == 12 && rows > 8 ? 12 : headGroup
             let variant = headGroup == 8 ? "_heads8" : ""
             try sliced(rows, perRow: Self.attendWork(heads: heads, selected: selected, dim: headDim)) { t, m in
                 let s = Ref(scores, t * heads * selected * 4)
                 let picked = Ref(sel, t * selected * 4)
                 let ints = [Int32(heads), Int32(heads / kvHeads), Int32(headDim), Int32(selected)]
                 try kernels.dispatch(
-                    encoder, "qw_attend_scores" + variant, [Ref(q, t * width * 4), Ref(keys[l]!), picked, s], ints: ints, floats: [1 / 16],
-                    grid: MTLSize(width: (selected + 63) / 64, height: m, depth: heads / headGroup),
+                    encoder, "qw_attend_scores" + (scoreGroup == 6 ? "" : "_heads\(scoreGroup)"),
+                    [Ref(q, t * width * 4), Ref(keys[l]!), picked, s], ints: ints, floats: [1 / 16],
+                    grid: MTLSize(width: (selected + 63) / 64, height: m, depth: heads / scoreGroup),
                     group: MTLSize(width: 64, height: 1, depth: 1))
                 try kernels.dispatch(
                     encoder, "softmax_rows", [s, s], ints: [Int32(selected), 0, 1], grid: MTLSize(width: m * heads, height: 1, depth: 1),

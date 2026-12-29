@@ -28,14 +28,14 @@ func selfTuningStaleness() throws {
     // The request field.
     let all = try TuneOverrides(json: [
         "gpu_keepalive": false, "family_prefetch": true, "family_prefetch_depth": "all", "family_spin": false,
-        "qwen_prefill_scope": 4096, "family_prefill_slices": 2, "family_arriving_first": true, "family_engram_overlap": true,
+        "family_prefill_slices": 2, "family_arriving_first": true, "family_engram_overlap": true,
         "qwen_arriving_first": true, "expert_admission": "margin", "family_short_read_ahead": false,
     ])
     try require(
         all
             == TuneOverrides(
                 gpuKeepAlive: false, familyPrefetch: true, familyPrefetchDepth: -1, familySpin: false,
-                qwenPrefillScope: 4096, familyPrefillSlices: 2,
+                familyPrefillSlices: 2,
                 familyShortReadAhead: false), "parsed")
     try require(
         (try? TuneOverrides(json: ["io_queue_depth": 8])) == nil && (try? TuneOverrides(json: ["family_prefetch_depth": 65])) == nil
@@ -43,9 +43,6 @@ func selfTuningStaleness() throws {
             && (try? TuneOverrides(json: ["family_spin": 1])) == nil, "allow-list and types")
     for key in TuneOverrides.retiredKeys {
         try require(try TuneOverrides(json: [key: "any"]) == TuneOverrides(), "retired \(key) was not ignored")
-    }
-    for bad in [0, 255, 257, 8193, true, 256.5, "4096"] as [Any] {
-        try require((try? TuneOverrides(json: ["qwen_prefill_scope": bad])) == nil, "invalid prefill scope \(bad)")
     }
     for bad in [0, 5, true, 1.5, "2"] as [Any] {
         try require((try? TuneOverrides(json: ["family_prefill_slices": bad])) == nil, "invalid family slices \(bad)")

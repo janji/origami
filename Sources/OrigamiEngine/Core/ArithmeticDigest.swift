@@ -7,7 +7,7 @@ public struct ArithmeticDigest: Sendable, Equatable {
     public let name: String
     public let value: String
     public static let family = ArithmeticDigest(
-        name: "family", value: "0e03de81eeaaddf41b30b53887f0cb09533c5d1607c565b8c103062b74b5b534")
+        name: "family", value: "b8574c2036411a53010d1d85a3f3fd320a14d33e5ec722bc01bdb9067e7a1cad")
     public static let all = [family]
     package static let included = [
         "Sources/CExactIO/",
@@ -16,7 +16,6 @@ public struct ArithmeticDigest: Sendable, Equatable {
         "Sources/OrigamiEngine/Models/",
         "Sources/OrigamiEngine/Conversation/",
         "Sources/OrigamiEngine/Family/",
-        "Sources/OrigamiEngine/Streaming/PLEHash.swift",
         "Sources/OrigamiEngine/Streaming/QualityDial.swift",
     ]
     package static let excluded = [

@@ -106,13 +106,14 @@ check(JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body).prompt_c
 // Saved prompts: every entry is listed and opens in the dialog; delete asks in the page first; an edited system prompt is
 // saved as a new one that replaces it.
 const fire = (id) => element(id).listeners.click({ target: element(id) });
-const used = "2026-10-31T00:00:00Z", system = { id: "8-def", kind: "system", name: "coder", tokens: 600, bytes: 5e7, pinned: true, last_used: used };
+const used = "2026-10-31T00:00:00Z", system = { id: "8-def", kind: "system", name: "coder", tokens: 600, bytes: 5e7, pinned: true, last_used: used, restores: 4 };
 routes["v1/status"].prompt_cache = { entries: [{ id: "4-abc", kind: "prompt", tokens: 900, bytes: 1e8, pinned: false, last_used: used }, system] };
 await run("refresh()"); await settle();
 check(/data-open="8-def"[\s\S]*data-open="4-abc"/.test(element("prompts").innerHTML), "every saved prompt is listed, system prompts first");
+check(/data-open="8-def"/.test(element("prompts").innerHTML) && element("prompts").innerHTML.split("restored 4×").length === 2, "a saved prompt says how often it was restored, one never restored says nothing");
 routes["v1/prompts/8-def"] = { ...system, text: "<|im_start|>system\nYou code.", system_text: "You code." };
 await run('pvOpen("8-def")'); await settle();
-check(element("pv").open && element("pv-text").textContent.endsWith("You code.") && /600 tokens/.test(element("pv-meta").textContent)
+check(element("pv").open && element("pv-text").textContent.endsWith("You code.") && /600 tokens.*restored 4×/.test(element("pv-meta").textContent)
   && !element("pv-edit-start").hidden && element("pv-name").value === "coder", "an entry opens with its text, tokens and name");
 fire("pv-delete");
 check(!element("pv-confirm").hidden && !sent.some((r) => r.method === "DELETE"), "delete asks in the page before anything is removed");

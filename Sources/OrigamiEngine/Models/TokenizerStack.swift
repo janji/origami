@@ -766,19 +766,6 @@ public final class TokenizerStack: Sendable {
         return .string(try dumps(value, 0))
     }
 
-    /// Startup probe of the chat template: does thinking off change the prompt, and does a follow-up
-    /// turn (thinking off) extend the previous prompt plus its reply?
-    public func templateCheck() -> (thinkingSwitch: Bool, followUpExtends: Bool)? {
-        let user: [[String: TemplateValue]] = [["role": .string("user"), "content": .string("Hi")]]
-        guard let off = try? encodeChat(messages: user, reasoningEffort: "none"),
-            let on = try? encodeChat(messages: user, reasoningEffort: "medium")
-        else { return nil }
-        let turn =
-            user + [["role": .string("assistant"), "content": .string("Hello.")], ["role": .string("user"), "content": .string("Again")]]
-        let next = (try? encodeChat(messages: turn, reasoningEffort: "none")) ?? []
-        return (off != on, next.starts(with: off + encode("Hello.")))
-    }
-
     /// Tokens up to and including the `<|im_end|>` of a leading system block; nil without one.
     public func systemBlockEnd(_ ids: [Int]) -> Int? {
         guard let imStart, let imEnd else { return nil }

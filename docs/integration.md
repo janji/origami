@@ -18,7 +18,7 @@ One request runs at a time; the others wait in a queue.
 | `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama model list and details |
 | `GET /v1/models`, `GET /v1/models/<id>` | the model list (`?all` lists every model) |
 | `GET /health` | `loading` (with `loading.seconds` and the model's last log line, `loading.line`), `ready`, `degraded` (the model's drive went away: `degraded` says what to do; it clears by itself when the drive is back) or `failed`, the queue and the server defaults; `stopping` or `stopped` (with a 503) after `origami stop`; `pending` while a reload waits for the current reply; `slowed_by` as in `/v1/status` |
-| `GET /v1/status` | `report_age_seconds` when the model gave no report within 3 s and this is its last one (at most 15 s old); memory (`temporarily_reduced` while the budget is below `recovery_target_bytes`, the most it may use, which it climbs to, in either mode; `last_cut`: the last cut's reason and time), the running request, recent requests, saved prompts, drives and the last 50 log lines (`events`), and `slowed_by`, as JSON |
+| `GET /v1/status` | `report_age_seconds` when the model gave no report within 3 s and this is its last one (at most 15 s old); memory (`temporarily_reduced` while the budget is at least 1 GB and 15% below `recovery_target_bytes`, which it climbs to: in automatic mode what free memory allows now, under a `memory_limit` that limit; `last_cut`: the last cut's reason and time), the running request, recent requests, saved prompts, drives and the last 50 log lines (`events`), and `slowed_by`, as JSON |
 | `GET /v1/plan?context=&memory_limit=&expert_memory=&hot_copy=&context_dir=&quality=` | a preview of the memory plan for those settings |
 | `POST /v1/config` | saves settings for the next start (used by the dashboard) |
 | `POST /v1/stop`, `POST /v1/start` | the same as `origami stop` and `origami start` |
@@ -96,7 +96,8 @@ a quality level only as this model's id (or `origami`) and `-<level>`, such as `
   `any`) or a named tool adds one sentence to the end of the last user message, so the conversation before it still
   reuses saved state, and the reply is made to open a tool call (that tool's, when named), also beside JSON mode. A
   named choice keeps every declared tool in the prompt. A reply that still holds no valid call (one the model wrote
-  badly) is a 422 `tool_choice_unmet`; one cut by `max_tokens` finishes as `length`. `none` leaves the tools out.
+  badly) is a 422 `tool_choice_unmet`; one cut by `max_tokens` finishes as `length`. `none`
+  keeps the tools in the prompt too, adds one sentence to the last message, and the token that opens a call is never written.
 - **Limits.** Bodies up to 24 MB, 512 tools and 4,096 messages a request. A `max_tokens` larger than the context
   leaves is lowered to fit. A prompt longer than the context is refused in the client's own wording (for Anthropic:
   "prompt is too long: N tokens > M maximum").
@@ -106,8 +107,9 @@ a quality level only as this model's id (or `origami`) and `-<level>`, such as `
   decides what to write. `json_object` asks for an object; a schema is enforced whether `strict` is true or not.
   Supported in a schema: `type` (one or a list), `properties`, `required`, `additionalProperties`, `items`,
   `minItems`, `maxItems`, `enum`, `const`, `anyOf`, `$ref` into the schema itself (`#/$defs/…`, recursion included)
-  and annotations such as `description`, `title`, `default` and `format` (not enforced). Any other keyword
-  (`pattern`, `minLength`, `minimum`, `oneOf`, …) is refused with a 400 that names it. `enum` and `const` take `type` beside them (it narrows the values) and nothing else that constrains;
+  and annotations such as `description`, `title`, `default` and `format` (not enforced). Limits on a value (`minimum`,
+  `maximum`, `multipleOf`, `minLength`, `maxLength`, `pattern`, `uniqueItems`, …) are accepted and not enforced. Any other
+  keyword (`oneOf`, `patternProperties`, …) is refused with a 400 that names it. `enum` and `const` take `type` beside them (it narrows the values) and nothing else that constrains;
   an object key is never matched through an escape, so an extra key cannot spell a declared one (`\u0078` for `x`).
   The schema is not shown to the model: describe the answer in the prompt too. With thinking on, the model thinks freely and the answer after
   it is the JSON; with tools declared the reply may still be a tool call instead (with `tool_choice` required or
@@ -118,7 +120,7 @@ a quality level only as this model's id (or `origami`) and `-<level>`, such as `
 - **Queue.** One request runs at a time; up to 64 others wait, a person's message ahead of an agent's tool turn.
   Memory for request bodies is sized for 4 large requests at once (2 at a 256K context); when it is full a new
   request gets a 503 "Request buffers are busy; retry in a moment".
-- **Keepalive.** A streamed reply (server-sent events) sends a `: keepalive` comment every 10 s while it waits or
+- **Keepalive.** A streamed reply (server-sent events) sends a `: keepalive` comment every 2 s while it waits or
   reads a long prompt. Ollama's NDJSON streams do not. Set client timeouts to 10 minutes or more.
 - **Closing early.** A client that closes its sending side before the reply on a non-streamed request is treated as
   gone, and its request is cancelled; use streaming, or keep the connection open.

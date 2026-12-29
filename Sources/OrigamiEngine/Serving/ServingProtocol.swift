@@ -1092,6 +1092,12 @@ public struct ServingFailure: Error, CustomStringConvertible, Sendable {
         self.code = code ?? type
     }
     public var wire: [String: Any] { ["message": description, "type": type, "code": code] }
+    /// Sent with a refusal another try cannot change (a stopped server, a time limit that passed): the OpenAI and
+    /// Anthropic SDKs, which retry every 408 and 503, then do not.
+    public var retryHeaders: [String] {
+        code == "stopped" || description == Self.timeLimitMessage ? ["X-Should-Retry: false"] : []
+    }
+    private static let timeLimitMessage = "The request's time limit (origami_time_limit) passed while its prompt was read"
     public static func from(_ error: Error) -> Self {
         if let failure = error as? Self { return failure }
         // A client that left (or a server stopping) cancels its request: not a failure worth a log line.
@@ -1105,6 +1111,9 @@ public struct ServingFailure: Error, CustomStringConvertible, Sendable {
         {
             FileHandle.standardError.write(Data("origami: \(engine.description)\n".utf8))
             switch code {
+            // The conversation outgrew the free memory: what to do (`FamilyRunner.reserveState`).
+            case "insufficient_memory" where engine.description.contains("context_on_disk"):
+                return Self(engine.description, status: 503, type: code)
             // Ledger numbers describe the host; the client gets the code only.
             case "insufficient_memory": return Self("Insufficient memory for this request", status: 503, type: code)
             // A full disk or a failed context-file read or write: the message says which, and what to do.
@@ -1135,7 +1144,7 @@ public struct ServingFailure: Error, CustomStringConvertible, Sendable {
     /// A request's `origami_time_limit` passed while its prompt was read: no reply yet, so the answer the front gives a
     /// request that outlives its deadline (408 `request_timeout`). The conversation keeps what was read, as on a cancel.
     public static func timeLimit() -> Self {
-        Self("The request's time limit (origami_time_limit) passed while its prompt was read", status: 408, type: "request_timeout")
+        Self(timeLimitMessage, status: 408, type: "request_timeout")
     }
     public static func isTimeLimit(_ error: Error) -> Bool { (error as? Self)?.code == "request_timeout" }
     public static func pastTimeLimit(_ request: ServingRequest) -> Bool { request.deadline.map { Date() >= $0 } ?? false }
@@ -1150,7 +1159,7 @@ public struct ServingFailure: Error, CustomStringConvertible, Sendable {
     }
 }
 
-/// OpenAI `tool_choice`. `none` hides the tools from the prompt; `required` and `named` add an instruction to the end
+/// OpenAI `tool_choice`. `none` bars the token that opens a tool call and reads none; `required` and `named` add an instruction to the end
 /// of the last user turn, and decode allows only the tool call (`ServingRequest.decodeGrammar`).
 public enum ServingToolChoice: Equatable, Sendable {
     case auto, none, required
@@ -1666,6 +1675,27 @@ public struct ServingRequest: Sendable {
                 }
             }
         }
+        // A content part Origami does not read (a file, audio) stays in the client's history, so refusing it would refuse
+        // every later turn: a line says it was left out, and an unknown part of an assistant's turn is dropped.
+        for index in messages.indices {
+            // A call without arguments is often sent back with an empty string: no arguments.
+            if let calls = messages[index]["tool_calls"] as? [[String: Any]] {
+                messages[index]["tool_calls"] = calls.map { call -> [String: Any] in
+                    guard var function = call["function"] as? [String: Any],
+                        (function["arguments"] as? String)?.allSatisfy(\.isWhitespace) == true
+                    else { return call }
+                    function["arguments"] = "{}"
+                    return call.merging(["function": function]) { $1 }
+                }
+            }
+            guard let parts = messages[index]["content"] as? [[String: Any]] else { continue }
+            let assistant = messages[index]["role"] as? String == "assistant"
+            messages[index]["content"] = parts.compactMap { part -> [String: Any]? in
+                if ["text", "input_text", "image_url"].contains(part["type"] as? String ?? "text") { return part }
+                guard assistant else { return ["type": "text", "text": WireTranslation.leftOut(part["type"])] }
+                return (part["refusal"] as? String).map { ["type": "text", "text": $0] }
+            }
+        }
         var pending = Set<String>()
         var seenCalls = Set<String>()
         var images = 0
@@ -1796,10 +1826,9 @@ public struct ServingRequest: Sendable {
             choice = .auto
         }
         if choice == .required && definitions.isEmpty { throw ServingFailure("Required tool_choice needs declared tools") }
-        if choice == .none {
-            rawTools = []
-            definitions = []
-        }
+        // `none` keeps the tools in the prompt too, so saved state still matches; no call is written (the decode loop bars
+        // the token that opens one) or read.
+        if choice == .none { definitions = [] }
         // A named choice keeps every tool in the prompt (so the prompt's start does not change) and reads only its call.
         if case .named(let name) = choice { definitions = definitions.filter { $0.name == name } }
         let thinking = !["none", "minimal"].contains(effort)
@@ -1843,6 +1872,8 @@ public struct ServingRequest: Sendable {
             command: messages.last.flatMap(command), explicitMode: named != nil,
             systemKey: systemKey(messages), statusMessages: try body["status_messages"].map { try boolean($0, default: false) },
             returnProgress: try boolean(body["return_progress"], default: false), tune: tuning)
+        // The margin is this request's own level: a sticky `origami quality` does not replace it.
+        if let margin = tuning?.preferMargin { (request.quality, request.explicitMode) = (QualityDial(preferMargin: margin), true) }
         request.responseFormat = responseFormat
         if inCalls != sampling { request.toolCallSampling = inCalls }
         // true, false, "tool_results", or the share to keep. NSNumber reads JSON's true as 1, which is out of the range.
@@ -1891,14 +1922,12 @@ public struct ServingRequest: Sendable {
         }
     }
 
-    /// The tuner's switches are exact-only, but `qwen_prefill_scope`.
+    /// The tuner's switches are exact-only.
     private static func tune(_ raw: Any?, quality: QualityDial) throws -> TuneOverrides? {
         guard let raw else { return nil }
         let overrides = try TuneOverrides(json: raw)
         // An empty marker pauses background copying for a local quality comparison; no timing switches change.
-        // Prefill remains exact in approximate decode modes. A bounded prefill scope also forces
-        // isolated prompt state, so qualification requests cannot reuse another mode's frontier.
-        guard quality.isExact || Set(overrides.wire.keys).isSubset(of: ["qwen_prefill_scope"]) else {
+        guard quality.isExact || overrides.wire.isEmpty else {
             throw ServingFailure("These origami_tune switches need origami_mode \"exact\"")
         }
         return overrides

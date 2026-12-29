@@ -8,7 +8,8 @@ public final class PersistentCheckpointStore {
 
     init(directory: URL) throws {
         self.directory = directory.standardizedFileURL.resolvingSymlinksInPath()
-        try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(
+            at: self.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
 
     package func withStoreLock<T>(_ body: () throws -> T) throws -> T {

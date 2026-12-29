@@ -4,6 +4,93 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.1 (2026-12-29)
+
+Replies at temperature 0 may change once, by rounding only: the last rows of a prompt are now read apart from the rest, so that the
+saved prompt ends where the next message will still match. The arithmetic digest changed (files it covers were edited): the first start
+with a model checks its saved prompts with a short fixed probe and keeps them if this build computes the same bits.
+
+**Speed**
+
+On one M2 Pro with 32 GB, exact, against 3.7.0.2: Mistral 5 Nano writes 17.5–20.8 tokens a second instead of 15.0–16.7, Qwen 8.9–10.0
+instead of 7.1–9.2. DeepSeek's gain could not be separated from its drive's stalls. Every reply was the same.
+
+- **Mistral 5 Nano writes with less GPU work a token.** Each block is routed once and goes to the GPU in three command buffers instead of
+  five or six, the values its attention selected are read in blocks instead of one row at a time, and a written token's index is
+  scored by a one-row kernel instead of one that computes sixteen rows (Qwen too). The bits are the same.
+- **Long prompts take less GPU time.** Choosing which earlier tokens to attend to counts only the few entries that can qualify, for all
+  models (the selection is the same, ties included). Scoring attention reads each selected row once for many heads. One slow GPU
+  buffer no longer shrinks the ones after it to a few rows.
+- DeepSeek and GLM read a written token's attention values with the same faster kernel as Mistral 5 Nano.
+- **Every model starts reading the next layer's guessed experts while the current layer's are still being read**, behind them on each
+  drive.
+- Mistral 5 Nano's decode no longer sleeps at every layer, as described for Qwen below, at the same cost: most of one performance core
+  while a reply is written, except in Low Power Mode.
+- **Mistral 5 Nano and DeepSeek write repeated text in larger steps.** Where an exact reply repeats something from earlier in the
+  conversation (its last 8 tokens at least), as when code is written again with small edits, Origami copies the likely next tokens from
+  there and checks them together (two at a time on Nano, one on DeepSeek). Every token still has the bits of one-by-one writing.
+  Drafting pauses where it does not pay, which is still often: a check waits for the experts of all its tokens. It stays off where
+  memory is short. `ORIGAMI_NEMOCHONK_DRAFTER`, `ORIGAMI_NEMOCHONK_DRAFTS`,
+  `ORIGAMI_DEEPSEEK_DRAFTER` and `ORIGAMI_DEEPSEEK_DRAFTS` are gone.
+- A pass no longer commits and waits for an empty command buffer at its end, and the GPU keep-alive pauses while the engine's own work
+  runs.
+- The next token starts computing while the last one is being sent.
+- An expert a token waited for enters the hot copy from memory, without another read of the model's drive. A hot copy that lent disk
+  space is used as it is at the next start, and refills as room returns.
+- Token embeddings already read are kept in memory instead of being read again for each token.
+
+**Saved prompts**
+
+- **A chat is saved where its next message will still match**, so the next turn starts there, also after a restart. That point also
+  stays in memory beside the tool-call point.
+- The first word no longer waits for a second, nearly identical save of the whole prompt.
+- A prompt cancelled or stopped while it is read continues from the last 32K tokens it had finished (a shorter step where memory is
+  tight). Prompts of more than 32K new tokens are read in such steps, which costs a few percent; shorter ones are still read whole,
+  and start over when they are cancelled.
+- Saved prompts survive an update that changes the arithmetic code when the new build reproduces their canary. They also survive a
+  change of context size, except to or from 8K.
+- The probe that lets a later version keep them now also works at a server's stop. It failed there after any request, so it
+  was only written when the server had been idle for two minutes.
+- Saved prompts show how many times they were restored.
+
+**Memory**
+
+- **A short swap no longer empties the expert cache.** A cut is sized by what was swapped plus 1 GB; a real shortage still cuts hard.
+- A start with little free memory returns to the level this Mac kept within seconds of memory being free.
+- `context_on_disk auto` keeps the context in memory whenever it fits beside the model.
+- A long conversation is no longer refused because its memory cannot grow in place.
+- The budget no longer rises while a long prompt is read, only to be cut when the reply starts.
+- `status` and the dashboard compare memory with what the Mac allows now, and blame a cut only if the reply also waited for a drive.
+
+**Serving**
+
+- A request that arrives while a model unloads waits for it to start again. If the model's process dies during a reply, the stream ends
+  with an error in the client's own format. A model that says nothing for 10 minutes while it loads is stopped with a clear error.
+- Waiting streams get a sign of life every 2 seconds. Errors that a retry cannot fix tell clients not to retry.
+- `tool_choice: none` keeps the tools in the prompt, so the saved prompt still matches, and asks for an answer in words at its end.
+  Tool arguments sent back by Anthropic and Ollama clients keep their key order, and empty ones are accepted.
+- Unknown content blocks become a short note instead of an error. JSON schemas may carry value limits such as `pattern` or `minimum`;
+  they are not enforced.
+- A reload uses the model chosen when it starts, not when it was asked for, and the start line names the model that is loaded.
+- A request's record has its load time, and says when the client left. The counters show what each drive did during the prompt, apart
+  from decode, and how many refused guesses were asked for later.
+- A GPU failure while the next layer's experts are guessed fails the pass instead of going unnoticed.
+- `ORIGAMI_NEMOCHONK_EARLY_READS` is gone: early reads are always on.
+
+**Also**
+
+- **Locate… on the dashboard finds a model that was never added.** When the `model` setting named a GGUF by its path and the file
+  was moved, the model was missing from Drives and files, and Locate… refused it. It is now listed as missing, and Locate… points the
+  setting at the new place. A model added under more than one name (a low-bit variant shares its base's file) moves under all of
+  them.
+- **A start says where its time went**: under `ready in N s`, the server's log has a line with each part of the load (the model's
+  files, weights, tokenizer, memory and kernels, hot copy and drive speeds, server). The tokenizer now loads while the weights are
+  read, not before them.
+- **Qwen writes at an even speed after a long prompt.** The thread that feeds the GPU slept twice a layer, so macOS often moved it to
+  the efficiency cores for the first seconds of a reply, and the GPU stood idle for about a quarter of every token. That thread
+  now spins while it waits for the router (not in Low Power Mode) and prepares the next layer without waiting for the guess of its
+  experts. Replies are unchanged; a reply now keeps most of one performance core busy also where no expert is read.
+
 ## 3.7.0.2 (2026-12-28)
 
 Replies are unchanged. The arithmetic digest changed (files it covers were edited): every model's saved prompts are read again once.

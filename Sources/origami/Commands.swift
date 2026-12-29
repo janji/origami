@@ -251,16 +251,21 @@ enum Commands {
     }
 
     /// The epoch of a family model's saved prompts (`PromptCache`): the engine's arithmetic digest (`PromptCanary.epoch`),
-    /// the hot copy's identity (the GGUF's key and the expert representation), the GGUF's tensor table
-    /// and the context.
-    static func familyEpoch(
-        _ gguf: GGUFSource, identity: String, context: Int, halfState: Bool
-    ) throws -> String {
+    /// with `familySettings`.
+    static func familyEpoch(_ gguf: GGUFSource, identity: String, context: Int, halfState: Bool) throws -> String {
+        PromptCanary.epoch(
+            familySettings(gguf, identity: identity, context: context, halfState: halfState)[0], arithmetic: ArithmeticDigest.family.value)
+    }
+    /// What else a saved prompt depends on: the hot copy's identity (the GGUF's key and the expert representation) and the
+    /// GGUF's tensor table; then the same as builds before 3.7.1 keyed it, with the context's size. No saved byte depends
+    /// on that size, so contexts share their saves; only one that keeps another number of slots (8K) has its own.
+    static func familySettings(_ gguf: GGUFSource, identity: String, context: Int, halfState: Bool) -> [String] {
         let table = gguf.tensors.values.sorted { $0.name < $1.name }.map { "\($0.name):\($0.type):\($0.file):\($0.offset):\($0.length)" }
             .joined(separator: ",")
         // Half and f32 per-position states never share a folder (their saves differ in size and bits).
-        return PromptCanary.epoch(
-            identity + table + "\(context)" + (halfState ? "|state-f16" : ""), arithmetic: ArithmeticDigest.family.value)
+        return ["|entries-\(PromptCache.regularEntries(context: context))", "\(context)"].map {
+            identity + table + $0 + (halfState ? "|state-f16" : "")
+        }
     }
 
     /// `LocalHTTPConfiguration.shorten` for `prompt_reader`, or nil when it is off. Its tokenizer loads beside the model, so
@@ -320,6 +325,13 @@ enum Commands {
             events.add(line)
         }
         let started = Date()
+        var phases: [String] = []
+        var phaseStarted = started
+        /// Ends a phase of the load; the log names each once the server listens.
+        func phase(_ name: String) {
+            phases.append(String(format: "%@ %.1f s", name, Date().timeIntervalSince(phaseStarted)))
+            phaseStarted = Date()
+        }
         let gguf = try ExpertVariant.source(url, settings: settings)
         // A slice of the idle refresh that a crash left half written, before anything reads the files.
         try IdleRefresh.recover(gguf.files.map(gguf.url) + gguf.expertFiles.map(gguf.url))
@@ -330,9 +342,15 @@ enum Commands {
         if let note = settings.qualityNote { log(note) }
         let support = settings.dataDir.appendingPathComponent("support/\(FamilySupport.key(gguf))", isDirectory: true)
         try FamilySupport.prepare(url, into: support)
-        let tokenizer = try await TokenizerStack(modelDirectory: support)
+        phase("model files")
+        // Beside the weights: one waits for the processor, the other mostly for the drive.
+        async let tokenizerLoad = { (try await TokenizerStack(modelDirectory: support), Date()) }()
         guard let device = MTLCreateSystemDefaultDevice() else { throw CLIError("No Metal device") }
+        let weightsStarted = phaseStarted
         let weights = try FamilyWeights(gguf: gguf, device: device)
+        phase("weights")
+        let (tokenizer, tokenizerReady) = try await tokenizerLoad
+        phase(String(format: "tokenizer %.1f s beside them, waited for", tokenizerReady.timeIntervalSince(weightsStarted)))
         let context = min(settings.context, geometry.context)
         let halfState = settings.halfState && geometry.family == .nemochonk
         if settings.halfState && !halfState { log("state_precision f16 is for Mistral 5 Nano and Flash; this model keeps f32") }
@@ -345,10 +363,9 @@ enum Commands {
         if let expertsNote { event("experts: \(expertsNote)") }
         // Expert memory: the setting, else what memory_limit leaves, else what this Mac has free once the rest is loaded.
         if let note = settings.expertBitsNote { event("warning: " + note) }
-        // The context's per-position state: in memory while it takes at most a quarter of what Origami may use on this Mac,
-        // else in files on the context drive (with room for it and 10 GB more), which macOS pages like any file.
+        // The context's per-position state: in memory when the whole of it fits beside the model (`contextRoom`), else in
+        // files on the context drive (with room for it and 10 GB more), which macOS pages like any file.
         let contextFolder = settings.promptCacheRoot.appendingPathComponent("family-context", isDirectory: true)
-        let onDisk: (UInt64) -> Bool = { [setting = settings.contextOnDisk] in setting ?? FamilyStatus.contextOnDisk($0) }
         // The memory governor's ledger: memory_limit, else OrigamiPlan's automatic memory, with its floor left free.
         let physical = ProcessInfo.processInfo.physicalMemory
         let host = try OrigamiHost.current()
@@ -371,7 +388,8 @@ enum Commands {
         let model = try makeFamilyModel(
             weights, expertBudget: settings.expertMemory, memoryLimit: ceiling, context: context,
             contextFile: { bytes in
-                guard onDisk(bytes) else { return nil }
+                let room = (try? OrigamiPlan.contextRoom(weights: weights, ceiling: ceiling)) ?? 0
+                guard settings.contextOnDisk ?? (bytes > room) else { return nil }
                 guard (try? FileManager.default.createDirectory(at: contextFolder, withIntermediateDirectories: true)) != nil,
                     Stores.volume(contextFolder).free >= bytes + 10_000_000_000
                 else {
@@ -382,9 +400,10 @@ enum Commands {
                 }
                 event(
                     "context: \(OrigamiPlan.gigabytes(bytes)) kept in files in \(contextFolder.path) ("
-                        + (settings.contextOnDisk == true ? "context_on_disk" : "more than a quarter of what Origami may use here") + ")")
+                        + (settings.contextOnDisk == true ? "context_on_disk" : "it does not fit in memory beside the model") + ")")
                 return contextFolder
             }, ledger: ledger, halfState: halfState, log: log)
+        phase("memory and kernels")
         if halfState { event("context: keys and values kept in half (state_precision f16); replies differ slightly from f32's") }
         if let runner = model as? FamilyRunner, runner.contextOnDisk, !runner.countsFileState {
             event(
@@ -434,6 +453,7 @@ enum Commands {
         // Seeded at a token's experts read at once, the copies' at the fastest place's rate.
         let speeds = FamilySetup.measureDrives(
             gguf, geometry: geometry, hot: hotFolder, more: Array(hotFolders.dropFirst()), settings: settings, log: log)
+        phase("hot copy and drive speeds")
         let placeSpeeds = ([speeds.copy] + speeds.more).map { $0?.rate(depth: geometry.expertsPerToken) }
         let order = HotCopyPlaces.order(placeSpeeds)
         (model as? FamilyRunner)?.experts.seed(
@@ -492,20 +512,29 @@ enum Commands {
             runner.fitExperts()
         }
         // Saved prompts, one folder per epoch: the engine's arithmetic (shared by the builds whose
-        // canary matches, `PromptCanary`), the GGUF (its tokenizer and template included), the effective expert
-        // representation and the context. The support files written from the GGUF at each start do not enter it.
+        // canary matches, `PromptCanary`), the GGUF (its tokenizer and template included) and the effective expert
+        // representation. The support files written from the GGUF at each start do not enter it.
         let keyed = try familyEpoch(gguf, identity: identity, context: context, halfState: halfState)
         let root = settings.promptCacheRoot.appendingPathComponent(String(keyed.prefix(16)), isDirectory: true)
-        let epoch = PromptCanary.adopt(root, epoch: keyed, model: "", arithmetic: ArithmeticDigest.family.value, from: []).epoch
+        let slots = PromptCache.regularEntries(context: context)
+        let epoch = PromptCanary.adopt(
+            root, epoch: keyed, arithmetic: ArithmeticDigest.family.value,
+            settings: { fields in
+                // Of any context that keeps as many slots: a folder with fewer or more would lose entries.
+                guard let saved = fields["context"] as? Int, PromptCache.regularEntries(context: saved) == slots else { return [] }
+                return familySettings(gguf, identity: identity, context: saved, halfState: halfState)
+            }, log: log, probe: { try backend.canary() })
         let cacheLedger = try MemoryLedger(ceiling: 1 << 30, transientMargin: 1, availableFloor: 1)
         let cache = try PromptCache(
             root: root, epoch: epoch,
             entries: PromptCache.regularEntries(context: context, entries: settings.promptCacheEntries),
             // Not used any more; the initialiser still takes them.
             entryBytes: PromptCache.entryDiskBytes(context: 8192) * 2, ledger: cacheLedger, capacity: 8192,
-            // Sibling epoch folders are any family model's: only this key's and context's are its other builds.
+            // Sibling epoch folders are any family model's: only this key's, with as many slots, are its other builds.
             sameModel: { folder in
-                FamilySetup.epoch(folder).map { $0["family_key"] as? String == key && $0["context"] as? Int == context }
+                FamilySetup.epoch(folder).map {
+                    $0["family_key"] as? String == key && ($0["context"] as? Int).map { PromptCache.regularEntries(context: $0) } == slots
+                }
             }, build: PromptCanary.build, arithmetic: ArithmeticDigest.family.value)
         cache.log = log
         // A build the folder's canary does not list yet runs the probe now, before the warm-up and any request.
@@ -552,8 +581,9 @@ enum Commands {
                     minimum: leastBytes),
                 trim: { backend.trimExperts() }, log: log, history: history, keeps: settings.memoryLimit == nil,
                 initialSwapouts: initialSwapouts, settles: 120, start: memoryStart,
-                // A context in files: the GPU driver lets its pages go between requests, and they then read as free.
-                ownFileMemory: { [weak backend, weak runner] in backend?.idle == true ? runner?.fileStateBytes ?? 0 : 0 })
+                // A context in files: the GPU driver lets its pages go between requests and while a prompt is read, and
+                // they then read as free.
+                ownFileMemory: { [weak backend, weak runner] in runner?.ownFiles(idle: backend?.idle == true) ?? (0, true) })
         }
         governor?.start()
         var http = LocalHTTPConfiguration()
@@ -684,6 +714,8 @@ enum Commands {
                 format: "ready in %.0f s on http://127.0.0.1:%d: %d-token context, quality %@", Date().timeIntervalSince(started),
                 server.boundPort ?? 0, context,
                 settings.allowFast ? "\(settings.display("quality")) unless a request chooses another" : "exact only (allow_fast false)"))
+        phase("server")
+        log("load: " + phases.joined(separator: ", "))
         let previousINT = signal(SIGINT, SIG_IGN)
         let previousTERM = signal(SIGTERM, SIG_IGN)
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
@@ -787,21 +819,16 @@ enum Commands {
 
     // MARK: status
 
-    /// A cut in either mode for `/v1/status`'s `memory`: `temporarily_reduced` when the budget is below what the governor
-    /// climbs back to (`recovery_target_bytes`), and the last cut's
+    /// A cut in either mode for `/v1/status`'s `memory`: `temporarily_reduced` when the budget is well below what the governor
+    /// climbs back to now (`recovery_target_bytes`, `SlowedBy.reduced`), and the last cut's
     /// reason and time (`last_cut`).
     static func cutReport(_ governor: MemoryGovernor?, usable: UInt64?) -> [String: Any] {
         guard let governor, let usable else { return [:] }
+        let target = governor.target
         return [
-            "recovery_target_bytes": governor.target, "temporarily_reduced": usable < governor.target,
+            "recovery_target_bytes": target, "temporarily_reduced": SlowedBy.reduced(budget: Double(usable), target: Double(target)),
             "last_cut": governor.lastCut.map { ["reason": $0.reason, "at": ISO8601DateFormatter().string(from: $0.at)] } ?? NSNull(),
         ]
-    }
-
-    /// The memory a start now could count on besides the free memory: the loaded model's own, which a restart gets
-    /// back (without it the plan calls the Mac full while Origami itself holds the memory); this process's otherwise.
-    static func loadedFootprint(_ live: [String: Any]) -> UInt64 {
-        ((live["memory"] as? [String: Any])?["footprint_bytes"] as? NSNumber)?.uint64Value ?? processFootprintBytes()
     }
 
     /// What runs now, from a server's `/v1/status` (`live`): the loaded model and its queue, memory now against its
@@ -838,11 +865,12 @@ enum Commands {
             let cuts = live["memory_pressure_cuts"] as? Int ?? 0
             let cut = memory["last_cut"] as? [String: Any]
             let since = (cut?["at"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
+            let back = memory["recovery_target_bytes"] ?? memory["target_bytes"]
             lines.append(
-                "memory: may use \(size(budget)) of \(size(memory["recovery_target_bytes"] ?? memory["target_bytes"])) now"
-                    + (memory["temporarily_reduced"] as? Bool != true
-                        ? ""
-                        : memory["last_cut"] is [String: Any] ? " (lower for now: macOS took memory back)" : " (growing as memory frees)")
+                (memory["temporarily_reduced"] as? Bool != true
+                    ? "memory: may use \(size(budget)) now" + (memory["cap_bytes"].map { ", its limit is \(size($0))" } ?? "")
+                    : "memory: may use \(size(budget)) of \(size(back)) now"
+                        + (cut != nil ? " (lower for now: macOS took memory back)" : " (growing as memory frees)"))
                     + "; "
                     + (cuts == 0
                         ? "macOS has not taken memory back since the model loaded"

@@ -15,6 +15,15 @@ public enum ServingPrompt {
         switch request.toolChoice {
         case .required: instruction = "You must call one of the provided tools."
         case .named(let name): instruction = "You must call the provided tool named \(name)."
+        case .none where !request.tools.isEmpty:
+            // The token that opens a call is never picked; a model not told so writes another in its place. On the last message
+            // (in a tool loop its last result), so what was read before it is not read again.
+            if let last = messages.last, last["role"] == .string("user") || last["role"] == .string("tool"),
+                case .string(let text) = last["content"]
+            {
+                messages[messages.count - 1]["content"] = .string(text + "\n\nAnswer now in words, without calling a tool.")
+            }
+            instruction = nil
         default: instruction = nil
         }
         // At the end of the last user turn: everything before it (the system prompt, the tools, earlier turns) is the same

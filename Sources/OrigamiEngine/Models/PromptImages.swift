@@ -40,11 +40,6 @@ public struct RoPEPositionMap: Sendable, Equatable {
     }
     /// Which position rotary pair `k` (of 32) takes: 0 temporal, 1 height, 2 width.
     static func component(_ k: Int) -> Int { k % 3 == 1 && k < 33 ? 1 : (k % 3 == 2 && k < 30 ? 2 : 0) }
-    /// True when some of `indices` sit at or after the first image, where positions differ from indices.
-    func affects(_ indices: [Int]) -> Bool {
-        guard let first = images.first?.start else { return false }
-        return indices.contains { $0 >= first }
-    }
 }
 
 /// What saved state must match for an image: where its tokens start and a digest of its bytes. Token IDs

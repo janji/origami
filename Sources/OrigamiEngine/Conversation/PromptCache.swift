@@ -16,7 +16,8 @@ public final class PromptCache {
         /// SHA-256 of the entry's token IDs, little-endian Int64.
         package let prefix: String
         var used: Double
-        /// "system" for a system-prompt snapshot; nil (also older indexes) for prompt and conversation images.
+        /// "system" for a system-prompt snapshot, `turnKind` for where a chat's next user message leaves its prompt; nil
+        /// (also older indexes) for prompt and conversation images.
         package var kind: String? = nil
         package var name: String? = nil
         package var pinned: Bool? = nil
@@ -24,9 +25,11 @@ public final class PromptCache {
         package var mark: Int? = nil
         /// Digest of the images among the tokens (`PromptCache.digest`); nil for text.
         var images: String? = nil
+        /// Times a request started from this entry (`touch`); nil: none, also in older indexes.
+        package var restores: Int? = nil
         package init(
             tokens: Int, prefix: String, used: Double, kind: String? = nil, name: String? = nil, pinned: Bool? = nil, mark: Int? = nil,
-            images: String? = nil
+            images: String? = nil, restores: Int? = nil
         ) {
             self.tokens = tokens
             self.prefix = prefix
@@ -36,6 +39,7 @@ public final class PromptCache {
             self.pinned = pinned
             self.mark = mark
             self.images = images
+            self.restores = restores
         }
         /// Holds exactly these tokens and images (keys of the whole request; those inside the entry count).
         package func holds(_ ids: ArraySlice<Int64>, images keys: [ImageKey]) -> Bool {
@@ -330,7 +334,10 @@ public final class PromptCache {
             let seconds = String(format: "%.1f", Date().timeIntervalSince(started))
             guard case .success(let value) = canary else {
                 me.lock.withLock { me.quietSince = Date() }
-                me.log?("saved prompts: the idle canary probe gave way to a request; it runs again at the next idle spell")
+                me.log?(
+                    stopping
+                        ? "saved prompts: no canary could be written at the stop (\(canary)); another build can keep them only after one"
+                        : "saved prompts: the idle canary probe gave way to a request; it runs again at the next idle spell")
                 return finish(false)
             }
             // Written only if the folder is still this build's alone and without a canary.
@@ -475,13 +482,25 @@ public final class PromptCache {
         }.sorted { $0.1 > $1.1 }.map { (slot: $0.0, store: slots[$0.0]) }
     }
 
-    /// A cache hit: the entry's last use is written with the next index write, off the request's path (a durable write
-    /// takes a few ms). Hits close together share one write; a crash before it loses only the entry's recency.
+    /// The tokens of the longest entry `prompt` begins with; 0 for none.
+    package func longest(for prompt: [Int]) -> Int {
+        guard savesOff == nil else { return 0 }
+        let ids = prompt.map(Int64.init)
+        return lock.withLock {
+            index.entries.values.filter { $0.tokens <= ids.count && $0.holds(ids.prefix($0.tokens), images: []) }.map(\.tokens).max() ?? 0
+        }
+    }
+
+    /// A cache hit: the entry's last use and its count are written with the next index write, off the request's path (a
+    /// durable write takes a few ms). Hits close together share one write; a crash before it loses only those.
     package func touch(_ slot: Int) {
         lock.lock()
-        let read = index.read ?? 0  // read before the entry is modified: one access to `index` at a time
+        // Read before the entry is modified: one access to `index` at a time.
+        let read = index.read ?? 0
+        let restores = index.entries[String(slot)]?.restores ?? 0
         index.entries[String(slot)]?.used = Date().timeIntervalSince1970
         index.entries[String(slot)]?.mark = read
+        index.entries[String(slot)]?.restores = restores + 1
         let first = !touched
         touched = true
         lock.unlock()
@@ -574,13 +593,18 @@ public final class PromptCache {
 
     /// The folder a family engine's state for `slot` goes in (`FamilyStateFile`).
     package func stateFolder(_ slot: Int) -> URL { slots[slot].directory }
-    /// The longest regular, unpinned prompt or conversation entry that `ids` extends: a chat's earlier end, the first
-    /// one a save of its later end replaces when no slot is free (`writeState(replacing:)`).
-    package func extended(by ids: [Int64]) -> (slot: Int, tokens: Int)? {
+    /// The kind of the entry a chat's next user message starts from: kept while a tool loop goes on, whose later ends
+    /// (kind nil) replace each other; the next turn's replaces it.
+    package static let turnKind = "turn"
+    /// Whether a prompt or conversation can be saved without replacing another.
+    package var hasFreeSlot: Bool { lock.withLock { (0..<regular).contains { index.entries[String($0)] == nil } } }
+    /// The longest regular, unpinned entry of `kind` (nil: a prompt or conversation) that `ids` extends: a chat's earlier
+    /// end, the first one a save of its later end replaces when no slot is free (`writeState(replacing:)`).
+    package func extended(by ids: [Int64], kind: String? = nil) -> (slot: Int, tokens: Int)? {
         lock.lock()
         defer { lock.unlock() }
         return index.entries.compactMap { key, entry -> (slot: Int, tokens: Int)? in
-            guard let slot = Int(key), slot < regular, entry.kind == nil, entry.pinned != true, entry.tokens < ids.count,
+            guard let slot = Int(key), slot < regular, entry.kind == kind, entry.pinned != true, entry.tokens < ids.count,
                 entry.holds(ids.prefix(entry.tokens), images: [])
             else { return nil }
             return (slot, entry.tokens)
@@ -597,7 +621,7 @@ public final class PromptCache {
         let hash = Self.prefixHash(ids)
         lock.lock()
         let replaced = replacing.flatMap { slot in
-            index.entries[String(slot)].flatMap { slot < regular && $0.kind == nil && $0.pinned != true ? slot : nil }
+            index.entries[String(slot)].flatMap { slot < regular && $0.kind == kind && $0.pinned != true ? slot : nil }
         }
         let chosen = Self.slot(
             for: hash, tokens: ids.count, kind: kind, entries: index.entries, regular: regular, total: slots.count, read: index.read ?? 0)
@@ -614,7 +638,7 @@ public final class PromptCache {
             replaced == nil
             ? []
             : index.entries.compactMap { key, entry -> (slot: Int, tokens: Int)? in
-                guard let slot = Int(key), slot < regular, entry.kind == nil, entry.pinned != true, entry.tokens < ids.count,
+                guard let slot = Int(key), slot < regular, entry.kind == kind, entry.pinned != true, entry.tokens < ids.count,
                     entry.holds(ids.prefix(entry.tokens), images: [])
                 else { return nil }
                 return (slot, entry.tokens)
@@ -676,7 +700,8 @@ public final class PromptCache {
         let read = index.read ?? 0
         index.entries[String(slot)] = Entry(
             tokens: ids.count, prefix: hash, used: Date().timeIntervalSince1970, kind: same ? previous?.kind : kind,
-            name: same ? previous?.name : nil, pinned: same ? previous?.pinned : nil, mark: read)
+            name: same ? previous?.name : nil, pinned: same ? previous?.pinned : nil, mark: read,
+            restores: same ? previous?.restores : nil)
         lock.unlock()
         saveIndex()
     }
@@ -765,12 +790,12 @@ public final class PromptCache {
         }
         return entries
     }
-    /// Kept sessions: name, tokens, last use.
-    public var keptSessions: [(name: String, tokens: Int, used: Date)] {
+    /// Kept sessions: name, tokens, last use, restores.
+    public var keptSessions: [(name: String, tokens: Int, used: Date, restores: Int)] {
         lock.lock()
         defer { lock.unlock() }
         return index.entries.values.filter { $0.kind != "system" && $0.pinned == true }
-            .map { ($0.name ?? "unnamed", $0.tokens, Date(timeIntervalSince1970: $0.used)) }.sorted { $0.used > $1.used }
+            .map { ($0.name ?? "unnamed", $0.tokens, Date(timeIntervalSince1970: $0.used), $0.restores ?? 0) }.sorted { $0.used > $1.used }
     }
     /// Removes system-prompt snapshots and kept sessions by name, or every one (`origami forget`); returns the names removed.
     package func forget(named name: String?) -> [String] {
@@ -780,14 +805,17 @@ public final class PromptCache {
         for key in doomed.keys.compactMap(Int.init) { forget(key) }
         return doomed.values.map { $0.name ?? "unnamed (\($0.tokens) tokens)" }
     }
-    /// System-prompt snapshots: name, tokens, pinned, last use, bytes.
-    public var systemSnapshots: [(name: String?, tokens: Int, pinned: Bool, used: Date, bytes: UInt64)] {
+    /// System-prompt snapshots: name, tokens, pinned, last use, bytes, restores.
+    public var systemSnapshots: [(name: String?, tokens: Int, pinned: Bool, used: Date, bytes: UInt64, restores: Int)] {
         lock.lock()
         let saved = index.entries.filter { $0.value.kind == "system" }
         lock.unlock()
         return saved.compactMap { key, entry in
             Int(key).map { slot in
-                (entry.name, entry.tokens, entry.pinned == true, Date(timeIntervalSince1970: entry.used), diskBytes(slot))
+                (
+                    entry.name, entry.tokens, entry.pinned == true, Date(timeIntervalSince1970: entry.used), diskBytes(slot),
+                    entry.restores ?? 0
+                )
             }
         }.sorted { $0.used > $1.used }
     }
@@ -989,8 +1017,10 @@ public final class PromptCache {
         }
     }
 
-    /// One saved entry as listed: its id (`id(slot:prefix:)`), kind, name, pinned, tokens, bytes on disk, last use.
-    public typealias Item = (id: String, kind: String, name: String?, pinned: Bool, tokens: Int, bytes: UInt64, used: Date)
+    /// One saved entry as listed: its id (`id(slot:prefix:)`), kind, name, pinned, tokens, bytes on disk, last use, restores.
+    public typealias Item = (
+        id: String, kind: String, name: String?, pinned: Bool, tokens: Int, bytes: UInt64, used: Date, restores: Int
+    )
     /// Saved entries, most recently used first.
     public var entries: [Item] {
         lock.lock()
@@ -1002,7 +1032,7 @@ public final class PromptCache {
         (
             Self.id(slot: slot, prefix: entry.prefix), entry.kind ?? "prompt", entry.name, entry.pinned == true, entry.tokens,
             diskBytes(slot),
-            Date(timeIntervalSince1970: entry.used)
+            Date(timeIntervalSince1970: entry.used), entry.restores ?? 0
         )
     }
     /// `prompt_cache` in `/v1/status`, for every engine: the entries and the folder; since load, the requests that restored
@@ -1146,7 +1176,7 @@ public final class PromptCache {
     package static func wire(_ item: Item) -> [String: Any] {
         var row: [String: Any] = [
             "id": item.id, "kind": item.kind, "tokens": item.tokens, "bytes": item.bytes, "pinned": item.pinned,
-            "last_used": ISO8601DateFormatter().string(from: item.used),
+            "last_used": ISO8601DateFormatter().string(from: item.used), "restores": item.restores,
         ]
         if let name = item.name { row["name"] = name }
         return row

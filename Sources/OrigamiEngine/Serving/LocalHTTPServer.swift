@@ -141,8 +141,9 @@ public struct LocalHTTPConfiguration: Sendable {
     /// How long a request waits for the one generation slot (or for the model to load) before a 503.
     /// Above one full 32K request (about 20 minutes); a client that leaves also leaves the queue.
     public var queueTimeout: TimeInterval = 3600
-    /// A streamed response sends an SSE comment after this many seconds of silence (queue, load, prefill).
-    public var keepAliveInterval: TimeInterval = 10
+    /// A streamed response sends an SSE comment after this many seconds of silence (queue, load, prefill). Writing is
+    /// also how the front learns that a client left, so it is short.
+    public var keepAliveInterval: TimeInterval = 2
     /// Values for fields a request omits (reasoning effort).
     public var defaults = ServingDefaults()
     /// The key every request must carry (`Authorization: Bearer <key>` or `x-api-key: <key>`), or nil for none
@@ -870,7 +871,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
     /// status lines as reasoning (`status_messages`) and `prompt_progress` frames (`return_progress`).
     private final class StreamTicker: @unchecked Sendable {  // touched only by its timer's serial handler
         let started = Date()
-        var lastLine = "", lastProcessed = -1, announcedRestore = false
+        var lastLine = "", lastProcessed = -1, announcedRestore = false, readingLineAt = Date.distantPast
         func line(_ progress: GenerationControl.Progress, loading: Bool, queued: Bool) -> String? {
             let marker = ChatCommand.marker
             let line: String
@@ -884,6 +885,9 @@ public final class LocalHTTPServer: @unchecked Sendable {
                 announcedRestore = true
                 line = "\(marker) reusing \(restored) saved tokens of \(progress.promptTokens)"
             } else {
+                // These lines stay in the conversation's reasoning: one every 5 s, however often a keepalive goes out.
+                guard Date().timeIntervalSince(readingLineAt) >= 5 else { return nil }
+                readingLineAt = Date()
                 let percent = 100 * progress.completedPromptTokens / max(1, progress.promptTokens)
                 line = "\(marker) reading the prompt: \(progress.completedPromptTokens) of \(progress.promptTokens) tokens (\(percent)%)"
             }
@@ -1103,14 +1107,14 @@ public final class LocalHTTPServer: @unchecked Sendable {
     /// `head`: a HEAD request gets the headers (with the body's length) and no body.
     private func response(
         _ object: [String: Any], status: Int = 200, client: Client, metadata: ServingStatus? = nil,
-        requestMode: QualityDial? = nil, head: Bool = false
+        requestMode: QualityDial? = nil, head: Bool = false, extra: [String] = []
     ) throws {
         let data = try ServingWire.json(object)
         guard data.count <= configuration.maximumOutputBytes * 6 else { throw ServingFailure("Serialized response too large", status: 507) }
         try send(
             headers(
                 status: status, type: "application/json; charset=utf-8", length: data.count, metadata: metadata,
-                requestMode: requestMode), client: client)
+                requestMode: requestMode, extra: extra), client: client)
         client.lifecycle.fields(["http_status": status])
         if !head { try send(data, client: client) }
     }
@@ -1279,6 +1283,9 @@ public final class LocalHTTPServer: @unchecked Sendable {
             try acquire(
                 client, person: !request.agentTurn, onWait: request.stream && !streamingStarted ? { try startStream(arrival) } : nil)
             defer { release(client) }
+            if let load = http.headers[BoundedHTTPIngress.loadHeader].flatMap(Double.init), (0...86_400).contains(load) {
+                client.lifecycle.fields(["load_seconds": load])
+            }
             client.lifecycle.mark("load_start")
             let status = try ready(client)
             client.lifecycle.mark("load_end")
@@ -1384,7 +1391,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             if streamingStarted {
                 try send(client) { try wire.errorFrame(error) }
             } else {
-                try response(wire.error(error), status: error.status, client: client)
+                try response(wire.error(error), status: error.status, client: client, extra: error.retryHeaders)
             }
         }
     }

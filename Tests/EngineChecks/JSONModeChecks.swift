@@ -128,11 +128,14 @@ private func jsonModeAcceptor() throws {
     try require(!feed(pruned, Array(#"{"a""#.utf8)).alive && feed(pruned, Array(#"{"b":null}"#.utf8)) == (true, true), "pruning")
 }
 
-/// Unsupported keywords and impossible schemas are refused with a 400 naming them.
+/// Unsupported keywords and impossible schemas are refused with a 400 naming them; limits on a value are annotations.
 private func jsonModeSchemaRefusals() throws {
+    let limited = try JSONGrammar(schema: ["type": "integer", "minimum": 3, "exclusiveMaximum": 9, "multipleOf": 2])
+    try require(feed(limited, Array("4".utf8)) == (true, true) && !feed(limited, Array("\"a\"".utf8)).alive, "a limited integer")
+    let text = try JSONGrammar(schema: ["type": "string", "pattern": "^a", "minLength": 2, "maxLength": 3])
+    try require(feed(text, Array("\"b\"".utf8)) == (true, true), "a limited string")
     let cases: [(Any, String)] = [
-        (["type": "string", "pattern": "^a"], "pattern"), (["type": "string", "minLength": 2], "minLength"),
-        (["oneOf": [["type": "string"]]], "oneOf"), (["type": "number", "maximum": 3], "maximum"),
+        (["oneOf": [["type": "string"]]], "oneOf"),
         (["type": "object", "properties": ["a": ["type": "array", "items": [["type": "string"]]]]], "items"),
         (["$ref": "https://example.com/schema"], "$ref"), (["type": "object", "required": ["a"]], "required"),
         (["type": "object", "properties": ["a": ["$ref": "#"]], "required": ["a"]], "no finite"),
@@ -484,8 +487,10 @@ private func jsonModeWires() throws {
         (try chatBody(["response_format": ["type": "xml"]]), .openAI, "type"),
         (try chatBody(["response_format": ["type": "json_schema"]]), .openAI, "json_schema"),
         (
-            try chatBody(["response_format": ["type": "json_schema", "json_schema": ["schema": ["type": "string", "pattern": "a"]]]]),
-            .openAI, "pattern"
+            try chatBody([
+                "response_format": ["type": "json_schema", "json_schema": ["schema": ["type": "object", "patternProperties": [:]]]]
+            ]),
+            .openAI, "patternProperties"
         ),
         (
             try chatBody(["response_format": ["type": "json_schema", "json_schema": ["schema": schema, "strict": "yes"]]]), .openAI,
@@ -498,8 +503,8 @@ private func jsonModeWires() throws {
         ),
         (try JSONSerialization.data(withJSONObject: ["model": "m", "messages": [], "format": "yaml"]), .ollama, "format"),
         (
-            try JSONSerialization.data(withJSONObject: ["model": "m", "messages": [], "format": ["type": "object", "minProperties": 1]]),
-            .ollama, "minProperties"
+            try JSONSerialization.data(withJSONObject: ["model": "m", "messages": [], "format": ["oneOf": [["type": "string"]]]]),
+            .ollama, "oneOf"
         ),
     ]
     for (body, format, named) in refused {

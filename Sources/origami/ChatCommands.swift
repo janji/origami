@@ -86,19 +86,22 @@ enum ChatCommands {
                     }
                     let ago = RelativeDateTimeFormatter()
                     ago.locale = Locale(identifier: "en_US_POSIX")
+                    func restored(_ times: Int) -> String { times > 0 ? " · restored \(times)×" : "" }
                     var lines =
                         saved.isEmpty
                         ? []
                         : ["saved system prompts:"]
                             + saved.map { item in
                                 "- **\(item.name ?? "unnamed")** · \(item.tokens) tokens\(item.pinned ? " · pinned" : "") · used "
-                                    + ago.localizedString(for: item.used, relativeTo: Date()) + " · " + OrigamiPlan.gigabytes(item.bytes)
+                                    + ago.localizedString(for: item.used, relativeTo: Date()) + restored(item.restores) + " · "
+                                    + OrigamiPlan.gigabytes(item.bytes)
                             }
                     if !kept.isEmpty {
                         lines +=
                             ["kept sessions (X-Origami-Keep):"]
                             + kept.map {
                                 "- **\($0.name)** · \($0.tokens) tokens · used " + ago.localizedString(for: $0.used, relativeTo: Date())
+                                    + restored($0.restores)
                             }
                     }
                     return lines.joined(separator: "\n")

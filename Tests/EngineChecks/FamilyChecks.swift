@@ -718,10 +718,10 @@ func familyCommandSplit() throws {
             runner.timing.commits - before == wanted,
             "\(runner.timing.commits - before) buffers for \(expected) slices of \(perRow * Double(size)), expected \(wanted)")
     }
-    // DeepSeek's candidate layer at 21K entries (32 heads x 128): 256 rows were one 0.9 s buffer; slices of 10 rows now.
+    // DeepSeek's candidate layer at 21K entries (32 heads x 128): 256 rows were one 0.9 s buffer; slices of 39 rows now.
     let deepSeek = FamilyRunner.indexWork(entries: 21000, heads: 32, dim: 128, blocks: 2625)
     try require(
-        Int(FamilyRunner.commitWork / deepSeek) == 10
+        Int(FamilyRunner.commitWork / deepSeek) == 39
             && FamilyRunner.indexWork(entries: 1_048_576, heads: 32, dim: 128) > FamilyRunner.commitWork / 2,
         "indexer work \(deepSeek) a row at 21K entries")
     // A waited buffer macOS stops (faked by `interruptWait`) fails the pass as gpu_interrupted; the next pass runs clean.

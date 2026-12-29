@@ -71,7 +71,7 @@
     "reserved_bytes": 15860526304,
     "start_bytes": 21600000000,
     "target_bytes": 24400000000,
-    "temporarily_reduced": true
+    "temporarily_reduced": false
    },
    "memory_learned": {
     "bytes": 14679362304,
@@ -100,7 +100,7 @@
   "job": null,
   "words": {
    "mark": "ok",
-   "title": "Origami uses 20.4 GB of the 25.4 GB it may use.",
+   "title": "Origami uses 20.4 GB of the 23.0 GB it may use now. Its limit is 25.4 GB.",
    "text": "Automatic uses the 25.4 GB Origami measured on 22 Nov. It is the most memory this Mac kept for Origami without macOS taking any back. Other apps are using memory, so Origami keeps to 22.3 GB for now (macOS took memory back 40 min ago). It tries more by itself, about 1 GB an hour.",
    "buttons": [
     "Change the limit…"
@@ -151,7 +151,7 @@
   "job": null,
   "words": {
    "mark": "ok",
-   "title": "Origami uses 10.9 GB of the 24.1 GB it may use.",
+   "title": "Origami uses 10.9 GB of the 11.6 GB it may use now. Its limit is 24.1 GB.",
    "text": "Automatic starts at the 11.6 GB Origami measured on 15 Dec, the most this Mac kept for Origami then. Origami uses more by itself while memory stays free.",
    "buttons": [
     "Change the limit…"
@@ -388,7 +388,7 @@
     "reserved_bytes": 15860526304,
     "start_bytes": 25000000000,
     "target_bytes": 25000000000,
-    "temporarily_reduced": true
+    "temporarily_reduced": false
    },
    "memory_learned": {
     "bytes": 14679362304,
@@ -657,6 +657,102 @@
    "title": "Origami uses 14.0 GB. It may use up to 22.0 GB but holds itself to 15.0 GB for now.",
    "text": "You set this limit yourself. macOS was short of memory when the model loaded, so Origami started lower. It grows back to your limit by itself.",
    "buttons": [
+    "Change the limit…"
+   ]
+  }
+ },
+ {
+  "state": "automatic, other apps hold the rest since a cut long ago: normal, no warning",
+  "status": {
+   "memory": {
+    "available_bytes": 5840519168,
+    "budget_bytes": 17000000000,
+    "budget_mode": "automatic",
+    "cap_bytes": 24051816858,
+    "floor_bytes": 4294967296,
+    "footprint_bytes": 16200000000,
+    "last_cut": {
+     "at": "-90m",
+     "reason": "memory is short (1.9 GB free)"
+    },
+    "recovery_target_bytes": 17000000000,
+    "reserved_bytes": 15860526304,
+    "start_bytes": 21600000000,
+    "target_bytes": 24051816858,
+    "temporarily_reduced": false
+   },
+   "memory_learned": {
+    "bytes": null,
+    "days": 0.2,
+    "trims": 0,
+    "regrowths": 0,
+    "cap_bytes": 24051816858,
+    "minimum_bytes": 15679362304,
+    "limit_advice": null,
+    "in_force": "memory: automatic (not measured: run `origami tune --memory`)"
+   }
+  },
+  "saved_settings": {
+   "memory_limit": {
+    "source": "default",
+    "value": "(fitted to this Mac)"
+   }
+  },
+  "job": null,
+  "words": {
+   "mark": "ok",
+   "title": "Origami uses 16.2 GB of the 17.0 GB it may use now. Its limit is 24.1 GB.",
+   "text": "Origami chose this limit from this Mac's memory size, leaving room for macOS and other apps. Other apps are using memory, so Origami keeps to 17.0 GB for now (macOS took memory back 2 h ago). It takes more by itself as soon as memory is free.",
+   "buttons": [
+    "Measure the best limit",
+    "Change the limit…"
+   ]
+  }
+ },
+ {
+  "state": "automatic, cut a few minutes ago, and memory is free again",
+  "status": {
+   "memory": {
+    "available_bytes": 5840519168,
+    "budget_bytes": 14000000000,
+    "budget_mode": "automatic",
+    "cap_bytes": 24051816858,
+    "floor_bytes": 4294967296,
+    "footprint_bytes": 13500000000,
+    "last_cut": {
+     "at": "-3m",
+     "reason": "the system swap counter increased"
+    },
+    "recovery_target_bytes": 20000000000,
+    "reserved_bytes": 15860526304,
+    "start_bytes": 21600000000,
+    "target_bytes": 24051816858,
+    "temporarily_reduced": true
+   },
+   "memory_learned": {
+    "bytes": null,
+    "days": 0.2,
+    "trims": 0,
+    "regrowths": 0,
+    "cap_bytes": 24051816858,
+    "minimum_bytes": 15679362304,
+    "limit_advice": null,
+    "in_force": "memory: automatic (not measured: run `origami tune --memory`)"
+   }
+  },
+  "saved_settings": {
+   "memory_limit": {
+    "source": "default",
+    "value": "(fitted to this Mac)"
+   }
+  },
+  "job": null,
+  "words": {
+   "mark": "warn",
+   "title": "Origami uses 13.5 GB. It may use up to 20.0 GB now but holds itself to 14.0 GB for now.",
+   "text": "Origami chose this limit from this Mac's memory size, leaving room for macOS and other apps. macOS took memory back 3 min ago because the Mac had started to use swap (memory written to disk). Origami grows back by itself once memory is free again.",
+   "buttons": [
+    "Measure the best limit",
     "Change the limit…"
    ]
   }

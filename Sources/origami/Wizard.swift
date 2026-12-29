@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import OrigamiEngine
 
 /// The first-time setup (`origami setup` on a terminal, with `--answer step=choice` or `--yes` in a script, and the
@@ -36,8 +37,10 @@ enum Wizard {
         var scores: [Score]?
         var scored: Bool { !(scores ?? []).isEmpty }
     }
-    /// The steps that pick a build, in order, by `ModelFamily`.
-    static let families: [(key: String, family: ModelFamily)] = [("qwen", .qwen), ("glm", .glm), ("deepseek", .deepseek)]
+    /// The steps that pick a build, in order, by `ModelFamily`. NemoChonk's comes with the first score of a build of it.
+    static let families: [(key: String, family: ModelFamily)] =
+        [("qwen", .qwen), ("glm", .glm), ("deepseek", .deepseek)]
+        + ((try? catalog())?.models["nemochonk"]?.builds.contains(where: \.scored) == true ? [("nemochonk", .nemochonk)] : [])
 
     static func catalog() throws -> Catalog {
         let data: Data
@@ -146,10 +149,10 @@ enum Wizard {
             case terminalOnly = "terminal_only"
         }
     }
-    static let order = [
-        "mac", "qwen", "glm", "deepseek", "drive", "hot_copy", "prompts", "request_log", "context", "memory", "quality", "updates",
-        "service", "test",
-    ]
+    static let order =
+        ["mac"] + families.map(\.key) + [
+            "drive", "hot_copy", "prompts", "request_log", "context", "memory", "quality", "updates", "service", "test",
+        ]
 
     /// What the steps are built from.
     struct Context {
@@ -318,7 +321,7 @@ enum Wizard {
             }
             step.choices = [Choice(id: "ok", label: "Continue")]
             return step
-        case "qwen", "glm", "deepseek":
+        case "qwen", "glm", "deepseek", "nemochonk":
             let model = context.catalog.models[id]
             let name = model?.name ?? id
             var step = Step(id: id, title: name, default: "skip")
@@ -953,11 +956,16 @@ enum Wizard {
         switch answers["context"] ?? "keep" {
         case "keep": break
         case "auto":
-            // Qwen: the largest size whose state stays in memory (`context_on_disk` auto), 32K to 128K, 8K below that.
+            // Qwen: the largest size whose state stays in memory (`context_on_disk` auto) under the limit these answers set,
+            // 32K to 128K, 8K below that.
             guard !context.host.test, let gguf = FamilySetup.gguf(fresh), let source = try? GGUFSource(gguf),
-                ModelFamily.detect(gguf: source.metadata) == .qwen
+                ModelFamily.detect(gguf: source.metadata) == .qwen, let device = MTLCreateSystemDefaultDevice(),
+                let weights = try? FamilyWeights(gguf: source, device: device), let mac = try? OrigamiHost.current()
             else { break }
-            let size = [131_072, 65_536, 32_768].first { !FamilyStatus.contextOnDisk(PromptCache.entryDiskBytes(context: $0)) } ?? 8192
+            let limit = answers["memory"] == "auto" ? nil : answers["memory"].flatMap(Settings.parseBytes) ?? fresh.memoryLimit
+            let ceiling = min(limit ?? OrigamiPlan.automaticMemory(host: mac), OrigamiPlan.memoryCeiling(host: mac))
+            let room = (try? OrigamiPlan.contextRoom(weights: weights, ceiling: ceiling)) ?? 0
+            let size = [131_072, 65_536, 32_768].first { PromptCache.entryDiskBytes(context: $0) <= room } ?? 8192
             try set("context", "\(size / 1024)k")
         case let size: try set("context", size)
         }

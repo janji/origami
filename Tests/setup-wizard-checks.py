@@ -242,6 +242,7 @@ if steps:
     offered = [c["id"] for k in model_steps for c in steps[k]["choices"]]
     check(not unscored & set(offered) and not any("group" in c for k in model_steps for c in steps[k]["choices"]), "only scored builds are listed, with no group")
     check(steps["qwen"]["default"] == "qwen-iq3s", "as shipped, Return alone sets up a model on a 32 GB Mac")
+    check(("nemochonk" in steps) == ("nemochonk-nano-iq3s" not in unscored), "as shipped, the NemoChonk step is there only with a scored build")
     check("solved 11 of B2's 12 tasks" in choice(steps["qwen"], "qwen-iq3s").get("detail", "") and "with a larger n-gram table than this download's" in choice(steps["qwen"], "qwen-iq3s").get("detail", ""), "as shipped, Qwen's line says what its score was measured with")
 # A small Mac (16 GB), where no listed build has run: all are offered, none recommended or downloaded; an 8K context.
 steps = plan(os.path.join(tmp, "small"), small, scored)
@@ -259,6 +260,9 @@ if steps:
     check("tok/s" not in details and "expect" not in details and "measured on" not in details, "no speed is listed")
     check("memory it needs: not measured" in choice(steps["glm"], "glm-ud-iq3xxs").get("detail", ""), "a memory figure never measured says so")
     check(steps["glm"]["default"] == "skip" and steps["deepseek"]["default"] == "skip", "32 GB: GLM and DeepSeek are offered, not downloaded")
+    nano = choice(steps.get("nemochonk", {}), "nemochonk-nano-iq3s")
+    check(nano.get("recommended") and nano.get("detail", "").startswith("about 43.3 GB download") and steps["nemochonk"]["default"] == "skip",
+          "32 GB: once scored, NemoChonk's build is offered and recommended, not downloaded: %s" % nano)
     check(steps["drive"]["default"] == "internal", "one drive: the models go on it")
     check(choice(steps["qwen"], "qwen-iq3s").get("detail", "").startswith("about 84.5 GB download"), "a build's size is the real total, said as about")
     check("full" not in [c["id"] for c in steps["hot_copy"]["choices"]] and "20-40 GB to start" in choice(steps["hot_copy"], "auto").get("detail", "")

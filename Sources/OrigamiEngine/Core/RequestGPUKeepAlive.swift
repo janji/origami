@@ -16,8 +16,9 @@ private enum KeepAliveAssociation { nonisolated(unsafe) static var key: UInt8 = 
 
 /// Keeps the GPU clocked up for one request (`gpu_keepalive`): a worker keeps at most two one-thread commands
 /// queued that spin on a shared flag (bounded by `pollIterations`) until the session closes, so the GPU does not
-/// drop its clock between the engine's own short commands. It never reads model memory, and every submitted
-/// command is joined before `close()` returns. Adapted from SlotStream's GPUKeepAlive (MIT, see
+/// drop its clock between the engine's own short commands. It pauses while one of those is in flight (`workBegan`,
+/// `workEnded`): the GPU is busy then, and the spin would only take a share of it. It never reads model memory, and
+/// every submitted command is joined before `close()` returns. Adapted from SlotStream's GPUKeepAlive (MIT, see
 /// THIRD_PARTY_NOTICES.md); no process-global worker survives a request and no power, driver or system setting
 /// is changed.
 public final class RequestGPUKeepAlive {
@@ -38,6 +39,27 @@ public final class RequestGPUKeepAlive {
         public let joined: Bool
         public let error: String?
     }
+    /// Guards what follows and every session's `stopping` and flag; signalled when the engine's last command ends.
+    private static let work = NSCondition()
+    nonisolated(unsafe) private static var inFlight = 0
+    nonisolated(unsafe) private static var running: [RunningState] = []
+    /// A command buffer of the engine is about to be committed: running spins end at once, and none starts.
+    package static func workBegan() {
+        work.lock()
+        defer { work.unlock() }
+        inFlight += 1
+        if inFlight == 1 { running.forEach { $0.signalFlag() } }
+    }
+    /// It completed (called once for each `workBegan`): with none left the sessions spin again.
+    package static func workEnded() {
+        work.lock()
+        defer { work.unlock() }
+        inFlight -= 1
+        guard inFlight == 0 else { return }
+        running.forEach { $0.signalFlag() }
+        work.broadcast()
+    }
+
     private let device: MTLDevice
     private let pipeline: MTLComputePipelineState
     private let ledger: MemoryLedger
@@ -92,6 +114,10 @@ public final class RequestGPUKeepAlive {
             self.lock.unlock()
         }
         active = session
+        Self.work.lock()
+        Self.running.append(state)
+        state.signalFlag()
+        Self.work.unlock()
         state.group.enter()
         DispatchQueue.global(qos: .userInitiated).async { state.run() }
         return session
@@ -114,10 +140,7 @@ public final class RequestGPUKeepAlive {
             closeLock.lock()
             defer { closeLock.unlock() }
             if let result { return result }
-            state.lock.lock()
-            state.stopping = true
-            origami_atomic_store_u32(state.flag.contents(), 1)
-            state.lock.unlock()
+            state.stop()
             state.group.wait()
             let value = Snapshot(
                 policy: state.policy, pollIterations: state.policy.pollIterations, submittedCommands: state.submitted,
@@ -134,9 +157,9 @@ public final class RequestGPUKeepAlive {
     fileprivate final class RunningState: @unchecked Sendable {
         let queue: MTLCommandQueue, pipeline: MTLComputePipelineState, flag: MTLBuffer
         let policy: Policy
-        let lock = NSLock(), group = DispatchGroup()
+        let group = DispatchGroup()
         let started = DispatchTime.now().uptimeNanoseconds
-        var stopping = false
+        private var stopping = false  // under `work`
         // Worker owns these until group completion synchronizes the final read.
         var submitted = 0, highWater = 0
         var failure: String?
@@ -146,22 +169,40 @@ public final class RequestGPUKeepAlive {
             self.flag = flag
             self.policy = policy
         }
+        /// Under `work`: the spins run only while the engine has nothing in flight and the session is open.
+        func signalFlag() { origami_atomic_store_u32(flag.contents(), stopping || inFlight > 0 ? 1 : 0) }
+        /// The spins end, and no later `workEnded` starts them again.
+        func stop() {
+            work.lock()
+            defer { work.unlock() }
+            stopping = true
+            signalFlag()
+            running.removeAll { $0 === self }
+            work.broadcast()
+        }
         func shouldStop() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
+            work.lock()
+            defer { work.unlock() }
             return stopping
+        }
+        /// Waits while the engine's commands run; false once the session closes.
+        func waitUntilIdle() -> Bool {
+            work.lock()
+            defer { work.unlock() }
+            while inFlight > 0, !stopping { work.wait() }
+            return !stopping
         }
         func run() {
             defer { group.leave() }
             var pending: [MTLCommandBuffer] = []
             defer {
-                origami_atomic_store_u32(flag.contents(), 1)
+                stop()
                 for command in pending {
                     try? command.waitBounded()
                     if command.status != .completed { failure = failure ?? "Keepalive GPU completion failed" }
                 }
             }
-            while !shouldStop() {
+            while waitUntilIdle() {
                 let submittedOK: Bool = autoreleasepool {
                     while pending.count < 2 && !shouldStop() {
                         guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {

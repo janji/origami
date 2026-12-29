@@ -7,7 +7,8 @@ import OrigamiEngine
 /// `<name>.logits.json` (DwarfStar's `--dump-logits` JSON, or any JSON with a `logits` array). Each prompt runs as one prefill, then again as a prefill of all but its last token and one
 /// decode step. Passes when the top token matches, the logits' cosine is at least 0.99 (top-1 only against a
 /// top-log-probability reference) and the decode step's logits match the prefill's (cosine 0.999). Prints the
-/// per-prompt numbers.
+/// per-prompt numbers, and records the SHA-256 of the raw logits (prompt, decode step, every position, greedy decode)
+/// under `measurements`, to compare two builds bit for bit.
 func familyReferenceLogits() throws {
     let environment = ProcessInfo.processInfo.environment
     guard let path = environment["ORIGAMI_FAMILY_GGUF"], let folder = environment["ORIGAMI_FAMILY_REFERENCE"] else {
@@ -74,6 +75,9 @@ func familyReferenceLogits() throws {
         let stepped = try model.forward([tokens.last!])
         let stepSeconds = Date().timeIntervalSince(started)
         let d = cosine(stepped, logits)
+        CheckFixtures.measurements.append([
+            "check": "family_reference_logits", "case": name, "logits": [logitsDigest(logits), logitsDigest(stepped)],
+        ])
         if let top = top {
             // Our log-softmax at the reference's top tokens.
             let mx = logits.max()!
@@ -117,12 +121,15 @@ func familyReferenceLogits() throws {
             try model.reset()
             var lowest = 1.0
             var flips = 0
+            var digests: [String] = []
             for (i, token) in tokens.enumerated() {
                 let ours = try model.forward([token])
+                digests.append(logitsDigest(ours))
                 let theirs = Array(rows[i * v..<(i + 1) * v])
                 lowest = min(lowest, cosine(ours, theirs))
                 if best(ours, 1) != best(theirs, 1) { flips += 1 }
             }
+            CheckFixtures.measurements.append(["check": "family_reference_logits", "case": name + " every position", "logits": digests])
             FileHandle.standardError.write(
                 Data("family \(name): every position, lowest cosine \(lowest), top-1 differs at \(flips)\n".utf8))
             // An indexer's top-k can tie (NemoChonk's scores are sums of ReLUs, often exactly 0): llama.cpp breaks ties with an
@@ -141,6 +148,7 @@ func familyReferenceLogits() throws {
         try model.reset()
         var logits = try model.forward(tokens)
         var out: [Int] = []
+        var digests: [String] = []
         let before = model.timing
         let hits = (model as! FamilyRunner).experts.counters
         let started = Date()
@@ -148,10 +156,12 @@ func familyReferenceLogits() throws {
             let next = logits.indices.max { logits[$0] < logits[$1] }!
             out.append(next)
             logits = try model.forward([next])
+            digests.append(logitsDigest(logits))
         }
         let seconds = Date().timeIntervalSince(started)
         let after = model.timing
         let c = (model as! FamilyRunner).experts.counters
+        CheckFixtures.measurements.append(["check": "family_reference_logits", "case": first + " greedy", "logits": digests, "tokens": out])
         FileHandle.standardError.write(
             Data(
                 String(

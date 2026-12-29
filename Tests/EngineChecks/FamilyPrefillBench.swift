@@ -2,7 +2,7 @@ import Foundation
 import Metal
 import OrigamiEngine
 
-/// `engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [profile] [pairs]`: a prompt of `tokens` (default
+/// `engine-checks --bench-family-prefill <glm|deepseek|nemochonk|qwen> [tokens] [runs] [profile] [pairs]`: a prompt of `tokens` (default
 /// 2,500) read through the family engine's own prompt path (`forward` in calls of `promptRows`, as serving runs a prompt
 /// that is not fed) on a few layers at the real model's widths, from `Tests/Fixtures/models/<model>/config.json`, with the
 /// real models' expert types (GLM Q4_K gate and up, Q5_K down; DeepSeek MXFP4). Dense weights are Q8_0 and random; routed
@@ -14,12 +14,14 @@ import OrigamiEngine
 /// with `profile` ("fine", "layer" for a class per layer and step, or "late": fine for the prompt's last call only) one more run with `FamilyGPUProfile`: GPU seconds,
 /// dispatches, host encode seconds, weight bytes and rows per dispatch by kernel class. With `decode` (or `decode-layer`)
 /// instead, decode tokens after the prompt (`familyDecodeBench`). `pairs` (GLM, default 1): KDA and DSA MoE layer pairs
-/// (more layers outgrow the pool, so decode then reads). The model is deleted at the end. `nemochonk` reads the GGUF that
-/// ORIGAMI_BENCH_GGUF names instead (a real-width model made outside, kept).
+/// (more layers outgrow the pool, so decode then reads). The model is deleted at the end. `nemochonk` and `qwen` read the GGUF
+/// that ORIGAMI_BENCH_GGUF names instead (a real-width model made outside, kept; a split one by its first part). A sparse
+/// stand-in of a real file (its header and full length, zeros for weights) will do: the kernels' time is the real types' and
+/// widths', but every row picks the same experts, so a prompt's expert classes are not a real prompt's.
 func familyPrefillBench(_ arguments: [String]) throws {
-    guard let name = arguments.first, ["glm", "deepseek", "nemochonk"].contains(name) else {
+    guard let name = arguments.first, ["glm", "deepseek", "nemochonk", "qwen"].contains(name) else {
         throw EngineError(
-            "Usage: engine-checks --bench-family-prefill <glm|deepseek> [tokens] [runs] [fine|layer|late|decode|decode-layer][,verify][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
+            "Usage: [ORIGAMI_BENCH_GGUF=<file>] engine-checks --bench-family-prefill <glm|deepseek|nemochonk|qwen> [tokens] [runs] [fine|layer|late|decode|decode-layer][,verify][,gap=ms][,spin][,keepalive|keepalive-short] [GLM KDA+DSA pairs]"
         )
     }
     let tokens = arguments.count > 1 ? Int(arguments[1]) ?? 2_500 : 2_500
@@ -41,7 +43,7 @@ func familyPrefillBench(_ arguments: [String]) throws {
     defer { try? FileManager.default.removeItem(at: folder) }
     let family: ModelFamily = name == "glm" ? .glm : .deepseek
     let path =
-        name == "nemochonk"
+        ["nemochonk", "qwen"].contains(name)
         ? URL(fileURLWithPath: ProcessInfo.processInfo.environment["ORIGAMI_BENCH_GGUF"] ?? "")
         : try realWidthFamilyGGUF(family, in: folder, pairs: arguments.count > 4 ? max(1, Int(arguments[4]) ?? 1) : 1)
     try autoreleasepool {
@@ -112,7 +114,7 @@ func familyPrefillBench(_ arguments: [String]) throws {
         guard let profiling else { return }
         if profiling.hasPrefix("decode") {
             // `decode,gap=17,keepalive`: a 17 ms pause before each layer's experts (as a read leaves; `spin`: spun through), under
-            // the request keep-alive (`keepalive-short` its short poll); counted from NemoChonk's early demand (`late`: off).
+            // the request keep-alive (`keepalive-short` its short poll).
             let options = profiling.split(separator: ",").map(String.init)
             let gap = (options.first { $0.hasPrefix("gap=") }.flatMap { Double($0.dropFirst(4)) } ?? 0) / 1000
             let spun = options.contains("spin")
@@ -133,7 +135,6 @@ func familyPrefillBench(_ arguments: [String]) throws {
                     }
                 }
             }
-            if options.contains("late") { FamilyRunner.demandsEarly = false }
             let policy = options.compactMap {
                 ["keepalive": RequestGPUKeepAlive.Policy.original, "keepalive-short": .shortRegisterAttention][$0]
             }.first
@@ -198,22 +199,34 @@ func familyPrefillBench(_ arguments: [String]) throws {
 /// `decode` / `decode-layer` in place of a profile: after the prompt, `tokens` decode tokens (one row each, every
 /// expert resident in the bench's pool) with the engine's counters per token, then one profiled pass by class (by layer
 /// with `decode-layer`). Wall less GPU busy is the GPU's idle time a token. With `verify` (NemoChonk) instead of that
-/// pass: a speculative verify step of k rows (k = 2, 3, 4, 8) against k one-row steps, interleaved five times (medians),
+/// pass: a speculative verify step of k rows (k = 2, 3, 4, 8) against k one-row steps, interleaved six times, every other time in reverse (medians),
 /// with the multi-row kernels, with mul_mv a row (`GGMLMatrixKernels.multiRows` off) and through the prompt path
 /// (`forward` of k rows), then one profiled verify step of 4 rows by class.
 private func familyDecodeBench(
     model: FamilyModel, runner: FamilyRunner, device: MTLDevice, tokens: Int, byLayer: Bool, verify: Bool = false
 ) throws {
     var rng = SyntheticBenchRNG(state: 0xBE7C_0003)
-    // A few tokens only, so their experts stay resident after the warm-up (a fully resident decode).
-    func token() -> Int { Int(rng.next() % 3) }
-    for _ in 0..<12 { _ = try model.forward([token()]) }
+    // A few tokens only, so their experts stay resident after the warm-up (a fully resident decode); with paced reads
+    // more, whose experts a small pool cannot hold.
+    let paced = FamilyExperts.benchDriveRates != nil
+    func token() -> Int { Int(rng.next() % (paced ? 64 : 3)) }
+    for _ in 0..<(paced ? 100 : 12) { _ = try model.forward([token()]) }
+    let before = runner.experts.counters
     var t0 = runner.timing
     var walls: [Double] = []
     var gpu: [Double] = []
     var wait: [Double] = []
     var reads: [Double] = []
     var commits: [Int] = []
+    // Where macOS ran the process: on the efficiency cores every host step takes about three times as long.
+    func cpu() -> (all: UInt64, performance: UInt64) {
+        var info = rusage_info_v6()
+        _ = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0) }
+        }
+        return (info.ri_user_time + info.ri_system_time, info.ri_user_ptime + info.ri_system_ptime)
+    }
+    let cpuBefore = cpu()
     for _ in 0..<tokens {
         let started = Date()
         _ = try model.forward([token()])
@@ -225,12 +238,34 @@ private func familyDecodeBench(
         commits.append(t.commits - t0.commits)
         t0 = t
     }
+    let cpuAfter = cpu()
+    let (cpuAll, cpuPerformance) = (cpuAfter.all - cpuBefore.all, cpuAfter.performance - cpuBefore.performance)
     func med(_ x: [Double]) -> Double { x.sorted()[x.count / 2] * 1000 }
     print(
         String(
             format:
                 "decode (median of %d tokens): wall %.2f ms, gpu busy %.2f ms, idle %.2f ms, gpu wait %.2f ms, read wait %.2f ms, buffers %d",
             tokens, med(walls), med(gpu), med(zip(walls, gpu).map { $0 - $1 }), med(wait), med(reads), commits.sorted()[tokens / 2]))
+    // With `pool=` too small for the experts (and `rate=`): what a token reads, and how much of it was guessed in time.
+    let after = runner.experts.counters
+    if after.misses > before.misses || after.prefetches > before.prefetches {
+        let (now, then) = (after.guessDrives, before.guessDrives)
+        func each(_ x: Int) -> String { String(format: "%.2f", Double(x) / Double(tokens)) }
+        print(
+            String(
+                format: "mean of a token: wall %.2f ms, gpu busy %.2f ms, gpu wait %.2f ms, read wait %.2f ms; ",
+                1000 * walls.reduce(0, +) / Double(tokens), 1000 * gpu.reduce(0, +) / Double(tokens),
+                1000 * wait.reduce(0, +) / Double(tokens), 1000 * reads.reduce(0, +) / Double(tokens))
+                + "misses \(each(after.misses - before.misses)), guessed reads \(each(after.prefetches - before.prefetches)) "
+                + "(used \(each(after.prefetchUsed - before.prefetchUsed)), late \(each(after.prefetchLate - before.prefetchLate))), "
+                + "refused by the deadline \(each(after.guessRejectedDeadline - before.guessRejectedDeadline)); router to issue "
+                + String(
+                    format: "%.2f ms",
+                    1000 * zip(now, then).reduce(0) { $0 + $1.0.issueSeconds - $1.1.issueSeconds }
+                        / Double(max(1, zip(now, then).reduce(0) { $0 + $1.0.issues - $1.1.issues }))))
+    }
+    print(String(format: "decode CPU time on the performance cores: %.0f%%", 100 * Double(cpuPerformance) / Double(max(1, cpuAll))))
+    print("decode walls, ms: " + walls.map { String(format: "%.0f", $0 * 1000) }.joined(separator: " "))
     var profiledLabel = "decode"
     var profiledRows = 1
     var profiledStep = { _ = try model.forward([token()]) }
@@ -243,7 +278,7 @@ private func familyDecodeBench(
         }
         func block(_ k: Int) throws {
             _ = try nemo.verify((0..<k).map { _ in token() })
-            try nemo.keepVerified(k)
+            try autoreleasepool { try nemo.keepVerified(k) }  // as `FamilySpeculation.settle`: no old working buffer stays
         }
         print(
             "verify\tk\tplain ms/token (wall, gpu)\tverify ms (wall, gpu)\tverify / one step (wall, gpu)\tmul_mv a row / one step\tprompt path / one step"
@@ -253,13 +288,19 @@ private func familyDecodeBench(
             var multi: [(wall: Double, gpu: Double)] = []
             var single: [(wall: Double, gpu: Double)] = []
             var prompt: [(wall: Double, gpu: Double)] = []
-            for _ in 0..<5 {
-                plain.append(try measure { for _ in 0..<k { _ = try model.forward([token()]) } })
-                multi.append(try measure { try block(k) })
-                GGMLMatrixKernels.multiRows = false
-                defer { GGMLMatrixKernels.multiRows = true }
-                single.append(try measure { try block(k) })
-                prompt.append(try measure { _ = try model.forward((0..<k).map { _ in token() }) })
+            for i in 0..<6 {  // the order turns each time: none is always first
+                var turns = [
+                    { plain.append(try measure { for _ in 0..<k { _ = try model.forward([token()]) } }) },
+                    { multi.append(try measure { try block(k) }) },
+                    {
+                        GGMLMatrixKernels.multiRows = false
+                        defer { GGMLMatrixKernels.multiRows = true }
+                        single.append(try measure { try block(k) })
+                    },
+                    { prompt.append(try measure { _ = try model.forward((0..<k).map { _ in token() }) }) },
+                ]
+                if i % 2 == 1 { turns.reverse() }
+                for turn in turns { try turn() }
                 runner.beginDecode()
             }
             let step = (med(plain.map(\.wall)) / Double(k), med(plain.map(\.gpu)) / Double(k))

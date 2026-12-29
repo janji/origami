@@ -570,13 +570,15 @@ enum DashboardScript {
           const startsAt = measuredKind && a.applied === true && !!sugg && sugg + 3e8 <= may;
           const inForce = measuredKind && a.applied === true && !!sugg && (near(sugg) || startsAt);
           const yours = saved.memory_limit ? /^\d/.test(saved.memory_limit.value || "") : explicit && !inForce;
-          // As `SlowedBy.memoryShort`: a budget a little under the limit is this Mac's normal state, not a warning.
-          const lower = m.temporarily_reduced && m.budget_bytes < 0.85 * (m.target_bytes || may);
-          // Under the limit all the same: after a cut, or resting at the level this Mac kept lately (`MemoryHistory.kept`).
-          const keeps = !lower && (m.temporarily_reduced || (m.recovery_target_bytes || 0) + 2.5e8 < (m.target_bytes || 0));
+          // `SlowedBy.reduced`, as the status says it: a budget lower because other apps hold the rest is no warning.
+          const lower = !!m.temporarily_reduced;
+          // Under the limit all the same: other apps hold the rest, or it rests at the level this Mac kept lately (`MemoryHistory.kept`).
+          const keeps = !lower && (m.budget_bytes || may) + 2.5e8 < (m.target_bytes || 0);
+          // What it may use now, and the limit as a second figure where that is less.
+          const back = m.recovery_target_bytes || 0, less = back > 0 && back + 2.5e8 < (m.target_bytes || 0), now = less ? back : may;
           const w = { mark: "ok", lines: [], use: 0, measure: "" };
-          w.title = lower ? "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b>. It may use up to " + gb(may) + " but holds itself to " + gb(m.budget_bytes) + " for now."
-            : "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b> of the " + gb(may) + " it may use.";
+          w.title = lower ? "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b>. It may use up to " + gb(now) + (less ? " now" : "") + " but holds itself to " + gb(m.budget_bytes) + " for now."
+            : "Origami uses <b>" + gb(m.footprint_bytes || 0) + "</b> of the " + gb(now) + (less ? " it may use now. Its limit is " + gb(may) + "." : " it may use.");
           w.who = testing ? "A memory search is running. Origami reloads the model at a few limits to find the most memory this Mac keeps, so these figures change until it ends."
             : startsAt ? "Automatic starts at the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + ", the most this Mac kept for Origami then. Origami uses more by itself while memory stays free."
             : inForce ? "Automatic uses the " + gb(sugg) + " Origami measured on " + onDay(a.measured) + ". It is the most memory this Mac kept for Origami without macOS taking any back."
@@ -1203,7 +1205,7 @@ enum DashboardScript {
             '<table><thead><tr><th>Name</th><th class="r">Tokens</th><th class="wide">Last used</th><th></th></tr></thead><tbody>' +
             entries.map((e) => "<tr><td>" + (e.name ? esc(e.name) : '<span class="muted">unnamed</span>') + (e.pinned ? ' <span class="tag kept">kept</span>' : "") +
               '<span class="sub">' + (e.kind === "system" ? "system prompt" : "prompt or conversation") + '</span></td><td class="r">' + fmt.format(e.tokens) +
-              '</td><td class="wide">' + ago(e.last_used) + '</td><td class="r">' + (e.id ? '<button type="button" data-open="' + esc(e.id) + '" aria-label="' +
+              '</td><td class="wide">' + ago(e.last_used) + (e.restores ? '<span class="sub">restored ' + fmt.format(e.restores) + "×</span>" : "") + '</td><td class="r">' + (e.id ? '<button type="button" data-open="' + esc(e.id) + '" aria-label="' +
               esc("Open " + (e.name || "unnamed") + ", " + fmt.format(e.tokens) + " tokens") + '">Open</button>' : "") + "</td></tr>").join("") + "</tbody></table>";
           gate();
         }
@@ -1694,8 +1696,9 @@ enum DashboardScript {
           const p = slowParts(r), t = +r.seconds || 0;
           if (!(t > 0)) return "nothing unusual";
           const short = (+r.memory_budget_deficit_gb_seconds || 0) / t;
-          if (short >= 1) return "slower than usual: macOS took back about " + short.toFixed(1) + " GB of Origami's memory during this reply, so more of the model had to be read from the drive";
-          const reread = p.lost >= 1000 && p.fresh > 0 ? p.read * Math.min(1, p.lost / p.fresh) : 0, wait = p.waits[0], enough = (cost) => cost >= 2 && cost >= 0.2 * t;
+          const wait = p.waits[0], enough = (cost) => cost >= 2 && cost >= 0.2 * t;
+          if (short >= 1 && enough(wait ? wait[1] : 0)) return "slower than usual: macOS took back about " + short.toFixed(1) + " GB of Origami's memory during this reply, so more of the model had to be read from the drive";
+          const reread = p.lost >= 1000 && p.fresh > 0 ? p.read * Math.min(1, p.lost / p.fresh) : 0;
           if (enough(reread) && reread >= (wait ? wait[1] : 0)) return "slower than usual: " + fmt.format(p.lost) + " tokens of the prompt had to be read again" + (p.why ? " because " + restoreWhy(p.why) : "");
           if (wait && enough(wait[1])) {
             const backlog = (((s || {}).experts_from || {}).sources || []).filter((x) => x.role === "hot").reduce((n, x) => n + (x.backlog_records || 0), 0);
@@ -2465,7 +2468,7 @@ enum DashboardScript {
           pvEntry = Object.assign(pvEntry || {}, e);
           $("pv-title").textContent = e.name || "Unnamed";
           $("pv-meta").textContent = [e.kind === "system" ? "System prompt" : "Prompt or conversation", fmt.format(e.tokens) + " tokens", disk(e.bytes) + " on disk",
-            "used " + ago(e.last_used), e.pinned ? "kept" : "", pvEntry.system_whole === false ? "the start of a longer system prompt" : ""].filter(Boolean).join(" · ");
+            "used " + ago(e.last_used), e.restores ? "restored " + fmt.format(e.restores) + "×" : "", e.pinned ? "kept" : "", pvEntry.system_whole === false ? "the start of a longer system prompt" : ""].filter(Boolean).join(" · ");
           if (pvEntry.text != null && !pvEditing) $("pv-text").textContent = pvEntry.text;
           $("pv-name").value = e.name || "";
           $("pv-keep").setAttribute("aria-pressed", String(!!e.pinned));

@@ -41,6 +41,9 @@ package struct MemoryGovernorPolicy: Sendable {
         package let target: UInt64
         package let reason: Reason
         package let freshSwap: UInt64
+        package init(target: UInt64, reason: Reason, freshSwap: UInt64) {
+            (self.target, self.reason, self.freshSwap) = (target, reason, freshSwap)
+        }
     }
     private let mode: MemoryBudgetMode
     private let cap, hardCeiling, floor, minimum: UInt64
@@ -81,6 +84,10 @@ package struct MemoryGovernorPolicy: Sendable {
     /// hundreds of MB from second to second, and macOS seldom warns there (under 1% of samples over eight days of use).
     package static let dip: UInt64 = gb
     package static let brakeRegret: TimeInterval = 120, brakeSeconds: TimeInterval = 300, brakeCalm: TimeInterval = 3_600
+    /// A load that began under the level this Mac kept (`regrows`) goes back to it after two calm checks (they come every
+    /// 2 s), as long as nothing was cut or grown yet and for this long after the first check.
+    package static let startQuiet: TimeInterval = 1.5, startSpan: TimeInterval = 30
+    private var regrows: UInt64?, regrowsUntil: TimeInterval?
     private var elevatedSince: TimeInterval?, lowSince: TimeInterval?
     /// The most room seen since free memory went low, and the least since it was calm: neither a cut nor a growth goes by
     /// one second's figure.
@@ -95,13 +102,16 @@ package struct MemoryGovernorPolicy: Sendable {
 
     /// `start`: a level under the cap the budget begins at (a measured limit under the automatic ceiling). It is held
     /// like the level a cut left: the budget passes it only after 40 s quiet with free memory to spare.
+    /// `regrows`: automatic mode, the level this Mac kept lately: a load that found little free memory goes back to it at
+    /// once when memory is free (`startQuiet`).
     package init(
         mode: MemoryBudgetMode, cap: UInt64, floor: UInt64, minimum: UInt64, swapouts: UInt64, hardCeiling: UInt64? = nil,
-        start: UInt64? = nil
+        start: UInt64? = nil, regrows: UInt64? = nil
     ) {
         let targetCap = min(cap, hardCeiling ?? cap)
         held = start.flatMap { $0 < targetCap ? $0 : nil }
         self.mode = mode
+        self.regrows = regrows
         self.cap = targetCap
         self.hardCeiling = hardCeiling ?? cap
         self.floor = floor
@@ -124,11 +134,17 @@ package struct MemoryGovernorPolicy: Sendable {
     package static func fit(reserved: UInt64, available: UInt64, floor: UInt64, slack: UInt64 = 0) -> UInt64 {
         subtract(add(reserved, available), add(floor, slack))
     }
+    /// What automatic mode grows to with `room` (`fit` less `growthSlack`) now: `usable` itself unless the room is half a GB
+    /// above it or reaches the cap, so that harmless changes in what is free do not resize the caches.
+    package static func reachable(room: UInt64, usable: UInt64, cap: UInt64) -> UInt64 {
+        let grown = min(cap, room)
+        return grown > usable && (grown - usable > gb / 2 || grown == cap) ? grown : usable
+    }
 
     package mutating func step(
         now: TimeInterval, available: UInt64, reserved: UInt64, usable: UInt64,
         swapouts: UInt64, pressure: MemoryPressureLevel, footprint: UInt64 = 0,
-        kept: UInt64? = nil, regain: UInt64? = nil
+        kept: UInt64? = nil, regain: UInt64? = nil, growable: UInt64? = nil
     ) -> Decision? {
         // A reset or unavailable counter must not underflow into a fictitious swap burst.
         if swapouts < sampledSwapouts {
@@ -171,8 +187,9 @@ package struct MemoryGovernorPolicy: Sendable {
         // a retry may allocate nothing, so this is not causal attribution of pressure.
         // Back off temporarily, never lower the user's immutable target. Count one
         // reversal per growth, not each callback from the same pressure episode.
+        // Automatic mode has its own answer, the brake, and needs `lastGrowth` for it.
         if swapRelief || pressure.isElevated || overrun > 0 || lowAvailable,
-            let grew = lastGrowth, now - grew <= 2 * Self.recoveryInterval
+            mode == .explicit, let grew = lastGrowth, now - grew <= 2 * Self.recoveryInterval
         {
             recoveryBackoff = min(2, recoveryBackoff + 1)
             lastGrowth = nil
@@ -199,7 +216,8 @@ package struct MemoryGovernorPolicy: Sendable {
         if mode == .automatic {
             return automatic(
                 now: now, available: available, reserved: reserved, usable: usable, swapouts: swapouts,
-                swapped: swapRelief ? fresh : 0, pressure: pressure, overrun: overrun, distressed: distressed)
+                swapped: swapRelief ? fresh : 0, pressure: pressure, overrun: overrun, distressed: distressed,
+                growable: growable ?? available)
         }
         var target = usable
         var reason = Reason.available
@@ -253,6 +271,7 @@ package struct MemoryGovernorPolicy: Sendable {
             return Decision(target: target, reason: reason, freshSwap: fresh)
         }
         guard !distressed else { return nil }
+        let available = growable ?? available
 
         let stable = stableSince ?? now
         stableSince = stable
@@ -310,7 +329,8 @@ package struct MemoryGovernorPolicy: Sendable {
     ///
     /// Down: to that when free memory stays more than `dip` under the floor for `warningPatience` (at once under half the
     /// floor), or when macOS warns or swaps; so a cut is as large as what the others took. When macOS asks although the floor is free, the count misses something: after `warningPatience` (at once
-    /// when critical, or for a second swap within `swapWindow` of a cut) it costs 1 GB (3 when critical) of what is held.
+    /// when critical) it costs 1 GB (3 when critical) of what is held. A second swap within `swapWindow` of a cut costs what
+    /// was swapped and 1 GB of the budget: counted from what is held, a load whose caches are still empty lost all of it.
     /// No such cut follows another before that one has left the caches (`releaseWait` at most): slabs go at a reply's
     /// next step, and cutting again meanwhile takes twice what was asked.
     ///
@@ -322,9 +342,10 @@ package struct MemoryGovernorPolicy: Sendable {
     /// starting at a level learned from two weeks and growing by at most 1 GB an hour after a cut held 13.6.
     private mutating func automatic(
         now: TimeInterval, available: UInt64, reserved: UInt64, usable: UInt64, swapouts: UInt64, swapped: UInt64,
-        pressure: MemoryPressureLevel, overrun: UInt64, distressed: Bool
+        pressure: MemoryPressureLevel, overrun: UInt64, distressed: Bool, growable: UInt64
     ) -> Decision? {
         elevatedSince = pressure.isElevated ? elevatedSince ?? now : nil
+        regrowsUntil = regrowsUntil ?? now + Self.startSpan
         let critical = pressure == .critical
         let left = Self.fit(reserved: reserved, available: available, floor: floor)
         var target = usable
@@ -341,11 +362,12 @@ package struct MemoryGovernorPolicy: Sendable {
         if pressure.isElevated || swapped > 0 {
             reason = swapped > 0 ? .swap : critical ? .critical : .warning
             target = min(target, Self.subtract(left, swapped))
-            let asks =
-                critical || (swapped > 0 && now - lastShrink <= Self.swapWindow)
-                || elevatedSince.map { now - $0 >= Self.warningPatience } == true
+            let asks = critical || elevatedSince.map { now - $0 >= Self.warningPatience } == true
             let releasing = reserved > usable && now - lastShrink < Self.releaseWait
             if asks, !releasing { target = min(target, Self.subtract(reserved, critical ? 3 * Self.gb : Self.gb)) }
+            if swapped > 0, now - lastShrink <= Self.swapWindow, !releasing {
+                target = min(target, Self.subtract(usable, Self.add(swapped, Self.gb)))
+            }
         }
         if overrun > 0 {
             let footprintTarget = Self.subtract(reserved, Self.add(overrun, Self.gb / 4))
@@ -373,23 +395,34 @@ package struct MemoryGovernorPolicy: Sendable {
             settleUntil = now + interval
             optionalReadsPaused = true
             quietSince = nil
+            regrows = nil
             return Decision(target: target, reason: reason, freshSwap: swapped)
         }
         guard !distressed else { return nil }
         if let held = brake, now >= held.until { brake = nil }
         if brake == nil, now - lastShrink >= Self.brakeCalm { brakes = 0 }
-        let grown = min(
-            cap, brake?.level ?? cap, Self.fit(reserved: reserved, available: available, floor: floor, slack: Self.growthSlack))
-        // Half a GB or more, so that harmless changes in what is free do not resize the caches.
-        guard grown > usable, grown - usable > Self.gb / 2 || grown == cap else {
+        let grown = Self.reachable(
+            room: Self.fit(reserved: reserved, available: growable, floor: floor, slack: Self.growthSlack), usable: usable,
+            cap: min(cap, brake?.level ?? cap))
+        guard grown > usable else {
             quietSince = nil
             return nil
         }
         calmFit = quietSince == nil ? grown : min(calmFit, grown)
         let since = quietSince ?? now
         quietSince = since
+        if let level = regrows, now <= regrowsUntil ?? now, now - since >= Self.startQuiet {
+            regrows = nil
+            // Not a growth the brake counts: it only makes up for a load that began at a bad moment.
+            let target = min(calmFit, level)
+            if target > usable, target - usable > Self.gb / 2 {
+                quietSince = nil
+                return Decision(target: target, reason: .recovery, freshSwap: 0)
+            }
+        }
         guard now - since >= Self.automaticQuiet else { return nil }
         quietSince = nil
+        regrows = nil
         lastGrowth = now
         return Decision(target: calmFit, reason: .recovery, freshSwap: 0)
     }

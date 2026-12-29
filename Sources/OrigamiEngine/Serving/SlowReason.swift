@@ -3,9 +3,9 @@ import Foundation
 /// Why a finished request (a `/v1/status` `requests.recent` row) was slower than usual, in one line of plain words picked
 /// by fixed rules: what happened and what it cost. `origami status` prints it, and the dashboard's Now tab (`slowReason`
 /// in its script) applies the same rules (both checked against `Tests/Fixtures/status/slow-reasons.json`). Rules, first
-/// that holds: memory held at least 1 GB under its limit on average over the request; else the larger of a prompt read
-/// again (at least 1,000 tokens a saved prompt should have given) and the longest wait on one drive's reads, when it took
-/// at least 2 s and a fifth of the request; else nothing unusual. The "Slowed by" box uses the same words for its causes.
+/// that holds: memory cut by at least 1 GB on average over the request, when the reply also waited on a drive; else the
+/// larger of a prompt read again (at least 1,000 tokens a saved prompt should have given) and the longest wait on one
+/// drive's reads, when it took at least 2 s and a fifth of the request (as the wait above must); else nothing unusual. The "Slowed by" box uses the same words for its causes.
 public enum SlowReason {
     /// A restore's `reason` (`PromptCache.explainRestore`) as a clause about the prompt ("it"), read after "because".
     static let restoreWhy = [
@@ -89,13 +89,13 @@ public enum SlowReason {
         let seconds = (r["seconds"] as? NSNumber)?.doubleValue ?? 0
         guard seconds > 0 else { return "nothing unusual" }
         let short = ((r["memory_budget_deficit_gb_seconds"] as? NSNumber)?.doubleValue ?? 0) / seconds
-        if short >= 1 {
+        let wait = p.waits.first
+        let enough = { (cost: Double) in cost >= 2 && cost >= 0.2 * seconds }
+        if short >= 1, enough(wait?.seconds ?? 0) {
             return "slower than usual: macOS took back about \(String(format: "%.1f", short)) GB of Origami's memory during this reply,"
                 + " so more of the model had to be read from the drive"
         }
         let reread = p.lost >= 1000 && p.fresh > 0 ? p.read * min(1, Double(p.lost) / Double(p.fresh)) : 0
-        let wait = p.waits.first
-        let enough = { (cost: Double) in cost >= 2 && cost >= 0.2 * seconds }
         if enough(reread), reread >= wait?.seconds ?? 0 {
             return "slower than usual: \(grouped(p.lost)) tokens of the prompt had to be read again"
                 + (p.why.map { " because " + why($0) } ?? "")

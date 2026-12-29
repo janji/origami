@@ -85,9 +85,26 @@ enum SavedPrompts {
         guard let marker = FamilySetup.epoch(folder) else { return "made by an earlier Origami build" }
         return "made by another Origami build" + ((marker["version"] as? String).map { " (version \($0))" } ?? "")
     }
+    /// Whether another arithmetic's folder may still be kept: it has a canary, and this build has not loaded its model with
+    /// saves yet (that load runs the canary and adopts it, or starts a folder of its own: `PromptCanary.adopt`).
+    private static func awaitsCanary(_ folder: URL) -> Bool {
+        func model(_ folder: URL) -> [String]? {
+            guard let fields = FamilySetup.epoch(folder), let key = fields["family_key"] as? String else { return nil }
+            return [key, "\((fields["context"] as? Int).map { PromptCache.regularEntries(context: $0) } ?? 0)"]
+        }
+        guard let marker = PromptCanary.marker(folder), marker.canary != nil, marker.refused == nil,
+            !PromptCanary.arithmetics.contains(marker.arithmetic), let mine = model(folder)
+        else { return false }
+        let beside =
+            (try? FileManager.default.contentsOfDirectory(at: folder.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+        return !beside.contains {
+            model($0) == mine && PromptCanary.marker($0).map { PromptCanary.arithmetics.contains($0.arithmetic) } == true
+        }
+    }
     /// The state of a folder no server holds and no other model owns.
     static func readable(_ folder: URL) -> State {
-        whyUnreadable(folder).map(State.unusable) ?? PromptCanary.notCheckedYet(folder).map(State.unchecked) ?? .usable
+        if awaitsCanary(folder) { return .unchecked("not checked yet: this build's next load of the model runs the canary first") }
+        return whyUnreadable(folder).map(State.unusable) ?? PromptCanary.notCheckedYet(folder).map(State.unchecked) ?? .usable
     }
 
     static func builds(_ root: URL, owners: Owners) -> [Build] {

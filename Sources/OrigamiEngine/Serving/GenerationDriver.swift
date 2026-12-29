@@ -9,8 +9,28 @@ public enum GenerationDriver {
     /// combining mark or a variation selector (or "\n" after "\r") extends the character sent last. Nil when `sent` is no
     /// longer a prefix.
     package static func streamDelta(_ text: String, after sent: String) -> String? {
-        guard text.unicodeScalars.starts(with: sent.unicodeScalars) else { return nil }
-        return String(Substring(text.unicodeScalars.dropFirst(sent.unicodeScalars.count)))
+        // By bytes, which is the same: `sent` ends on a scalar.
+        guard text.utf8.starts(with: sent.utf8) else { return nil }
+        return String(Substring(text.utf8.dropFirst(sent.utf8.count)))
+    }
+}
+
+/// One token's text sent on its own thread while the model reads the token. The caller waits before the next token, so
+/// sends never overlap and nothing is pending when a reply ends.
+package final class SendAhead: @unchecked Sendable {
+    private static let queue = DispatchQueue(label: "origami.send", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let done = DispatchSemaphore(value: 0)
+    private var result: Result<Bool, Error> = .success(true)
+    package init(_ send: @escaping @Sendable () throws -> Bool) {
+        Self.queue.async { [self] in
+            result = Result { try send() }
+            done.signal()
+        }
+    }
+    /// What the send returned or threw. Called once.
+    package func wait() throws -> Bool {
+        done.wait()
+        return try result.get()
     }
 }
 

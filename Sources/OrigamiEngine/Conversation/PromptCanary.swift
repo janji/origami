@@ -107,6 +107,53 @@ public enum PromptCanary {
         return writtenAs(folder) ?? (epoch, model)
     }
 
+    /// Keeps the saves of a build of another arithmetic digest that this build computes bit for bit. When `folder` (this
+    /// build's key) does not exist, a folder beside it is a candidate when it holds saves and a canary, no server holds it,
+    /// and its name is the key of the same settings under the digest its marker records: `settings` gives them, in each
+    /// form the key has had, from the marker's fields. `probe` runs once if there is one; only a folder whose canary it
+    /// reproduces is adopted (the last used first), listing this build. Any other, and one without a canary, stays as it
+    /// is, unread. Returns the epoch this run reads and writes the folder's saves under, as `adopt` above.
+    package static func adopt(
+        _ folder: URL, epoch: String, arithmetic: String, build: String = build, settings: ([String: Any]) -> [String],
+        log: (String) -> Void, probe: () throws -> String
+    ) -> String {
+        func take(_ from: [(epoch: String, model: String)]) -> String {
+            adopt(folder, epoch: epoch, model: "", arithmetic: arithmetic, from: from).epoch
+        }
+        guard !FileManager.default.fileExists(atPath: folder.path) else { return take([]) }
+        let beside =
+            (try? FileManager.default.contentsOfDirectory(at: folder.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? []
+        let earlier = beside.compactMap { url -> (epoch: String, canary: String, used: Date)? in
+            guard let marker = marker(url), let canary = marker.canary, marker.refused == nil, holdsEntries(url), !PromptCache.inUse(url),
+                let fields = (try? Data(contentsOf: url.appendingPathComponent(file)))
+                    .flatMap({ (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }),
+                let key = settings(fields).map({ self.epoch($0, arithmetic: marker.arithmetic) })
+                    .first(where: { $0.prefix(16) == url.lastPathComponent })
+            else { return nil }
+            let index = url.appendingPathComponent("index.json")
+            let used = (try? index.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            return (key, canary, used ?? .distantPast)
+        }.sorted { $0.used > $1.used }
+        guard !earlier.isEmpty else { return take([]) }
+        log("saved prompts: checking this build against an earlier build's canary (a fixed probe, before any saved prompt is read)")
+        let canary: String
+        do { canary = try probe() } catch {
+            log("saved prompts: the canary probe failed (\(error)); an earlier build's stay as they are")
+            return take([])
+        }
+        for candidate in earlier where candidate.canary == canary {
+            let written = take([(candidate.epoch, "")])
+            // Not renamed (a server took it meanwhile): the next one.
+            guard var marker = marker(folder) else { continue }
+            if !marker.builds.contains(build) { marker.builds.append(build) }
+            _ = write(marker, to: folder)
+            log("saved prompts: kept from an earlier build, whose canary this build reproduced")
+            return written
+        }
+        log("saved prompts: this build computes other bits than the earlier builds that saved them: it starts its own")
+        return take([])
+    }
+
     /// What a build knows of `folder` without running its probe.
     package enum Known: Equatable {
         /// Its canary lists this build.

@@ -543,30 +543,26 @@ package final class GLMModel: FamilyRunner, @unchecked Sendable {
         var batch = 0
         while batch < rows {
             let n = min(64, rows - batch)
-            // The heads-parallel kernels, bitwise the same as the row kernels: eight heads a thread where they divide (they keep
-            // the GPU busy on the few rows of a slice), else one head a thread for a few rows (decode).
-            let eights = heads % 8 == 0
-            let few = n <= 8
-            let variant = eights ? "_heads8" : few ? "_heads" : ""
-            let depth = eights ? heads / 8 : few ? heads : 1
+            let kernel = Self.attendKernels(heads: heads, dim: kvRank, selected: selected, rows: n)
             try sliced(n, perRow: Self.attendWork(heads: heads, selected: selected, dim: kvRank)) { done, m in
                 let t = batch + done
                 let s = Ref(scores, t * heads * selected * 4)
                 let picked = Ref(sel, t * selected * 4)
                 try kernels.dispatch(
-                    encoder, "attend_scores" + variant, [Ref(qabs, t * kvRank * 4), Ref(cache), Ref(cache), picked, s],
+                    encoder, kernel.scores.name, [Ref(qabs, t * kvRank * 4), Ref(cache), Ref(cache), picked, s],
                     ints: [Int32(heads), Int32(kvRank), Int32(selected), Int32(kvRank), Int32(rows * kvRank), 0, 0, Int32.max],
                     floats: [1 / Float(qkDim).squareRoot()],
-                    grid: MTLSize(width: (selected + 63) / 64, height: m, depth: depth), group: MTLSize(width: 64, height: 1, depth: 1))
+                    grid: MTLSize(width: kernel.scores.groups, height: m, depth: kernel.scores.depth),
+                    group: MTLSize(width: kernel.scores.threads, height: 1, depth: 1))
                 try kernels.dispatch(
                     encoder, "softmax_rows", [s, s], ints: [Int32(selected), 0, 1],
                     grid: MTLSize(width: m * heads, height: 1, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
                 try kernels.dispatch(
-                    encoder, "attend_values" + variant, [s, Ref(cache), Ref(cache), picked, Ref(lat, t * kvRank * 4)],
+                    encoder, kernel.values.name, [s, Ref(cache), Ref(cache), picked, Ref(lat, t * kvRank * 4)],
                     ints: [Int32(heads), Int32(kvRank), Int32(selected), 0, 0, Int32(kvRank), Int32(rows * kvRank), Int32.max],
                     floats: [0],
-                    grid: MTLSize(width: ((eights ? kvRank / 4 : kvRank) + 63) / 64, height: m, depth: depth),
-                    group: MTLSize(width: 64, height: 1, depth: 1))
+                    grid: MTLSize(width: kernel.values.groups, height: m, depth: kernel.values.depth),
+                    group: MTLSize(width: kernel.values.threads, height: 1, depth: 1))
             }
             batch += n
         }

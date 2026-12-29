@@ -46,8 +46,9 @@ private func failure(_ operation: () throws -> Void) -> ServingFailure? {
     }
 }
 
-/// J29: `tool_choice` required or named changes only the end of the last user turn: the system prompt, the tools and
-/// every earlier turn are token-identical to `auto`, so a saved prefix stays valid when a client toggles it.
+/// J29: `tool_choice` required, named or none changes only the end of the last user turn: the system prompt, the tools and
+/// every earlier turn are token-identical to `auto`, so a saved prefix stays valid when a client toggles it. In a tool loop
+/// none changes only the end of the last result.
 private func toolChoicePromptPrefixStays() throws {
     let tokenizer = try tinyFamilyTokenizer(
         "{% for t in tools %}[{{ t.function.name }}]{% endfor %}{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}<assistant>"
@@ -68,17 +69,29 @@ private func toolChoicePromptPrefixStays() throws {
             request(["messages": earlier + [["role": "user", "content": ""]], "tools": [tool("weather"), tool("lookup")], "think": false]),
             tokenizer: tokenizer
         ).count - tokenizer.encode("<assistant>").count
-    for choice in ["required", ["type": "function", "function": ["name": "lookup"]]] as [Any] {
+    let sentences: [(choice: Any, sentence: String)] = [
+        ("required", "You must call one of the provided tools."),
+        (["type": "function", "function": ["name": "lookup"]], "You must call the provided tool named lookup."),
+        ("none", "Answer now in words, without calling a tool."),
+    ]
+    for (choice, sentence) in sentences {
         let chosen = try ids(choice)
         let shared = TokenizerStack.commonTokenPrefix(plain, chosen)
         try check(shared >= start && chosen.count > plain.count, "\(choice): shares \(shared) of \(start) tokens before the last user turn")
         let text = try tokenizer.decode(chosen)
         try check(
-            text.hasSuffix(
-                "And Oslo?\n\n"
-                    + (choice is String ? "You must call one of the provided tools." : "You must call the provided tool named lookup.")
-                    + "<assistant>") && text.contains("[weather][lookup]"), "\(choice): \(text)")
+            text.hasSuffix("And Oslo?\n\n" + sentence + "<assistant>") && text.contains("[weather][lookup]"), "\(choice): \(text)")
     }
+    let call: [String: Any] = ["id": "c1", "type": "function", "function": ["name": "weather", "arguments": "{}"]]
+    let loop = try ServingPrompt.encode(
+        request([
+            "messages": messages + [
+                ["role": "assistant", "content": "", "tool_calls": [call]], ["role": "tool", "tool_call_id": "c1", "content": "Rain."],
+            ], "tools": [tool("weather")], "tool_choice": "none", "think": false,
+        ]), tokenizer: tokenizer)
+    let looped = try tokenizer.decode(loop)
+    try check(
+        looped.hasSuffix("<user>And Oslo?<assistant><tool>Rain.\n\n\(sentences[2].sentence)<assistant>"), "none in a tool loop: \(looped)")
     // No user turn at all: the instruction is a user turn of its own at the end.
     let only = try ServingPrompt.encode(
         request(["messages": [["role": "system", "content": "S"]], "tools": [tool("weather")], "tool_choice": "required"]),

@@ -73,16 +73,18 @@ package final class HotCopyKeeper: @unchecked Sendable {
     /// when there is none; rebuild it once the size is lowered below it (by 10% and 1 GB, or with under 80% of its
     /// records still chosen); else top up (the chosen records it lacks, up to `budget`) once they come to `topUpBytes`
     /// or `force` asks. Nothing without counts. A copy at its size whose records are no longer chosen follows usage by
-    /// swaps in place (`swaps`), not by a rebuild.
-    package static func plan(held: [Int], heldBytes: UInt64, chosen: [Int], budget: UInt64, force: Bool = false, size: (Int) -> UInt64)
-        -> Plan
-    {
+    /// swaps in place (`swaps`), not by a rebuild. Nor is a copy that `lent` space (its empty slots' bytes, while the drive
+    /// lacks room for them): the room it lacks is not a lowered size, and it serves as it is while its slots fill again.
+    package static func plan(
+        held: [Int], heldBytes: UInt64, lent: UInt64 = 0, chosen: [Int], budget: UInt64, force: Bool = false, size: (Int) -> UInt64
+    ) -> Plan {
         guard !chosen.isEmpty else { return .none }
         guard !held.isEmpty else { return .build(chosen) }
         let have = Set(held)
+        let records = heldBytes - min(lent, heldBytes)
         // Above its size, a copy whose records are under 80% chosen is rebuilt smaller (as before swaps existed).
-        if heldBytes > budget, have.intersection(chosen).count * 5 < held.count * 4 { return .rebuild(chosen) }
-        if heldBytes > budget && heldBytes - budget >= max(1_000_000_000, heldBytes / 10) { return .rebuild(chosen) }
+        if records > budget, have.intersection(chosen).count * 5 < held.count * 4 { return .rebuild(chosen) }
+        if records > budget && records - budget >= max(1_000_000_000, records / 10) { return .rebuild(chosen) }
         let add = topUp(have: have, heldBytes: heldBytes, chosen: chosen, budget: budget, size: size)
         return !add.keys.isEmpty && (force || add.bytes >= topUpBytes) ? .topUp(add.keys) : .none
     }
@@ -100,10 +102,11 @@ package final class HotCopyKeeper: @unchecked Sendable {
     /// lacks (in `chosen` order, less `skip`, the ones a top-up adds) takes the slot of the same size holding the least
     /// used record not chosen (an empty slot first), when it is `clearlyMore` used; at most `limit` bytes of records
     /// replaced (the hourly allowance: re-ranking). Empty slots take at most `fillable` bytes (the drive's room above
-    /// `keepFree`: a slot given back fills again once space has returned) and no allowance: refilling is growth.
+    /// `keepFree`: a slot given back fills again once space has returned) and no allowance: refilling is growth. Nor do
+    /// `free` records, which are written from memory and cost the model's drive no read.
     package static func swaps(
         slots: [(key: Int, bytes: UInt64)], chosen: [Int], skip: Set<Int> = [], counts: (uses: [Int: Int], misses: [Int: Int]),
-        size: (Int) -> UInt64, limit: UInt64, redundant: Set<Int> = [], fillable: UInt64 = .max
+        size: (Int) -> UInt64, limit: UInt64, redundant: Set<Int> = [], fillable: UInt64 = .max, free: Set<Int> = []
     ) -> [(slot: Int, key: Int)] {
         let want = Set(chosen)
         let held = Set(slots.map(\.key))
@@ -129,10 +132,11 @@ package final class HotCopyKeeper: @unchecked Sendable {
             let bytes = size(key)
             guard let slot = victims[bytes]?.last else { continue }
             let victim = slots[slot].key
-            guard victim < 0 || (total + bytes <= limit && clearlyMore(count(key), than: count(victim))) else { continue }
+            let paid = victim >= 0 && !free.contains(key)
+            guard !paid || total + bytes <= limit, victim < 0 || clearlyMore(count(key), than: count(victim)) else { continue }
             victims[bytes]!.removeLast()
             out.append((slot, key))
-            if victim >= 0 { total += bytes }
+            if paid { total += bytes }
         }
         return out
     }
@@ -432,12 +436,14 @@ package final class HotCopyKeeper: @unchecked Sendable {
             if due == 0 { dueSince = nil } else if dueSince == nil { dueSince = Date() }
             return dueSince.map { Date().timeIntervalSince($0) >= Self.topUpWait } ?? false
         }
+        let empty = current.map { UInt64($0.bytes) - $0.heldBytes } ?? 0
         let plan =
             current != nil && !here
             ? (chosen.isEmpty ? .none : .build(chosen))
             : Self.plan(
-                held: current?.keys ?? [], heldBytes: UInt64(current?.bytes ?? 0), chosen: chosen, budget: budget,
-                force: force || waited, size: size)
+                held: current?.keys ?? [], heldBytes: UInt64(current?.bytes ?? 0),
+                lent: empty > HotCopyRefreshPlan.room(free: free, reserve: Self.keepFree(folder)) ? empty : 0, chosen: chosen,
+                budget: budget, force: force || waited, size: size)
         lock.withLock { topUpDue = plan == .none ? due : 0 }
         let keys: [Int]
         let onto: HotCopy?
@@ -446,7 +452,7 @@ package final class HotCopyKeeper: @unchecked Sendable {
             if let current, here {
                 let skip = Set(
                     Self.topUp(have: Set(current.keys), heldBytes: UInt64(current.bytes), chosen: chosen, budget: budget, size: size).keys)
-                follow(current, chosen: chosen, skip: skip, counts: counts, size: size)
+                follow(current, chosen: chosen, budget: budget, skip: skip, counts: counts, size: size)
             }
             set(current == nil ? "learning" : "ready", following)
             return
@@ -593,7 +599,8 @@ package final class HotCopyKeeper: @unchecked Sendable {
     /// One batch of swaps in `copy` (attached, at its folder), a record at a time while no request runs: it ends at a
     /// request (after the record in progress), at the hourly read bound, or when no swap is clearly worth it.
     private func follow(
-        _ copy: HotCopy, chosen: [Int], skip: Set<Int>, counts: (uses: [Int: Int], misses: [Int: Int]), size: (Int) -> UInt64
+        _ copy: HotCopy, chosen: [Int], budget: UInt64, skip: Set<Int>, counts: (uses: [Int: Int], misses: [Int: Int]),
+        size: (Int) -> UInt64
     ) {
         let now = Date()
         let allowance = lock.withLock { () -> UInt64? in
@@ -610,21 +617,23 @@ package final class HotCopyKeeper: @unchecked Sendable {
         guard let allowance else { return }
         let slots = copy.slots
         let duplicates = redundant()
-        func fillable() -> UInt64 {
+        // Empty slots refill into the drive's room and what idle models' copies on it may give (`grow`), within the size.
+        func fillable(_ spare: UInt64 = 0) -> UInt64 {
             let free = DiskBudget.shared.free(at: copy.folder)
-            let keep = Self.keepFree(copy.folder)
-            return free > keep ? free - keep : 0
+            let held = copy.heldBytes
+            return min(HotCopyRefreshPlan.room(free: free, reserve: Self.keepFree(copy.folder)) + spare, budget - min(budget, held))
         }
-        // Empty slots refill into the drive's room and what idle models' copies on it may give (`grow`).
         let spare = DiskBudget.shared.spare(on: copy.folder, for: model)
         let wanted = Self.swaps(
             slots: slots, chosen: chosen, skip: skip, counts: counts, size: size, limit: .max, redundant: duplicates,
-            fillable: fillable() + spare)
+            fillable: fillable(spare))
         let fills = wanted.filter { slots[$0.slot].key < 0 }.reduce(UInt64(0)) { $0 + size($1.key) }
         if fills > fillable() { grow(fills, in: copy.folder) }
+        // Records a token waited for that are still in memory are written from there: no read, so no allowance.
+        let free = source.hotCopyKeysInMemory().filter { (counts.misses[$0] ?? 0) > 0 }
         let pairs = Self.swaps(
             slots: slots, chosen: chosen, skip: skip, counts: counts, size: size, limit: allowance, redundant: duplicates,
-            fillable: fillable())
+            fillable: fillable(), free: free)
         // What the allowance holds back: the record swaps the ranking wants now beyond it.
         let held = Set(pairs.map(\.key))
         let waiting = wanted.filter { slots[$0.slot].key >= 0 && !held.contains($0.key) }
@@ -660,8 +669,9 @@ package final class HotCopyKeeper: @unchecked Sendable {
         func count(_ key: Int) -> (misses: Int, uses: Int) { (counts.misses[key] ?? 0, counts.uses[key] ?? 0) }
         func shown(_ c: (misses: Int, uses: Int)) -> String { "\(c.misses) misses/\(c.uses) uses" }
         let before = ends()
-        var done = 0
+        var done: [(slot: Int, key: Int)] = []
         var bytes: UInt64 = 0
+        var fromMemory: UInt64 = 0
         var failure: Error?
         for (slot, key) in pairs {
             if lock.withLock({ stopped }) { break }
@@ -669,6 +679,12 @@ package final class HotCopyKeeper: @unchecked Sendable {
             var owner: Int?
             defer { if let owner { copy.restore(slot, owner: owner) } }
             do {
+                // A record in memory is copied before its slot empties; one evicted since is left for a later batch.
+                var held: InMemory?
+                if free.contains(key) {
+                    guard try withIdle({ held = InMemory(key, source) }) else { break }
+                    if held == nil { continue }
+                }
                 // The slot leaves the lookup between requests; its reads in flight are waited for with no request held
                 // (bounded: a read that never returns abandons the swap); then the record is written between requests.
                 guard try withIdle({ owner = copy.vacate(slot) }) else { break }
@@ -680,7 +696,9 @@ package final class HotCopyKeeper: @unchecked Sendable {
                     failure = EngineError("a read of slot \(slot) did not return; that swap is abandoned and its record kept")
                     break
                 }
-                guard try withIdle({ try copy.replace(slot: slot, with: key, source: source, within: 0, owner: owner) }) else { break }
+                guard try withIdle({ try copy.replace(slot: slot, with: key, source: held ?? source, within: 0, owner: owner) }) else {
+                    break
+                }
             } catch is HotCopy.SharedElsewhere {
                 lock.withLock { elsewhere = true }
                 break
@@ -689,31 +707,47 @@ package final class HotCopyKeeper: @unchecked Sendable {
                 break
             }
             lock.withLock { elsewhere = false }
-            done += 1
+            done.append((slot, key))
             bytes += size(key)
+            if free.contains(key) { fromMemory += size(key) }
             lock.withLock {
                 // Refilling an empty slot is growth, not re-ranking: it takes nothing from the hourly allowance.
-                if slots[slot].key >= 0 { swapReads.append((Date(), size(key))) }
+                if slots[slot].key >= 0, !free.contains(key) { swapReads.append((Date(), size(key))) }
                 swappedToday += 1
             }
         }
-        guard done > 0 || failure != nil else { return }
+        guard !done.isEmpty || failure != nil else { return }
         // What the done pairs took: empty slots, records a faster drive's copy also holds, and records outranked by the
         // margin, of which the closest pair (the most used record taken, with what replaced it) shows the margin held.
-        let taken = pairs.prefix(done).map { (victim: slots[$0.slot].key, key: $0.key) }
+        let taken = done.map { (victim: slots[$0.slot].key, key: $0.key) }
         let empty = taken.filter { $0.victim < 0 }.count
         let doubled = taken.filter { $0.victim >= 0 && duplicates.contains($0.victim) }.count
         let closest = taken.filter { $0.victim >= 0 && !duplicates.contains($0.victim) }.max { count($0.victim) < count($1.victim) }
         let parts =
             [
-                done - empty - doubled > 0 ? "\(done - empty - doubled) swapped" : nil, empty > 0 ? "\(empty) empty slots filled" : nil,
+                done.count - empty - doubled > 0 ? "\(done.count - empty - doubled) swapped" : nil,
+                empty > 0 ? "\(empty) empty slots filled" : nil,
                 doubled > 0 ? "\(doubled) records a faster drive also holds replaced" : nil,
             ]
             .compactMap { $0 }
         event(
-            "Hot copy follows usage: \(parts.isEmpty ? "nothing written" : parts.joined(separator: ", ")) (\(OrigamiPlan.gigabytes(bytes)))"
+            "Hot copy follows usage: \(parts.isEmpty ? "nothing written" : parts.joined(separator: ", ")) (\(OrigamiPlan.gigabytes(bytes))"
+                + (fromMemory > 0 ? ", \(OrigamiPlan.gigabytes(fromMemory)) of it from memory)" : ")")
                 + (closest.map { "; closest swap: \(shown(count($0.key))) in for \(shown(count($0.victim))) out" } ?? "")
                 + "; copy before: \(before); after: \(ends())." + (failure.map { " Stopped: \($0)." } ?? ""))
+    }
+
+    /// One record copied from memory (nil: no longer there), for the swap that writes it.
+    private final class InMemory: HotCopySource {
+        private let record: UnsafeMutableRawBufferPointer
+        init?(_ key: Int, _ source: HotCopySource) {
+            guard let bytes = source.hotCopyRecordBytes(key) else { return nil }
+            record = .allocate(byteCount: bytes, alignment: 16384)
+            guard source.copyHotCopyRecord(key, into: record.baseAddress!) else { return nil }
+        }
+        deinit { record.deallocate() }
+        func hotCopyRecordBytes(_ key: Int) -> Int? { record.count }
+        func readHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) { memcpy(into, record.baseAddress!, record.count) }
     }
 
     private func shown(_ drive: String) -> String { drive == "internal drive" ? "This Mac" : drive }

@@ -7,6 +7,7 @@ import Metal
 /// the routed ones in a latent width, read on demand (`FamilyExperts`). Follows llama.cpp's nemochonk graph (MIT). A
 /// prompt runs layer by layer over all its tokens, as `GLMModel` does; decode is the same code with one row.
 package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Sendable {
+    override var spinsForRouter: Bool { true }
     /// Read weights, the 3 × 3 mix (row o: the weights of each old stream in new stream o) and write weights.
     struct HC {
         let read, mix, write: [Float]
@@ -397,12 +398,12 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
                     layer.hcAttn.read, streams: x, first: first, rows: rows, norm: layer.attnNorm, into: cur,
                     and: layer.moe.map { ($0.read, $0.norm, routed) })
             }
-            // Decode: the routed experts' input is known before the mixer, so their router runs first and the missing
-            // experts are read while the GPU runs the mixer (`demandsEarly`); `moe` routes again, to the same bits.
+            // Decode: the routed experts' input is known before the mixer, so their router runs first, in a buffer of its
+            // own, and `moe` reads the missing experts while the GPU runs the mixer and the shared expert (one buffer).
             var routedEarly: MTLCommandBuffer?
-            if n == 1, !verifiesRows, Self.demandsEarly, routing.isExact, let moe = layer.moe {
+            if n == 1, !verifiesRows, let moe = layer.moe {
                 try mm(encoder, moe.router, Ref(routed), Ref(try work("router", g.experts)), rows: 1)
-                routedEarly = try flush(wait: false)
+                routedEarly = try flush(wait: false, signal: spinsForRouter)
             }
             try chunked(n) { first, rows in
                 if let gdp = layer.gdp {
@@ -413,11 +414,6 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
                 }
             }
             try write(layer.hcAttn, streams: x, update: mixed, rows: n)
-            if let routedEarly, let moe = layer.moe {
-                try flush(wait: false)
-                try finish(routedEarly)
-                demandEarly(layer: l, logits: try work("router", g.experts), bias: moe.bias, probability: { 1 / (1 + exp(-$0)) })
-            }
             if let ffnNorm = layer.ffnNorm, let hcFFN = layer.hcFFN {
                 step = "layer \(l) feed-forward rows \(position)+\(n)"
                 let ffnIn = try work("ffn-in", n * h)
@@ -428,7 +424,8 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
                         try swigluFFN(dense, Ref(ffnIn, first * h * 4), Ref(ffnOut, first * h * 4), rows: rows, limit: clamp)
                     }
                 } else if let moe = layer.moe {
-                    try experts(moe, layer: l, streams: x, routed: routed, sharedInput: ffnIn, output: ffnOut, rows: n)
+                    try experts(
+                        moe, layer: l, streams: x, routed: routed, sharedInput: ffnIn, output: ffnOut, rows: n, router: routedEarly)
                 }
                 try write(hcFFN, streams: x, update: ffnOut, rows: n)
             }
@@ -514,10 +511,11 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
     }
 
     /// The routed experts in the latent width beside the shared expert: shared(ffnIn) + latentUp(RMSNorm(sum of experts on
-    /// latentDown(routed))), into `output`.
-    func experts(_ m: MoE, layer l: Int, streams x: MTLBuffer, routed: MTLBuffer, sharedInput: MTLBuffer, output: MTLBuffer, rows n: Int)
-        throws
-    {
+    /// latentDown(routed))), into `output`. `router`: the buffer that already ran this block's router (decode).
+    func experts(
+        _ m: MoE, layer l: Int, streams x: MTLBuffer, routed: MTLBuffer, sharedInput: MTLBuffer, output: MTLBuffer, rows n: Int,
+        router: MTLCommandBuffer? = nil
+    ) throws {
         let h = hidden
         let low = try work("latent", n * latent)
         let sum = try work("latent-out", n * latent)
@@ -547,7 +545,8 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
         try moe(
             layer: l, router: m.router, bias: m.bias, shared: m.shared, input: routed, output: output, rows: n,
             probability: { 1 / (1 + exp(-$0)) }, normalize: normTopK, scale: routedScale, sum: { max($0, 6.103515625e-5) }, limit: clamp,
-            next: next, keepRows: n > 1 && last && !verifiesRows ? n - 1..<n : nil, sharedInput: sharedInput, experts: (low, sum))
+            next: next, keepRows: n > 1 && last && !verifiesRows ? n - 1..<n : nil, sharedInput: sharedInput, experts: (low, sum),
+            routed: router)
         let up = try work("latent-up", min(n, chunk) * h)
         try chunked(n) { first, rows in
             let s = Ref(sum, first * latent * 4)
@@ -706,9 +705,11 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
             let half = halfState ? "_f16" : ""
             // The tiled kernel gives index_scores' bits, each key read once for 16 rows; it ran about 9x faster at 100K
             // entries on an M2 Pro (about 2 `mm` multiply-adds of time per indexer multiply-add, counted as 4).
-            let tiled = indexHeads == 4 && indexDim % 32 == 0
+            // A decode row takes index_scores: the tile would compute sixteen. Its f16 twin still sums one head at a time.
+            let four = indexHeads == 4 && indexDim % 32 == 0
+            let tiled = four && (rows > 1 || halfState)
             let perRow =
-                tiled
+                four
                 ? 4 * Double(entries * indexHeads * indexDim) + 2560 * Double(entries)
                 : Self.indexWork(entries: entries, heads: indexHeads, dim: indexDim)
             try sliced(rows, perRow: perRow) { done, m in
@@ -739,27 +740,25 @@ package final class NemoChonkModel: FamilyRunner, FamilyVerifying, @unchecked Se
         var batch = 0
         while batch < rows {
             let n = min(64, rows - batch)
-            let eights = heads % 8 == 0
-            let few = n <= 8
-            let variant = (eights ? "_heads8" : few ? "_heads" : "") + (halfState ? "_f16" : "")
-            let depth = eights ? heads / 8 : few ? heads : 1
+            let kernel = Self.attendKernels(heads: heads, dim: headDim, selected: indexTop, rows: n, half: halfState)
             try sliced(n, perRow: Self.attendWork(heads: heads, selected: indexTop, dim: headDim)) { done, m in
                 let t = batch + done
                 let s = Ref(scores, t * heads * indexTop * 4)
                 let picked = Ref(sel, t * indexTop * 4)
                 try kernels.dispatch(
-                    encoder, "attend_scores" + variant, [Ref(q, t * width * 4), Ref(keyCache), Ref(keyCache), picked, s],
+                    encoder, kernel.scores.name, [Ref(q, t * width * 4), Ref(keyCache), Ref(keyCache), picked, s],
                     ints: [Int32(heads), Int32(headDim), Int32(indexTop), Int32(width), Int32(headDim), 0, 0, Int32.max],
                     floats: [1 / Float(headDim).squareRoot()],
-                    grid: MTLSize(width: (indexTop + 63) / 64, height: m, depth: depth), group: MTLSize(width: 64, height: 1, depth: 1))
+                    grid: MTLSize(width: kernel.scores.groups, height: m, depth: kernel.scores.depth),
+                    group: MTLSize(width: kernel.scores.threads, height: 1, depth: 1))
                 try kernels.dispatch(
                     encoder, "softmax_rows", [s, s], ints: [Int32(indexTop), 0, 1],
                     grid: MTLSize(width: m * heads, height: 1, depth: 1), group: MTLSize(width: 256, height: 1, depth: 1))
                 try kernels.dispatch(
-                    encoder, "attend_values" + variant, [s, Ref(valueCache), Ref(valueCache), picked, Ref(o, t * width * 4)],
+                    encoder, kernel.values.name, [s, Ref(valueCache), Ref(valueCache), picked, Ref(o, t * width * 4)],
                     ints: [Int32(heads), Int32(headDim), Int32(indexTop), 0, 0, Int32(width), Int32(headDim), Int32.max], floats: [0],
-                    grid: MTLSize(width: ((eights ? headDim / 4 : headDim) + 63) / 64, height: m, depth: depth),
-                    group: MTLSize(width: 64, height: 1, depth: 1))
+                    grid: MTLSize(width: kernel.values.groups, height: m, depth: kernel.values.depth),
+                    group: MTLSize(width: kernel.values.threads, height: 1, depth: 1))
             }
             batch += n
         }

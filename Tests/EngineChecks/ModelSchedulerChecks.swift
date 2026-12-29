@@ -13,6 +13,7 @@ func modelSchedulerChecks() -> [(String, () throws -> Void)] {
         ("model_scheduler_one_at_a_time", modelSchedulerOneAtATime),
         ("model_scheduler_resolves_names", modelSchedulerResolvesNames),
         ("model_scheduler_reload_closes_admission", modelSchedulerReloadClosesAdmission),
+        ("model_scheduler_reload_asks_id_last", modelSchedulerReloadAsksIDLast),
         ("model_scheduler_keeps_working_model", modelSchedulerKeepsWorkingModel),
         ("model_scheduler_hold_and_start_never_overlap", modelSchedulerHoldAndStartNeverOverlap),
         ("model_scheduler_batches_loaded_model", modelSchedulerBatchesLoadedModel),
@@ -33,6 +34,38 @@ private final class Journal: @unchecked Sendable {
     var events: [String] = [], running = 0, most = 0, failNext = false
     func add(_ event: String) { lock.withLock { events.append(event) } }
     var snapshot: [String] { lock.withLock { events } }
+}
+
+/// A reload that waits for a reply starts, and records, the model chosen by the time the old one has stopped.
+private func modelSchedulerReloadAsksIDLast() throws {
+    let journal = Journal()
+    let scheduler = ModelScheduler<FakeChild>(
+        start: {
+            journal.add("start " + $0)
+            return FakeChild($0)
+        },
+        stop: {
+            journal.add("stop " + $0.id)
+            $0.stopped = true
+        }, alive: { !$0.stopped })
+    final class Choice: @unchecked Sendable { var id = "b" }
+    let choice = Choice()
+    _ = try scheduler.acquire("a", fallback: "a")
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        try? scheduler.reload({
+            journal.add("asked")
+            return choice.id
+        })
+        done.signal()
+    }
+    usleep(100_000)
+    choice.id = "c"
+    scheduler.release()
+    done.wait()
+    try require(
+        journal.snapshot == ["start a", "stop a", "asked", "start c"] && scheduler.current?.id == "c",
+        "the reload's model: \(journal.snapshot), \(scheduler.current?.id ?? "none")")
 }
 
 private func modelSchedulerOneAtATime() throws {

@@ -210,8 +210,13 @@ func servingRequestValidationAndToolHistory() throws {
     _ = try servingRequest(["messages": history, "tools": servingTestTools()])
     try servingReject({ _ = try servingRequest(["messages": Array(history.prefix(1))]) })
     try servingReject({ _ = try servingRequest(["messages": history + [history[1]]]) })
-    let noTools = try servingRequest(["tools": servingTestTools(), "tool_choice": "none"])
-    try servingAssert(noTools.tools.isEmpty && noTools.definitions.isEmpty, "tool_choice none still exposed tools")
+    // One value for both: the prompt keeps the client's key order, and two equal dictionaries may differ in theirs.
+    let sameTools = servingTestTools()
+    let noTools = try servingRequest(["tools": sameTools, "tool_choice": "none"])
+    let autoTools = try servingRequest(["tools": sameTools])
+    try servingAssert(
+        noTools.tools == autoTools.tools && !noTools.tools.isEmpty && noTools.definitions.isEmpty && !noTools.allowsToolCalls,
+        "tool_choice none changed the prompt's tools, or still reads calls")
 }
 
 func servingReasoningAndNativeToolFragments() throws {
@@ -1533,8 +1538,8 @@ func servingFastModelIDAndDegradedStatus() throws {
     try servingAssert(server.stopAndJoin(timeout: 5), "Server failed to join actual workers")
 }
 
-/// Images: user image_url data URLs and http(s) links pass request validation; files, images outside user messages and other
-/// part types are refused. Strings may be long (base64 images) while JSON outside strings stays bounded; the
+/// Images: user image_url data URLs and http(s) links pass request validation; files and images outside user messages are
+/// refused. Strings may be long (base64 images) while JSON outside strings stays bounded; the
 /// server's budget stays the 1 MiB-body server's 406,061,056 bytes, of which large bodies share what the
 /// structure bound frees (240 MiB), so text requests pay nothing for images.
 func servingImagePartsAndStructureBound() throws {
@@ -1544,7 +1549,6 @@ func servingImagePartsAndStructureBound() throws {
     for messages in [
         [["role": "user", "content": [["type": "image_url", "image_url": ["url": "file:///Users/me/Pictures/a.png"]]]]],
         [["role": "system", "content": [image]], ["role": "user", "content": "Hi"]],
-        [["role": "user", "content": [["type": "input_audio", "input_audio": ["data": "x"]]]]],
     ] as [[[String: Any]]] {
         try servingReject({ _ = try servingRequest(["messages": messages]) })
     }
@@ -1755,7 +1759,7 @@ func servingWireEndpoints() throws {
             && events.contains("event: message_stop"),
         "Anthropic stream: \(events)")
     let (refused, refusedStatus) = try post(
-        "v1/messages", ["model": "m", "max_tokens": 16, "messages": [["role": "user", "content": [["type": "document"]]]]])
+        "v1/messages", ["model": "m", "max_tokens": 16, "messages": [["role": "user", "content": 7]]])
     try servingAssert(
         refusedStatus == 400 && refused.contains("\"invalid_request_error\"") && refused.contains("\"type\":\"error\""),
         "Anthropic error: \(refused)")

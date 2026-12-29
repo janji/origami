@@ -65,11 +65,12 @@ private struct Random {
     mutating func float() -> Float { Float(next() >> 40) / Float(1 << 23) - 1 }
 }
 
-/// index_select (radix select, segments written by every simdgroup) against the previous bisection with one writing
-/// thread: DeepSeek's compressed rows (20,480 and 10,240 entries, top 512, offset by the ring), NemoChonk's (100,003
-/// entries, top 2,048) and GLM's pools (width 4 with the tail), with fewer, as many and more entries visible than the
-/// top, several rows a dispatch, scores with many ties, -inf runs (masked candidate blocks), all -inf, all equal, and
-/// NaNs; 1,024, 1,000 (a partial simdgroup), 256 and 32 threads a row.
+/// index_select (a bound from the simdgroups' largest entries, a histogram of what reaches it, segments written by every
+/// simdgroup) against the previous bisection with one writing thread: DeepSeek's compressed rows (20,480 and 10,240
+/// entries, top 512, offset by the ring), NemoChonk's (30,001 and 100,003 entries, top 2,048), GLM's and Qwen's pools
+/// (width 4 with the tail) and a top no simdgroup's lanes can bound, with fewer, as many and more entries visible than
+/// the top, several rows a dispatch, scores with many ties, -inf runs (masked candidate blocks), all -inf, all equal,
+/// NaNs, the largest side by side, mostly zeros, and ascending; 1,024, 1,000 (a partial simdgroup), 256 and 32 threads a row.
 func familyIndexSelectMatchesPrevious() throws {
     let k = try Previous()
     var random = Random(state: 0x2545_F491_4F6C_DD1D)
@@ -81,7 +82,10 @@ func familyIndexSelectMatchesPrevious() throws {
             case 2: return i / 8 % 3 == 1 ? -Float.infinity : Float(Int(random.float() * 40)) / 8  // masked blocks
             case 3: return -.infinity
             case 4: return 0.5
-            default: return i % 97 == 0 ? .nan : i % 89 == 0 ? -.nan : random.float()
+            case 5: return i % 97 == 0 ? .nan : i % 89 == 0 ? -.nan : random.float()
+            case 6: return random.float() + (abs(i - count / 2) < 1500 ? 3 : 0)
+            case 7: return max(random.float() - 0.95, 0)
+            default: return Float(i) / 1000
             }
         }
     }
@@ -90,11 +94,12 @@ func familyIndexSelectMatchesPrevious() throws {
         (20480, 1, 512, 512, 20479, 0, 1, 384, 1), (10240, 2, 512, 512, 20479, 0, 1, 384, 1), (20480, 1, 512, 512, 19000, 0, 1, 384, 3),
         (700, 1, 512, 512, 300, 0, 1, 384, 2), (512, 1, 512, 512, 511, 0, 1, 384, 1), (513, 1, 512, 512, 512, 0, 1, 384, 1),
         (5000, 4, 128, 515, 19999, 1, 4, 0, 1), (5000, 4, 128, 515, 19990, 1, 4, 0, 4), (40, 4, 128, 515, 150, 1, 4, 0, 3),
-        (100_003, 1, 2048, 2048, 99_990, 0, 1, 0, 3),
+        (100_003, 1, 2048, 2048, 99_990, 0, 1, 0, 3), (30_001, 1, 2048, 2048, 30_000, 0, 1, 0, 1),
+        (7500, 4, 512, 2051, 30_001, 1, 4, 0, 2), (6000, 1, 5000, 5000, 5999, 0, 1, 0, 1),
     ]
     var checked = 0
     for (entries, pool, top, selected, first, tail, width, offset, rows) in cases {
-        for pattern in 0...5 {
+        for pattern in 0...8 {
             let input = k.buffer((0..<rows).flatMap { _ in scores(entries, pattern: pattern) })
             let ints = [
                 Int32(entries), Int32(pool), Int32(top), Int32(selected), Int32(first), Int32(tail), Int32(width), Int32(offset),
@@ -118,7 +123,53 @@ func familyIndexSelectMatchesPrevious() throws {
             }
         }
     }
-    guard checked == cases.count * 6 * 4 else { throw EngineError("index_select: \(checked) cases run") }
+    guard checked == cases.count * 9 * 4 else { throw EngineError("index_select: \(checked) cases run") }
+}
+
+/// candidate_blocks (index_select's threshold, every simdgroup ranking its own segment) against the previous bisection with
+/// one writing thread: DeepSeek's 2,048 best blocks of 8 at 30,000 and 150,001 entries, fewer blocks than the top, rows whose
+/// last blocks are not visible, ratio 2, with ties, -inf runs, all -inf, all equal and ascending scores; 256, 1,024 and 100
+/// threads a row.
+func familyCandidateBlocksMatchPrevious() throws {
+    let k = try Previous()
+    var random = Random(state: 0x2545_F491_4F6C_DD1D)
+    // (entries, block, top, first position, ratio, rows)
+    let cases: [(Int, Int, Int, Int, Int, Int)] = [
+        (30_000, 8, 2048, 29_999, 1, 1), (30_000, 8, 2048, 29_980, 1, 3), (150_001, 8, 2048, 150_000, 1, 2), (9_000, 8, 2048, 8_990, 1, 2),
+        (15_000, 8, 16, 29_990, 2, 3), (700, 8, 12, 3, 1, 2), (4_099, 4, 1_000, 3_000, 1, 2),
+    ]
+    for (entries, block, top, first, ratio, rows) in cases {
+        let blocks = (entries + block - 1) / block
+        let stride = blocks + 5
+        for pattern in 0...5 {
+            let scores = k.buffer(
+                (0..<rows * entries).map { i in
+                    switch pattern {
+                    case 0: return random.float()
+                    case 1: return Float(Int(random.float() * 6)) / 4
+                    case 2: return i / 24 % 3 == 1 ? -.infinity : random.float()
+                    case 3: return -.infinity
+                    case 4: return 0.5
+                    default: return Float(i) / 1000
+                    }
+                })
+            let ints = [entries, block, blocks, top, first, ratio, stride].map { Int32($0) }
+            let grid = MTLSize(width: rows, height: 1, depth: 1)
+            let expected = k.filled(rows * stride)
+            try k.previous(
+                "previous_candidate_blocks", [scores, expected], ints: ints, grid: grid, group: MTLSize(width: 256, height: 1, depth: 1))
+            for threads in [256, 1024, 100] {
+                let got = k.filled(rows * stride)
+                try k.current(
+                    "candidate_blocks", [scores, got], ints: ints, grid: grid, group: MTLSize(width: threads, height: 1, depth: 1))
+                guard k.bits(got, rows * stride) == k.bits(expected, rows * stride) else {
+                    throw EngineError(
+                        "candidate_blocks differs from the previous kernel: \(entries) entries, top \(top), \(rows) rows at \(first), pattern \(pattern), \(threads) threads"
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// index_scores (eight heads as independent sums) against the previous one sum a head: DeepSeek's indexer (32 heads of
@@ -130,7 +181,8 @@ func familyIndexScoresMatchesPrevious() throws {
     // (heads, dim, entries, pool, first position, rows)
     let cases: [(Int, Int, Int, Int, Int, Int)] = [
         (32, 128, 20480, 1, 20479, 1), (32, 128, 10240, 2, 20479, 1), (32, 128, 2000, 1, 1990, 5),
-        (12, 128, 700, 4, 2700, 3), (4, 16, 330, 1, 300, 2), (64, 64, 900, 1, 950, 1),
+        (12, 128, 700, 4, 2700, 3), (4, 16, 330, 1, 300, 2), (64, 64, 900, 1, 950, 1), (4, 128, 30_001, 1, 30_000, 1),
+        (4, 128, 7500, 4, 30_001, 1), (7, 128, 900, 1, 899, 2),
     ]
     for (heads, dim, entries, pool, first, rows) in cases {
         let q = k.buffer((0..<rows * heads * dim).map { _ in random.float() })
@@ -152,8 +204,8 @@ func familyIndexScoresMatchesPrevious() throws {
 
 /// index_scores_tiled4 (16 rows x 32 entries a threadgroup, through threadgroup memory) against index_scores on
 /// NemoChonk's indexer (4 heads of 128, pool 1): long prompts (to 150K entries) with 1, 7 and 256 rows, entries not
-/// multiples of the tiles, the rows' own positions the last visible (later ones -inf), whole tiles not yet visible, and
-/// pool 2.
+/// multiples of the tiles, the rows' own positions the last visible (later ones -inf), whole tiles not yet visible,
+/// pool 2 and Qwen's pool 4. One row is what decode runs through index_scores and a prompt through the tile.
 func familyIndexScoresTiledMatchesIndexScores() throws {
     let k = try Previous()
     var random = Random(state: 0xA076_1D64_78BD_642F)
@@ -161,6 +213,7 @@ func familyIndexScoresTiledMatchesIndexScores() throws {
     let cases: [(Int, Int, Int, Int)] = [
         (150_001, 1, 150_000, 1), (150_001, 1, 149_994, 7), (100_003, 1, 99_747, 256), (20_011, 1, 19_755, 256),
         (37_000, 1, 30_000, 256), (65, 1, 0, 7), (20_000, 2, 39_990, 7),
+        (30_001, 1, 30_000, 1), (7500, 4, 30_001, 1), (7500, 4, 29_900, 100),
     ]
     for (entries, pool, first, rows) in cases {
         let q = k.buffer((0..<rows * 4 * 128).map { _ in random.float() })
@@ -242,7 +295,7 @@ func familyIndexScoresTiled8MatchesIndexScores() throws {
     }
 }
 
-/// The eight-heads-a-thread decode attention against the one-head kernels it replaces where heads divide by 8:
+/// The eight-heads-a-thread and the tiled attention against the one-head kernels where heads divide:
 /// DeepSeek's (64 heads of 512 over the 128-row window ring and 512 compressed rows, two buffers) and GLM's (64 heads,
 /// 2,051 selected rows of one cache, heads apart by rows) layouts, unselected (-1) slots included, one and several rows.
 func familyAttentionHeads8MatchesHeads() throws {
@@ -251,7 +304,8 @@ func familyAttentionHeads8MatchesHeads() throws {
     // (heads, dim, selected, split, rows, GLM layout)
     let cases: [(Int, Int, Int, Int, Int, Bool)] = [
         (64, 512, 640, 384, 1, false), (64, 512, 128, 384, 1, false), (64, 512, 640, 384, 3, false),
-        (64, 512, 2051, Int(Int32.max), 1, true), (16, 64, 300, Int(Int32.max), 4, true),
+        (64, 512, 2051, Int(Int32.max), 1, true), (16, 64, 300, Int(Int32.max), 4, true), (16, 256, 2048, Int(Int32.max), 9, false),
+        (32, 128, 131, Int(Int32.max), 10, true),
     ]
     for (heads, dim, selected, split, rows, glm) in cases {
         let ringRows = min(split, 384)
@@ -286,11 +340,59 @@ func familyAttentionHeads8MatchesHeads() throws {
             try k.current(
                 name + "_heads8", [input, kv, kv2, sel, eight], ints: ints, floats: floats,
                 grid: MTLSize(width: (width + 63) / 64, height: rows, depth: heads / 8), group: group)
+            // The kernels of a prompt's rows (attendKernels takes them from nine).
+            let choice = FamilyRunner.attendKernels(heads: heads, dim: dim, selected: selected, rows: 9)
+            let kernel = name == "attend_scores" ? choice.scores : choice.values
+            let tiled = k.filled(count)
+            try k.current(
+                kernel.name, [input, kv, kv2, sel, tiled], ints: ints, floats: floats,
+                grid: MTLSize(width: kernel.groups, height: rows, depth: kernel.depth),
+                group: MTLSize(width: kernel.threads, height: 1, depth: 1))
+            guard kernel.name.hasPrefix(name == "attend_scores" ? "attend_scores_tiled" : "attend_values_heads8"),
+                k.bits(tiled, count) == k.bits(one, count)
+            else {
+                throw EngineError(
+                    "\(kernel.name) differs from \(name)_heads: \(heads) heads of \(dim), \(selected) selected, \(rows) rows, GLM layout \(glm)"
+                )
+            }
             guard k.bits(eight, count) == k.bits(one, count) else {
                 throw EngineError(
                     "\(name)_heads8 differs from \(name)_heads: \(heads) heads of \(dim), \(selected) selected, \(rows) rows, GLM layout \(glm)"
                 )
             }
+        }
+    }
+}
+
+/// Grouped-query attention scores with every query head of a key/value head in one thread (twelve) against six a thread.
+func familyAttentionHeads12MatchesHeads6() throws {
+    let k = try Previous()
+    var random = Random(state: 0x9E6C_63D0_876A_68DE)
+    for (kvHeads, dim, selected, rows) in [(1, 256, 700, 9), (2, 256, 2051, 3), (2, 64, 40, 20)] {
+        let heads = kvHeads * 12
+        let cached = 900
+        // bf16 values: the upper halves of random floats, two a word.
+        let kv = k.buffer(
+            (0..<(cached * kvHeads * dim + 1) / 2).map { _ in
+                Float(bitPattern: random.float().bitPattern & 0xFFFF_0000 | random.float().bitPattern >> 16)
+            })
+        let sel = k.buffer(
+            (0..<rows * selected).map { _ in
+                let r = Int32(random.next() % 1000)
+                return Float(bitPattern: UInt32(bitPattern: r < 30 ? -1 : r % Int32(cached)))
+            })
+        let q = k.buffer((0..<rows * heads * dim).map { _ in random.float() })
+        let ints = [Int32(heads), 12, Int32(dim), Int32(selected)]
+        let count = rows * heads * selected
+        let (six, twelve) = (k.filled(count), k.filled(count))
+        for (kernel, output, depth) in [("qw_attend_scores", six, heads / 6), ("qw_attend_scores_heads12", twelve, heads / 12)] {
+            try k.current(
+                kernel, [q, kv, sel, output], ints: ints, floats: [1 / 16],
+                grid: MTLSize(width: (selected + 63) / 64, height: rows, depth: depth), group: MTLSize(width: 64, height: 1, depth: 1))
+        }
+        let expected = k.bits(six, count)
+        guard !expected.contains(0x7FC0_0001), k.bits(twelve, count) == expected else {
+            throw EngineError("qw_attend_scores_heads12 differs: \(heads) heads of \(dim), \(selected) selected, \(rows) rows")
         }
     }
 }
@@ -423,5 +525,40 @@ private let previousFamilyKernels = #"""
         int filled = slot * a.width;
         if (a.tail) for (int r = visible * a.pool; r <= pos && filled < a.selected; ++r) out[filled++] = a.offset + r;
         for (int i = filled; i < a.selected; ++i) out[i] = -1;
+    }
+    struct CandidateArgs { int entries; int blockSize; int blocks; int top; int firstPosition; int ratio; int keepStride; };
+    kernel void previous_candidate_blocks(device const float *scores [[buffer(0)]], device float *keep [[buffer(1)]], constant CandidateArgs &a [[buffer(2)]],
+                                 uint t [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+        threadgroup float scratch[32];
+        device const float *sr = scores + (ulong)t * a.entries;
+        device float *kr = keep + (ulong)t * a.keepStride, *best = kr;
+        int pos = a.firstPosition + (int)t, visible = min(a.entries, (pos + 1) / a.ratio);
+        int last = visible > 0 ? (visible - 1) / a.blockSize : -1;
+        for (int b = tid; b < a.blocks; b += threads) {
+            float m = -INFINITY;
+            for (int j = b * a.blockSize; j < min(visible, (b + 1) * a.blockSize); ++j) m = max(m, sr[j]);
+            best[b] = b == last ? 1e30f : m;
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        int reachable = last + 1, take = min(reachable, a.top);
+        uint lo = 0, hi = 0xFFFFFFFFu;
+        if (take < reachable) {
+            while (lo < hi) {
+                uint mid = lo + (hi - lo) / 2 + 1;
+                float count = 0.0f;
+                for (int b = tid; b < reachable; b += threads) count += ordered_bits(best[b]) >= mid ? 1.0f : 0.0f;
+                count = group_sum(count, scratch, tid, threads);
+                if (count >= float(take)) lo = mid; else hi = mid - 1;
+            }
+        }
+        if (tid != 0) return;
+        int above = 0;
+        if (take < reachable) for (int b = 0; b < reachable; ++b) above += ordered_bits(best[b]) > lo ? 1 : 0;
+        int ties = take - above, kept = 0;
+        for (int b = 0; b < a.blocks; ++b) {
+            bool chosen = b < reachable && best[b] > -INFINITY && kept < take;
+            if (chosen && take < reachable) { uint u = ordered_bits(best[b]); chosen = u > lo || (u == lo && ties-- > 0); }
+            kr[b] = chosen ? 1.0f : 0.0f; kept += chosen ? 1 : 0;
+        }
     }
     """#

@@ -1,8 +1,8 @@
 import Foundation
 
 /// `origami_tune`: execution switches a request from this Mac's own tools (benchmarks, `origami tune`'s requests, which
-/// send it empty) may set for itself alone. Only these keys, only with `origami_mode: exact` (but
-/// `qwen_prefill_scope`); the front refuses the field from other devices.
+/// send it empty) may set for itself alone. Only these keys, only with `origami_mode: exact`; the
+/// front refuses the field from other devices.
 public struct TuneOverrides: Sendable, Equatable {
     /// Qwen: the GPU keep-alive spin for this reply.
     public var gpuKeepAlive: Bool?
@@ -13,31 +13,33 @@ public struct TuneOverrides: Sendable, Equatable {
     /// GLM and DeepSeek: a prompt call shorter than `readAheadRows` reads the next layer's picked experts ahead (3.3.5;
     /// test windows compare it off, then this key goes).
     public var familyShortReadAhead: Bool?
-    /// Prompt grouping within already reserved memory; compute tiles and family slices keep their existing size.
-    public var qwenPrefillScope: Int?
+    /// Prompt grouping within already reserved memory; family slices keep their existing size.
     public var familyPrefillSlices: Int?
+    /// The `prefer` level's margin (`QualityDial.preferMargin`) for this reply, sent with an exact request.
+    public var preferMargin: Double?
     /// Local diagnostic only: target verifier cost without loading a drafter.
     public init(
         gpuKeepAlive: Bool? = nil, familyPrefetch: Bool? = nil, familyPrefetchDepth: Int? = nil, familySpin: Bool? = nil,
-        qwenPrefillScope: Int? = nil, familyPrefillSlices: Int? = nil, familyShortReadAhead: Bool? = nil
+        familyPrefillSlices: Int? = nil, familyShortReadAhead: Bool? = nil,
+        preferMargin: Double? = nil
     ) {
         self.gpuKeepAlive = gpuKeepAlive
         self.familyPrefetch = familyPrefetch
         self.familyPrefetchDepth = familyPrefetchDepth
         self.familySpin = familySpin
-        self.qwenPrefillScope = qwenPrefillScope
         self.familyPrefillSlices = familyPrefillSlices
         self.familyShortReadAhead = familyShortReadAhead
+        self.preferMargin = preferMargin
     }
     public static let keys = [
         "gpu_keepalive", "family_prefetch", "family_prefetch_depth", "family_spin",
-        "qwen_prefill_scope", "family_prefill_slices",
-        "family_short_read_ahead",
+        "family_prefill_slices",
+        "family_short_read_ahead", "prefer_margin",
     ]
     /// Removed switches: accepted with any value and ignored, so a request that still names one keeps working.
     public static let retiredKeys = [
         "family_arriving_first", "family_engram_overlap", "expert_admission", "qwen_arriving_first",
-        "delayed_experts", "family_early_delayed_reads",
+        "delayed_experts", "family_early_delayed_reads", "qwen_prefill_scope",
     ]
     /// Whether a request body sets `origami_tune` (the front refuses it from other devices). Parsed as the server will parse
     /// it: a JSON escape spells the key without its bytes (`origami\u005ftune`).
@@ -74,17 +76,26 @@ public struct TuneOverrides: Sendable, Equatable {
                 throw ServingFailure("origami_tune.family_prefetch_depth must be 0 to 64 or \"all\"")
             }
         }
-        func integer(_ key: String, range: ClosedRange<Int>, multiple: Int = 1) throws -> Int? {
+        func integer(_ key: String, range: ClosedRange<Int>) throws -> Int? {
             guard let value = object[key] else { return nil }
             guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), let value = Int(exactly: number),
-                range.contains(value), value % multiple == 0
+                range.contains(value)
             else {
-                throw ServingFailure("origami_tune.\(key) must be \(range.lowerBound) to \(range.upperBound) in steps of \(multiple)")
+                throw ServingFailure("origami_tune.\(key) must be \(range.lowerBound) to \(range.upperBound)")
             }
             return value
         }
-        qwenPrefillScope = try integer("qwen_prefill_scope", range: 256...8192, multiple: 256)
         familyPrefillSlices = try integer("family_prefill_slices", range: 1...4)
+        if let value = object["prefer_margin"] {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                QualityDial.preferMargins.contains(number.doubleValue)
+            else { throw ServingFailure("origami_tune.prefer_margin must be a number from 0 to 100") }
+            preferMargin = number.doubleValue
+            // The margin makes the reply not exact, as a named level does.
+            guard Set(wire.keys).isSubset(of: ["prefer_margin"]) else {
+                throw ServingFailure("These origami_tune switches need origami_mode \"exact\" without prefer_margin")
+            }
+        }
     }
     public var wire: [String: Any] {
         var object: [String: Any] = [:]
@@ -93,8 +104,8 @@ public struct TuneOverrides: Sendable, Equatable {
         if let familyPrefetchDepth { object["family_prefetch_depth"] = familyPrefetchDepth < 0 ? "all" as Any : familyPrefetchDepth }
         if let familySpin { object["family_spin"] = familySpin }
         if let familyShortReadAhead { object["family_short_read_ahead"] = familyShortReadAhead }
-        if let qwenPrefillScope { object["qwen_prefill_scope"] = qwenPrefillScope }
         if let familyPrefillSlices { object["family_prefill_slices"] = familyPrefillSlices }
+        if let preferMargin { object["prefer_margin"] = preferMargin }
         return object
     }
 }

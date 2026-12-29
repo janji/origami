@@ -207,6 +207,7 @@ extension FamilyKernels {
         typedef decltype(qw_attend_scores<6>) qw_attend_scores_t;
         template [[host_name("qw_attend_scores")]] kernel qw_attend_scores_t qw_attend_scores<6>;
         template [[host_name("qw_attend_scores_heads8")]] kernel qw_attend_scores_t qw_attend_scores<8>;
+        template [[host_name("qw_attend_scores_heads12")]] kernel qw_attend_scores_t qw_attend_scores<12>;
         typedef decltype(qw_attend_values<6>) qw_attend_values_t;
         template [[host_name("qw_attend_values")]] kernel qw_attend_values_t qw_attend_values<6>;
         template [[host_name("qw_attend_values_heads8")]] kernel qw_attend_values_t qw_attend_values<8>;

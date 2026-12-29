@@ -2,7 +2,8 @@ import Foundation
 
 /// Per drive (lane 0 the model's drive, then each copy place), the seconds it had at least one read running (busy) or
 /// none (idle) and the bytes its reads finished, each split by what the serving thread was doing then: inside a fetch
-/// (`reads`), waiting on the GPU (`gpu`), or anything else (`other`). Counted only while a host state is set (decode);
+/// (`reads`), waiting on the GPU (`gpu`), or anything else (`other`). Counted only while a host state is set (a forward
+/// pass), decode's passes (`snapshot`) apart from a prompt's (`promptSnapshot`);
 /// `idle[lane][reads]` is a drive idle while the host waits on the other drives. Timing only: one lock and one clock
 /// read per read start, read end and state change, never a wait.
 package final class DriveActivity: @unchecked Sendable {
@@ -20,14 +21,16 @@ package final class DriveActivity: @unchecked Sendable {
     private var host: Host?
     private var running: [Int]
     private var at: UInt64
-    private var totals: Totals
+    /// Decode's totals, then a prompt's; `phase` is the one the open window counts into.
+    private var totals: [Totals], phase = 0
 
     package init(lanes: Int, clock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
         self.clock = clock
         running = Array(repeating: 0, count: lanes)
         at = clock()
         let zero = Array(repeating: Array(repeating: 0.0, count: Host.allCases.count), count: lanes)
-        totals = Totals(busy: zero, idle: zero, bytes: zero, wall: Array(repeating: 0, count: Host.allCases.count))
+        totals = Array(
+            repeating: Totals(busy: zero, idle: zero, bytes: zero, wall: Array(repeating: 0, count: Host.allCases.count)), count: 2)
     }
 
     private func advanceLocked() {
@@ -35,15 +38,20 @@ package final class DriveActivity: @unchecked Sendable {
         defer { at = now }
         guard let host else { return }
         let seconds = Double(now &- min(now, at)) / 1e9
-        totals.wall[host.rawValue] += seconds
+        totals[phase].wall[host.rawValue] += seconds
         for lane in running.indices {
-            if running[lane] > 0 { totals.busy[lane][host.rawValue] += seconds } else { totals.idle[lane][host.rawValue] += seconds }
+            if running[lane] > 0 {
+                totals[phase].busy[lane][host.rawValue] += seconds
+            } else {
+                totals[phase].idle[lane][host.rawValue] += seconds
+            }
         }
     }
-    /// Starts counting (a decode pass begins) in `other`, or stops (nil).
-    package func window(_ open: Bool) {
+    /// Starts counting (a decode pass begins, or a `prompt`'s) in `other`, or stops (nil).
+    package func window(_ open: Bool, prompt: Bool = false) {
         lock.withLock {
             advanceLocked()
+            phase = prompt ? 1 : 0
             host = open ? .other : nil
         }
     }
@@ -76,7 +84,7 @@ package final class DriveActivity: @unchecked Sendable {
             guard running.indices.contains(lane), running[lane] > 0 else { return }
             advanceLocked()
             running[lane] -= 1
-            if let host { totals.bytes[lane][host.rawValue] += Double(bytes) }
+            if let host { totals[phase].bytes[lane][host.rawValue] += Double(bytes) }
         }
     }
     /// `count` lanes from now (a copy attached or dropped, while no read runs); the first lanes keep their totals.
@@ -87,16 +95,20 @@ package final class DriveActivity: @unchecked Sendable {
             func fit(_ rows: [[Double]]) -> [[Double]] {
                 Array(rows.prefix(count)) + Array(repeating: zero, count: max(0, count - rows.count))
             }
-            totals.busy = fit(totals.busy)
-            totals.idle = fit(totals.idle)
-            totals.bytes = fit(totals.bytes)
+            for n in totals.indices {
+                totals[n].busy = fit(totals[n].busy)
+                totals[n].idle = fit(totals[n].idle)
+                totals[n].bytes = fit(totals[n].bytes)
+            }
             running = Array(running.prefix(count)) + Array(repeating: 0, count: max(0, count - running.count))
         }
     }
-    package var snapshot: Totals {
+    package var snapshot: Totals { total(0) }
+    package var promptSnapshot: Totals { total(1) }
+    private func total(_ phase: Int) -> Totals {
         lock.withLock {
             advanceLocked()
-            return totals
+            return totals[phase]
         }
     }
     /// `drive_activity.<lane>.{busy,idle}_seconds.<host>`, `.bytes.<host>` and `drive_activity.wall_seconds.<host>`;

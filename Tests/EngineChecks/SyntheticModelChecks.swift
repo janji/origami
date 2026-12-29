@@ -22,10 +22,19 @@ func syntheticModelChecks() -> [(String, () throws -> Void)] {
         ("synthetic_glm_prompt_buffers", { try syntheticPromptBuffers(.glm) }),
         ("synthetic_deepseek_prompt_buffers", { try syntheticPromptBuffers(.deepseek) }),
         ("synthetic_qwen_prompt_buffers", { try syntheticPromptBuffers(.qwen) }),
-        ("synthetic_prompt_cancel_resumes", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptCancelResumes(family) } }),
-        ("synthetic_restore_cancel_keeps", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticRestoreCancelKeeps(family) } }),
+        (
+            "synthetic_prompt_cancel_resumes",
+            { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptCancelResumes(family) } }
+        ),
+        (
+            "synthetic_restore_cancel_keeps",
+            { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticRestoreCancelKeeps(family) } }
+        ),
         ("synthetic_prompt_loan", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptLoan(family) } }),
-        ("synthetic_prompt_loan_returned", { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptLoanReturned(family) } }),
+        (
+            "synthetic_prompt_loan_returned",
+            { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticPromptLoanReturned(family) } }
+        ),
         (
             "synthetic_read_ahead_under_pressure",
             { for family in [ModelFamily.glm, .deepseek, .qwen] { try syntheticReadAheadUnderPressure(family) } }
@@ -442,6 +451,9 @@ private func syntheticPromptLoan(_ family: ModelFamily) throws {
         runner.prefillSlices == runner.promptSlices && runner.workingBytes == 0 && runner.poolMaximum == maximum
             && runner.experts.budget == runner.poolTarget() && runner.experts.budget >= lent.pool,
         "decode did not get the pool back: \(runner.experts.budget) after \(lent.pool)")
+    runner.planPrompt(rows: 1 << 20)
+    try require(runner.prefillSlices == FamilyRunner.mostSlices, "a call of a very long prompt takes \(runner.prefillSlices) slices")
+    runner.planPrompt(rows: 1)
 }
 
 /// The working memory a long prompt borrows from the expert pool (`planPrompt`) is back as soon as a served prompt ends
@@ -978,7 +990,7 @@ private func syntheticReadAheadUnderPressure(_ family: ModelFamily) throws {
 }
 
 /// The saved prompts' canary (`FamilyServingBackend.canary`) on the synthetic model's real forward pass: the same bits run
-/// to run and with another expert budget (two and three fifths of the routed experts, and all of them), and the model left reset; a
+/// to run, after a request, and with another expert budget (two and three fifths of the routed experts, and all of them), and the model left reset; a
 /// budget, a cache's contents or a drive must never change it.
 private func syntheticCanary(_ family: ModelFamily) throws {
     guard let device = MTLCreateSystemDefaultDevice() else { throw FixtureUnavailable(description: "no Metal device") }
@@ -994,6 +1006,14 @@ private func syntheticCanary(_ family: ModelFamily) throws {
             let model = try makeFamilyModel(weights, expertBudget: UInt64(budget), context: 4_096) { _ in }
             let backend = FamilyServingBackend(model: model, tokenizer: tokenizer, stops: [259], version: "check", fastAllowed: true)
             canaries += [try backend.canary(), try backend.canary()]
+            // As at a server's stop: after a request whose client is closed.
+            let control = GenerationControl()
+            let request = try ServingRequest.parse(
+                Data(#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":2,"reasoning_effort":"none"}"#.utf8), contextTier: 4_096
+            )
+            _ = try backend.prepare(request, cancellation: control).run { _ in true }
+            control.cancel()
+            canaries.append(try backend.canary())
             guard model.position == 0 else { throw EngineError("synthetic canary: the model was not left reset") }
         }
     }

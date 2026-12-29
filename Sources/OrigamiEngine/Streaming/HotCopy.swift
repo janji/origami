@@ -7,6 +7,13 @@ import zlib
 package protocol HotCopySource: AnyObject {
     func hotCopyRecordBytes(_ key: Int) -> Int?
     func readHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) throws
+    /// Records in memory now, and one of them copied from there (false: no longer there), as `readHotCopyRecord` gives it.
+    func hotCopyKeysInMemory() -> Set<Int>
+    func copyHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) -> Bool
+}
+extension HotCopySource {
+    package func hotCopyKeysInMemory() -> Set<Int> { [] }
+    package func copyHotCopyRecord(_ key: Int, into: UnsafeMutableRawPointer) -> Bool { false }
 }
 
 /// A copy of a model's most-used routed-expert records in one file on another drive (Origami's data folder, normally

@@ -149,14 +149,6 @@ package final class ExpertSlotClass {
         slots[index]!.pins -= 1
         return slots[index]!.pins
     }
-
-    /// Every slot is free, verified or evictable and unpinned: no reader, writer or consumer holds one.
-    package var quiescent: Bool {
-        slots.allSatisfy { entry in
-            guard let slot = entry else { return true }
-            return [.free, .verified, .evictable].contains(slot.phase) && slot.pins == 0
-        }
-    }
 }
 
 /// The keys and record sizes a core serves: `layers x expertsPerLayer` keys, each layer's records in one size class.

@@ -13,6 +13,9 @@
 ///
 /// `qwen-iq3s` was scored with a larger n-gram table (Q8_0) than its download has, and its line says so (owner,
 /// 2026-12-27); ROADMAP 3.7.1 scores the download itself.
+///
+/// `nemochonk-nano-iq3s` has no score yet, so setup has no NemoChonk step (`Wizard.families`); its score adds both. The
+/// docs that then change: the table in docs/models.md, README's "Pick a model" and `origami setup`'s help (main.swift).
 enum VettedBuilds {
     static let json = #"""
         {
@@ -95,6 +98,21 @@ enum VettedBuilds {
                   "class": "native", "exact": true, "bytes": 223850973948, "min_memory_gb": 32,
                   "memory": "5.9 GB always in memory; each expert takes 7-9 MiB; reads images",
                   "scores": [{"tasks": "B2's 12 tasks", "passed": 12, "total": 12, "origami": "3.3.8", "settings": "exact"}]
+                }
+              ]
+            },
+            "nemochonk": {
+              "name": "Mistral 5 Nano",
+              "builds": [
+                {
+                  "id": "nemochonk-nano-iq3s", "label": "ISTA-DASLab's GSQ-RCO IQ3_S, with its vision projector", "recommended": true,
+                  "repo": "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", "format": "GGUF IQ3_S",
+                  "files": {
+                    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf": "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409",
+                    "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf": "73afb1538d1e1d8a46d317aab9096f86b02ca5f00cb0146cf77f840000cd74cf"
+                  },
+                  "class": "native", "exact": true, "bytes": 43340600864, "min_memory_gb": 32,
+                  "scores": []
                 }
               ]
             }

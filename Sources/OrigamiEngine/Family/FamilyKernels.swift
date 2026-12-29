@@ -579,6 +579,57 @@ package final class FamilyKernels {
             }
         }
 
+        // attend_scores_heads8 for a prompt's rows, over H heads (16 or 64; dim a multiple of 64): a threadgroup reads each
+        // selected row once for all of them, not again for every eight. Rows and queries pass through threadgroup memory a
+        // block of channels at a time, and a thread keeps the sums of 4 heads x 4 entries, so each value it loads serves
+        // four products: the same terms in the same order, so the same bits. Tried and slower: the
+        // values the same way, and the indexer's scores with 2 rows x 2 or 4 entries, or 4 x 4, a thread.
+        template <int H> kernel void attend_scores_tiled(device const float *q [[buffer(0)]], device const float *kv [[buffer(1)]], device const float *kv2 [[buffer(2)]],
+                                                         device const int *sel [[buffer(3)]], device float *scores [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                                         uint3 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+            constexpr int E = 2048 / H, D = H == 64 ? 16 : 8, N = E * D / 128, Q = (H * D + 127) / 128;
+            threadgroup float4 ks[D][E], qs[D][H];
+            ulong t = tile.y;
+            int j0 = (int)tile.x * E, h0 = (int)tile.z * H, e0 = (int)tid % (E / 4) * 4, g0 = (int)tid / (E / 4) * 4;
+            device const int *sr = sel + t * a.selected + j0;
+            device const float4 *source[N];
+            for (int x = 0; x < N; ++x) {
+                int e = ((int)tid + x * 128) / D, row = j0 + e < a.selected ? sr[e] : -1;
+                source[x] = (device const float4 *)attend_row(kv, kv2, max(row, 0), a.split, a.dim);
+            }
+            float acc[4][4];
+            for (int g = 0; g < 4; ++g) for (int e = 0; e < 4; ++e) acc[g][e] = 0.0f;
+            for (int d = 0; d < a.dim / 4; d += D) {
+                for (int x = 0; x < N; ++x) {
+                    int at = (int)tid + x * 128;
+                    ks[at % D][at / D] = source[x][d + at % D];
+                }
+                for (int x = 0; x < Q; ++x) {
+                    int at = (int)tid + x * 128;
+                    if (at < H * D) qs[at % D][at / D] = ((device const float4 *)(q + t * a.qStride + (ulong)(h0 + at / D) * a.qHeadStride))[d + at % D];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (int i = 0; i < D; ++i) {
+                    float4 k4[4];
+                    for (int e = 0; e < 4; ++e) k4[e] = ks[i][e0 + e];
+                    for (int g = 0; g < 4; ++g) {
+                        float4 q4 = qs[i][g0 + g];
+                        for (int e = 0; e < 4; ++e) acc[g][e] += dot(q4, k4[e]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            for (int e = 0; e < 4; ++e) {
+                int j = j0 + e0 + e;
+                if (j >= a.selected) break;
+                bool live = sr[e0 + e] >= 0;
+                for (int g = 0; g < 4; ++g) scores[(t * a.heads + h0 + g0 + g) * a.selected + j] = live ? acc[g][e] * a.scale : -INFINITY;
+            }
+        }
+        typedef decltype(attend_scores_tiled<16>) attend_scores_tiled_t;
+        template [[host_name("attend_scores_tiled16")]] kernel attend_scores_tiled_t attend_scores_tiled<16>;
+        template [[host_name("attend_scores_tiled64")]] kernel attend_scores_tiled_t attend_scores_tiled<64>;
+
         struct PoolArgs { int dim; int first; int count; int pool; };
         // DSA k-pool: for pools first ..< first + count (each `pool` consecutive cached rows), the pooled key per channel is
         // sum_m softmax_m(gate[m][c] + ape[c + dim m]) key[m][c].
@@ -615,6 +666,16 @@ package final class FamilyKernels {
                         for (int g = 0; g < 8; ++g) acc[g] += qt[(h + g) * n4 + i] * k4;
                     }
                     for (int g = 0; g < 8; ++g) s += w[t * a.heads + h + g] * max(acc[g].x + acc[g].y + acc[g].z + acc[g].w, 0.0f);
+                }
+                // Four the same way (NemoChonk's and Qwen's indexers, a decode row).
+                for (; h + 4 <= a.heads; h += 4) {
+                    float4 acc[4];
+                    for (int g = 0; g < 4; ++g) acc[g] = 0.0f;
+                    for (int i = 0; i < n4; ++i) {
+                        float4 k4 = k[i];
+                        for (int g = 0; g < 4; ++g) acc[g] += qt[(h + g) * n4 + i] * k4;
+                    }
+                    for (int g = 0; g < 4; ++g) s += w[t * a.heads + h + g] * max(acc[g].x + acc[g].y + acc[g].z + acc[g].w, 0.0f);
                 }
                 for (; h < a.heads; ++h) {
                     float4 acc = 0.0f;
@@ -817,77 +878,115 @@ package final class FamilyKernels {
         // j is visible to the token at position pos when (j + 1) * pool - 1 <= pos), each written as `width` rows
         // offset + j * width + m, then (with `tail`) the rows after the last complete entry up to the token itself.
         // GLM's pools: pool = width = 4; DeepSeek's compressed rows: pool = ratio, width 1, offset = the window ring size.
-        // One threadgroup per token (up to 1,024 threads) finds the top-th largest score by a radix select over
-        // order-preserving float bits (any count); the chosen entries are written in entry order, ties at the threshold
-        // lowest first, each simdgroup's segment of entries at the slots the segments before it filled, so the result is
-        // deterministic (llama.cpp orders by score; the set is what attention reads). `selected` slots of a row (`stride`
-        // apart) are written; unused ones are -1.
+        // One threadgroup per token (up to 1,024 threads) finds the top-th largest score exactly (index_threshold, any
+        // count); the chosen entries are written in entry order, ties at the threshold lowest first, each simdgroup's
+        // segment of entries at the slots the segments before it filled, so the result is deterministic (llama.cpp orders
+        // by score; the set is what attention reads). `selected` slots of a row (`stride` apart) are written; unused ones
+        // are -1.
         inline uint ordered_bits(float f) { uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
-        // Exclusive prefix sum of v over the threadgroup in thread order (exact integers); `total` gets the whole sum.
-        inline uint group_prefix(uint v, threadgroup uint *scratch, uint tid, uint threads, thread uint &total) {
-            uint lane = tid % 32, warp = tid / 32, warps = (threads + 31) / 32;
-            uint before = simd_prefix_exclusive_sum(v);
-            if (lane == 31 || tid == threads - 1) scratch[warp] = before + v;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint offset = 0; total = 0;
-            for (uint w = 0; w < warps; ++w) { uint c = scratch[w]; if (w < warp) offset += c; total += c; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            return offset + before;
-        }
-        // The top-th largest order-preserving bits among sr[0 ..< count] (top <= count): a byte at a time from the top, each
-        // from a 256-bin histogram of the values that match the bytes found so far.
-        inline uint radix_threshold(device const float *sr, int count, int top, threadgroup atomic_uint *hist, threadgroup uint *pick, uint tid, uint threads) {
-            uint prefix = 0, mask = 0, remaining = (uint)top;
-            for (int shift = 24; shift >= 0; shift -= 8) {
-                for (uint b = tid; b < 256; b += threads) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (int i = tid; i < count; i += threads) {
-                    uint u = ordered_bits(sr[i]);
-                    if ((u & mask) == prefix) atomic_fetch_add_explicit(&hist[(u >> shift) & 255u], 1u, memory_order_relaxed);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid == 0) {
-                    uint above = 0, b = 255;
-                    for (;; --b) { uint c = atomic_load_explicit(&hist[b], memory_order_relaxed); if (above + c >= remaining || b == 0) break; above += c; }
-                    pick[0] = b; pick[1] = remaining - above;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                prefix |= pick[0] << shift; mask |= 255u << shift; remaining = pick[1];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The top-th largest order-preserving bits among sr[0 ..< count] (top <= count). First a bound below which it cannot
+        // lie: every simdgroup keeps its lanes' four largest entries and takes the value its share of `top` of them reach;
+        // the least of those values is reached by `top` entries. The few entries at or above it go to `list` (all entries
+        // are read again where they exceed its `capacity`), then the range between bound and maximum narrows 256-fold a turn, each from
+        // a histogram of the entries inside it. `hist` holds two histograms: one is cleared while the other fills.
+        enum { indexListCapacity = 6144 };
+        inline uint index_threshold(device const float *sr, int count, int top, threadgroup uint *list, int capacity, threadgroup atomic_uint *hist,
+                                    threadgroup atomic_uint *listed, threadgroup uint2 *ranges, threadgroup uint *pick, uint tid, uint threads) {
+            uint warps = (threads + 31) / 32, warp = tid / 32, lane = tid % 32, step = min(32u, threads - warp * 32);
+            uint best[4] = {0, 0, 0, 0};
+            for (int i = tid; i < count; i += threads) {
+                uint u = ordered_bits(sr[i]);
+                for (int r = 0; r < 4; ++r) { uint b = max(best[r], u); u = min(best[r], u); best[r] = b; }
             }
-            return prefix;
+            // The share-th largest of the simdgroup's, rounded down to 20 bits (0 when it holds fewer).
+            uint share = ((uint)top + warps - 1) / warps, low = 0;
+            for (int bit = 31; bit >= 12; --bit) {
+                uint trial = low | (1u << bit), reached = 0;
+                for (int r = 0; r < 4; ++r) reached += best[r] >= trial ? 1 : 0;
+                if (simd_sum(reached) >= share) low = trial;
+            }
+            uint high = simd_max(best[0]);
+            if (lane == 0) ranges[warp] = uint2(low, high);
+            if (tid == 0) atomic_store_explicit(listed, 0u, memory_order_relaxed);
+            for (uint b = tid; b < 256; b += threads) atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint w = 0; w < warps; ++w) { low = min(low, ranges[w].x); high = max(high, ranges[w].y); }
+            for (int i0 = (int)(warp * 32); i0 < count; i0 += (int)threads) {
+                int i = i0 + (int)lane;
+                uint u = i < count ? ordered_bits(sr[i]) : 0;
+                bool in = i < count && u >= low;
+                uint found = simd_sum(in ? 1u : 0u);
+                if (found == 0) continue;
+                uint at = simd_prefix_exclusive_sum(in ? 1u : 0u);
+                at += simd_broadcast_first(lane == 0 ? atomic_fetch_add_explicit(listed, found, memory_order_relaxed) : 0u);
+                if (in && at < (uint)capacity) list[at] = u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int total = (int)atomic_load_explicit(listed, memory_order_relaxed), n = total <= capacity ? total : count;
+            uint remaining = (uint)top;
+            for (int turn = 0; low < high; turn ^= 1) {
+                threadgroup atomic_uint *bins = hist + turn * 256, *next = hist + (turn ^ 1) * 256;
+                int shift = max(0, 24 - (int)clz(high - low));
+                for (uint b = tid; b < 256; b += threads) atomic_store_explicit(&next[b], 0u, memory_order_relaxed);
+                for (int i = tid; i < n; i += threads) {
+                    uint u = total <= capacity ? list[i] : ordered_bits(sr[i]);
+                    if (u >= low && u <= high) atomic_fetch_add_explicit(&bins[(u - low) >> shift], 1u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (warp == 0) {
+                    uint above = 0;
+                    for (int b0 = 255; b0 >= 0 && above < remaining; b0 -= (int)step) {
+                        int b = b0 - (int)lane;
+                        uint c = b >= 0 ? atomic_load_explicit(&bins[b], memory_order_relaxed) : 0;
+                        uint before = above + simd_prefix_exclusive_sum(c);
+                        if (before < remaining && before + c >= remaining) { pick[0] = (uint)b; pick[1] = remaining - before; }
+                        above += simd_sum(c);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                low += pick[0] << shift;
+                high = low + min(high - low, (1u << shift) - 1);
+                remaining = pick[1];
+            }
+            return low;
         }
         kernel void index_select(device const float *scores [[buffer(0)]], device int *sel [[buffer(1)]], constant SelectArgs &a [[buffer(2)]],
                                  uint t [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
-            threadgroup uint scratch[32], pick[2];
-            threadgroup atomic_uint hist[256];
+            threadgroup uint list[indexListCapacity], pick[2];
+            threadgroup atomic_uint hist[512], listed[1];
+            threadgroup uint2 ranges[32];
+            threadgroup uint4 counts[32];
             device const float *sr = scores + (ulong)t * a.pools;
             device int *out = sel + (ulong)t * a.stride;
             int pos = a.firstPosition + (int)t;
             int visible = min(a.pools, (pos + 1) / a.pool);
             int take = min(visible, a.top);
             bool partial = take < visible;
-            uint lo = partial ? radix_threshold(sr, visible, take, hist, pick, tid, threads) : 0;
+            uint lo = partial ? index_threshold(sr, visible, take, list, indexListCapacity, hist, listed, ranges, pick, tid, threads) : 0;
             // Each simdgroup takes a segment of entries in order, read a lane an entry (coalesced; a thread's own run was
             // strided across a simdgroup and ran 2x slower at 100K entries on an M2 Pro). One pass counts the segment's
             // entries above lo, its ties, and those chosen and not -inf; the ties at lo before a segment rank its own.
             uint warps = (threads + 31) / 32, warp = tid / 32, lane = tid % 32, step = min(32u, threads - warp * 32);
             int seg = (visible + (int)warps - 1) / (int)warps, sb = min(visible, (int)warp * seg), se = min(visible, sb + seg);
-            uint wAbove = 0, wTies = 0, wAboveLive = 0, wLive = 0;
+            uint4 own = 0;  // above, ties, above and not -inf, not -inf
             for (int i = sb + (int)lane; i < se; i += (int)step) {
                 float f = sr[i]; uint u = ordered_bits(f); bool live = f != -INFINITY;
-                wAbove += u > lo ? 1 : 0; wTies += u == lo ? 1 : 0; wLive += live ? 1 : 0; wAboveLive += u > lo && live ? 1 : 0;
+                own += uint4(u > lo ? 1 : 0, u == lo ? 1 : 0, u > lo && live ? 1 : 0, live ? 1 : 0);
             }
-            wAbove = simd_sum(wAbove); wTies = simd_sum(wTies); wLive = simd_sum(wLive); wAboveLive = simd_sum(wAboveLive);
-            bool lead = lane == 0;
-            uint above, tiesTotal, chosenTotal;
-            group_prefix(lead && partial ? wAbove : 0, scratch, tid, threads, above);
-            uint tieBase = simd_broadcast_first(group_prefix(lead && partial ? wTies : 0, scratch, tid, threads, tiesTotal));
-            int ties = take - (int)above;
+            own = simd_sum(own);
+            if (lane == 0) counts[warp] = own;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int ties = take;
+            for (uint w = 0; w < warps; ++w) ties -= (int)counts[w].x;
             // The ties at lo share its bits: all -inf (not attended) or none.
             bool tiesLive = as_type<float>(lo & 0x80000000u ? lo & 0x7FFFFFFFu : ~lo) != -INFINITY;
-            uint wChosen = !partial ? wLive : wAboveLive + (tiesLive ? (uint)clamp(ties - (int)tieBase, 0, (int)wTies) : 0u);
-            uint slot = simd_broadcast_first(group_prefix(lead ? wChosen : 0, scratch, tid, threads, chosenTotal));
+            uint tieBase = 0, slot = 0, tiesBefore = 0, chosenTotal = 0;
+            for (uint w = 0; w < warps; ++w) {
+                uint4 c = counts[w];
+                if (w == warp) { tieBase = tiesBefore; slot = chosenTotal; }
+                chosenTotal += !partial ? c.w : c.z + (tiesLive ? (uint)clamp(ties - (int)tiesBefore, 0, (int)c.y) : 0u);
+                tiesBefore += c.y;
+            }
             for (int i0 = sb; i0 < se; i0 += (int)step) {
                 int i = i0 + (int)lane; bool in = i < se;
                 float f = in ? sr[i] : -INFINITY; uint u = ordered_bits(f);
@@ -955,12 +1054,14 @@ package final class FamilyKernels {
         struct CandidateArgs { int entries; int blockSize; int blocks; int top; int firstPosition; int ratio; int keepStride; };
         // DeepSeek's candidate blocks (level one of its two-level top-k): per token, each block of `blockSize` compressed
         // entries scores its best visible entry; the block holding the newest visible entry is pinned in; the `top` best
-        // blocks with any visible entry are kept (keep[b] = 1, else 0). Bisection as index_select; ties lowest block first.
-        // Each block's best score is staged in its own keep slot (device memory, so any context length fits). One
-        // threadgroup per token row: scores rows are `entries` apart, keep rows `keepStride`.
+        // blocks with any visible entry are kept (keep[b] = 1, else 0), ties lowest block first; threshold and ranks as
+        // index_select's. Each block's best score is staged in its own keep slot (device memory, so any context length
+        // fits). One threadgroup per token row: scores rows are `entries` apart, keep rows `keepStride`.
         kernel void candidate_blocks(device const float *scores [[buffer(0)]], device float *keep [[buffer(1)]], constant CandidateArgs &a [[buffer(2)]],
                                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
-            threadgroup float scratch[32];
+            threadgroup uint list[1], pick[2];
+            threadgroup atomic_uint hist[512], listed[1];
+            threadgroup uint2 ranges[32], counts[32];
             device const float *sr = scores + (ulong)t * a.entries;
             device float *kr = keep + (ulong)t * a.keepStride, *best = kr;
             int pos = a.firstPosition + (int)t, visible = min(a.entries, (pos + 1) / a.ratio);
@@ -972,25 +1073,28 @@ package final class FamilyKernels {
             }
             threadgroup_barrier(mem_flags::mem_device);
             int reachable = last + 1, take = min(reachable, a.top);
-            uint lo = 0, hi = 0xFFFFFFFFu;
-            if (take < reachable) {
-                while (lo < hi) {
-                    uint mid = lo + (hi - lo) / 2 + 1;
-                    float count = 0.0f;
-                    for (int b = tid; b < reachable; b += threads) count += ordered_bits(best[b]) >= mid ? 1.0f : 0.0f;
-                    count = group_sum(count, scratch, tid, threads);
-                    if (count >= float(take)) lo = mid; else hi = mid - 1;
-                }
+            bool partial = take < reachable;
+            uint lo = partial ? index_threshold(best, reachable, take, list, 0, hist, listed, ranges, pick, tid, threads) : 0;
+            // Each simdgroup takes a segment of blocks in order; the ties before it rank its own.
+            uint warps = (threads + 31) / 32, warp = tid / 32, lane = tid % 32, step = min(32u, threads - warp * 32);
+            int seg = (reachable + (int)warps - 1) / (int)warps, sb = min(reachable, (int)warp * seg), se = min(reachable, sb + seg);
+            uint2 own = 0;  // above, ties
+            for (int b = sb + (int)lane; b < se; b += (int)step) { uint u = ordered_bits(best[b]); own += uint2(u > lo ? 1 : 0, u == lo ? 1 : 0); }
+            own = simd_sum(own);
+            if (lane == 0) counts[warp] = own;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            int ties = take;
+            uint tieBase = 0;
+            for (uint w = 0; w < warps; ++w) { ties -= (int)counts[w].x; if (w < warp) tieBase += counts[w].y; }
+            for (int b0 = sb; b0 < se; b0 += (int)step) {
+                int b = b0 + (int)lane; bool in = b < se;
+                float f = in ? best[b] : -INFINITY; uint u = ordered_bits(f);
+                bool tie = in && partial && u == lo;
+                uint rank = tieBase + simd_prefix_exclusive_sum(tie ? 1u : 0u);
+                if (in) kr[b] = f > -INFINITY && (!partial || u > lo || (tie && (int)rank < ties)) ? 1.0f : 0.0f;
+                tieBase += simd_sum(tie ? 1u : 0u);
             }
-            if (tid != 0) return;
-            int above = 0;
-            if (take < reachable) for (int b = 0; b < reachable; ++b) above += ordered_bits(best[b]) > lo ? 1 : 0;
-            int ties = take - above, kept = 0;
-            for (int b = 0; b < a.blocks; ++b) {
-                bool chosen = b < reachable && best[b] > -INFINITY && kept < take;
-                if (chosen && take < reachable) { uint u = ordered_bits(best[b]); chosen = u > lo || (u == lo && ties-- > 0); }
-                kr[b] = chosen ? 1.0f : 0.0f; kept += chosen ? 1 : 0;
-            }
+            for (int b = reachable + (int)tid; b < a.blocks; b += threads) kr[b] = 0.0f;
         }
         struct BlockMaskArgs { int entries; int blockSize; int blocks; int keepStride; };
         // Level two: scores outside the kept blocks become -inf (row p.y; keep rows `keepStride` apart).
@@ -1402,6 +1506,36 @@ package final class FamilyKernels {
                 }
                 scores[(ulong)t * a.pools + p] = s;
             }
+        }
+        // attend_values_heads8 for few token rows (decode): a threadgroup of 256 threads takes eight heads and eight value
+        // columns of four channels (x: channels 32x ..< 32x + 32), and stages 128 selected rows at a time, so it waits for memory
+        // once a block and not once a row, and one token row fills dim / 32 x heads / 8 threadgroups. Each sum is over the
+        // same terms in the same order (bitwise the same): a slot without a row adds 0.
+        kernel void attend_values_blocks(device const float *p [[buffer(0)]], device const float *kv [[buffer(1)]], device const float *kv2 [[buffer(2)]],
+                                         device const int *sel [[buffer(3)]], device float *out [[buffer(4)]], constant AttendArgs &a [[buffer(5)]],
+                                         uint3 i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+            threadgroup float4 rows[128][8];
+            threadgroup float probs[8][128];
+            int h0 = (int)i.z * 8, c0 = (int)i.x * 8, g = (int)tid / 8, c = (int)tid % 8;
+            if (h0 + 8 > a.heads) return;  // the whole threadgroup
+            ulong t = i.y;
+            device const int *sr = sel + t * a.selected;
+            device const float *pt = p + (t * a.heads + h0) * a.selected;
+            float4 acc = 0.0f;
+            for (int j0 = 0; j0 < a.selected; j0 += 128) {
+                for (int x = (int)tid; x < 1024; x += 256) {
+                    int j = j0 + x / 8, column = c0 + x % 8, row = j < a.selected ? sr[j] : -1;
+                    rows[x / 8][x % 8] = row >= 0 && column * 4 < a.dim
+                        ? ((device const float4 *)attend_row(kv, kv2, row, a.split, a.dim))[column] : float4(0.0f);
+                    int l = j0 + x % 128;
+                    probs[x / 128][x % 128] = l < a.selected ? pt[(ulong)(x / 128) * a.selected + l] : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (g < 8)
+                    for (int l = 0; l < 128; ++l) acc += probs[g][l] * rows[l][c];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (g < 8 && (c0 + c) * 4 < a.dim) ((device float4 *)(out + t * a.outStride + (ulong)(h0 + g) * a.outHeadStride))[c0 + c] = acc;
         }
         """#
 }

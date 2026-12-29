@@ -85,3 +85,48 @@ func requestGPUKeepAliveShortPolicy() throws {
         throw EngineError("Discarded keepalive did not join and release")
     }
 }
+
+/// The keep-alive pauses while a command buffer of the engine is in flight (`workBegan` to the last `workEnded`) and
+/// spins again after it: no command is submitted under work begun before the session, some once it ended, and no
+/// more around a long pause than around a short one; a session closed during work still joins.
+func requestGPUKeepAlivePausesForWork() throws {
+    let helper = try RequestGPUKeepAlive(ledger: try MemoryLedger(ceiling: 2_000_000, transientMargin: 1))
+    func run(_ body: () -> Void) throws -> Int {
+        let session = try helper.begin()
+        body()
+        let snapshot = session.close()
+        guard snapshot.joined, snapshot.error == nil else { throw EngineError("Keepalive did not join: \(snapshot.error ?? "-")") }
+        return snapshot.submittedCommands
+    }
+    RequestGPUKeepAlive.workBegan()
+    RequestGPUKeepAlive.workBegan()
+    let busy = try run {
+        Thread.sleep(forTimeInterval: 0.03)
+        RequestGPUKeepAlive.workEnded()  // one of two: still busy
+        Thread.sleep(forTimeInterval: 0.03)
+    }
+    guard busy == 0 else { throw EngineError("Keepalive ran \(busy) commands while the GPU was busy") }
+    let resumed = try run {
+        Thread.sleep(forTimeInterval: 0.03)
+        RequestGPUKeepAlive.workEnded()
+        Thread.sleep(forTimeInterval: 0.1)
+    }
+    guard resumed > 0 else { throw EngineError("Keepalive did not resume after the work ended") }
+    // Submitted before and after a pause, never during it: a longer pause adds none (an idle session of its length does).
+    func paused(_ seconds: Double) throws -> Int {
+        try run {
+            Thread.sleep(forTimeInterval: 0.02)
+            RequestGPUKeepAlive.workBegan()
+            Thread.sleep(forTimeInterval: seconds)
+            RequestGPUKeepAlive.workEnded()
+        }
+    }
+    let short = try (0..<5).map { _ in try paused(0.05) }.max()!
+    let long = try (0..<3).map { _ in try paused(1) }.min()!
+    let idle = try run { Thread.sleep(forTimeInterval: 1) }
+    FileHandle.standardError.write(
+        Data("keep-alive commands: \(resumed) resumed, \(short) and \(long) around a short and a long pause, \(idle) idle\n".utf8))
+    guard long <= short, long < idle / 2 else {
+        throw EngineError("Keepalive ran \(long) commands around a long pause, \(short) around a short one, \(idle) without one")
+    }
+}

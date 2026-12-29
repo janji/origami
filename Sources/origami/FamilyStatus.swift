@@ -122,12 +122,6 @@ final class FamilyStatus: @unchecked Sendable {
         ]
     }
 
-    /// Whether `bytes` of per-position state go to disk: more than a quarter of what Origami may use on this Mac.
-    static func contextOnDisk(_ bytes: UInt64) -> Bool { bytes > diskThreshold }
-    static var diskThreshold: UInt64 {
-        ((try? OrigamiHost.current()).map(OrigamiPlan.memoryCeiling(host:)) ?? ProcessInfo.processInfo.physicalMemory / 2) / 4
-    }
-
     /// Only bounded diagnostic dictionaries from the same published boundary as the rest of the report.
     /// Preserve explicit disabled/refused states; an unsupported model's absent notes remain absent.
     /// Never inspect a live model or expose unrelated internal notes on a status-reader thread.
@@ -247,18 +241,24 @@ final class FamilyStatus: @unchecked Sendable {
         // The state's memory: all of it, also in files (the GPU driver keeps a context file's pages in memory while it
         // works); without its per-position part only where the model started with files it could not count.
         let fixedState = model.stateBytes(at: 0)
-        let uncounted = snapshot.contextOnDisk && (model as? FamilyRunner)?.countsFileState == false
+        let runner = model as? FamilyRunner
+        let uncounted = snapshot.contextOnDisk && runner?.countsFileState == false
+        let perToken = Double(model.stateBytes(at: snapshot.contextLimit) - fixedState) / Double(max(1, snapshot.contextLimit))
+        // The longest context whose per-position state stays in memory under this limit (`context_on_disk auto`).
+        let asked = changed.memoryLimit ?? host.map(OrigamiPlan.automaticMemory(host:))
+        let allowed = asked.map { min($0, host.map(OrigamiPlan.memoryCeiling(host:)) ?? $0) }
+        let ceiling = changed.memoryLimit == settings.memoryLimit ? nil : allowed
+        let room = (try? runner?.contextRoom(memoryLimit: ceiling)) ?? 0
+        let inMemoryUpTo = min(m.maximumContext, perToken > 0 ? Int(Double(room) / perToken) : m.maximumContext)
         func inMemory(_ tokens: Int) -> (bytes: UInt64, paged: Bool) {
             let all = model.stateBytes(at: tokens)
-            return (all, settings.contextOnDisk ?? Self.contextOnDisk(all - fixedState))
+            return (all, settings.contextOnDisk ?? (all - fixedState > room))
         }
         let stateNow = uncounted ? fixedState : model.stateBytes(at: snapshot.contextLimit)
-        let (state, paged) = context == snapshot.contextLimit ? (stateNow, snapshot.contextOnDisk) : inMemory(context)
+        let running = context == snapshot.contextLimit && changed.memoryLimit == settings.memoryLimit
+        let (state, paged) = running ? (stateNow, snapshot.contextOnDisk) : inMemory(context)
         // The slots hold the state lent to them now; the plan counts the whole context's state.
         let heldNow = uncounted ? fixedState : model.stateBytes(at: snapshot.stateCapacity)
-        // The longest context whose per-position state stays in memory here.
-        let perToken = Double(model.stateBytes(at: snapshot.contextLimit) - fixedState) / Double(max(1, snapshot.contextLimit))
-        let inMemoryUpTo = min(m.maximumContext, perToken > 0 ? Int(Double(Self.diskThreshold) / perToken) : m.maximumContext)
         // Automatic: what was free at start, with the context's difference moved to or from the expert slots.
         let automatic = m.experts + heldNow > state ? m.experts + heldNow - state : 0
         let experts = changed.expertMemory ?? changed.memoryLimit.map { $0 > m.fixed + state ? $0 - m.fixed - state : 0 } ?? automatic

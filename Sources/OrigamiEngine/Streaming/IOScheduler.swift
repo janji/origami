@@ -100,62 +100,6 @@ public struct IOCancellation: Sendable {
     }
 }
 
-/// `decode_prerouting_read_hygiene`: a prefetch-priority (predicted) read runs
-/// with this token as its thread's current read priority, so a shared reader
-/// pool (SpanReadPool) can serve demand work first. Demand adopting the read
-/// (IOScheduler.promote) clears it, even while the read runs, so a demanded
-/// record is never deferred. Only order changes; bytes and spans do not.
-package final class IOReadPriority: @unchecked Sendable {
-    private static let key: pthread_key_t = {
-        var key = pthread_key_t()
-        precondition(pthread_key_create(&key, nil) == 0, "Read-priority thread key unavailable")
-        return key
-    }()
-    private let lock = NSLock()
-    private var deferrable = true
-    private let stats: IOReadHygieneStats
-    fileprivate init(stats: IOReadHygieneStats) { self.stats = stats }
-
-    fileprivate func promote() {
-        lock.lock()
-        deferrable = false
-        lock.unlock()
-    }
-    /// A reader pool served a demand item ahead of this queued deferrable item.
-    package func recordPoolDeferral() { stats.addPoolDeferral() }
-
-    /// The read priority of the operation running on this thread (nil: demand, PLE or hygiene off).
-    package static var current: IOReadPriority? {
-        guard let pointer = pthread_getspecific(key) else { return nil }
-        return Unmanaged<IOReadPriority>.fromOpaque(pointer).takeUnretainedValue()
-    }
-    /// Run `body` with `token` as this thread's current read priority; restores the previous one.
-    package static func run<T>(_ token: IOReadPriority?, _ body: () throws -> T) rethrows -> T {
-        guard let token else { return try body() }
-        let previous = pthread_getspecific(key)
-        pthread_setspecific(key, Unmanaged.passUnretained(token).toOpaque())
-        defer { pthread_setspecific(key, previous) }
-        return try withExtendedLifetime(token) { try body() }
-    }
-}
-
-/// Read-hygiene counters shared by the scheduler's tokens (reader threads may record).
-package final class IOReadHygieneStats: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pool: UInt64 = 0
-    fileprivate init() {}
-    fileprivate func addPoolDeferral() {
-        lock.lock()
-        pool &+= 1
-        lock.unlock()
-    }
-    package var poolDeferrals: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return pool
-    }
-}
-
 /// While any hold is live the scheduler starts no queued prefetch job (demand is
 /// unaffected; running reads finish), or with `all` (`holdStarts`) no queued job at all.
 /// Released once, explicitly or on deinit.
@@ -282,20 +226,17 @@ public final class IOScheduler: @unchecked Sendable {
         var priority: IOPriority
         var phase: Phase = .queued
         var started = false
-        /// Read hygiene only: the prefetch job's reader-pool priority (immutable reference) and
-        /// whether a prefetch hold has already deferred its start once (counted once).
-        let token: IOReadPriority?
-        var deferred = false, demandDeferred = false
+        /// Whether a demand read has already deferred this prefetch job's start (counted once).
+        var demandDeferred = false
 
         init(
-            ticket: IOTicket, byteCount: Int, priority: IOPriority, token: IOReadPriority? = nil,
+            ticket: IOTicket, byteCount: Int, priority: IOPriority,
             operation: @escaping @Sendable (IOCancellation) throws -> Void,
             completion: @escaping @Sendable (IOTicket, IOOutcome) -> Void
         ) {
             self.ticket = ticket
             self.byteCount = byteCount
             self.priority = priority
-            self.token = token
             self.operation = operation
             self.completion = completion
         }
@@ -322,13 +263,11 @@ public final class IOScheduler: @unchecked Sendable {
     private var sequence: UInt64 = 0
     private var nextID: UInt64 = 0
     private var accepting = true
-    /// `decode_prerouting_read_hygiene` (nil when off): token statistics, live prefetch holds,
-    /// prefetch jobs whose start a hold deferred, and queued prefetch jobs cancelled before start.
-    private let hygiene: IOReadHygieneStats?
+    /// Read hygiene: prefetch holds and queued-only cancellation.
+    private let hygiene: Bool
     private var prefetchHolds = 0
     /// Checks only (`holdStarts`): live holds that stop every queued job, demand included, from starting.
     private var startHolds = 0
-    private var holdDeferrals: UInt64 = 0, cancelledQueued: UInt64 = 0
     /// Demand first (requires read hygiene; Qwen's decode and GLM/DeepSeek use it): no prefetch job starts on a drive
     /// while a demand read runs there, so a late expert's read does not share the drive with predictions (live on Qwen
     /// IQ3_XXS: reads 1.72 -> 1.55 ms, 10.2 -> 10.6 tok/s, same tokens). Nil when off.
@@ -340,7 +279,7 @@ public final class IOScheduler: @unchecked Sendable {
     /// Metadata uses a conservative 2 KiB allowance per admitted job. Destination
     /// allocations and captured model state remain owned by their original ledger
     /// reservations and are not double-counted as I/O buffers. `readHygiene` adds
-    /// reader-pool priority tokens, prefetch holds and queued-only cancellation;
+    /// prefetch holds and queued-only cancellation;
     /// off, admission and dispatch are unchanged. `demandFirst` (requires `readHygiene`) defers prefetch starts
     /// behind running demand reads; only start order changes.
     public init(
@@ -357,34 +296,14 @@ public final class IOScheduler: @unchecked Sendable {
         metadataReservation = try ledger.reserve(bytes: count * 2_048, category: "io-scheduler-metadata")
         self.ledger = ledger
         drives = [.internalSSD: Drive(internalLimits), .externalSSD: Drive(externalLimits)]
-        hygiene = readHygiene ? IOReadHygieneStats() : nil
-    }
-
-    /// Read-hygiene path counters (see `hygieneCounts`).
-    package struct HygieneCounts: Sendable {
-        /// Reader-pool picks that served a demand item ahead of a queued predicted item.
-        package let poolDeferrals: UInt64
-        /// Predicted (prefetch) jobs whose start waited at least once for a prefetch hold (decode PLE rows).
-        package let holdDeferrals: UInt64
-        /// Predicted jobs cancelled while still queued (never started).
-        package let cancelledQueued: UInt64
-        package let liveHolds: Int
-    }
-    /// Nil when read hygiene is off.
-    package func hygieneCounts() -> HygieneCounts? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let hygiene else { return nil }
-        return HygieneCounts(
-            poolDeferrals: hygiene.poolDeferrals, holdDeferrals: holdDeferrals,
-            cancelledQueued: cancelledQueued, liveHolds: prefetchHolds)
+        hygiene = readHygiene
     }
 
     /// Read hygiene: no queued prefetch job starts until the hold is released (nil when off).
     package func holdPrefetch() -> IOPrefetchHold? {
         lock.lock()
         defer { lock.unlock() }
-        guard hygiene != nil else { return nil }
+        guard hygiene else { return nil }
         prefetchHolds += 1
         return IOPrefetchHold(self)
     }
@@ -421,14 +340,13 @@ public final class IOScheduler: @unchecked Sendable {
     @discardableResult package func cancelQueued(_ ticket: IOTicket, anyPriority: Bool = false) -> Bool {
         lock.lock()
         guard ticket.generation.owner == owner, let job = jobs[ticket.id], job.ticket === ticket, job.phase == .queued,
-            anyPriority || hygiene != nil && job.priority == .prefetch, ticket.state.requestCancellation()
+            anyPriority || hygiene && job.priority == .prefetch, ticket.state.requestCancellation()
         else {
             lock.unlock()
             return false
         }
         let removed = removeCancelledQueuedLocked(job)
         precondition(removed, "Queued job left its queue")
-        if !anyPriority { cancelledQueued &+= 1 }
         let next = pumpLocked()
         lock.unlock()
         launchCancelled([job])
@@ -596,9 +514,8 @@ public final class IOScheduler: @unchecked Sendable {
     ) -> (IOTicket, [Job]) {
         nextID += 1
         let ticket = IOTicket(id: nextID, generation: generation, source: source)
-        let token = hygiene != nil && priority == .prefetch ? IOReadPriority(stats: hygiene!) : nil
         let job = Job(
-            ticket: ticket, byteCount: byteCount, priority: priority, token: token,
+            ticket: ticket, byteCount: byteCount, priority: priority,
             operation: operation, completion: completion)
         jobs[ticket.id] = job
         let drive = drives[source]!
@@ -616,8 +533,6 @@ public final class IOScheduler: @unchecked Sendable {
             lock.unlock()
             return false
         }
-        // Read hygiene: a demanded read is never deferred by a reader pool again, queued or running.
-        job.token?.promote()
         guard job.phase == .queued, job.priority == .prefetch else {
             lock.unlock()
             return false
@@ -719,13 +634,7 @@ public final class IOScheduler: @unchecked Sendable {
                     drive.runningPrefetch < limits.maximumConcurrent - limits.reservedDemandConcurrent
                 {
                     // Read hygiene: a live hold (decode PLE rows in flight) defers every prefetch start.
-                    if prefetchHolds > 0 {
-                        for queued in drive.prefetch where !queued.deferred {
-                            queued.deferred = true
-                            holdDeferrals &+= 1
-                        }
-                        break
-                    }
+                    if prefetchHolds > 0 { break }
                     // Demand first: a prediction starts only once this drive's demand reads have finished.
                     if demandFirstDeferrals != nil, drive.runningDemand > 0 {
                         for queued in drive.prefetch where !queued.demandDeferred {
@@ -757,7 +666,7 @@ public final class IOScheduler: @unchecked Sendable {
                 do {
                     let cancellation = IOCancellation(job.ticket.state)
                     try cancellation.throwIfCancelled()
-                    try IOReadPriority.run(job.token) { try job.operation(cancellation) }
+                    try job.operation(cancellation)
                     result = .succeeded(bytes: job.byteCount)
                 } catch is IOOperationCancelled { result = .cancelled } catch { result = .failed(String(describing: error)) }
                 finish(job, proposed: result)
