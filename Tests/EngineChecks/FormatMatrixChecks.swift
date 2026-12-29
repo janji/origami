@@ -51,4 +51,9 @@ func modelFormatMatrix() throws {
                 && (ModelCompatibility.lossLine(report)?.hasSuffix("Measured cost: not measured.") ?? true),
             "\(what) line: \(ModelCompatibility.lossLine(report) ?? "none")")
     }
+    // A model_type that is not text is missing: printing 513 lists nested 200 deep took 500 MB (a fuzz finding).
+    var nested: Any = [Any]()
+    for _ in 0..<200 { nested = [nested] }
+    let odd = ModelCompatibility.check(config: ["model_type": Array(repeating: nested, count: 513)], headers: [:], source: "odd")
+    try require(odd.verdict == .refused && odd.architecture == "missing", "a nested model_type: \(odd.architecture.prefix(80))")
 }

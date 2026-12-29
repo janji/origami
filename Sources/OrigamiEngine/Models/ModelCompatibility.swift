@@ -296,7 +296,8 @@ public enum ModelCompatibility {
             total += span.length
         }
         let text = config["text_config"] as? [String: Any] ?? config
-        let architecture = (config["model_type"] ?? text["model_type"]).map { "\($0)" } ?? "missing"
+        // Text only: printing whatever JSON stands there takes hundreds of MB for deeply nested lists (found by fuzzing).
+        let architecture = config["model_type"] as? String ?? text["model_type"] as? String ?? "missing"
         func report(
             _ family: ModelFamily?, _ geometry: ModelGeometry?, _ verdict: CompatibilityReport.Verdict, _ reason: String,
             lossy: String? = nil

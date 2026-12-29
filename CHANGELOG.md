@@ -4,6 +4,11 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.2 (not released yet)
+
+- A model folder whose `config.json` holds deeply nested lists where the model's type belongs no longer takes hundreds of MB to refuse.
+  Found by the fuzzer; every release since 2.x had it.
+
 ## 3.7.1 (2026-12-29)
 
 Replies at temperature 0 may change once, by rounding only: the last rows of a prompt are now read apart from the rest, so that the
