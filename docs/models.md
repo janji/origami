@@ -302,11 +302,12 @@ take shortcuts: they leave out parts of the model (experts) that a reply would o
 one that is not in memory, or one still being read), so they decode faster and reply differently. Prompts are always
 read exactly, so saved prompts serve every level.
 
-Every model offers the same ladder, from the model's own replies to the most shortcuts:
+The ladder, from the model's own replies to the most shortcuts:
 
 | Level | What it does |
 |---|---|
 | `exact` (default) | the model's own replies; the slowest |
+| `close` | nearly the model's own replies: where the choice of an expert is close, one already in memory is used. DeepSeek only |
 | `dynamic` | takes shortcuts only where the model is sure of the next word; between exact and fast |
 | `fast` | takes the shortcut everywhere; replies differ slightly |
 | `fastest` | the most shortcuts; replies differ most. Only where it stayed usable: Qwen and NemoChonk |
@@ -315,13 +316,16 @@ Every model offers the same ladder, from the model's own replies to the most sho
 |---|---|---|
 | Qwen3.8-Flash-Next | `exact`, `dynamic`, `fast`, `fastest` | `fast` and `fastest` took 62–71% less time than exact; on the most recent 14-task check exact solved 12, `fast` 10 and `fastest` 9 |
 | GLM-5.3-Flash | `exact`, `dynamic`, `fast` | `fast` took 34–42% less time, every task right (`fastest` rambled and wrote reasoning after `</think>`, so GLM does not offer it) |
-| DeepSeek-V4.1-Flash | `exact`, `dynamic`, `fast` | `dynamic` took about 30% less time, every task right, one reply of 14 with reasoning after `</think>`; `fast` is faster still, but got one task of 14 wrong and wrote reasoning after `</think>` twice |
+| DeepSeek-V4.1-Flash | `exact`, `close`, `dynamic`, `fast` | `close` gave 98.0% of exact's next tokens (`dynamic` 93.8%, `fast` 89–91%) for 35% fewer bytes read, wrote 4.1 tokens a second against 2.8 on a drive that stalled at times, and solved 11 of B2's 12 tasks (one run); `dynamic` took about 30% less time, every task right, one reply of 14 with reasoning after `</think>`; `fast` is faster still, but got one task of 14 wrong and wrote reasoning after `</think>` twice |
 | NemoChonk (Mistral 5 Nano and Flash) | `exact`, `dynamic`, `fast`, `fastest` | on Nano, `fast` and `fastest` took about 44% less time a token than exact (103 and 102 ms against 183), with no flipped word where exact was sure; of the 12-task check exact solved 12, `fast` 11 and `fastest` 12. Flash not yet measured |
 
 On Qwen and GLM, `dynamic` stayed right on every task and was slower than `fast`; its speed against exact is not yet
 published here. The evidence is short checkable tasks (answers scored right or wrong: ten short tasks and four coding
 and long-form ones per model) on one Mac, an M2 Pro with 32 GB reading the models from an external SSD. Treat it as a
 guide, not a guarantee.
+
+`close` lowers the router's score of an expert that is not in memory by 0.1 before the experts are picked; the picked ones keep
+their own weights. The margin is measured on DeepSeek only, so the other models run `exact` when asked for `close`.
 
 What the shortcuts are, on Qwen, GLM and NemoChonk:
 

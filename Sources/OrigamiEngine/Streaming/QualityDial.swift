@@ -40,7 +40,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
     public var confidentAbove: Double?
     /// `prefer`: before the top-k an expert not in memory loses this much of its router score (the score the family
     /// selects by, bias included), so a close call goes to one in memory; the gates keep the model's own weights. nil: off.
-    /// Set by `origami_tune.prefer_margin` alone; no list of levels or knobs shows it yet.
+    /// Set by the level `close`, or for one request by `origami_tune.prefer_margin`.
     public var preferMargin: Double?
 
     public init(
@@ -64,6 +64,8 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// beat experts per token and substitution on speed and agreement at once.
     public static let levels: [(name: String, dial: QualityDial)] = [
         ("exact", .exact),
+        // A close call goes to an expert in memory. On DeepSeek 98.0% of the tokens were exact's, for a third fewer bytes read.
+        ("close", QualityDial(preferMargin: 0.1)),
         // fast's knobs after a token the model gave at least 0.9, exact after any other.
         ("dynamic", QualityDial(tailSkip: 0.1, tailSkipMissesOnly: true, confidentAbove: 0.9)),
         ("fast", QualityDial(tailSkip: 0.1, tailSkipMissesOnly: true)),
@@ -80,7 +82,9 @@ public struct QualityDial: Codable, Sendable, Equatable {
         // Qwen: fast and fastest saved 62–71% of the time with every task right.
         case .qwen: ["exact", "dynamic", "fast", "fastest"]
         // GLM: fast saved 34–42% with every task right; fastest rambled and wrote reasoning after </think>.
-        case .glm, .deepseek: ["exact", "dynamic", "fast"]
+        case .glm: ["exact", "dynamic", "fast"]
+        // DeepSeek: close solved 11 of B2's 12 tasks. Its margin is not measured on the other models, whose router scores differ.
+        case .deepseek: ["exact", "close", "dynamic", "fast"]
         // NemoChonk: Qwen's ladder, opt-in until its window measures it (reads are about 30% of Nano's token, so the
         // window decides which levels stay).
         case .nemochonk: ["exact", "dynamic", "fast", "fastest"]
@@ -92,8 +96,8 @@ public struct QualityDial: Codable, Sendable, Equatable {
     /// target here is its own family's fixed point, so `offered(by:)` is idempotent.
     private static func runs(_ family: ModelFamily) -> [String: String] {
         switch family {
-        case .qwen, .nemochonk: ["dynamic-fastest": "dynamic"]
-        case .glm: ["fastest": "fast", "dynamic-fastest": "dynamic"]
+        case .qwen, .nemochonk: ["close": "exact", "dynamic-fastest": "dynamic"]
+        case .glm: ["close": "exact", "fastest": "fast", "dynamic-fastest": "dynamic"]
         case .deepseek: ["dynamic": "dynamic-fastest", "fast": "fastest"]
         }
     }
@@ -129,7 +133,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
     public var dropsExperts: Bool { expertsPerToken != nil || tailSkip != nil }
     /// The knob set's name, as settings files store it, or "custom" for knobs set alone (`name(_:)` is the user's).
     public var name: String {
-        self == QualityDial(preferMargin: preferMargin) && !isExact ? "prefer" : Self.levels.first { $0.dial == self }?.name ?? "custom"
+        Self.levels.first { $0.dial == self }?.name ?? (self == QualityDial(preferMargin: preferMargin) ? "prefer" : "custom")
     }
     /// The knobs as `origami config` and /v1/status show them.
     public var knobs: [String: String] {
@@ -137,7 +141,7 @@ public struct QualityDial: Codable, Sendable, Equatable {
             "experts_per_token": expertsPerToken.map(String.init) ?? "all", "tail_skip": tailSkip.map { "\($0)" } ?? "off",
             "tail_skip_misses_only": "\(tailSkipMissesOnly)", "late_miss": lateMiss.rawValue,
             "confident_above": confidentAbove.map { "\($0)" } ?? "off",
-        ]
+        ].merging(preferMargin.map { ["prefer_margin": "\($0)"] } ?? [:]) { $1 }
     }
     /// A short stable label of the knobs, for timeline epochs and logs ("k5-t0.05m-skip").
     public var signature: String {

@@ -4,6 +4,16 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.3 (2026-12-30)
+
+Exact replies at temperature 0 are the same as 3.7.2's.
+
+- **DeepSeek has a new quality level, `close`, between `exact` and `dynamic`.** Where the choice of an expert is close, one already in
+  memory is used. On DeepSeek-V4.1-Flash-1214, 98.0% of 1,760 tokens were exact's (`dynamic`: 93.8%), a third fewer bytes were read, and it
+  wrote 4.1 tokens a second against 2.8 on one M2 Pro whose drive stalled at times; it solved 11 of the 12 checkable tasks, in one run.
+  Choose it as any level: `origami config set quality close`, `"origami_mode": "close"`, the model name with `-close`, `origami quality
+  close` in a chat, or the dashboard. Other models run `exact` when asked for it.
+
 ## 3.7.2 (2026-12-30)
 
 Replies at temperature 0 are the same as 3.7.1's.

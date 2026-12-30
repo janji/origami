@@ -96,7 +96,7 @@ check 1 "No model to refresh" "$bin" refresh --model /nonexistent/model --yes
 check 1 "No model to refresh" "$bin" refresh --copy --model /nonexistent/model --yes
 check 0 "Usage: origami serve" "$bin" help serve
 check 0 "--single-model" "$bin" help serve
-check 0 "(Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast; NemoChonk: dynamic, fast, fastest)" "$bin" help serve
+check 0 "(Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: close, dynamic, fast; NemoChonk: dynamic, fast, fastest)" "$bin" help serve
 [ -e "$tmp/data" ] && { echo "FAIL  --help created $tmp/data"; failures=$((failures + 1)); }
 # The update command: what is installed, a check that fails quietly offline, and the off switch.
 check 0 "Could not read the newest release from GitHub" "$bin" update --check

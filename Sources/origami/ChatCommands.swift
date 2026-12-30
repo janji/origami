@@ -29,6 +29,7 @@ enum ChatCommands {
 
     /// What each non-exact level does, as the chat reply says it.
     static let effect: [String: String] = [
+        "close": "prefers the parts of the model already in memory where the choice is close: nearly the model's own replies",
         "dynamic": "takes shortcuts only where the model is sure of the next word: between exact and fast",
         "fast": "takes the shortcut everywhere: quicker, replies differ slightly",
         "fastest": "takes the most shortcuts: quickest, replies differ most and may slip on strict instructions",

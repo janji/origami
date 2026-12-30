@@ -64,7 +64,7 @@ check(run("JSON.stringify(changes())") === '{"quality":"dynamic"}', "Apply after
 check(run("LEVELS.map((l) => l[0]).join()") === "exact,dynamic,fast" && element("quality").max === "2"
   && element("st-floor").innerHTML === '<option value="dynamic">Dynamic</option><option value="fast">Fast</option>',
   "GLM's quality dial and comparison floor offer exact, dynamic and fast");
-check(run('levelAt("fastest") + "" + levelAt("dynamic") + levelAt("exact") + levelAt("custom")') === "2100",
+check(run('levelAt("fastest") + "" + levelAt("dynamic") + levelAt("exact") + levelAt("custom") + levelAt("close")') === "21000",
   "fastest, which GLM does not offer, shows as fast, as GLM runs it");
 
 // An add this page sees run and finish chooses the model, and Apply names the switch.

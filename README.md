@@ -87,7 +87,7 @@ DeepSeek is quicker at `dynamic`, the [quality level](docs/models.md#quality-dia
 of the next word. On that Mac in December 2026 it wrote 5.7 to 7.6 tokens a second, against 3.4 for its exact replies,
 and every answer it finished was right: 14 of 14 checkable coding, tool and arithmetic tasks (exact: 15 of 15). `fast` wrote
 6.9 on the first nine tasks and got two of them wrong. A small check: 16 tasks, one run each, thinking off, no hot copy.
-Turn it on with `origami config set quality dynamic`.
+Turn it on with `origami config set quality dynamic`. `close`, from 3.7.3, sits between the two: slower than `dynamic`, nearer to exact.
 
 ## What you get
 

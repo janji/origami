@@ -772,7 +772,11 @@ func familyRoutingPartialTopK() throws {
         sum normaliser: (Float) -> Float
     ) -> [(expert: Int, weight: Float)] {
         let n = probs.count
-        func score(_ i: Int) -> Float { probs[i] + (bias.isEmpty ? 0 : bias[i]) }
+        func score(_ i: Int) -> Float {
+            let own = probs[i] + (bias.isEmpty ? 0 : bias[i])
+            guard let margin = dial.preferMargin, let resident, !resident.contains(i) else { return own }
+            return own - Float(margin)
+        }
         let order = (0..<n).sorted { score($0) != score($1) ? score($0) > score($1) : $0 < $1 }
         var chosen = Array(order.prefix(max(1, min(k, dial.expertsPerToken ?? k))))
         if dial.lateMiss == .substitute, let resident {

@@ -202,7 +202,7 @@ The dashboard's **Tune for this Mac** finds one of two things:
   with context, memory and thinking fixed, and reports token rate, first-token time and their
   variation. These are speed measurements, not scores of answer quality. It uses temperature 0 without changing your
   saved sampling settings or saving the test prompts; review the results before applying one. From the command line:
-  `origami tune --tradeoffs true` compares exact with the model's mildest level after it (`dynamic`) without changing
+  `origami tune --tradeoffs true` compares exact with the model's mildest level after it (`dynamic`; on DeepSeek `close`) without changing
   settings (`--quality-floor <level>` compares down to that level).
 
 ### The fastest memory limit

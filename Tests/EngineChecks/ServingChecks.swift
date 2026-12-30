@@ -2630,7 +2630,8 @@ func servingRequestLimitsNamed() throws {
             && messageLimit == "400 messages must be a nonempty array of at most 4096 messages", "Limits: \(toolLimit) / \(messageLimit)")
     let legacy = message { _ = try servingRequest(["qfs_mode": "fast"]) }
     try servingAssert(
-        legacy == "400 qfs_mode is now origami_mode (\"exact\", \"dynamic\", \"fast\" or \"fastest\")", "The old mode field: \(legacy)")
+        legacy == "400 qfs_mode is now origami_mode (\"exact\", \"close\", \"dynamic\", \"fast\" or \"fastest\")",
+        "The old mode field: \(legacy)")
 }
 
 /// The engine's storage and context-file errors reach the client with their own message and code; a cancellation is

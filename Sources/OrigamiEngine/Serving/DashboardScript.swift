@@ -255,9 +255,10 @@ enum DashboardScript {
 
         // The dials. Each holds a list of stops; the plan endpoint answers for the stop each one points at.
         // Quality: the levels the running model offers (its plan's or status's list), each with its readout.
-        const LEVEL_LABELS = { exact: "Exact", dynamic: "Dynamic", fast: "Fast", fastest: "Fastest" };
+        const LEVEL_LABELS = { exact: "Exact", close: "Close", dynamic: "Dynamic", fast: "Fast", fastest: "Fastest" };
         // What each level does, in plain words, where the plan has no measured description.
         const LEVEL_WORDS = {
+          close: "Prefers the parts of the model already in memory where the choice is close: nearly the model's own replies.",
           dynamic: "Takes shortcuts only where the model is sure of the next word: between exact and fast.",
           fast: "Takes the shortcut everywhere: quicker, replies differ slightly.",
           fastest: "Takes the most shortcuts: quickest, replies differ most.",
@@ -271,8 +272,8 @@ enum DashboardScript {
           if (LEVELS.some((l) => l[0] === floor)) $("st-floor").value = floor;
         }
         const chosenLevel = () => LEVELS[+$("quality").value] || LEVELS[LEVELS.length - 1];
-        // A level the model does not offer (fastest on GLM or DeepSeek) shows as its last, as the server runs it; anything else as exact.
-        const levelAt = (name) => { const at = LEVELS.findIndex((l) => l[0] === name); return at >= 0 ? at : LEVEL_LABELS[name] && name !== "exact" ? LEVELS.length - 1 : 0; };
+        // A level the model does not offer shows as the one the server runs: fastest as the last, close (and anything else) as exact.
+        const levelAt = (name) => { const at = LEVELS.findIndex((l) => l[0] === name); return at >= 0 ? at : LEVEL_LABELS[name] && name !== "exact" && name !== "close" ? LEVELS.length - 1 : 0; };
         // The plan's context.limit (the model's own) bounds the dial: 256K for Flash, 1M for a model that declares it.
         const CONTEXTS = [[8192, "8K"], [32768, "32K"], [65536, "64K"], [131072, "128K"], [262144, "256K"], [524288, "512K"], [1048576, "1M"]];
         let base = null, memoryStops = [], autoMemory = true, ready = false, kind = "qwen", modelChoice = null, modelInitial = null, initial = null, status = null, launched = [];
@@ -636,7 +637,7 @@ enum DashboardScript {
           const e = base && base.experts;
           return e && e.total ? Math.max(0, 1 - e.cache_experts / e.total) : 0.5;
         }
-        const QUALITY_GAIN = { exact: 0, dynamic: 2, fast: 3, fastest: 4 };
+        const QUALITY_GAIN = { exact: 0, close: 1, dynamic: 2, fast: 3, fastest: 4 };
         const contextPace = (c) => c.paged ? 0.35 : c.tier <= 8192 ? 1 : c.tier <= 32768 ? 0.89 : c.tier <= 65536 ? 0.73 : c.tier <= 131072 ? 0.63 : 0.6;
         // Much faster or slower means about twice or half the speed.
         function paceStep(ratio) { return ratio >= 1.8 ? 3 : ratio >= 1.25 ? 2 : ratio >= 1.05 ? 1 : ratio > 0.95 ? 0 : ratio > 0.8 ? -1 : ratio > 0.55 ? -2 : -3; }

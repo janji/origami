@@ -7,7 +7,7 @@ private func require(_ ok: @autoclosure () throws -> Bool, _ what: @autoclosure 
 }
 
 /// `prefer`: margin 0 selects as exact does, to the weight bits, whatever is in memory; a margin gives a close call to the
-/// expert in memory and never a wide one, with the model's own weights; exact and the named levels carry no margin.
+/// expert in memory and never a wide one, with the model's own weights; of the named levels only close has a margin.
 func familyRoutingPrefer() throws {
     func select(_ probs: [Float], _ bias: [Float], _ dial: QualityDial, _ resident: Set<Int>?, logits: [Float]? = nil) -> [(
         expert: Int, weight: Float
@@ -18,7 +18,8 @@ func familyRoutingPrefer() throws {
     }
     let zero = QualityDial(preferMargin: 0)
     try require(zero.isExact && zero == .exact && !FamilyRouting.needsResidency(zero), "margin 0 is not exact")
-    try require(QualityDial.levels.allSatisfy { $0.dial.preferMargin == nil && $0.name != "prefer" }, "a named level has a margin")
+    try require(
+        QualityDial.levels.allSatisfy { ($0.dial.preferMargin != nil) == ($0.name == "close") }, "a level other than close has a margin")
     var random = SystemRandomNumberGenerator()
     for trial in 0..<500 {
         let probs = (0..<64).map { _ in Float.random(in: 0..<2, using: &random) }
@@ -57,6 +58,10 @@ func familyRoutingPrefer() throws {
             && ModelFamily.allCases.allSatisfy { prefer.offered(by: $0) == prefer && prefer.name($0) == "prefer" },
         "name \(prefer.name), signature \(prefer.signature)")
     try require(QualityDial.exact.name == "exact" && QualityDial(tailSkip: 0.2, preferMargin: 0.5).name == "custom", "names")
+    let close = QualityDial(preferMargin: 0.1)
+    try require(
+        close.name == "close" && close.knobs["prefer_margin"] == "0.1" && QualityDial.exact.knobs["prefer_margin"] == nil
+            && close.name(.deepseek) == "close" && close.offered(by: .qwen).isExact, "close: \(close.name), \(close.knobs)")
     try require(QualityDial.level("prefer") == nil && !QualityDial.offeredByModel.contains("prefer"), "the level is shown")
     try require(
         (try? prefer.validated()) == prefer && (try? QualityDial(preferMargin: -1).validated()) == nil
@@ -94,7 +99,7 @@ func preferMarginRequestField() throws {
     for bad in [-0.1, 100.5, 1e300, true, "1", NSNull()] as [Any] {
         try require(refusal(["prefer_margin": bad])?.contains("origami_tune.prefer_margin must be") == true, "accepted \(bad)")
     }
-    for level in ["dynamic", "fast", "fastest"] {
+    for level in ["close", "dynamic", "fast", "fastest"] {
         try require(refusal(["prefer_margin": 1], ["origami_mode": level])?.contains("origami_mode") == true, "accepted beside \(level)")
     }
     try require(refusal([:], ["origami_mode": "prefer"]) != nil, "the level is taken by name")

@@ -252,7 +252,8 @@ changes replies is opt-in and labelled wherever the model is shown.
 
 - **Quality levels** take shortcuts, leaving out experts a reply would wait for, so it writes faster. Every model
   offers `dynamic` (shortcuts only where the model is sure of the next word), `fast` (the shortcut everywhere,
-  replies differ slightly), and Qwen also `fastest` (the most shortcuts, replies differ most). Choose per request
+  replies differ slightly), and Qwen also `fastest` (the most shortcuts, replies differ most). DeepSeek also offers `close`,
+  the nearest to its exact replies. Choose per request
   (`"origami_mode": "fast"`, or the model name `qwen3.8-flash-next-fast`), per chat (`origami quality fast`), or as
   the default (`origami config set quality fast`).
 - **`allow_fast`** (default `true`) allows those levels. `origami config set allow_fast false` makes every request

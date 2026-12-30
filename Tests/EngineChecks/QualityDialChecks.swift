@@ -78,7 +78,7 @@ private func qualityDialToolCallOpener() throws {
 private func qualityDialLevelsAndKnobs() throws {
     let names = QualityDial.levels.map(\.name)
     try require(
-        names == ["exact", "dynamic", "fast", "fastest", "dynamic-fastest"] && Set(names).count == names.count,
+        names == ["exact", "close", "dynamic", "fast", "fastest", "dynamic-fastest"] && Set(names).count == names.count,
         "Levels differ: \(names)")
     // `faster` names `fast`; a late-miss skip alone has no name.
     try require(
@@ -90,7 +90,8 @@ private func qualityDialLevelsAndKnobs() throws {
     // Saved conversations and prompts are matched on these (timeline epochs).
     try require(
         Dictionary(uniqueKeysWithValues: QualityDial.levels.map { ($0.name, $0.dial.signature) }) == [
-            "exact": "", "dynamic": "t0.1m-c0.9", "fast": "t0.1m", "fastest": "t0.1m-skip", "dynamic-fastest": "t0.1m-skip-c0.9",
+            "exact": "", "close": "p0.1", "dynamic": "t0.1m-c0.9", "fast": "t0.1m", "fastest": "t0.1m-skip",
+            "dynamic-fastest": "t0.1m-skip-c0.9",
         ], "A level's signature changed")
     let custom = QualityDial(expertsPerToken: 6, tailSkip: 0.05, tailSkipMissesOnly: true, lateMiss: .substitute)
     try require(
@@ -131,33 +132,37 @@ private func qualityDialOfferedPerModel() throws {
         "Custom knobs or a model's own level changed")
     try require(
         QualityDial.offeredByModel
-            == "exact or a quicker level the model offers (Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: dynamic, fast; NemoChonk: dynamic, fast, fastest)",
+            == "exact or a quicker level the model offers (Qwen3.8-Flash-Next: dynamic, fast, fastest; GLM-5.3-Flash: dynamic, fast; DeepSeek-V4.1-Flash: close, dynamic, fast; NemoChonk: dynamic, fast, fastest)",
         "Per-model summary differs: \(QualityDial.offeredByModel)")
 }
 
-/// The ladder: every model offers exact, dynamic and fast, and fastest where it stayed usable (Qwen). Each name a request
+/// The ladder: every model offers exact, dynamic and fast, fastest where it stayed usable (Qwen) and close where it was measured (DeepSeek). Each name a request
 /// or setting may hold (the old `faster` and `dynamic-fastest` too) runs the family's knobs and is reported by the
 /// family's ladder name; DeepSeek's dynamic and fast run the dynamic-fastest and fastest knob sets. Translating twice
 /// changes nothing, and a `faster` setting reads (and is stored, by `name`) as `fast`.
 private func qualityDialLadder() throws {
     try require(
         QualityDial.offered(.qwen) == ["exact", "dynamic", "fast", "fastest"] && QualityDial.offered(.glm) == ["exact", "dynamic", "fast"]
-            && QualityDial.offered(.deepseek) == ["exact", "dynamic", "fast"]
+            && QualityDial.offered(.deepseek) == ["exact", "close", "dynamic", "fast"]
             && QualityDial.offered(.nemochonk) == QualityDial.offered(.qwen), "Offered levels differ")
-    let asked = ["exact", "dynamic", "fast", "fastest", "faster", "dynamic-fastest"]
+    let asked = ["exact", "close", "dynamic", "fast", "fastest", "faster", "dynamic-fastest"]
     // Per family, for each asked name: the knob set that runs and the name users see.
     let expected: [ModelFamily: [(knobs: String, shown: String)]] = [
         .qwen: [
-            ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fastest", "fastest"), ("fast", "fast"),
+            ("exact", "exact"), ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fastest", "fastest"), ("fast", "fast"),
             ("dynamic", "dynamic"),
         ],
         .nemochonk: [
-            ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fastest", "fastest"), ("fast", "fast"),
+            ("exact", "exact"), ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fastest", "fastest"), ("fast", "fast"),
             ("dynamic", "dynamic"),
         ],
-        .glm: [("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fast", "fast"), ("fast", "fast"), ("dynamic", "dynamic")],
+        .glm: [
+            ("exact", "exact"), ("exact", "exact"), ("dynamic", "dynamic"), ("fast", "fast"), ("fast", "fast"), ("fast", "fast"),
+            ("dynamic", "dynamic"),
+        ],
         .deepseek: [
-            ("exact", "exact"), ("dynamic-fastest", "dynamic"), ("fastest", "fast"), ("fastest", "fast"), ("fastest", "fast"),
+            ("exact", "exact"), ("close", "close"), ("dynamic-fastest", "dynamic"), ("fastest", "fast"), ("fastest", "fast"),
+            ("fastest", "fast"),
             ("dynamic-fastest", "dynamic"),
         ],
     ]

@@ -1473,7 +1473,7 @@ public struct ServingRequest: Sendable {
         // `origami_mode` (a level name). The old field name is refused, not ignored: ignoring it would run exact
         // where a client asked for fast.
         guard body["qfs_mode"] == nil else {
-            throw ServingFailure("qfs_mode is now origami_mode (\"exact\", \"dynamic\", \"fast\" or \"fastest\")")
+            throw ServingFailure("qfs_mode is now origami_mode (\"exact\", \"close\", \"dynamic\", \"fast\" or \"fastest\")")
         }
         let modeField = body["origami_mode"]
         let levelNames = QualityDial.levels.map(\.name)

@@ -257,7 +257,7 @@ conversation of 16 turns with thinking read only each turn's own tokens again (N
 
 - **E1 · A level that prefers experts in memory.** Before the top-k, the router's score of an expert that is not in memory
   is lowered by a fixed margin, so near-ties go to what is there (Prefetch-Steered Routing, arXiv 2610.34721; CECAR,
-  2611.20119). Built in 3.7.1 as `origami_tune.prefer_margin`, no level yet. Measured on DeepSeek on 2026-12-30, on 1,760 tokens of exact
+  2611.20119). Built in 3.7.1 as `origami_tune.prefer_margin`. Measured on DeepSeek on 2026-12-30, on 1,760 tokens of exact
   replies, on a drive that stalled in many of them:
 
   | | Same token as exact | GB read a token | tok/s |
@@ -270,8 +270,9 @@ conversation of 16 turns with thinking read only each turn's own tokens again (N
   | margin 1 | 90.5% | 0.06 | 7.2 |
   | margin 2 | 82.3% | 0.02 | 9.3 |
 
-  Margins of 1 and more are no better than `fast`. **Next:** B2 at 0.1; then a name for it, if B2 holds, or the switch goes. Margins
-  between 0.1 and 1 are not measured.
+  Margins of 1 and more are no better than `fast`. B2 at 0.1 (one run, 3.7.2): 11 of 12, with `agent_ci` and
+  the four code tasks, nothing after `</think>`, at 3.8 tok/s. It is DeepSeek's level `close` from 3.7.3. **Left:** margins
+  between 0.1 and 1, and the other models, are not measured.
 - **E2 · Qwen's levels, scored** (one run of B2 each): `dynamic` 9 of 12 at 8.8 tok/s, `fast` 10 at 11.7. `dynamic` showed no gain
   over exact. Decide whether Qwen should offer it, and `fastest`, which now drops every routed expert not in memory.
 
