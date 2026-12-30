@@ -4,6 +4,28 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
+## 3.7.3.5 (2026-12-30)
+
+Exact replies at temperature 0 are the same as 3.7.3's: compared on Qwen3.8-Flash-Next (four turns, 1,550 tokens) and
+DeepSeek-V4.1-Flash (four turns, 290 tokens), at equal GPU time. The arithmetic digest is unchanged, so saved prompts are kept.
+
+- **The dashboard is new.** Four pages, Now, Models, Saved and Settings, in four forms of folded paper: the crane is Origami's state, a
+  sheet cut to true size is the room on a drive, a folded strip is time or a choice, and each reply of the day is a point of light,
+  higher and brighter the faster it was written. Tokens a second is the large figure on Now; no figure of an earlier reply passes for a
+  current one, and an hour after the last reply only "Ready" is left.
+- **Origami warns only of what is out of the ordinary**: a drive that is gone or not allowed, a hot copy that could not be built, or two
+  replies in a row under half this model's usual speed. In one set of recorded requests the old "Slowed by" was on after 77% of replies; the
+  new rule would have been on after 0.5%. `slowed_by` in `/v1/status` and `/health` and the "Slowed by" lines of `origami status` follow it;
+  what used to be listed there is in `speed_notes`, and the usual speed in `usual`.
+- **Models shows what takes the room on each drive**, and **What can I clear?** lists what can go without losing a model.
+- **A model's hot copy can be moved to another drive or a folder of your choice, and resized, also while the model is not loaded.** The
+  slider says how many experts a size holds and how often they would come from memory, the copy and the drive
+  (`GET /v1/hot-copy/usage`; `folder` and `model` in `POST /v1/hot-copy`).
+- **Your thinking level can count whatever an app sends**: "Always use mine" in Settings, or `origami config set reasoning_override true`.
+  It also sets aside an app's own limit on thinking tokens, and presets keep it.
+- `GET /v1/replies` lists the replies of a day, up to 14 days back: times, tokens and speeds, kept in `replies.jsonl` in the data folder,
+  never a word of a prompt or a reply.
+
 ## 3.7.3 (2026-12-30)
 
 Exact replies at temperature 0 are the same as 3.7.2's.

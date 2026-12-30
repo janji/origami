@@ -5,146 +5,94 @@
 that have the key (see [integration.md](integration.md#other-devices-on-your-network)). Paths always refer to the Mac
 that runs Origami.
 
-The page is dark only: a console whose left rail is the machine and whose right side holds the four tabs. The rail
-shows, on every tab, the paper crane drawn in characters, the state plate under it, a line saying what is happening
-now, the model menu with what the model runs as, **Stop and unload** or **Start**, and the four tabs. The crane is the
-state: bright and breathing when Origami is ready, amber with a band of light crossing it while a reply is written, a
-line climbing it while a model loads or unloads, dim when stopped and red after a failed start. On a phone the state
-plate and Stop/Start stay pinned at the top and the tabs at the bottom; the crane and the model menu show on Now.
+The page is dark only and made of folded paper. Each form means one thing on every page:
 
-Nothing on the page moves when the pointer passes over it: a dial's explanation opens with its **?**, a Health
-tile's with its own.
+- **The crane is Origami's state.** It stands open when Origami is ready, moves while a reply is read or written, unfolds
+  from a flat sheet while a model loads and lies flat when it rests. The small crane at the top right says the same on
+  every page.
+- **A sheet cut into pieces is space**, on a drive or in memory, each piece as large as what it stands for.
+- **A folded strip is time or a choice**: each part is as wide as its share, or one fold is the one chosen.
+- **A point of light is a reply.** The faster it was written, the higher and brighter it is; a longer one is larger.
 
-The state plate always shows the state, by one name used on every tab: **Ready** (a green square), **Loading**,
-**Stopping**, **Stopped**, **Failed** (red), **Reload needed** (saved settings the running model does not use yet),
-**Job running**, and **Drive gone** when the model drive stops answering (also in `origami status`; `degraded` in `/health`; it clears
-by itself once the drive is back); **Working** while a reply is written. Notices stand in one place, at the top of the tab, in one style: a
-failed start or a stopped model, a waiting reload or paused saves, saved settings that differ from the running model
-(with **Reload to apply** and **Discard the saved change**), and a job's progress. The rail also has
-**Stop and unload**, which gives the model's memory back while keeping the dashboard up; **Start** loads it again,
-and after a failed start the same button is **Try again**.
-Under the crane, the model's name and what it runs as: its context, and whether its replies are the model's
-own (**Exact**) or **differ** (a fast quality level, or low-bit experts). The model's name is the menu that switches
-models; with another one chosen, **Load model** stands under it. A reload asked for while a reply is being written
-waits for it, and a banner says so; the same banner says when conversation saves are paused for lack of disk. A job
-(adding, converting, tuning, moving) shows its progress and **Cancel** on every tab, then its outcome until dismissed.
+The state has one name everywhere: **Ready**, **Loading**, **Reading** and **Writing** during a reply, **Unloading**, **Resting**
+(no model in memory), **Did not start**, **Reload needed** (saved settings the running model does not use yet),
+**Job running**, and **Drive gone** when the model's drive stops answering (also in `origami status`; `degraded` in `/health`;
+it clears by itself once the drive is back).
 
-With no model yet, Now shows the path in three steps (add a model, load it, connect an app), the step at hand lit and
-the later ones dim with what they wait for, and offers what Origami found on this Mac, **Set up this Mac…**, the download Origami is made
-for and your own file. **Set up this Mac…** shows the steps `origami setup` asks, from the same description
-(`GET v1/setup`), each with this Mac's default chosen: the vetted builds of each model with their one-line trade-off
-and **Another build**, the drives, the hot copy, saved prompts and request records, context, memory and quality.
-**Set up** runs them as a job. Starting at login and the test request are left to `origami setup` in Terminal, since
-the dashboard's server already runs.
+**The page warns only of what is out of the ordinary**: a drive that is gone or not allowed, a hot copy that could not
+be built, and **Much slower than usual**, when the last two replies were both written at under half the usual speed of this
+model at this quality level (the usual speed is the median of its earlier replies and needs ten). Each warning says what to
+do. `origami status` prints the same as "Slowed by" lines; apps read `slowed_by` ([integration.md](integration.md)). What
+merely explains the speed, such as a model larger than memory, is under **Unfold** and never a warning.
 
-## Tabs
+A job (adding, converting, tuning, moving) shows its progress and **Cancel** on every page, then its outcome until
+dismissed. A reload asked for while a reply is written waits for it, and a line at the top says so, as it does when
+conversation saves are paused for lack of disk.
 
-- **Now.** What is happening, and the one next action when something is needed.
-  - **Slowed by**, shown only while something slows Origami down now, also while a request runs: one line per
-    condition, what and then the fix, the costliest first and settings advice last. Memory under 85% of what Origami may
-    use (and 1 GB or more under the level it climbs back to) says why (cut by macOS, or started small), names the three
-    apps that hold the most and that it grows back by itself as memory frees;
-    just after Qwen loads, that it is warming up and that the first reply ends it; replies that waited on a drive for a
-    fifth of their writing time or more at full memory (a third or more when the limit is already the most this Mac
-    kept), that the conversation uses more of the model than fits and whether this Mac can keep more;
-    the others are a drive reading slowly or due for `origami refresh`, gone or not allowed, the hot copy building, without room or failed, heat, Low Power Mode,
-    conversation saves paused, a prompt read again (and why), a job, waiting requests, a memory limit this Mac does not
-    keep or one under the measured limit, and never tuned. `origami status` prints the same lines; apps read
-    `slowed_by` ([integration.md](integration.md)).
-  - On a first run: the models Origami found on this Mac (**Add**), the download it is made for, or your own file.
-    A model added but not loaded: **Load**. Stopped: **Start**. A model that did not start: why (a memory limit of
-    yours that is too small is named), **Try again** and **Change the setup**.
-  - **Writing speed**: the speed in large pixel digits (the reply being written; otherwise all the tokens of the last
-    five replies over the time they took to write), the first-word time, how fast prompts are read and how much of them
-    was reused; beside them the last replies' speeds as bars on a grid with a fine line over them, the newest at the
-    right, the replies behind the large figure lit and the reply being written in amber. **Measure** sends a short test reply.
-  - Three panels: where the last request's time went (a bar: waiting, setting up, reading the prompt, writing, saving),
-    where the experts were read from (a field of dots: memory, hot copy, the model drive), and this Mac's memory (a bar:
-    Origami's share of this Mac, free memory and other apps and macOS, with a dashed mark where Origami may grow to now
-    and a mark at its limit while part of it is held back), with under it Health's memory line and its buttons (below);
-    **Room to grow** opens how far it may still grow within its budget and how much of its limit it holds back, and why. Under the first, the
-    verdict in one line and, under **Figures**, the last request in two lines (its
-    first word: prompt tokens read and reused from a saved copy, and why fewer were reused than could have been; its
-    writing: GPU time and the wait on each drive) and one line, the same `origami status` gives, in the words the
-    Slowed-by box uses: "Slower than usual: macOS took back about 1.8 GB of Origami's memory during this reply, so more
-    of the model had to be read from the drive", tokens of the prompt read again (and why, in a sentence), a drive the
-    reply waited on, or "Nothing unusual".
-  - **Health**, one tile each; a tile's **?** opens what stands behind it, and a tile that asks for a look opens by
-    itself. **Memory**, in the Memory panel, says how much Origami uses of what it may use, who decided that figure (you,
-    a measurement Origami made on a given day, which finds the most memory this Mac keeps for Origami without macOS
-    taking any back, Origami's own estimate, or a memory search running now), and only then what to know or do: macOS
-    took memory back (when and why, and that it grows back by itself), Origami started lower and grows, your limit is
-    more than this Mac keeps or less than a measurement found (with **Use 25.5 GB**). Its buttons: **Measure the best
-    limit** (or **Measure again**), **Change the limit…**. Then each model drive, what was read from it since its files
-    were last written, with a warning and the `origami refresh` command when it reads far below its own speed; the hot copy (size, share of expert uses it
-    holds, build progress); tuning; who can reach Origami.
-  - **Update**, a quiet line when GitHub has a newer release ("3.2.3 is available", checked at the server's start and
-    then at most once a day; `update_check false` turns it off): the release's first lines, its **Replies** paragraph
-    (whether saved prompts are read again), a link to its release page and, under **How to update**, the commands to
-    copy (`origami update` prints the same). Nothing installs by itself.
-  - **Requests**: the last ten, each with its time bar. With none yet, the address and the model an app needs, each
-    with **Copy**. **Saved prompts**: open, rename, keep, edit or delete.
-- **Setup.** This Mac's memory first, across the tab, answering each move of the dials under it; then context,
-  quality (only the levels this model offers), thinking and memory limit, each a dial in its own tile whose **?** opens
-  what it means; a dial set to something that changes replies has an amber frame.
-  **Tune for this Mac** (below), sampling, **Presets** and **Restore last working settings**. **Presets** keep the
-  saved model, context, quality, thinking, memory limit, sampling and the Advanced view's settings (not the server's)
-  under a name: **Save as preset**, then on each
-  **Use** (saves its values, for the next reload), **Update** (keeps the settings saved now), **Rename…** and
-  **Delete…**. Tuning results come back with a preset's model and context; hot copy sizes stay as they are. The bar at the bottom appears only
-  when there is something to save: **Save** keeps a draft (the bar then offers **Reload** alone), **Save & reload**
-  loads it. Settings that cannot run on this Mac (a memory limit the context does not fit in) say why and cannot be
-  saved.
-- **Models.** Every added model as a row: **Load** switches to it, **Remove…** unlists it (files stay). A low-bit
-  variant is marked "replies differ from exact". **Add a model** takes a Hugging Face name, a folder or a `.gguf`; for
-  a `.gguf` it also offers **Low-bit experts for** an exact model already added (the dashboard's
-  `origami model add <experts.gguf> --base <model>`). Then where the running model's experts are read from (the hot
-  copy's drive and size are changed here), and the drives and files, one folded group per model.
-- **Connect.** The address (the network one once Origami listens on the network) and model an app needs, who can reach Origami (this Mac, or this network with a key and a
-  QR code), and the log.
-- **Advanced.** Every setting the other views do not show, in four groups (requests and replies, memory and speed,
-  records and updates, the server), each with what it does, its default, whether it is set, and when a change applies
-  (now, when the model next loads, or when Origami restarts, with a **Restart Origami now** button). An empty field
-  puts the default back. The API key is never shown: typing one replaces it, **Remove the key** clears it. The data
-  folder is shown only; `origami config set data_dir` changes it. Presets keep these settings too, except the server's.
+## Now
 
-Memory sizes on the page are the same decimal GB that `memory_limit` takes and `origami status` prints:
-`memory_limit 22.5GB` shows as 22.5 GB. Only this Mac's own size is named as macOS names it (32 GB).
+- **The big figure** is tokens a second: during a reply the speed right now; after it the last reply's, dimmed, with its
+  age. An hour later only **Ready** is left. While a prompt is read it shows how much is read and how long is left.
+- Below it, the model (a menu when there are several), what it is doing, and **Unload**, which gives the model's memory back
+  while the dashboard stays up (**Stop and unload** during a reply). At rest the same button is **Load now**, after a failed start
+  **Try again**.
+- **Unfold** opens the crane into a sheet that shows what Origami's memory holds, with where the replies read the model from
+  (memory, the hot copy, the drive) and what sets the speed.
+- **The figures of one reply**, the one being written or else the last, named above them: the prompt's tokens and how many
+  were remembered, how fast it was read, the tokens written and how full the context is. A figure that is not known yet is left out,
+  never filled with an older one.
+- **The day's replies** as points of light, by the time of day (quiet hours are folded away) and tokens a second, with a line
+  at the usual speed. Click one, or use the arrow keys, for its tokens, how its time was split between reading and writing, how it
+  ended and, for one far slower than usual, why. **Day before** goes back up to 14 days
+  ([what is kept](integration.md#the-replies-of-a-day)). Before the first reply, the address and the model an app needs stand there.
 
-Background refreshes keep your edits. A draft made before the settings changed elsewhere (another dashboard,
-`origami config`, or an edit of the settings file) is marked "based on older settings"; saving it is refused only
-when a setting it changes was changed since, and the page then shows both values with **Keep mine** and **Take
-theirs**. Values from a lost connection are marked stale. A button that cannot act now says why next to it (and in its
-tooltip), with the step that frees it where there is one, such as **Reload to apply**. A button at work names what it
-is doing ("Deleting…") over a moving hatch and takes no second press. What an action said (saved, deleted, failed)
-shows as a notice at the top right: done fades by itself, a failure stays until dismissed. Before anything that removes
-files, stops replies or takes long, the page asks in its own dialog, whose button names the action (**Delete**, **Stop
-and unload**). The folder browser offers the Mac's drives, pasted paths, search, pages
-and new folders. A flag or environment variable that sets a setting wins and keeps its control disabled. It works at
-phone width and from the keyboard.
+With no model yet, Now shows the path in three steps (add a model, load it, connect an app) and offers what Origami
+found on this Mac, **Set up this Mac…**, the download Origami is made for and your own file. **Set up this Mac…** shows
+the steps `origami setup` asks, from the same description (`GET v1/setup`), each with this Mac's default chosen: the
+vetted builds of each model with their one-line trade-off and **Another build**, the drives, the hot copy, saved prompts
+and request records, context, memory and quality. **Set up** runs them as a job. Starting at login and the test request
+are left to `origami setup` in Terminal, since the dashboard's server already runs. A model that did not start says why
+(a memory limit of yours that is too small is named), with **Change the setup**.
 
-## The hot copy's size
+## Models
 
-**Change…** on the hot copy (Models, where the experts are read from) shows a bar graph of the experts' popularity:
-one bar per group of experts in the order the copy takes them (most used at the left), its height the uses per expert
-(a log scale when they span orders of magnitude). Bars inside the size you choose are solid, the rest faint; a dashed
-mark shows what the copy holds now, and what the drive cannot hold (its free space less what it keeps free, `hot_copy_free`) is hatched.
-The slider sets the size in GB or as a share of the experts (**GB** / **% of experts**); two lines follow it: the
-share of expert uses the size covers, and how often the last expert in and the next one left out are used. **Use this**
-saves it as `hot_copy` in GB; **Automatic** and **Off** stay in the menu beside it. Until a thousand tokens are counted
-the second line says it is still learning.
+What takes the room on your drives, and by what: one sheet for each drive, all to one scale, cut into the models, their hot
+copies, remembered prompts, other Origami files, your other files and free space. A piece too small for its name has it
+beside it, with a line. Choose a piece, or its row in the list, to open it.
 
-Below it, on a drive that holds another model's copy, every model's copy there: its size and limit, what an idle one
-keeps when the loaded model's copy grows (its floor, or all of it with the box ticked), what it gave or took, and a
-**Keep when idle** box per model (`hot_copy_keep` of that model). The copy's own row says how many swaps wait for the
-hourly allowance (records, GB and the uses they hold). Under **Drives and files**, each drive's disk budget: what it
-keeps free, what copies gave back for saved prompts and the saves skipped for space.
+- **A model's row** says where each of its parts is and how large, and offers **Load**, **Move…**, **Move or resize…** (its hot copy,
+  [below](#the-hot-copy)), **Clear hot copy…** and **Delete…**. Under **Where the files are**: the paths, what was read from them
+  since they were last written, **Use files elsewhere…** and **Take off the list, keep the files…**. A low-bit variant is marked
+  "replies differ from exact". A drive that reads the model slowly, or is likely to soon, says so there with the `origami refresh`
+  command.
+- **What can I clear?** lists only what can go without losing a model, with what each would cost you.
+- **Add a model** takes a Hugging Face name, a folder or a `.gguf`; for a `.gguf` it also offers **Low-bit experts for** an
+  exact model already added (as `origami model add <experts.gguf> --base <model>`). Models Origami found on this Mac are the
+  last row of the list, with **Add**.
+- Under the sheets, what Origami keeps free on each drive, what hot copies gave back for remembered prompts and the saves
+  skipped for lack of room.
 
-## Models: drives and files
+### The hot copy
 
-This view lists every file Origami knows about, with its real size on disk: full models, smaller-expert copies,
-hot copies, saved prompts and leftovers it can identify, including files in folders Origami used before. A missing
-disk shows as unavailable. Files Origami cannot prove it owns are never offered for deletion.
+The hot copy holds the parts (experts) a model uses most on a second drive, so Origami reads from two drives at once.
+**Move or resize…** works for every added model, also one that is not loaded; its change then waits for its next load.
+
+- **Where it goes:** a drive, with its free space and speed, or a folder of your own (**Choose another folder…**). The model's own
+  drive is refused.
+- **Size:** a slider over how often each expert is used, the most used at the left, or **Automatic**. It says how many
+  experts that size holds and, of 100 times an expert is needed, how many come from memory, from the hot copy and from the drive. These come
+  from the counts of past replies, at the memory Origami had then. At the far left there is no copy; its files stay
+  until you clear them. Before enough replies are counted it says so.
+- **Keep this size when another model is loaded:** otherwise an idle copy gives room to the loaded model's, down to a floor
+  (`hot_copy_keep`).
+- **More drives:** a further copy on another drive.
+
+The settings are `hot_copy_dir`, `hot_copy` and `hot_copy_free` ([settings.md](settings.md)).
+
+### Moving, deleting and finding files
+
+Origami lists every file it knows, also in folders it used before. A missing drive shows as not connected. Files Origami
+cannot prove it owns are never offered for deletion.
 
 - **Move…** shows the destination and the space it needs. On the same drive a move is a rename. Across drives,
   Origami copies each file, checks its SHA-256 by reading it back, updates its records, then removes the original.
@@ -155,34 +103,72 @@ disk shows as unavailable. Files Origami cannot prove it owns are never offered 
   uses, and folders holding Origami's own data, are protected. Deleting a model removes only its own files (its weights,
   config, tokenizer, template and licence, and what Origami wrote there); a folder that holds anything else stays, and
   the result names what is left.
-- **Unlist…** removes a model from the library and keeps its files; the small generated folder of links
+- **Take off the list, keep the files…** removes a model from the list; the small generated folder of links
   that a Qwen low-bit variant of 3.6 or earlier has goes too, as `origami model remove` does, never the base's files or the experts file. **Locate…** checks
   and records a new location; the start-failure notice then says **Try again** loads it from there.
 - A copy that Origami 2.x made shows as "made by an earlier Origami version for <model>; not used by this version;
-  safe to delete". This version never reads it; **Remove** frees its space, and the hot copy is built again.
+  safe to delete". This version never reads it; **Delete…** frees its space, and the hot copy is built again.
 - An interrupted move stays visible. **Recover…** checks the remaining copies, then finishes the cleanup or puts the
-  original back. Stop the loaded model first. If the copies differ or a disk is missing, recovery keeps every file
+  original back. Unload the model first. If the copies differ or a disk is missing, recovery keeps every file
   and reports the problem.
 
-- **Saved prompts** are listed per model, in the words `origami cache` uses: those the running build reads (**in use**
-  or **usable by this build**) with their size, conversations and how many are pinned or named, and apart those no
-  build can read any more (**unusable**: made by an earlier or another Origami build, of a model file no model uses, a
-  GLM or DeepSeek context left on disk) with their size and when they were last used. Above 1 GB of those, the storage
-  total says so. **Remove unusable…** lists every folder that goes with its size, and removes them, also while a model
-  is loaded: a folder a running server holds is never removed. A folder with pinned or named conversations, or whose
-  index cannot be read, is named with its own box and goes only when ticked. The result says what was kept and why.
+Packs of experts that 3.6 and earlier wrote for Qwen are listed as not used and can be deleted. Turning a cache off keeps
+its files for reuse.
 
-- **Folders Origami uses** sets the folder for saved prompts and long contexts, how many conversations are kept there
-  (**Conversations kept**, `prompt_cache_entries`, 3 to 8; a supervisor with sub-agents needs more than 3), the
-  folders the model search looks in. Each applies at the next reload
-  (**Reload now**), the model search at once.
+## Saved
 
-Packs of experts that 3.6 and earlier wrote for Qwen are listed as not used and can be deleted. Turning a cache off keeps its
-files for reuse.
+- **Presets** keep a model with its context, quality, thinking (and whether an app may ask for another level), memory limit,
+  word choice and the other settings, except the server's, under one name. **Use** switches to it, **Update** keeps the settings saved
+  now, and there are **Rename…** and **Delete…**. Tuning results come back with a preset's model and context; hot copies stay as they are.
+- **Prompts Origami remembers** are what it has already read, so the next message starts at once. The loaded model's are listed one by one:
+  open, name, keep (fold the corner) or forget them, or edit an app's instructions. A kept prompt stays; the others make room
+  for newer ones. Other models' are given as a total. Those no build can read any more (made by an earlier or another
+  Origami build, or for a model file no model uses) are named with their size: **Remove them…** lists every folder that goes and
+  removes them, also while a model is loaded. A folder a running server holds is never removed, and one with
+  kept or named conversations, or whose index cannot be read, goes only when ticked.
+
+## Settings
+
+- **How it answers:** how much it can keep in mind (context), how faithful it is (quality: only the levels this model offers, each
+  saying whether replies differ), how long it may think, and how much memory it may take. Each choice says at once what it changes.
+  - **Thinking** has a second choice: **Follow the app**, where a level an app asks for wins, or **Always use mine**, where yours counts
+    whatever the app sends, its limit on thinking tokens included (`reasoning_override`).
+  - **Memory** is **Automatic** or a limit of yours. It says how much Origami uses of what it may use now, and under **Why this much** who
+    decided that (you, a measurement, or Origami's estimate) and what macOS took back. **Find the best amount…** measures it
+    ([below](#the-fastest-memory-limit)); **Use 25.5 GB** takes its result.
+- **Apps and devices:** the address and the model name to paste into an app, Pi's settings, and who can use Origami: this Mac
+  only, or this network too, with a key and a code to scan. A network without a key is a plain line here, not a warning.
+- **Fine tuning**, which nobody needs to touch: **Word choice** (sampling), **Tune for this Mac**, **Every other setting** (in four groups,
+  each with what it does, its default and when a change applies; an empty field puts the default back; the API key is
+  never shown; the data folder is shown only, `origami config set data_dir` changes it), **Folders** (where remembered prompts go, how many
+  conversations are kept, `prompt_cache_entries`, 3 to 8, and where to look for models) and **What happened**, a diary of what Origami did by itself.
+- **An update** shows as a quiet line when GitHub has a newer release (checked at the server's start and then at most once a
+  day; `update_check false` turns it off): its first lines, its **Replies** paragraph (whether saved prompts are read again), a link and,
+  under **How to update**, the commands to copy (`origami update` prints the same). Nothing installs by itself.
+
+A bar at the bottom appears only when there is something to save: **Save and reload** uses the change now, **Save for later** at the
+next load, **Discard** drops it. Settings that cannot run on this Mac (a memory limit the context does not fit in) say why and cannot
+be saved.
+
+## On every page
+
+Memory sizes on the page are the same decimal GB that `memory_limit` takes and `origami status` prints:
+`memory_limit 22.5GB` shows as 22.5 GB. Only this Mac's own size is named as macOS names it (32 GB).
+
+Background refreshes keep your edits. A draft made before the settings changed elsewhere (another dashboard,
+`origami config`, or an edit of the settings file) is marked "based on older settings"; saving it is refused only
+when a setting it changes was changed since, and the page then shows both values with **Keep mine** and **Take
+theirs**. When the page loses Origami it says so and clears the figures. A button that cannot act now says why next to it (and in its
+tooltip). A button at work names what it is doing ("Deleting…") and takes no second press. What an action did shows
+as a notice at the top right: done fades by itself, a failure stays until dismissed. Before anything that removes
+files, stops replies or takes long, the page asks in its own dialog, whose button names the action. The folder browser
+offers the Mac's drives, pasted paths, search, pages and new folders. A flag or environment variable that sets a
+setting wins and keeps its control disabled. The page works at phone width, from the keyboard, and without motion when
+the system asks for less of it.
 
 ## Tuning for this Mac
 
-`origami tune` (or **Tune for this Mac** in the dashboard's Setup tab) finds this Mac's fastest memory limit for the
+`origami tune` (or **Tune for this Mac** in the dashboard's Settings, under Fine tuning) finds this Mac's fastest memory limit for the
 running model and context ([below](#the-fastest-memory-limit); `origami tune --memory` says the same). Measured on real
 turns, the memory the expert cache gets and the size of the hot copy are what move a reply's speed by more than 5%;
 the timing switches earlier versions compared (GPU keep-alive, next-layer guesses, spinning, prompt grouping) did not,
@@ -207,8 +193,8 @@ The dashboard's **Tune for this Mac** finds one of two things:
 
 ### The fastest memory limit
 
-`origami tune --memory` (or **Measure the best limit** on the dashboard's Memory line, or **The fastest memory limit** in
-Setup) finds the `memory_limit` that writes fastest on this
+`origami tune --memory` (or **Find the best amount…** at the memory setting on the dashboard, or **The fastest memory limit** under
+**Tune for this Mac**) finds the `memory_limit` that writes fastest on this
 Mac for the running model and context. Too low a limit starves the expert cache; too high a one makes macOS swap.
 
 - It measures three or four limits: your current one, the level that held after cuts (if any), the automatic budget,
@@ -235,7 +221,7 @@ Mac for the running model and context. Too low a limit starves the expert cache;
   saved and leaves the memory history alone.
 - The result ("Chosen: 25.5GB — 10.1 tok/s on a repeat (highest limit this Mac kept); your current limit 30.0GB —
   cut 2 times; set it with `origami config set memory_limit 25.5GB`") shows in `origami status`, `/v1/status`
-  (`memory_learned.limit_advice`) and the dashboard's Memory line, ahead of the unmeasured suggestion. Origami never
+  (`memory_learned.limit_advice`) and the dashboard's memory line, ahead of the unmeasured suggestion. Origami never
   changes the setting itself; the dashboard's **Use …** sets it and reloads, after asking. Without a `memory_limit`
   the automatic budget uses the result at the next start, until it goes stale (see
   [settings.md](settings.md#memory)), and the memory line says so.

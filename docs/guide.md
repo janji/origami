@@ -68,8 +68,8 @@ The link puts `origami` on your `PATH`; a rebuild updates it. Keep the binary wh
 ## Updating
 
 A running server looks on GitHub for a newer release when it starts and then at most once a day (GitHub's public
-releases API, no account; the request carries only Origami's version). When there is one, the dashboard's Now tab
-shows a quiet line, "3.2.3 is available", with the release's first lines, its **Replies** paragraph (whether replies
+releases API, no account; the request carries only Origami's version). When there is one, the dashboard's Settings
+show a quiet line, "3.2.3 is available", with the release's first lines, its **Replies** paragraph (whether replies
 changed and whether saved prompts are read again once) and the commands to copy; `origami status` and
 `origami doctor` give the same line. Nothing installs by itself, and a failed or offline check says nothing.
 
@@ -162,7 +162,7 @@ stopped model, and `idle_unload_minutes 30` unloads it after 30 idle minutes.
 
 - **Now:** live status; the last request and why it was slow, if it was (memory cut, a prompt read again, a drive it
   waited on); where experts came from; one health line each for memory, each drive, the hot copy, tuning and access.
-  The memory line has **Measure the best limit**.
+  The memory line has **Find the best amount…**.
 - **Setup:** context, quality, thinking and memory as dials, with this Mac's memory answering each move;
   **Tune for this Mac**; sampling. **Save** keeps a draft; **Save & reload** applies it.
 - **Models:** load, add or remove models; add low-bit experts; where experts are read from, with the hot copy control;
@@ -194,7 +194,7 @@ llama-swap, API keys and other devices on your network: [integration.md](integra
 Memory is automatic: with no `memory_limit` set, Origami uses what your other apps leave, gives back what they take, and
 takes it again about 10 seconds after they free it.
 
-- **Measured.** `origami tune --memory` (or **Measure the best limit** on the dashboard) reloads the running model at a few
+- **Measured.** `origami tune --memory` (or **Find the best amount…** on the dashboard) reloads the running model at a few
   limits and suggests the highest one macOS kept without cuts or swap: about 4 minutes for Qwen, 6 for GLM, 10 for
   DeepSeek. It changes no setting, but automatic memory then starts from that limit until the measurement goes stale.
 - **A cut.** When macOS runs short of memory, Origami shrinks its expert cache instead of letting the Mac swap. Replies
@@ -212,8 +212,8 @@ is automatic and replies are the same with or without it.
 - **It follows usage.** Origami counts which experts each model uses. The copy is built while the model serves and
   swaps its least-used experts for more-used ones between requests (at most 1 GB read from the model drive per hour).
 - **Size.** Automatic grows the copy while it still pays and always leaves 5% of the drive free (5 to 20 GB;
-  `hot_copy_free` sets it). In the dashboard (Models › Where experts are read from › **Change…**) a slider over a graph of the experts' popularity shows what
-  each size covers; switch it between **GB** and **% of experts**. `hot_copy` sets it from the command line
+  `hot_copy_free` sets it). In the dashboard (Models, a model's row, **Move or resize…**) a slider over how often each expert is used
+  says how many experts a size holds and how often they would be read from it. `hot_copy` sets it from the command line
   (`20GB`, `off`, or `auto`).
 - **Several models on one drive.** The loaded model's copy grows by taking the least-used experts of the idle
   models' copies on that drive (each keeps what covers half its uses) and gives them back when you switch.

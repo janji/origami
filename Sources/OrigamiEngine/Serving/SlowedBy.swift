@@ -1,20 +1,52 @@
 import Foundation
 
-/// What slows Origami down now, each with what a person can do about it: `slowed_by` in `/v1/status` and `/health`,
-/// the Now tab's notice and the "Slowed by" lines of `origami status`. One rule per condition, in one table, read from
-/// the status the server already builds (no polling of its own); the order of the table is the order of the list, the
-/// costliest first, and settings that could be better come last, as advice. Checked against
-/// `Tests/Fixtures/status/slowed-by.json`, whose lists the dashboard's checks show as the page does.
+/// What slows Origami down now, each with what a person can do about it, in two lists of `/v1/status` and `/health`.
+/// `speed_notes` (`notes`) explains the speed: one rule per condition, in one table, read from the status the server
+/// already builds (no polling of its own); the order of the table is the order of the list, the costliest first, and
+/// settings that could be better come last, as advice. `slowed_by` (`list`), a warning, is nearly always empty: the faults
+/// a person must act on (`faults`) and `far_slower`, replies written far slower than this model's usual. It is also the
+/// "Slowed by" lines of `origami status`. Checked against `Tests/Fixtures/status/slowed-by.json`.
 ///
 /// The front adds to the model's status, before the table reads it: `mac_now` (`thermal_state`, `low_power`) and
 /// `memory_holders` (the largest other apps, `ProcessMemory.others`, while `memoryShort`), both kept in the status; and
-/// for the table alone `job` (a job running). Every field
-/// a rule reads is listed with it (`reads`) and checked against a status as the servers build it.
+/// for the rules alone `job` (a job running) and `reply_speeds` (`ReplySpeeds`, while the last replies are far slower).
+/// Every field a rule reads is listed with it (`reads`) and checked against a status as the servers build it.
 public enum SlowedBy {
     typealias Found = (text: String, fix: String, since: String?)
 
-    /// The list: `[{id, text, fix, since}]`, `since` (ISO 8601) when the status knows when it began, else null.
-    public static func list(_ s: [String: Any]) -> [[String: Any]] {
+    /// The notes that are faults: a drive gone or not allowed, a hot copy that could not be built.
+    public static let faults: Set<String> = ["drive_gone", "drive_not_allowed", "copy_drive_gone", "hot_copy_failed"]
+    /// The notes that say nothing of how fast a reply is written.
+    private static let notWriting: Set<String> = ["saves_paused", "prompt_read_again", "queue"]
+
+    /// The warnings, from `notes` of the same status: its faults, then `far_slower`.
+    public static func list(_ s: [String: Any], notes: [[String: Any]]) -> [[String: Any]] {
+        notes.filter { faults.contains($0["id"] as? String ?? "") }
+            + [farSlower(s, notes: notes)].compactMap { $0 }.map {
+                ["id": "far_slower", "text": $0.text, "fix": $0.fix, "since": $0.since ?? NSNull()]
+            }
+    }
+
+    /// The last two replies written under half the usual speed of this model and level, with the first note that explains it.
+    private static func farSlower(_ s: [String: Any], notes: [[String: Any]]) -> Found? {
+        guard let speeds = s["reply_speeds"] as? [String: Any], let usual = number(speeds["usual"]),
+            let slow = (speeds["slow"] as? [Any])?.compactMap(number), slow.count == 2
+        else { return nil }
+        func speed(_ tps: Double) -> String { String(format: "%.1f", tps) }
+        let text =
+            "The last 2 replies were written at \(speed(slow[0])) and \(speed(slow[1])) tokens a second, under half the usual \(speed(usual))"
+        let since = speeds["since"] as? String
+        guard let cause = notes.first(where: { !notWriting.contains($0["id"] as? String ?? "") }) else {
+            return (
+                text, "Nothing to do yet: this line goes with the first reply back near the usual speed. If it stays, reload the model.",
+                since
+            )
+        }
+        return (text + ". " + (cause["text"] as? String ?? ""), cause["fix"] as? String ?? "", since)
+    }
+
+    /// The notes: `[{id, text, fix, since}]`, `since` (ISO 8601) when the status knows when it began, else null.
+    public static func notes(_ s: [String: Any]) -> [[String: Any]] {
         rules.compactMap { rule in
             rule.test(s).map { ["id": rule.id, "text": $0.text, "fix": $0.fix, "since": $0.since ?? NSNull()] as [String: Any] }
         }
@@ -35,11 +67,13 @@ public enum SlowedBy {
         }
     }
 
-    /// Every condition's id, in the list's order.
+    /// Every note's id, in the list's order.
     public static var ids: [String] { rules.map(\.id) }
     /// Every status field a rule reads (`a.b`, `a[].b` for any element of an array), for the check that each is in the
     /// status as the servers build it.
-    public static var reads: [String] { rules.flatMap(\.reads) }
+    public static var reads: [String] {
+        rules.flatMap(\.reads) + ["reply_speeds.usual", "reply_speeds.slow", "reply_speeds.since"]
+    }
 
     private static let source = "experts_from.sources[]."
     private static let refreshReads = [source + "bytes", source + "experts_file.bytes?", source + "slow_reads.healthy_bytes_per_second"]
@@ -190,7 +224,7 @@ public enum SlowedBy {
         let value = String(format: "%.1fGB", suggested / 1e9)
         return (
             "Your memory limit of \(size(limit)) is more than this Mac keeps free\(cuts): macOS takes it back, and the experts are read again",
-            "Set it to \(size(suggested)) (Use \(size(suggested)) on the Memory line, or `origami config set memory_limit \(value)`), or remove it to let Origami choose.",
+            "Set it to \(size(suggested)) (Use \(size(suggested)) under Settings, or `origami config set memory_limit \(value)`), or remove it to let Origami choose.",
             nil
         )
     }
@@ -246,7 +280,7 @@ public enum SlowedBy {
             return (
                 text,
                 "Nothing to change: \(size(may)) is the most this Mac kept for Origami without macOS taking memory back, which is slower still."
-                    + " It differs from one conversation to the next. Quitting other apps and measuring again (Memory line) may find more.",
+                    + " It differs from one conversation to the next. Quitting other apps and measuring again (Settings › Find the best amount) may find more.",
                 nil
             )
         }
@@ -254,11 +288,11 @@ public enum SlowedBy {
         return (
             text,
             "A higher memory limit helps only while macOS and other apps can spare the memory\(left): when they run short macOS takes it"
-                + " back, and replies get slower. Measure on the Memory line finds the most this Mac keeps.", nil
+                + " back, and replies get slower. Find the best amount, under Settings, finds the most this Mac keeps.", nil
         )
     }
 
-    /// The model's drive reading its files far below its own speed (the Health row's `slow_reads` or `since_rewrite`).
+    /// The model's drive reading its files far below its own speed (its row's `slow_reads` or `since_rewrite`).
     static func modelDriveSlow(_ s: [String: Any]) -> Found? {
         guard let row = sources(s).first(where: { $0["role"] as? String == "all" }) else { return nil }
         let slow = row["slow_reads"] as? [String: Any]
@@ -280,7 +314,7 @@ public enum SlowedBy {
         )
     }
 
-    /// The model's drive near or past where it slowed down last time (`since_rewrite.due`, as the Health row warns): a
+    /// The model's drive near or past where it slowed down last time (`since_rewrite.due`, as the model's row warns): a
     /// share of its reading is slow already, and more will be.
     static func modelDriveDue(_ s: [String: Any]) -> Found? {
         guard let row = sources(s).first(where: { $0["role"] as? String == "all" }), let since = row["since_rewrite"] as? [String: Any],
@@ -299,7 +333,7 @@ public enum SlowedBy {
         guard let row = sources(s).first(where: { $0["state"] as? String == "not_allowed" }) else { return nil }
         return (
             "macOS has not let Origami use \(drive(row)): its experts are read from the model's drive instead",
-            "In System Settings › Privacy & Security › Files & Folders, turn on Removable Volumes under origami (or under the program that starts it, such as a launcher), then press Reload.",
+            "In System Settings › Privacy & Security › Files & Folders, turn on Removable Volumes under origami (or under the program that starts it, such as a launcher), then reload the model.",
             nil
         )
     }
@@ -313,7 +347,7 @@ public enum SlowedBy {
         else { return nil }
         return (
             "\(drive(row)) is not connected: the experts copied there are read from the model's drive",
-            "Connect it again and press Reload, or choose another drive under Models › Where the experts are read from.", nil
+            "Connect it again and reload the model, or choose another drive for the hot copy under Models.", nil
         )
     }
 
@@ -338,7 +372,7 @@ public enum SlowedBy {
         else { return nil }
         return (
             "No hot copy, for lack of room: " + detail.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
-            "Free space on that drive, or choose another under Models › Where the experts are read from.", nil
+            "Free space on that drive, or choose another for the hot copy under Models.", nil
         )
     }
 
@@ -347,7 +381,7 @@ public enum SlowedBy {
         guard let hot = hot(s), hot["state"] as? String == "failed" else { return nil }
         return (
             "The hot copy could not be built" + ((hot["detail"] as? String).map { ": " + $0 } ?? ""),
-            "It tries again by itself later; Build now under Models › Where the experts are read from tries at once.", nil
+            "It tries again by itself later; Build now, under Models, tries at once.", nil
         )
     }
 
@@ -448,7 +482,7 @@ public enum SlowedBy {
         let value = String(format: "%.1fGB", suggested / 1e9)
         return (
             "Your memory limit of \(size(limit)) is under the \(size(suggested)) a measurement found this Mac keeps for Origami",
-            "Use \(size(suggested)) on the Memory line, or `origami config set memory_limit \(value)`.", nil
+            "Use \(size(suggested)) under Settings, or `origami config set memory_limit \(value)`.", nil
         )
     }
 

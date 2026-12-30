@@ -119,6 +119,8 @@ struct Settings {
     var samplingValues: [String: Double] = [:]
     /// `sampling_override`: these defaults even over a request's own values.
     var samplingOverride = false
+    /// `reasoning_override`: `reasoning_effort` and `max_thinking_tokens` even over a request's own thinking fields.
+    var reasoningOverride = false
     /// A request's defaults for a model that recommends `recommended`.
     func sampling(_ recommended: SamplingDefaults) -> SamplingDefaults {
         samplingCustom && !samplingValues.isEmpty ? recommended.setting(samplingValues, source: "custom") : recommended
@@ -129,7 +131,7 @@ struct Settings {
             "context", "quality", "reasoning_effort", "memory_limit", "hot_copy", "hot_copy_dir", "hot_copy_more", "hot_copy_keep",
             "sampling", "state_precision",
         ]
-        + SamplingDefaults.keys + ["sampling_override"] + qualityKnobs
+        + SamplingDefaults.keys + ["sampling_override", "reasoning_override"] + qualityKnobs
     /// When a change applies to a running server (`origami config set` says it; the dashboard's "reload required"
     /// compares every `needsReload` key the loaded model runs with): read afresh (`appliesNow`), read once as the server
     /// starts (`appliesAtRestart`), every other key when the model next loads. `model` is told apart by the front itself.
@@ -257,6 +259,10 @@ struct Settings {
         ),
         ("reasoning_effort", "thinking for requests that ask for none: \(ServingDefaults.efforts.joined(separator: ", ")) (default none)"),
         ("max_thinking_tokens", "close the think block after this many tokens when a request sets no budget (default: none)"),
+        (
+            "reasoning_override",
+            "use reasoning_effort and max_thinking_tokens even when an app asks for its own thinking: true or false (default false, the app's request wins). Kept per model"
+        ),
         (
             "sampling",
             "how replies are sampled when an app sends no values of its own: recommended (the model's own recommendation, from its GGUF, else Origami's; the default) or custom (the five values below over it). Kept per model"
@@ -401,6 +407,7 @@ struct Settings {
         case "temperature", "top_p", "top_k", "min_p", "presence_penalty":
             return samplingValues[key].map { key == "top_k" ? "\(Int($0))" : "\($0)" } ?? "(the model's)"
         case "sampling_override": return "\(samplingOverride)"
+        case "reasoning_override": return "\(reasoningOverride)"
         case "hot_copy_keep": return "\(hotCopyKeep)"
         case "hot_copy_free": return hotCopyFree.map(OrigamiPlan.gigabytes) ?? "(automatic: 5% of the drive, 5 to 20 GB)"
         case "expert_memory": return expertMemory.map(OrigamiPlan.gigabytes) ?? "(what memory_limit leaves)"
@@ -639,6 +646,10 @@ struct Settings {
         if let text = modelValue("sampling_override") {
             guard let flag = parseBool(text) else { throw CLIError("sampling_override \"\(text)\" is not true or false") }
             settings.samplingOverride = flag
+        }
+        if let text = modelValue("reasoning_override") {
+            guard let flag = parseBool(text) else { throw CLIError("reasoning_override \"\(text)\" is not true or false") }
+            settings.reasoningOverride = flag
         }
         if let text = value("commands") {
             guard let flag = parseBool(text) else { throw CLIError("commands \"\(text)\" is not true or false") }

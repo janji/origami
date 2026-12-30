@@ -306,7 +306,8 @@ public final class LocalHTTPServer: @unchecked Sendable {
     private var active: UUID?
     private var activeSince: Date?
     /// The request holding the slot (for /v1/status) and the last 50 finished ones.
-    private var current: (control: GenerationControl, started: Date, firstPiece: Date?, pieces: Int, effort: String, mode: String)?
+    private var current:
+        (control: GenerationControl, started: Date, firstPiece: Date?, pieces: Int, effort: String, mode: String, tune: Bool)?
     private var progressLogged = Date.distantPast, progressTimer: DispatchSourceTimer?
     private var recent: [[String: Any]] = []
     private var completedRequests: UInt64 = 0
@@ -816,6 +817,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
             "defaults": [
                 "reasoning_effort": configuration.defaults.reasoningEffort,
                 "max_thinking_tokens": configuration.defaults.maxThinkingTokens.map { $0 as Any } ?? NSNull(),
+                "reasoning_override": configuration.defaults.reasoningOverride,
                 "sampling": configuration.defaults.sampling.wire, "sampling_recommended": configuration.defaults.recommendedSampling.wire,
                 "sampling_override": configuration.defaults.samplingOverride,
             ],
@@ -965,6 +967,7 @@ public final class LocalHTTPServer: @unchecked Sendable {
         row["request_id"] = client.lifecycle.id
         row["outcome"] = error ?? "completed"
         row["partial_work"] = error != nil
+        if finished.tune { row["tune"] = true }  // a measurement of `origami tune`, not a reply to anyone
         let partial = client.control.progress
         row.merge(attemptFields(partial)) { $1 }
         if let count = partial.generatedTokens { row["completion_tokens"] = count }
@@ -1291,7 +1294,9 @@ public final class LocalHTTPServer: @unchecked Sendable {
             client.lifecycle.mark("load_end")
             client.lifecycle.mark("service_start")
             lock.lock()
-            current = (client.control, Date(), nil, 0, request.reasoningEffort, request.quality.name(configuration.family))
+            current = (
+                client.control, Date(), nil, 0, request.reasoningEffort, request.quality.name(configuration.family), request.tune != nil
+            )
             lock.unlock()
             var produced: GenerationStatistics?
             var delivered = false

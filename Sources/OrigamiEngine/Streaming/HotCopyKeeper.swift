@@ -381,7 +381,7 @@ package final class HotCopyKeeper: @unchecked Sendable {
         var budget = capacity
         let size = { (key: Int) in HotCopy.size(key, source: self.source) ?? 0 }
         let counted = !counts.uses.isEmpty || !counts.misses.isEmpty
-        let curve = counted ? HotCopyCurve(uses: counts.uses, order: choose(counts, .max), size: size) : nil
+        let curve = counted ? HotCopyCurve(uses: counts.uses, misses: counts.misses, order: choose(counts, .max), size: size) : nil
         if let auto {
             let held = current.map { $0.folder.standardizedFileURL == folder.standardizedFileURL ? UInt64($0.bytes) : 0 } ?? 0
             let pick = curve?.automatic(floor: budget, room: auto.room, whole: auto.whole) ?? (min(budget, auto.room), .noCounts)

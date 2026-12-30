@@ -29,7 +29,7 @@ func slowReasonFamilyWait() throws {
     let parts = SlowReason.parts(row(55))
     guard parts.wait == 55, parts.waits.count == 2 else { throw EngineError("slow reason: family wait \(parts.wait), \(parts.waits)") }
     func slowed(_ wall: Double) -> [String] {
-        SlowedBy.list([
+        SlowedBy.notes([
             "requests": ["completed": 3, "recent": [row(wall)]],
             "memory": ["budget_bytes": 17e9, "target_bytes": 17e9, "cap_bytes": 17e9, "budget_mode": "explicit"],
         ]).compactMap { $0["id"] as? String }

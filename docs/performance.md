@@ -95,7 +95,7 @@ answered a 4,000-token prompt after 63 s, one run.
   down on heavily read files.
 - **Quality and thinking.** The faster levels read fewer experts. Thinking writes tokens before the answer starts.
 
-The dashboard's Now tab says for every request where its time went and, when it was slow, why. `origami bench` measures your
+The dashboard's Now page says for every reply where its time went and, when it was far slower than usual, why. `origami bench` measures your
 own Mac.
 
 ## Long texts shortened by a small model

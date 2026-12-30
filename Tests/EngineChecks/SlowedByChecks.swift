@@ -1,8 +1,8 @@
 import Foundation
 import OrigamiEngine
 
-/// `SlowedBy.list` on each case of `Tests/Fixtures/status/slowed-by.json`, whose lists the dashboard's checks show as
-/// its Now tab does, so `origami status`, `/v1/status` and the page say the same; every rule has a case.
+/// `SlowedBy` on each case of `Tests/Fixtures/status/slowed-by.json`: its notes (`speed_notes`) and its warnings
+/// (`slowed_by`), so `origami status`, `/v1/status` and the page say the same; every rule has a case.
 func slowedByRules() throws {
     let cases =
         try JSONSerialization.jsonObject(with: Data(contentsOf: CheckFixtures.file("status/slowed-by.json"))) as? [[String: Any]] ?? []
@@ -12,12 +12,15 @@ func slowedByRules() throws {
     var seen = Set<String>()
     var wrong: [String] = []
     for item in cases {
-        let got = SlowedBy.list(item["status"] as? [String: Any] ?? [:])
-        seen.formUnion(got.compactMap { $0["id"] as? String })
-        if item["slowed_by"].map(json) != json(got) { wrong.append("\(item["rule"] ?? "?"): \(json(got))") }
+        let status = item["status"] as? [String: Any] ?? [:]
+        let notes = SlowedBy.notes(status)
+        let list = SlowedBy.list(status, notes: notes)
+        seen.formUnion((notes + list).compactMap { $0["id"] as? String })
+        if item["speed_notes"].map(json) != json(notes) { wrong.append("\(item["rule"] ?? "?"), notes: \(json(notes))") }
+        if item["slowed_by"].map(json) != json(list) { wrong.append("\(item["rule"] ?? "?"), slowed by: \(json(list))") }
     }
     guard cases.count >= 20, wrong.isEmpty else { throw EngineError("slowed by: " + wrong.joined(separator: "\n")) }
-    let missing = SlowedBy.ids.filter { !seen.contains($0) }
+    let missing = (SlowedBy.ids + ["far_slower"]).filter { !seen.contains($0) }
     guard missing.isEmpty else { throw EngineError("slowed by: no fixture case for \(missing)") }
     // Every field a rule reads is in some case; and in the live case (a 3.1.7 server's status, trimmed and anonymised,
     // with what the front adds), every object a rule reads from holds the field it reads, unless marked optional (`?`).
@@ -41,6 +44,30 @@ func slowedByRules() throws {
     guard first == "1970-01-01T00:16:40Z", later == first, again == "1970-01-01T00:50:00Z" else {
         throw EngineError("slowed by: since \(first ?? "-"), \(later ?? "-"), \(again ?? "-")")
     }
+}
+
+/// `ReplySpeeds`: the usual speed needs 10 counted replies and is their median, of the last 200; two in a row under half
+/// of it are slow, one is not, and the first at half or above ends it; only the running model's replies warn.
+func replySpeeds() throws {
+    func speeds(_ tps: [Double], current: Int = .max) -> ReplySpeeds {
+        ReplySpeeds(
+            tps.enumerated().map { .init(tps: $1, finished: Date(timeIntervalSince1970: Double($0))) }, current: current)
+    }
+    func require(_ ok: Bool, _ what: String) throws { if !ok { throw EngineError("reply speeds: " + what) } }
+    let usual = Array(repeating: [4.0, 5.0], count: 5).flatMap { $0 }
+    try require(speeds(Array(usual.dropLast())).usual == nil && speeds(usual).usual == 4.5, "the median needs 10 replies")
+    try require(speeds(usual.dropLast() + [1, 1]).slow.isEmpty, "two slow replies after 9 are not judged")
+    try require(speeds(usual + [1]).slow.isEmpty, "one slow reply is not a slowdown")
+    let slow = speeds(usual + [1.9, 1, 1.5])
+    try require(slow.slow == [1, 1.5] && slow.since == Date(timeIntervalSince1970: 10), "the last two, since the first: \(slow)")
+    try require(slow.usual == 4 && slow.replies == 11, "the two leave the usual speed they are judged by alone: \(slow)")
+    try require(speeds(usual + [1, 1, 2.25]).slow.isEmpty, "a reply at half the usual ends it")
+    try require(speeds(usual + [1, 1], current: 1).slow.isEmpty, "replies before a reload do not warn")
+    let long = speeds(Array(repeating: 1, count: 50) + Array(repeating: 9, count: 200))
+    try require(long.usual == 9 && long.replies == 200, "the last 200 count: \(long)")
+    try require(
+        ReplySpeeds.counts(written: 50, writeSeconds: 1) && ReplySpeeds.counts(written: 3, writeSeconds: 20)
+            && !ReplySpeeds.counts(written: 49, writeSeconds: 19.9), "what counts")
 }
 
 /// The values at `path` (`a`, `a[]`: each element of the array at `a`) in `value`, a null included; none when a key is

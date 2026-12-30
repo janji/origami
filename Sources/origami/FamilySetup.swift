@@ -131,6 +131,28 @@ extension FamilySetup {
         }
     }
 
+    /// The bytes of the weights kept in memory. The n-gram table (Qwen's, DeepSeek's Engram) is not loaded either: its rows
+    /// are read from the file as tokens need them.
+    static func dense(_ gguf: GGUFSource) -> UInt64 {
+        UInt64(
+            gguf.tensors.values.filter {
+                !$0.name.contains("_exps.") && $0.name != "per_layer_token_embd.weight" && !$0.name.contains(".engram_embd.")
+            }
+            .reduce(Int64(0)) { $0 + $1.length })
+    }
+    /// Memory as serving's ledger allows it: memory_limit, else OrigamiPlan's automatic memory.
+    static func ceiling(_ settings: Settings, host: OrigamiHost?) -> UInt64 {
+        min(
+            settings.memoryLimit ?? host.map(OrigamiPlan.automaticMemory(host:)) ?? .max,
+            host.map(OrigamiPlan.memoryCeiling(host:)) ?? ProcessInfo.processInfo.physicalMemory)
+    }
+    /// Every routed expert fits in expert memory (`expert_memory`, else what the limit leaves past the other weights): as
+    /// serving decides it, no automatic copy. Serving also counts its working buffers and conversation state, a few
+    /// hundred MB, so within that of the line the two may differ.
+    static func resident(_ settings: Settings, routed: UInt64, dense: UInt64, ceiling: UInt64) -> Bool {
+        routed > 0 && (settings.expertMemory ?? (ceiling > dense ? ceiling - dense : 0)) >= routed
+    }
+
     /// What `doctor` and `status` say of the GGUF at `url`, from its headers and Origami's files (no
     /// weights loaded): the model and its files, the experts it reads, the hot copy with the share of expert uses it and
     /// other sizes would hold (from the counts serving saved), and the memory it may use.
@@ -179,21 +201,10 @@ extension FamilySetup {
         let copy = OrigamiEngine.HotCopy.open(folder: folder, identity: identity, source: sizes)
         let held = copy.map { "\($0.keys.count) experts (\(Commands.gigabytes($0.heldBytes))) in \(folder.path)" }
         let routed = bytes.values.reduce(UInt64(0)) { $0 + UInt64($1 * geometry.experts) }
-        // Memory as serving's ledger allows it (memory_limit, else OrigamiPlan's automatic memory), less the other weights.
         let physical = host?.physicalMemory ?? ProcessInfo.processInfo.physicalMemory
-        let ceiling = min(
-            settings.memoryLimit ?? host.map(OrigamiPlan.automaticMemory(host:)) ?? .max,
-            host.map(OrigamiPlan.memoryCeiling(host:)) ?? physical)
-        // The n-gram table (Qwen's, DeepSeek's Engram) is not loaded either: its rows are read from the file as tokens need them.
-        let dense = UInt64(
-            gguf.tensors.values.filter {
-                !$0.name.contains("_exps.") && $0.name != "per_layer_token_embd.weight" && !$0.name.contains(".engram_embd.")
-            }
-            .reduce(Int64(0)) { $0 + $1.length })
-        // Every routed expert fits in expert memory (`expert_memory`, else what the limit leaves past the other weights): as
-        // serving decides it, no automatic copy. Serving also counts its working buffers and conversation state, a few
-        // hundred MB, so within that of the line the two may differ.
-        let resident = routed > 0 && (settings.expertMemory ?? (ceiling > dense ? ceiling - dense : 0)) >= routed
+        let ceiling = ceiling(settings, host: host)
+        let dense = dense(gguf)
+        let resident = resident(settings, routed: routed, dense: dense, ceiling: ceiling)
         var hot: Row
         switch HotCopy.place(
             settings, model: gguf.expertFiles.first.map { URL(fileURLWithPath: $0) } ?? url, key: key, routed: routed, resident: resident)(

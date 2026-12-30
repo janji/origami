@@ -25,9 +25,10 @@ final class ModelFront: @unchecked Sendable {
         var variantOf: String? = nil
     }
     final class Child {
-        let process: Process, port: UInt16
+        let id: String, process: Process, port: UInt16
         let configuration: [String: String]
-        init(_ process: Process, port: UInt16, configuration: [String: String]) {
+        init(_ id: String, _ process: Process, port: UInt16, configuration: [String: String]) {
+            self.id = id
             self.process = process
             self.port = port
             self.configuration = configuration
@@ -60,6 +61,10 @@ final class ModelFront: @unchecked Sendable {
     /// running model's own follow them in its status (`withHistory`), so the dashboard's history outlives its process.
     /// `seen`: the running child's rows as last read.
     private var history: [[String: Any]] = [], seen: (process: Int32, rows: [[String: Any]])?
+    /// The replies of the last days, across models and restarts (`GET /v1/replies`), and how many looks at the running
+    /// model's rows are still due since a request passed: its row can come a moment after the reply's last byte.
+    private let replies: Replies
+    private var repliesDue = 0
     /// `failure` as `/health` and status say it: with the wait for the drive while there is one. Under `lock`.
     private var failureText: String? {
         failure.map { driveWatch == nil ? $0 : $0 + " (waiting for \(unmounted?.drive ?? "the drive"); it starts once connected)" }
@@ -71,10 +76,10 @@ final class ModelFront: @unchecked Sendable {
     /// The loaded model's drive seen gone at this many checks in a row (`checkModelDrive`): from the second it is
     /// `degraded` until the drive is mounted again (the model process reopens its files by itself, `ModelDrive`).
     private var driveMisses = 0
-    /// `slowed_by` (`markSlowed`): when each listed condition was first seen, and the last list with its time, which
-    /// `/health` reuses for 5 s.
+    /// `slowed_by` and `speed_notes` (`markSlowed`): when each condition was first seen, and the last lists with their
+    /// time, which `/health` reuses for 5 s.
     private var slowSeen: [String: String] = [:]
-    private var lastSlowed: (at: Date, list: [[String: Any]])?
+    private var lastSlowed: (at: Date, list: [[String: Any]], notes: [[String: Any]])?
     /// The last report of the running model by path (`report`).
     private var lastReports: [String: (at: Date, process: Int32, state: [String: Any])] = [:]
     private let connectionBudget = HTTPConnectionBudget(maximumRequests: maximumConnections)
@@ -109,7 +114,7 @@ final class ModelFront: @unchecked Sendable {
     static let startSilence: TimeInterval =
         ProcessInfo.processInfo.environment["ORIGAMI_TEST_START_SILENCE"].flatMap(TimeInterval.init) ?? 600
     static let stoppedFailure = ServingFailure(
-        "Origami is stopped; press Start on its dashboard (this server's address in a browser) or run origami start on its Mac",
+        "Origami is stopped; press Load now on its dashboard (this server's address in a browser) or run origami start on its Mac",
         status: 503, type: "server_unavailable", code: "stopped")
     /// The drive a model is on that macOS has not let Origami read (`drive`, `path`), while that keeps it from starting.
     private var permission: [String: String]?
@@ -149,6 +154,7 @@ final class ModelFront: @unchecked Sendable {
         lan = settings.listenLAN
         self.port = port
         unloaded = settings.stopped
+        replies = Replies(settings.dataDir, log: log)
         Tuning.removeTrialHistories()  // a trial limit lives in this process only: none is left from before
         // Jobs read the same settings file; the port, the model and a conversion's width are the job's own.
         jobs = Jobs(
@@ -538,7 +544,7 @@ final class ModelFront: @unchecked Sendable {
                 if probe >= 0 {
                     close(probe)
                     lock.withLock { lastLoad = (said.started, Date()) }
-                    return Child(process, port: port, configuration: launchConfiguration)
+                    return Child(id, process, port: port, configuration: launchConfiguration)
                 }
                 let silent = Date().timeIntervalSince(said.at) >= Self.startSilence
                 guard Date() < deadline, !silent else {
@@ -674,16 +680,22 @@ final class ModelFront: @unchecked Sendable {
     /// stopped; SIGKILL after two minutes.
     private func stop(_ child: Child) {
         let process = child.process
-        // Its rows since the last status read too, unless it no longer answers.
-        let rows =
-            process.isRunning
-            ? (DashboardState.status(port: child.port, key: settings.apiKey)["requests"] as? [String: Any])?["recent"] as? [[String: Any]]
-            : nil
-        lock.withLock {
+        // Its rows since the last status read too, unless it no longer answers; a reply that just ended, or was cancelled for
+        // this stop, gets a moment to be listed.
+        var rows: [[String: Any]]?
+        for _ in 0..<20 where process.isRunning {
+            let requests = DashboardState.status(port: child.port, key: settings.apiKey)["requests"] as? [String: Any]
+            rows = requests?["recent"] as? [[String: Any]] ?? rows
+            guard requests?["current"] != nil else { break }
+            usleep(100_000)
+        }
+        let last = lock.withLock {
             let last = rows ?? (seen?.process == process.processIdentifier ? seen?.rows : nil) ?? []
             history = Array((history + last).suffix(50))
             seen = nil
+            return last
         }
+        replies.add(last, model: child.id)
         guard process.isRunning else { return }
         let footprint = ProcessMemory.footprint(process.processIdentifier)
         lock.withLock {
@@ -719,6 +731,7 @@ final class ModelFront: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: min(5, unload.map { max(0.25, $0 / 4) } ?? .infinity))
                 guard let self, !self.isStopped else { return false }
                 self.checkModelDrive()
+                self.keepReplies()
                 if let unload { self.unloadIfIdle(after: unload) }
                 return true
             }) {}
@@ -911,6 +924,7 @@ final class ModelFront: @unchecked Sendable {
                 Self.pipe(
                     sent, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle, format: wire,
                     streaming: streaming, endOfInputLeaves: !streamed)
+                lock.withLock { repliesDue = 2 }
             } catch is ModelScheduler<Child>.Gone {
                 _ = waiting?.finish()
                 lifecycle.fields(["outcome": "disconnected_queue"])
@@ -1060,8 +1074,15 @@ final class ModelFront: @unchecked Sendable {
             } catch let conflict as DashboardState.Conflict {
                 answer(conflict.body, status: 409)
             } catch { reject(ServingFailure.from(error)) }
+        // A model's hot copy with its usage curve: the running model's row, or another's from its files on disk.
+        case "/v1/hot-copy/usage":
+            guard request.method == "GET" else { return reject(ServingFailure("Use GET for a hot copy's usage", status: 405)) }
+            do {
+                let name = formQueryItems(request.target).first { $0.name == "model" }?.value ?? scheduler.current?.id ?? firstID
+                answer(try hotCopyUsage(name))
+            } catch { reject(ServingFailure.from(error)) }
         // The Experts card's hot copy: the running model builds and attaches it while serving (the request goes to it);
-        // with no model running the change is saved.
+        // with no model running, or for another `model`, the change is saved for its next load.
         case "/v1/hot-copy":
             guard jobs.report?["state"] as? String != "running", !scheduler.isDraining else {
                 return reject(ServingFailure("Wait for the current operation", status: 409))
@@ -1076,13 +1097,28 @@ final class ModelFront: @unchecked Sendable {
             guard let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] else {
                 return reject(ServingFailure("POST {\"build\": true}, {\"drive\": \"/Volumes/<drive>\"} or {\"size\": \"40GB\"}"))
             }
-            if !isUnloaded, let running = scheduler.acquireRunning() {
-                defer { scheduler.releaseRunning() }
-                return Self.pipe(raw, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle)
-            }
             do {
-                let fresh = try Settings.load(flags: flags)
-                answer(["saved": try HotCopy.save(body, settings: fresh, model: FamilySetup.gguf(fresh)), "restart": false])
+                let named = body["model"] as? String
+                // `keep_when_idle` alone changes how the running model treats another's copy: it is told.
+                let own = body.keys.allSatisfy { ["model", "keep_when_idle"].contains($0) }
+                if !isUnloaded, let running = scheduler.acquireRunning() {
+                    defer { scheduler.releaseRunning() }
+                    if try own || named == nil || loadedAsSaved(named!, running: running.id) {
+                        return Self.pipe(raw, client: client, port: running.child.port, cancelled: cancelled, lifecycle: lifecycle)
+                    }
+                }
+                let target = try named.map { try settings(of: $0) } ?? Settings.load(flags: flags)
+                let place = target.hotCopyDir ?? target.dataDir
+                let model = FamilySetup.named(target).flatMap {
+                    Stores.check($0.path, within: 3) == .available ? FamilySetup.gguf(target) : nil
+                }
+                if named != nil, body["build"] as? Bool == true, body["size"] == nil, body["folder"] == nil, body["drive"] == nil {
+                    throw ServingFailure("\(named!) is not loaded: its hot copy on \(HotCopy.name(place)) is built once it is", status: 409)
+                }
+                answer([
+                    "saved": try HotCopy.save(body, settings: target, model: model), "restart": false,
+                    "model": named ?? Self.servedID(target), "applies": "next_load",
+                ])
             } catch { reject(ServingFailure.from(error)) }
         // Forgets the learned memory budget: the running model's own history, else the file.
         case "/v1/memory/learned":
@@ -1112,6 +1148,12 @@ final class ModelFront: @unchecked Sendable {
                 try startJob(body)
                 answer(["job": jobs.report ?? NSNull()], status: 202)
             } catch { reject(ServingFailure.from(error)) }
+        // The replies of a day, from the record the front keeps: answered whether or not a model runs.
+        case "/v1/replies":
+            guard request.method == "GET" else { return reject(ServingFailure("Use GET for the replies of a day", status: 405)) }
+            keepReplies(now: true)
+            let day = formQueryItems(request.target).first { $0.name == "day" }?.value
+            do { answer(try replies.report(day: day.flatMap { $0.isEmpty ? nil : $0 })) } catch { reject(ServingFailure.from(error)) }
         case "/v1/models/found":
             guard request.method == "GET" else { return reject(ServingFailure("Use GET for found models", status: 405)) }
             answer(found(fresh: formQueryItems(request.target).contains { $0.name == "fresh" }))
@@ -1242,7 +1284,7 @@ final class ModelFront: @unchecked Sendable {
                 }
             }
             // Health, status and the dashboard go to whichever model runs, without waiting behind a switch; health and
-            // status add what slows it now (`slowed_by`) and, while a reload waits for the running reply, say so (`pending`).
+            // status add what slows it now (`slowed_by`, `speed_notes`) and, while a reload waits for the running reply, say so (`pending`).
             if let running = scheduler.acquireRunning() {
                 defer { scheduler.releaseRunning() }
                 let pending = lock.withLock { pendingReload }
@@ -1387,26 +1429,63 @@ final class ModelFront: @unchecked Sendable {
             seen = (child.process.processIdentifier, rows)
             return history
         }
+        replies.add(rows, model: child.id)
         guard !kept.isEmpty else { return }
         requests["recent"] = Array((kept + rows).suffix(50))
         state["requests"] = requests
     }
 
-    /// `slowed_by` (`SlowedBy`) from `state` with what the front knows itself, added to `state` too: this Mac's heat and
-    /// Low Power Mode (`mac_now`), the largest other apps while memory is short of what Origami may use
-    /// (`memory_holders`); and read only: the job and the last tuning run while none is applied.
-    /// `port`: `state` is the model's `/health`, so the list comes from its `/v1/status` (one from the last 5 s is reused).
+    /// The settings as they apply to the listed model `name`: a registered one's own, or the configured one's.
+    private func settings(of name: String) throws -> Settings {
+        let fresh = try Settings.load(flags: flags)
+        if ModelRegistry.entry(name, settings: fresh) != nil {
+            return try Settings.load(flags: flags.merging(["model": [name]]) { $1 })
+        }
+        guard name == Self.servedID(fresh) else { throw ServingFailure("No model named \(name)", status: 404, code: "model_not_found") }
+        return fresh
+    }
+    /// Whether the running model is `name` and saves its settings under it: one that follows the `model` setting saves under
+    /// the model set there meanwhile.
+    private func loadedAsSaved(_ name: String, running: String) throws -> Bool {
+        try name == running && (running != firstID || Self.servedID(Settings.load(flags: flags)) == name)
+    }
+
+    /// `GET /v1/hot-copy/usage`: the hot copy row of `name`, with `model` and whether it is `loaded`.
+    private func hotCopyUsage(_ name: String) throws -> [String: Any] {
+        if let running = scheduler.acquireRunning() {
+            defer { scheduler.releaseRunning() }
+            let sources = (report(running.child)["experts_from"] as? [String: Any])?["sources"] as? [[String: Any]]
+            if running.id == name, let row = sources?.first(where: { $0["role"] as? String == "hot" }) {
+                return row.merging(["model": name, "loaded": true]) { $1 }
+            }
+        }
+        return HotCopy.usage(try settings(of: name)).merging(["model": name, "loaded": false]) { $1 }
+    }
+
+    /// Adds the running model's finished replies to the record: at once, or while a look is due (`repliesDue`).
+    private func keepReplies(now: Bool = false) {
+        guard now || lock.withLock({ repliesDue > 0 }), let running = scheduler.acquireRunning() else { return }
+        defer { scheduler.releaseRunning() }
+        lock.withLock { repliesDue = max(0, repliesDue - 1) }
+        let requests = DashboardState.status(port: running.child.port, key: settings.apiKey)["requests"] as? [String: Any]
+        replies.add(requests?["recent"] as? [[String: Any]] ?? [], model: running.id)
+    }
+
+    /// `slowed_by` and `speed_notes` (`SlowedBy`) from `state` with what the front knows itself, added to `state` too: this
+    /// Mac's heat and Low Power Mode (`mac_now`), the largest other apps while memory is short of what Origami may use
+    /// (`memory_holders`), and the usual speed of the running model at its level (`usual`); and read only: the job.
+    /// `port`: `state` is the model's `/health`, so the lists come from its `/v1/status` (those of the last 5 s are reused).
     private func markSlowed(_ state: inout [String: Any], port: UInt16? = nil) {
         if let port {
             if let last = lock.withLock({ lastSlowed }), Date().timeIntervalSince(last.at) < 5 {
-                state["slowed_by"] = last.list
+                (state["slowed_by"], state["speed_notes"]) = (last.list, last.notes)
                 return
             }
             var full = DashboardState.status(port: port, key: settings.apiKey)
             full["pending"] = state["pending"]
             markDegraded(&full)
             markSlowed(&full)
-            state["slowed_by"] = full["slowed_by"]
+            (state["slowed_by"], state["speed_notes"]) = (full["slowed_by"], full["speed_notes"])
             return
         }
         state["mac_now"] = [
@@ -1415,12 +1494,24 @@ final class ModelFront: @unchecked Sendable {
         if SlowedBy.memoryShort(state) { state["memory_holders"] = ProcessMemory.others().map { ["name": $0.name, "bytes": $0.bytes] } }
         var signals = state
         if let job = jobs.report { signals["job"] = job }
-        let list = lock.withLock {
-            let list = SlowedBy.stamp(SlowedBy.list(signals), seen: &slowSeen)
-            lastSlowed = (Date(), list)
-            return list
+        state["usual"] = NSNull()
+        // The running request's level, else the last reply's.
+        let level = ((state["requests"] as? [String: Any])?["current"] as? [String: Any])?["mode"] as? String
+        if let id = scheduler.current?.id, let loaded = lock.withLock({ lastLoad?.ended }),
+            let (level, speeds) = replies.speeds(model: id, level: level, loaded: loaded), let tps = speeds.usual
+        {
+            state["usual"] = Replies.usual(tps, speeds.replies, model: id, level: level)
+            if let since = speeds.since {
+                signals["reply_speeds"] = ["usual": tps, "slow": speeds.slow, "since": ISO8601DateFormatter().string(from: since)]
+            }
         }
-        state["slowed_by"] = list
+        let (list, notes) = lock.withLock {
+            let notes = SlowedBy.stamp(SlowedBy.notes(signals), seen: &slowSeen)
+            let list = SlowedBy.list(signals, notes: notes)
+            lastSlowed = (Date(), list, notes)
+            return (list, notes)
+        }
+        (state["slowed_by"], state["speed_notes"]) = (list, notes)
     }
 
     /// `/v1/tuning/apply` (under the caller's settings lock): saves the quality level chosen from a comparison, then reloads.

@@ -12,13 +12,20 @@ package struct HotCopyCurve: Sendable {
         case flat
         case wholeSet = "whole_set"
     }
-    private let records: [(bytes: UInt64, uses: Double)]
+    /// `misses`: the uses memory did not serve, at most (`init`).
+    private let records: [(bytes: UInt64, uses: Double, misses: Double)]
     /// Expert uses counted (the curve's 100%).
     package let counted: Double
     package let full: UInt64
 
-    package init(uses: [Int: Int], order: [Int], size: (Int) -> UInt64) {
-        records = order.map { (size($0), Double(uses[$0] ?? 0)) }
+    /// `misses` are the saved counters, in quarters: 4 for a read memory did not serve while a reply was written, 1 while a
+    /// prompt was read, whose reads `uses` does not count. So a record's misses in `uses`' unit are at most a quarter of its
+    /// counter, and never more than its uses.
+    package init(uses: [Int: Int], misses: [Int: Int], order: [Int], size: (Int) -> UInt64) {
+        records = order.map { key in
+            let used = Double(uses[key] ?? 0)
+            return (size(key), used, min(used, Double(misses[key] ?? 0) / 4))
+        }
         counted = uses.values.reduce(0) { $0 + Double($1) }
         var total: UInt64 = 0
         var full: UInt64 = 0
@@ -31,7 +38,7 @@ package struct HotCopyCurve: Sendable {
     /// A family model's curve, in `HotCopy.choose`'s order: most missed, then most used.
     package init(uses: [Int: Int], misses: [Int: Int], source: HotCopySource) {
         self.init(
-            uses: uses, order: HotCopy.choose(uses, misses: misses, source: source, budget: .max),
+            uses: uses, misses: misses, order: HotCopy.choose(uses, misses: misses, source: source, budget: .max),
             size: { HotCopy.size($0, source: source) ?? 0 })
     }
 
@@ -54,19 +61,21 @@ package struct HotCopyCurve: Sendable {
     }
 
     /// The dashboard's popularity graph: `order`'s records in at most `bars` runs of equal numbers of records, each as
-    /// [records, bytes, summed uses, its first record's uses, its last's], from the same records `coverage` sums.
+    /// [records, bytes, summed uses, its first record's uses, its last's, summed misses], from the same records `coverage`
+    /// sums; `counted_misses` is the bars' total.
     package func popularity(bars: Int = 240) -> [String: Any] {
         let n = records.count
         let count = min(bars, n)
         let runs = (0..<count).map { records[$0 * n / count..<($0 + 1) * n / count] }
+        let misses = runs.map { Int($0.reduce(0) { $0 + $1.misses }.rounded()) }
         return [
-            "bars": runs.map {
+            "bars": zip(runs, misses).map { run, missed in
                 [
-                    $0.count, Int($0.reduce(0) { $0 + $1.bytes }), Int($0.reduce(0) { $0 + $1.uses }), Int($0.first!.uses),
-                    Int($0.last!.uses),
+                    run.count, Int(run.reduce(0) { $0 + $1.bytes }), Int(run.reduce(0) { $0 + $1.uses }), Int(run.first!.uses),
+                    Int(run.last!.uses), missed,
                 ]
             },
-            "counted_uses": Int(counted), "experts": n, "bytes": records.reduce(0) { $0 + $1.bytes },
+            "counted_uses": Int(counted), "counted_misses": misses.reduce(0, +), "experts": n, "bytes": records.reduce(0) { $0 + $1.bytes },
         ]
     }
 

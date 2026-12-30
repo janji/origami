@@ -1,7 +1,7 @@
 import Foundation
 
 /// Why a finished request (a `/v1/status` `requests.recent` row) was slower than usual, in one line of plain words picked
-/// by fixed rules: what happened and what it cost. `origami status` prints it, and the dashboard's Now tab (`slowReason`
+/// by fixed rules: what happened and what it cost. `origami status` prints it, and the dashboard's Now page (`slowReason`
 /// in its script) applies the same rules (both checked against `Tests/Fixtures/status/slow-reasons.json`). Rules, first
 /// that holds: memory cut by at least 1 GB on average over the request, when the reply also waited on a drive; else the
 /// larger of a prompt read again (at least 1,000 tokens a saved prompt should have given) and the longest wait on one

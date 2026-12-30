@@ -11,7 +11,7 @@ const elements = new Map();
 function element(id) {
   if (!elements.has(id)) elements.set(id, { id, hidden: false, disabled: false, value: "", textContent: "", innerHTML: "", max: "", dataset: {},
     style: { setProperty: noop }, classList: { toggle: noop, add: noop, remove: noop, contains: () => false },
-    listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, click() { return this.listeners.click && this.listeners.click({ target: this }); }, open: false, showModal() { this.open = true; }, close() { this.open = false; }, querySelector: () => null, querySelectorAll: () => [], focus: noop,
+    listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, click() { return this.listeners.click && this.listeners.click({ target: this }); }, open: false, children: [], lastChild: {}, appendChild: noop, append: noop, prepend: noop, remove: noop, contains: () => false, closest: () => null, scrollIntoView: noop, showModal() { this.open = true; }, close() { this.open = false; }, querySelector: () => null, querySelectorAll: () => [], focus: noop,
     attrs: {}, setAttribute(k, v) { this.attrs[k] = String(v); }, toggleAttribute(k, on) { if (on) this.attrs[k] = ""; else delete this.attrs[k]; },
     getAttribute(k) { return this.attrs[k] ?? null; }, hasAttribute(k) { return k in this.attrs; }, removeAttribute(k) { delete this.attrs[k]; }, getContext: () => deep, getBoundingClientRect: () => ({ width: 375, height: 200, left: 0, top: 0 }), clientWidth: 375, clientHeight: 200 });
   return elements.get(id);
@@ -29,9 +29,9 @@ async function fetch(path, options = {}) {
 }
 let confirmAnswer = false, confirmed = [], delays = [];
 const context = vm.createContext({
-  document: { getElementById: element, documentElement: {}, querySelectorAll: () => [], addEventListener: noop, hidden: false, body: {}, activeElement: null },
+  document: { getElementById: element, documentElement: {}, querySelectorAll: () => [], addEventListener: noop, hidden: false, body: {}, activeElement: null, createElement: () => element("made-" + elements.size) },
   MutationObserver: class { observe() {} },
-  window: { addEventListener: noop, devicePixelRatio: 2, innerWidth: 375 }, location: { hash: "", pathname: "/dashboard", hostname: "127.0.0.1", origin: "http://127.0.0.1", reloads: 0, reload() { this.reloads += 1; } },
+  window: { addEventListener: noop, devicePixelRatio: 2, innerWidth: 375, scrollTo: noop }, location: { hash: "", pathname: "/dashboard", hostname: "127.0.0.1", origin: "http://127.0.0.1", reloads: 0, reload() { this.reloads += 1; } },
   history: { replaceState: noop }, sessionStorage: { getItem: () => null, setItem: noop }, localStorage: { items: {}, getItem(k) { return this.items[k] ?? null; }, setItem(k, v) { this.items[k] = String(v); } }, matchMedia: () => ({ matches: false, addEventListener: noop }),
   getComputedStyle: () => ({ getPropertyValue: () => "0, 0, 0" }), requestAnimationFrame: noop, cancelAnimationFrame: noop, setTimeout: (f, delay) => { delays.push(delay); return 0; }, clearTimeout: noop,
   setInterval: () => 0, clearInterval: noop, performance: { now: () => 0 }, URLSearchParams, CSS: { escape: (s) => s }, fetch,
@@ -57,7 +57,7 @@ routes["v1/jobs"] = addJob("done", 1000);
 run(script);
 await settle(); await run("refresh()"); await settle();
 check(run("modelChoice") === "glm-5.3-flash", "a job that ended before the page loaded does not choose its model");
-check(/it is in the Model menu\.$/.test(element("job-stage").textContent), "it still shows its result line, without claiming a choice");
+check(/it is under Models\.$/.test(element("job-stage").textContent), "it still shows its result line, without claiming a choice");
 run('$("quality").value = "1"; dialMoved()');
 check(run("JSON.stringify(changes())") === '{"quality":"dynamic"}', "Apply after a quality move sends only the quality");
 // The quality dial offers only the running model's levels; a level it does not offer shows as the one it runs.
@@ -71,7 +71,7 @@ check(run('levelAt("fastest") + "" + levelAt("dynamic") + levelAt("exact") + lev
 routes["v1/jobs"] = addJob("running", 2000); await run("refresh()"); await settle();
 routes["v1/jobs"] = addJob("done", 2000); await run("refresh()"); await settle();
 check(run("modelChoice") === "qwen3.8-flash-next-4bit", "an add seen running chooses its model when it ends");
-check(run("effects()[0][0]") === "Model: glm-5.3-flash → qwen3.8-flash-next-4bit", "the change summary names the model switch");
+check(run("effects()[0][0]") === "Model: GLM 5.3 Flash → Qwen3.8 Flash Next", "the change summary names the model switch");
 await run("refresh()"); await settle();
 run('modelChoice = "glm-5.3-flash"'); await run("refresh()"); await settle();
 check(run("modelChoice") === "glm-5.3-flash", "a later poll of the same finished job does not choose it again");
@@ -80,7 +80,7 @@ check(run("modelChoice") === "glm-5.3-flash", "a later poll of the same finished
 run('modelChoice = "qwen3.8-flash-next-4bit"; $("quality").value = "1"; dialMoved()');
 const posted = () => sent.filter((r) => r.path === "v1/config").length;
 confirmAnswer = false; await run("apply()"); await settle();
-check(confirmed.length === 1 && /Model: glm-5.3-flash → qwen3.8-flash-next-4bit/.test(confirmed[0]) && posted() === 0, "a declined confirm saves nothing");
+check(confirmed.length === 1 && /Model: GLM 5\.3 Flash → Qwen3\.8 Flash Next/.test(confirmed[0]) && posted() === 0, "a declined confirm saves nothing");
 confirmAnswer = true; routes["v1/config"] = { saved: true }; routes["v1/reload"] = {}; await run("apply()"); await settle();
 const body = JSON.parse((sent.find((r) => r.path === "v1/config") || {}).body || "{}");
 check(body.model === "qwen3.8-flash-next-4bit" && body.quality === "dynamic", "a confirmed Apply saves both");
@@ -110,7 +110,7 @@ const used = "2026-10-31T00:00:00Z", system = { id: "8-def", kind: "system", nam
 routes["v1/status"].prompt_cache = { entries: [{ id: "4-abc", kind: "prompt", tokens: 900, bytes: 1e8, pinned: false, last_used: used }, system] };
 await run("refresh()"); await settle();
 check(/data-open="8-def"[\s\S]*data-open="4-abc"/.test(element("prompts").innerHTML), "every saved prompt is listed, system prompts first");
-check(/data-open="8-def"/.test(element("prompts").innerHTML) && element("prompts").innerHTML.split("restored 4×").length === 2, "a saved prompt says how often it was restored, one never restored says nothing");
+check(/data-open="8-def"/.test(element("prompts").innerHTML) && element("prompts").innerHTML.split("brought back 4 times").length === 2, "a saved prompt says how often it was restored, one never restored says nothing");
 routes["v1/prompts/8-def"] = { ...system, text: "<|im_start|>system\nYou code.", system_text: "You code." };
 await run('pvOpen("8-def")'); await settle();
 check(element("pv").open && element("pv-text").textContent.endsWith("You code.") && /600 tokens.*restored 4×/.test(element("pv-meta").textContent)
@@ -160,7 +160,7 @@ check(pi.baseUrl === "http://127.0.0.1/v1" && element("c-model").textContent ===
   && Object.keys(piModel.thinkingLevelMap).join() === "off,low,high,max" && piModel.thinkingLevelMap.off === "none"
   && piModel.input.join() === "text" && pi.compat.thinkingFormat === "openai", "Connect an app gives Pi the listed model's distinct thinking levels");
 // The Thinking dial offers the same levels, each once, and is not disabled.
-check(element("reasoning").max === "3" && /None/.test(element("t-reasoning").innerHTML) && /Max/.test(element("t-reasoning").innerHTML)
+check(element("reasoning").max === "3" && /Not at all/.test(element("t-reasoning").innerHTML) && /Max/.test(element("t-reasoning").innerHTML)
   && !/Medium/.test(element("t-reasoning").innerHTML) && !element("reasoning").disabled, "the Thinking dial lists the model's distinct levels");
 
 // The page follows Origami's state: a reload turns the control that started it and holds the dials and the model menu
@@ -188,14 +188,14 @@ routes["v1/status"] = { ...glm, pending: "reload after the current reply to appl
 await run("refresh()"); await settle();
 check(!element("banner").hidden && element("banner-text").textContent.startsWith("The model will reload after the current reply to apply the saved settings. It keeps serving")
   && element("banner-text").textContent.endsWith("Conversation saves are paused: 4.0 GB free, and a save keeps 10.0 GB free plus its image (6.8 GB); free disk space or lower the context.")
-  && element("chip-text").textContent === "Working" && busy("apply") && run("reloading"), "a pending reload shows as a banner over the serving model, which the page follows");
+  && element("chip-text").textContent === "Writing" && busy("apply") && run("reloading"), "a pending reload shows as a banner over the serving model, which the page follows");
 routes["v1/status"] = loading; await run("refresh()"); await settle();
 routes["v1/status"] = glm; await run("refresh()"); await settle();
-check(!run("reloading") && !busy("apply") && !element("dials").disabled && !element("model").disabled && element("chip-text").textContent === "Ready"
+check(!run("reloading") && !busy("apply") && !element("dials").disabled && !element("model").disabled && element("chip-text").textContent === "Ready, GLM"
   && element("banner").hidden, "the new model running ends the reload, frees the controls and drops the banner");
 routes["v1/status"] = { status: "failed", failure: "No model at /x", version: "2.3.1-dev", model: "glm-5.3-flash" };
 await run("refresh()"); await settle();
-check(/data-mload="glm-5\.3-flash"[^>]*>Load glm-5\.3-flash/.test(element("first").innerHTML) && element("picker").hidden && element("use-model").hidden,
+check(/data-mload="glm-5\.3-flash"[^>]*>Load GLM 5\.3 Flash/.test(element("first").innerHTML) && element("picker").hidden && element("use-model").hidden,
   "with no model loaded, each added model has its Load button");
 check(run("tuneBlock(false, false, false)") === "No model is running", "with no model found, tuning says no model is running");
 run('modelChoice = "qwen"; showStart()');
@@ -206,19 +206,19 @@ check(busy("use-model"), "the failed answer from before the reload does not end 
 routes["v1/status"] = loading; await run("refresh()"); await settle();
 routes["v1/status"] = { status: "failed", failure: "glm-5.3-flash did not start: out of memory", version: "2.3.1-dev", model: "glm-5.3-flash" };
 await run("refresh()"); await settle();
-check(!run("reloading") && !busy("use-model") && !element("model").disabled && element("chip-text").textContent === "Failed" && "data-failed" in element("use-model").attrs,
+check(!run("reloading") && !busy("use-model") && !element("model").disabled && element("chip-text").textContent === "Did not start" && "data-failed" in element("use-model").attrs,
   "a failed start frees the controls and marks the one that started it");
-check(element("power").innerHTML === "Try again" && element("power").attrs["aria-label"] === "Try again" && element("power").dataset.starts === "true",
+check(element("power").textContent === "Try again" && element("power").dataset.starts === "true",
   "after a failed start the header button offers Try again, not Stop");
 check(run("tuneBlock(false, false, false)") === "The model failed to start: Try again first", "after a failed start, tuning points to the header's Try again");
 routes["v1/status"] = glm; routes["v1/jobs"] = { job: { kind: "add", title: "Adding glm-q2", state: "running", stage: "Converting", seconds: 30, started: 4000, percent: 0.2, lines: [] } };
 await run("refresh()"); await settle();
 check(busy("add-go") && element("add-go").disabled && element("job").attrs["aria-busy"] === "true", "a running conversion turns Add");
-check(element("live-text").textContent === "Adding glm-q2 · 20%", "the header names it in the same poll");
+check(element("chip-text").textContent === "Job running" && !element("job").hidden && element("job-title").textContent === "Adding glm-q2" && element("job-figure").textContent === "20%", "the header and the job band name it in the same poll");
 routes["v1/jobs"] = { job: { ...routes["v1/jobs"].job, state: "failed", error: "No room." } };
 await run("refresh()"); await settle();
 check(!busy("add-go") && element("job").attrs["aria-busy"] === "false", "the job's end frees them");
-check(!/Adding/.test(element("live-text").textContent), "and the header drops it in the same poll, not one later");
+check(element("chip-text").textContent === "Ready, GLM", "and the header drops it in the same poll, not one later");
 // A Qwen child that fails while it loads answers failed with its model: that ends the reload too, Try again works, and
 // another model can be started, as when the front answers failed.
 routes["v1/jobs"] = { job: null }; await run("refresh()"); await settle();
@@ -226,7 +226,7 @@ run('$("quality").value = "1"; dialMoved()'); await run("apply()"); await settle
 routes["v1/status"] = loading; await run("refresh()"); await settle();
 routes["v1/status"] = { status: "failed", error: "out of memory", version: "2.3.1-dev", model: { name: "Qwen", fingerprint: "q" }, requests: { recent: [] } };
 await run("refresh()"); await settle();
-check(!run("reloading") && !element("model").disabled && !element("notice-retry").disabled && element("chip-text").textContent === "Failed"
+check(!run("reloading") && !element("model").disabled && !element("notice-retry").disabled && element("chip-text").textContent === "Did not start"
   && "data-failed" in element("apply").attrs && run("noModel") && /out of memory/.test(element("notice-text").textContent),
   "a model that fails while loading ends the reload, frees Try again and offers another model");
 routes["v1/status"] = glm;
@@ -235,18 +235,24 @@ check(element("page").disabled && element("chip-text").textContent === "Not reac
 unreachable = false; await run("refresh()"); await settle();
 check(!element("page").disabled, "and enabled again once it answers");
 
-// Storage: each drive a bar with its items, names escaped; Remove asks first; a move sends the item and the folder chosen,
-// after saying the running model stops while it moves, and turns its own button.
+// Models: each drive a sheet named in words, each model a row with what it takes, names escaped; Delete asks first; a move
+// sends the item and the folder chosen, after saying the running model stops while it moves, and turns its own button.
+const openLibrary = (row) => { run('workspace = "library"; clearing = false; openRow = ' + JSON.stringify(row) + '; showLibrary()'); const html = { sheets: element("sheets").innerHTML, rows: element("model-list").innerHTML, total: element("storage-total").textContent }; run('workspace = "run"'); return html; };
 routes["v1/storage"] = { running: "glm-5.3-flash", drives: [{ name: "B", path: "/Volumes/B", total_bytes: 1e12, free_bytes: 4e11, roles: { model: 1e11, staging: 1e9 },
   items: [{ path: "/Volumes/B/m<x>", name: "m<x>", role: "model", model: "m<x>", bytes: 1e11, in_use: true, unused: false, actions: ["move"] },
     { path: "/Volumes/B/.origami-moving-q", name: ".origami-moving-q", role: "staging", bytes: 1e9, in_use: false, unused: true, actions: ["remove"], note: "an interrupted move" },
     { path: "/Volumes/B/s/q-4bit", name: "q-4bit", role: "pack", model: "qwen", bytes: 0, in_use: false, unused: false, actions: ["move"] },
     { path: "/Volumes/B/s/0123456789abcdef", name: "0123456789abcdef", role: "support", model: "glm-5.3-flash", bytes: 0, in_use: true, unused: false, actions: [] }] }] };
 await run("loadStorage()"); await settle();
-const map = element("storage").innerHTML;
-check(/m&lt;x&gt;/.test(map) && !/m<x>/.test(map) && /data-role="model" style="width:10.00%"/.test(map) && /in use/.test(map) && !/Use as store|Hot copy here|Rebuild elsewhere/.test(map)
-  && /aria-label="B: models 100.0 GB, other Origami files 1.0 GB, other files 499.0 GB, 400.0 GB free"/.test(map), "storage shows each drive's bar and items, names escaped");
-check(/<h3>qwen<\/h3>/.test(map) && /All experts, 4-bit/.test(map) && /<h3>glm-5.3-flash<\/h3>/.test(map), "files group under their owning model");
+let library = openLibrary("files");
+check(/aria-label="B: Other Origami files 101 GB, Models not added 4\.0 GB, Not Origami 495 GB, free 400 GB"/.test(library.sheets) && library.total === "Origami uses 101 GB, and 400 GB is free", "the sheet says each piece and what is free: " + library.total);
+check(/Model, m&lt;x&gt;/.test(library.rows) && !/m<x>/.test(library.rows) && /data-sact="move" data-path="\/Volumes\/B\/m&lt;x&gt;"/.test(library.rows) && /Left over from a copy[\s\S]*data-sact="remove"/.test(library.rows)
+  && /All experts, 4-bit, qwen/.test(library.rows), "files of no added model are listed with what each is and what can be done, names escaped");
+check(/data-row="m:glm-5\.3-flash"/.test(library.rows) && !/Tokenizer/.test(library.rows) && /Tokenizer and template/.test(openLibrary("m:glm-5.3-flash").rows), "a model's own files are under its row");
+library = (run("clearing = true; openRow = null; showLibrary()"), element("model-list").innerHTML);
+check(/Left over from a copy[\s\S]*Not used\. Nothing is lost: it is an unfinished copy\.[\s\S]*Clear…/.test(library) && !/data-path="\/Volumes\/B\/m/.test(library) && /can go without losing a model$/.test(element("storage-total").textContent),
+  "What can I clear? lists only what goes without losing a model, and what that costs");
+run("clearing = false; showLibrary()");
 const jobPosts = () => sent.filter((r) => r.path === "v1/jobs" && r.method === "POST").length;
 const before = jobPosts();
 routes["v1/storage/plan"] = { kind: "remove", path: "/Volumes/B/.origami-moving-q", name: "unfinished copy", bytes: 1e9, parts: [], revision: null };
@@ -276,10 +282,12 @@ routes["v1/storage"] = { ...storageBefore, drives: [{ ...storageBefore.drives[0]
     { path: "/c/aaaaaaaaaaaa-32768/2222222222222222", label: "aaaaaaaaaaaa-32768/2222222222222222", model: "qwen", bytes: 6e9, conversations: 2, kept: ["plan"], unreadable: false, state: "unusable", reason: "made by another Origami build (version 3.1.3)", used: day },
     { path: "/c/0123456789ab-32768/3333333333333333", label: "0123456789ab-32768/3333333333333333", model: "qwen", bytes: 1e9, conversations: 0, kept: [], unreadable: false, state: "unusable", reason: "a model file no model uses", used: day - 86400 }] };
 await run("loadStorage()"); await settle();
-const prompts = element("storage").innerHTML;
-check(/<h3>Saved prompts<\/h3>/.test(prompts) && /qwen <span class="tag">in use<\/span><\/div><div class="file-location">2\.0 GB · 3 conversations · 1 pinned or named/.test(prompts)
-  && /qwen <span class="tag">unusable: made by another Origami build \(version 3\.1\.3\); a model file no model uses<\/span><\/div><div class="file-location">7\.0 GB · 2 folders · last used 14 d ago/.test(prompts)
-  && !/Saved prompts <span class="tag">not used/.test(prompts) && /data-sact="prune"/.test(prompts), "saved prompts: the running build's and the unusable ones per model, in the words origami cache uses");
+const prompts = element("prompts").innerHTML;
+check(/7\.0 GB of older ones no longer fit any model here\./.test(prompts) && /data-sact="prune"/.test(prompts) && /data-saved="qwen"[^>]*><span>qwen, 2\.0 GB/.test(element("prompt-models").innerHTML),
+  "saved prompts: a model at a time, and apart what nothing can read any more, with its size");
+run('savedOf = "qwen"; prompts(status)');
+check(/3 prompts, 1 of them named or kept\. Only the loaded model&#39;s prompts can be opened one by one|3 prompts, 1 of them named or kept\. Only the loaded model's/.test(element("prompts").innerHTML) && !/data-mload/.test(element("prompts").innerHTML), "another model's are a total, with Load only for a model that is added");
+run("savedOf = null");
 // Rows of no registered model name the one they were made for (its last name, or its fingerprint), and an unused one what
 // deleting it loses; saved prompts of a replaced model are listed under its last name.
 const named = { ...routes["v1/storage"], drives: [{ ...routes["v1/storage"].drives[0], items: [
@@ -288,20 +296,13 @@ const named = { ...routes["v1/storage"], drives: [{ ...routes["v1/storage"].driv
   saved_prompts: [{ path: "/c/dddddddddddd-32768/1111111111111111", label: "dddddddddddd-32768/1111111111111111", model: "dddddddddddd", owner: "older (replaced by newer 2026-11-26)",
     bytes: 6.5e9, conversations: 6, kept: [], unreadable: false, state: "usable" }] };
 const unnamed = routes["v1/storage"]; routes["v1/storage"] = named; await run("loadStorage()"); await settle();
-const owned = element("storage").innerHTML;
-check(/Hot copy · older \(replaced by newer 2026-11-26\) <span class="tag">unused<\/span><\/div><div class="file-location">[^<]* · 68\.0 GB · deleting it loses nothing a model reads now/.test(owned)
-  && /Hot copy · from a model no longer registered · ffffffffffff <span class="tag">unused/.test(owned)
-  && /older \(replaced by newer 2026-11-26\) <span class="tag">usable by this build<\/span><\/div><div class="file-location">6\.5 GB · 6 conversations/.test(owned) && !/>dddddddddddd </.test(owned),
-  "rows of a replaced model name it, marked replaced, an older one its fingerprint, and an unused row what deleting it loses");
-routes["v1/storage"] = { ...named, saved_prompts: [{ ...named.saved_prompts[0], unchecked: "not checked yet: this build's next load with these settings runs the canary first" }] };
+const owned = openLibrary("files").rows;
+check(/Hot copy, older \(replaced by newer 2026-11-26\)<\/span><b>68 GB[\s\S]*?Nothing is lost: a model that needs one makes it again/.test(owned) && /Hot copy, from a model no longer registered · ffffffffffff/.test(owned)
+  && /data-saved="dddddddddddd"[^>]*><span>older \(replaced by newer 2026-11-26\), 6\.5 GB/.test(element("prompt-models").innerHTML) && !/dddddddddddd,/.test(element("prompt-models").innerHTML),
+  "files of a replaced model name it, an older one its fingerprint, and an unused one what deleting it loses");
+routes["v1/storage"] = { ...unnamed, saved_prompts: unnamed.saved_prompts.slice(0, 1) };
 await run("loadStorage()"); await settle();
-check(/older \(replaced by newer 2026-11-26\) <span class="tag">not checked yet: this build&#39;s next load/.test(element("storage").innerHTML),
-  "saved prompts this build has not been checked against say so, not usable by this build");
-routes["v1/storage"] = unnamed; await run("loadStorage()"); await settle();
-check(/ on disk · 7\.0 GB of saved prompts no build can read$/.test(element("storage-total").textContent), "the storage total names unusable saved prompts above 1 GB: " + element("storage-total").textContent);
-routes["v1/storage"] = { ...routes["v1/storage"], saved_prompts: routes["v1/storage"].saved_prompts.slice(0, 1) };
-await run("loadStorage()"); await settle();
-check(/ on disk$/.test(element("storage-total").textContent) && !/data-sact="prune"/.test(element("storage").innerHTML), "with none unusable, no total line and no Remove unusable…");
+check(!/data-sact="prune"/.test(element("prompts").innerHTML), "with none unusable, nothing to remove is offered");
 routes["v1/storage/plan"] = { kind: "prune", name: "unusable saved prompts", bytes: 7e9, revision: null, folders: [
   { path: "/c/aaaaaaaaaaaa-32768/2222222222222222", label: "aaaaaaaaaaaa-32768/2222222222222222", bytes: 6e9, kept: ["plan"], unreadable: false, reason: "made by another Origami build" },
   { path: "/c/0123456789ab-32768/3333333333333333", label: "0123456789ab-32768/3333333333333333", bytes: 1e9, kept: [], unreadable: false, reason: "a model file no model uses" }] };
@@ -338,8 +339,8 @@ element("folders").querySelectorAll = () => folderButtons; element("prompts").qu
 await run("refresh()"); await settle();
 check(folderButtons[0].disabled && !folderButtons[1].disabled && openButton.disabled, "folder and saved-prompt buttons wait while a job runs");
 
-// The Experts card, from stub statuses: each place the experts are read from, in the card's words; the read split; the
-// hot copy's actions only where they apply; Change… sends a drive and a size to v1/hot-copy.
+// The hot copy, in its model's detail: each place the experts are read from, in words; the read split; the actions only
+// where they apply; the choice of drive, folder and size, which sends only what changed to v1/hot-copy.
 routes["v1/jobs"] = { job: null }; await run("refresh()"); await settle();
 const gguf = { role: "all", drive: "ExternalSSD", path: "/Volumes/ExternalSSD/m/UD-IQ1_S", bytes: 233e9, state: "reading", read_share: 0, detail: "As released (IQ2_XXS + IQ1_S). No smaller width exists." };
 const choices = [{ drive: "internal drive", path: "/Users/me/o", free_bytes: 129.7e9, status: "goes here", sizes: ["auto", 2e10, 4e10, 8e10, "off"] },
@@ -349,97 +350,119 @@ const hotRow = (extra) => ({ role: "hot", drive: "internal drive", path: "/Users
 const deepseek = (hot, split = { reads: 0, memory: 0, hot_copy: 0, model_drive: 0 }) => ({ status: "ready", version: "2.3.3-dev", model: { name: "DeepSeek-V4.1-Flash", fingerprint: "ds" },
   requests: { recent: [] }, settings: { context: { value: "128k" }, quality: { value: "exact" }, hot_copy: { value: "(automatic)" } },
   experts_from: { released: "IQ2_XXS + IQ1_S", split, sources: [{ ...gguf, read_share: split.model_drive }, hot] } });
-const card = (s) => { run("noModel = false; status = " + JSON.stringify(s) + "; expertsCard(status); gate()"); return { table: element("x-sources").innerHTML, said: element("x-said").textContent, acts: element("x-acts").innerHTML, lede: element("x-lede").innerHTML }; };
+const card = (s) => { run("closeCopy(); noModel = false; status = " + JSON.stringify(s) + "; expertsCard(status); gate()"); return { table: element("x-sources").innerHTML, said: element("x-said").textContent, acts: element("x-acts").innerHTML, unused: element("x-unused").innerHTML }; };
+const openHot = async (id = "DeepSeek-V4.1-Flash") => { await run(`openCopy(${JSON.stringify(id)})`); await settle(); };
 let c = card(deepseek(hotRow({ state: "learning", detail: "Uses up to 40 GB of 129.7 GB free. Replies are unchanged." })));
-check(!element("experts").hidden && element("x-model").textContent === "DeepSeek-V4.1-Flash · released as IQ2_XXS + IQ1_S" && /ExternalSSD.*all experts.*233 GB.*Reading.*As released \(IQ2_XXS \+ IQ1_S\)\. No smaller width exists\./.test(c.table)
-  && /This Mac.*hot copy.*up to 40 GB.*Learning: built after the first reply.*Uses up to 40 GB of 129\.7 GB free\. Replies are unchanged\./.test(c.table)
-  && c.said === "No replies yet." && /Change…/.test(c.acts) && /data-xact="build" data-why="Available after the first reply" data-blocked/.test(c.acts) && /Hot copy: the experts replies use most/.test(c.lede),
+check(/<b>The model<\/b>, on ExternalSSD\. Reading\.<small>As released \(IQ2_XXS \+ IQ1_S\)\. No smaller width exists\./.test(c.table)
+  && /<b>Hot copy<\/b>, on This Mac\. Written after the first reply\.<small>Uses up to 40 GB of 129\.7 GB free\. Replies are unchanged\./.test(c.table)
+  && c.said === "No replies yet." && /data-xact="build" data-why="Available after the first reply" data-blocked/.test(c.acts),
   "DeepSeek learning: both drives with their roles, Build now waits for a first reply");
 c = card(deepseek(hotRow({ state: "building", has_counts: true, budget_bytes: 4e10, detail: "Pauses while a reply runs.", progress: { done_bytes: 12e9, total_bytes: 4e10, seconds_left: 40 } })));
-check(/12 of 40 GB/.test(c.table) && /data-m="live"[^>]*><\/i>Building · about 40 s left/.test(c.table) && /aria-valuenow="30"/.test(c.table) && /Pauses while a reply runs\./.test(c.table) && !/data-xact="build"/.test(c.acts),
+check(/Being written, 12 of 40 GB, about 40 s left\./.test(c.table) && /aria-valuenow="30"/.test(c.table) && /Pauses while a reply runs\./.test(c.table) && !/data-xact="build"/.test(c.acts),
   "DeepSeek building: progress, time left and the pause rule");
 c = card(deepseek(hotRow({ state: "paused", has_counts: true, detail: "Pauses while a reply runs.", progress: { done_bytes: 12e9, total_bytes: 4e10, seconds_left: null } })));
-check(/Paused · the model is reading/.test(c.table), "a paused build says the model is reading (a reply or the warm-up)");
-c = card(deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212, has_counts: true, can_build: true, read_share: 0.11 }), { reads: 12410, memory: 0.71, hot_copy: 0.11, model_drive: 0.18 }));
-check(/40 GB.*data-m="ink"[^>]*><\/i>Ready · 5,212 experts.*11%/.test(c.table) && /18%/.test(c.table) && !/data-xact="build"/.test(c.acts)
-  && c.said === "Of 12,410 expert reads so far: 71% in memory, 11% from the hot copy on This Mac, 18% from ExternalSSD." && element("rs-mem").style.width === "71%" && element("rs-hot").style.width === "11%",
-  "DeepSeek ready: experts held, each source's share of reads and the split in words");
+check(/Waits while the model reads, 12 of 40 GB\./.test(c.table), "a paused build says the model is reading (a reply or the warm-up)");
+c = card(deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212, has_counts: true, can_build: true, read_share: 0.11, backlog_records: 120 }), { reads: 12410, memory: 0.714, hot_copy: 0.114, model_drive: 0.172 }));
+check(/Ready, 5,212 experts\./.test(c.table) && /Of 100 reads since it was loaded/.test(c.table) && /aria-label="Of 100 reads: Memory 71, Hot copy 11, Drive 18"/.test(c.table)
+  && /120 experts wait for their turn to be copied in\./.test(c.table) && !/data-xact="build"/.test(c.acts) && c.said === "",
+  "DeepSeek ready: experts held, those waiting, and the split of 100 reads, which adds up");
 c = card(deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212, has_counts: true, can_build: true, topup_bytes: 2.1e9, detail: "2.1 GB more to add after this reply" })));
 check(/2\.1 GB more to add after this reply/.test(c.table) && /data-xact="build">Build now/.test(c.acts), "a top-up waiting offers Build now");
 c = card(deepseek(hotRow({ state: "not_possible", detail: "The model and the copy would share This Mac's drive: no gain.", choices: choices.map((x) => x.drive === "internal drive" ? { ...x, status: "holds all experts", sizes: undefined } : x) })));
-check(/Not possible here/.test(c.table) && /data-m="none"/.test(c.table) && /data-xact="put:\/Volumes\/Fast">Put it on Fast/.test(c.acts) && !/Put it on ExternalSSD/.test(c.acts), "not possible on the model's drive offers each other drive with room");
+check(/Not possible here\./.test(c.table) && /data-xact="put:\/Volumes\/Fast">Put it on Fast/.test(c.acts) && !/Put it on ExternalSSD/.test(c.acts), "not possible on the model's drive offers each other drive with room");
 c = card(deepseek(hotRow({ state: "not_needed", path: "/Users/me/o/family/k/hot", detail: "This Mac keeps every expert in memory once it is read, so a copy would only help the first minutes after a start." })));
-check(/Not needed/.test(c.table) && /keeps every expert in memory/.test(c.table) && !/family\/k\/hot/.test(c.table), "a Mac that keeps every expert in memory: the copy is not needed, and no folder is shown for it");
+check(/Not needed\./.test(c.table) && /keeps every expert in memory/.test(c.table) && !/family\/k\/hot/.test(c.table), "a Mac that keeps every expert in memory: the copy is not needed, and no folder is shown for it");
 c = card(deepseek(hotRow({ state: "off", detail: "Turned off in the settings." })));
-check(/Off.*Turned off in the settings\./.test(c.table) && /data-xact="on">Turn on/.test(c.acts), "off offers Turn on");
+check(/Off\.<small>Turned off in the settings\./.test(c.table) && /data-xact="on">Turn on/.test(c.acts), "off offers Turn on");
 c = card(deepseek(hotRow({ state: "not_allowed", detail: "macOS has not let Origami use Fast yet; reading from the model's drive only.", drive: "Fast" })));
-check(/Not allowed.*href="#notice"/.test(c.table), "not allowed links the permission notice");
-// Turn on, Build now and Change… post to v1/hot-copy; Use this sends only what changed and says where the copy goes.
+check(/Not allowed\..*href="#notice"/.test(c.table), "not allowed links the permission notice");
+// Turn on, Build now and the choice post to v1/hot-copy; the choice sends only what changed.
 routes["v1/hot-copy"] = { hot_copy: {} };
 const hotPosts = () => sent.filter((r) => r.path === "v1/hot-copy").map((r) => JSON.parse(r.body));
 const click = (act) => element("x-acts").listeners.click({ target: { closest: () => ({ dataset: { xact: act }, setAttribute: noop }) } });
 card(deepseek(hotRow({ state: "off", detail: "Turned off in the settings." }))); await click("on"); await settle();
-check(JSON.stringify(hotPosts().pop()) === '{"size":"auto"}' && /Saved\. The hot copy is on; it is built after the first reply\./.test(element("experts-note").textContent), "Turn on saves the automatic size");
+check(JSON.stringify(hotPosts().pop()) === '{"size":"auto"}' && /Saved\. The hot copy is on; it is written after the first reply\./.test(element("experts-note").textContent), "Turn on saves the automatic size");
 card(deepseek(hotRow({ state: "learning", has_counts: true, can_build: true }))); await click("build"); await settle();
-check(JSON.stringify(hotPosts().pop()) === '{"build":true}', "Build now asks for a build");
-card(deepseek(hotRow({ state: "learning", has_counts: true, can_build: true }))); click("change");
-check(!element("x-change").hidden && /holds all experts/.test(element("x-drives").innerHTML) && /value="\/Volumes\/ExternalSSD" disabled/.test(element("x-drives").innerHTML)
-  && /<option value="auto" selected>Automatic \(40 GB\)<\/option><option value="40GB">40 GB<\/option><option value="off">Off/.test(element("x-size").innerHTML), "Change… lists the drives with their words, and Automatic, a size or Off");
+check(JSON.stringify(hotPosts().pop()) === '{"build":true}' && element("experts-note").textContent === "Writing the hot copy now.", "Build now asks for a build");
+const roomChoices = [{ ...choices[0], folder: "/Users/me/o/store/family-k/hot" }, choices[1], choices[2]];
+card(deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212, has_counts: true, can_build: true, choices: roomChoices }))); await openHot();
+const drivesHtml = () => element("x-drives").innerHTML;
+check(!element("x-change").hidden && (drivesHtml().match(/<label/g) || []).length === 3 && /value="\/Users\/me\/o" checked><span>This Mac<small>Where it is now, 129\.7 GB free/.test(drivesHtml())
+  && /class="no"><input[^>]*value="\/Volumes\/ExternalSSD" disabled[^>]*><span>ExternalSSD<small>Holds the model itself, so a copy there would not help/.test(drivesHtml()) && /Fast<small>500\.0 GB free/.test(drivesHtml())
+  && element("x-folder-text").innerHTML === "Folder: /<wbr>Users/<wbr>me/<wbr>o/<wbr>store/<wbr>family-k/<wbr>hot", "the choice has one row per drive in words, the one in use chosen with the copy's own folder");
+check(element("x-size").textContent === "automatic, now 40 GB" && element("x-auto").attrs["aria-pressed"] === "true" && element("x-plan").textContent === "Nothing changes until you confirm.",
+  "unchanged, the size is automatic and there is nothing to confirm");
+let postsBefore = hotPosts().length; await element("x-use").listeners.click(); await settle();
+check(hotPosts().length === postsBefore, "choosing what is already so sends nothing");
+card(deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212, has_counts: true, can_build: true, choices: roomChoices }))); await openHot();
 await element("x-drives").listeners.change({ target: { value: "/Volumes/Fast" } });
-check(/value="\/Volumes\/Fast" checked/.test(element("x-drives").innerHTML) && !/80 GB/.test(element("x-size").innerHTML), "choosing a drive offers only its sizes");
-element("x-size").listeners.change({ target: { value: "20GB" } }); await element("x-use").listeners.click(); await settle();
-check(JSON.stringify(hotPosts().pop()) === '{"drive":"/Volumes/Fast","size":"20GB"}' && element("experts-note").textContent === "Saved. Building the hot copy on Fast now." && run("xOpen") === false,
-  "Use this sends the drive and the size, and says where it builds");
-// Each size offered says the share of counted expert uses a copy of it would hold, and why the automatic size is what it is.
-card(deepseek(hotRow({ state: "ready", bytes: 8e10, records: 4253, has_counts: true, can_build: true, budget_bytes: 8e10, size_limit: "free_space",
-  coverage: [{ bytes: 2e10, share: 0.41 }, { bytes: 4e10, share: 0.58 }, { bytes: 8e10, share: 0.79 }], size_note: "Automatic size: limited by free space on This Mac (20 GB is kept free)." }))); click("change");
-check(/Automatic \(80 GB · 79% of uses\)/.test(element("x-size").innerHTML) && /<option value="80GB">80 GB · 79% of uses/.test(element("x-size").innerHTML)
-  && element("x-size-note").textContent === "A copy of 80 GB would cover 79% of expert uses. Automatic size: limited by free space on This Mac (20 GB is kept free).",
-  "Change… shows each size's coverage and why the automatic size is what it is");
-click("change");
-// The size slider over the experts' popularity: ten bars of 5 GB in the copy's order, This Mac with room for 30 GB, the
-// copy now 20 GB. The bars inside follow the slider, the two lines with them, and nothing is sent before Use this.
+check(/value="\/Volumes\/Fast" checked/.test(drivesHtml()) && element("x-use").textContent === "Move it" && !element("x-use").disabled
+  && element("x-plan").textContent === "Origami writes the copy again on Fast, after replies, then removes the one on This Mac.", "another drive says what moving it does before anything is sent");
+element("x-cap").listeners.input({ target: { value: "20" } }); await element("x-use").listeners.click(); await settle();
+check(JSON.stringify(hotPosts().pop()) === '{"drive":"/Volumes/Fast","size":"20GB"}' && /^Saved\./.test(element("experts-note").textContent) && /Fast/.test(element("experts-note").textContent) && run("xOpen") === false,
+  "Move it sends the drive and the size, and says where it goes: " + element("experts-note").textContent);
+// A folder of one's own.
+card(deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212, has_counts: true, can_build: true, choices: roomChoices }))); await openHot();
+run('globalThis.keptBrowse = browse; browse = async () => ({ path: "/Volumes/Fast/Copies", drive: "Fast", free_bytes: 5e11 })');
+await element("x-folder").listeners.click(); await settle();
+check(element("x-folder-text").innerHTML === "Folder: /<wbr>Volumes/<wbr>Fast/<wbr>Copies" && /value="\/Volumes\/Fast" checked/.test(drivesHtml()), "a folder of one's own shows, on its drive");
+await element("x-use").listeners.click(); await settle();
+check(JSON.stringify(hotPosts().pop()) === '{"folder":"/Volumes/Fast/Copies"}', "and is sent as the folder: " + JSON.stringify(hotPosts().at(-1)));
+run("browse = keptBrowse");
+// The size over the experts' use: ten bars of 5 GB in the copy's order, This Mac with room for 30 GB, the copy now 20 GB.
+// The slider says how many experts a copy holds and how 100 reads would split; nothing is sent before Change size.
 {
-  const uses = [1000, 800, 600, 400, 200, 100, 50, 20, 10, 0], bars = uses.map((u, i) => [10, 5e9, u, Math.round(u / 10) + 5, Math.max(0, Math.round(u / 10) - 5)]);
-  const pop = (extra) => ({ bars, counted_uses: 3180, experts: 100, bytes: 5e10, tokens: 5000, held_experts: 40, held_bytes: 2e10, ...extra });
-  const mac = { ...choices[0], free_bytes: 3e10, room_bytes: 3e10 }, at = (extra) => hotRow({ state: "ready", bytes: 2e10, records: 40, has_counts: true, can_build: true, budget_bytes: 2e10,
-    choices: [mac, choices[1]], popularity: pop(extra) });
-  const inside = () => (element("x-plot").innerHTML.match(/class="in"/g) || []).length, posts = hotPosts().length;
+  const uses = [1000, 800, 600, 400, 200, 100, 50, 20, 10, 0], bars = uses.map((u, i) => [10, 5e9, u, Math.round(u / 10) + 5, Math.max(0, Math.round(u / 10) - 5), u / 4]);
+  const pop = (extra) => ({ bars, counted_uses: 3180, counted_misses: 795, experts: 100, bytes: 5e10, tokens: 5000, held_experts: 40, held_bytes: 2e10, ...extra });
+  const mac = { ...choices[0], free_bytes: 3e10, room_bytes: 3e10 }, at = (extra, more) => hotRow({ state: "ready", bytes: 2e10, records: 40, has_counts: true, can_build: true, budget_bytes: 2e10,
+    choices: [mac, choices[1]], popularity: pop(extra), ...more });
+  const posts = hotPosts().length, note = () => element("x-size-note").innerHTML, edge = () => element("x-size-edge").textContent;
   const slide = (value) => element("x-cap").listeners.input({ target: { value: String(value) } });
-  card(deepseek(at())); click("change");
-  check(!element("x-graph").hidden && (element("x-plot").innerHTML.match(/<rect/g) || []).length === 10 && inside() === 4 && /class="x-now" style="left:40\.00%"/.test(element("x-plot").innerHTML)
-    && /class="x-noroom" style="left:60\.00%"><span>no room on This Mac/.test(element("x-plot").innerHTML) && element("x-cap").max === "50" && element("x-cap").value === "20"
-    && element("x-yaxis").textContent === "uses per expert, log scale", "the graph shows the copy's bars solid, the copy now, and no room beyond the drive's maximum");
+  card(deepseek(at({}, { size_note: "Automatic size: limited by free space on This Mac." }))); await openHot();
+  check(!element("land").hidden && element("x-cap").max === "50" && element("x-cap").value === "20" && note() === "<b>40 experts</b> of the 100 used so far."
+    && /Origami settles the size as it learns what you use\. Automatic size: limited by free space on This Mac\.$/.test(edge()), "automatic: the experts it holds, and why the size is what it is");
+  check(/Of 100 reads, about/.test(element("x-hundred").innerHTML) && /aria-label="Of 100 reads: Memory 75, Hot copy 22, Drive 3"/.test(element("x-hundred").innerHTML) && /An estimate from what DeepSeek used so far/.test(element("x-hundred").innerHTML),
+    "how often it would read from memory, the copy and the drive: " + element("x-hundred").innerHTML.slice(0, 160));
   slide(12);
-  check(inside() === 2 && element("x-size").value === "12GB" && element("x-size-note").textContent === "A copy of 12 GB would cover " + Math.round(100 * (1800 + 600 * 0.4) / 3180) + "% of expert uses."
-    && element("x-size-edge").textContent === "The last expert in is used once per 67 tokens; the next one left out, once per 77 tokens." && hotPosts().length === posts,
-    "dragging the slider moves the bars inside and both lines, with no request");
+  check(note() === "<b>24 experts</b> of the 100 used so far." && element("x-size").textContent === "12 GB" && element("x-auto").attrs["aria-pressed"] === "false"
+    && /Memory 75, Hot copy 16, Drive 9/.test(element("x-hundred").innerHTML) && edge() === "The last one in is needed once in 83 tokens; the next one left out, once in 130 tokens."
+    && element("x-plan").textContent === "It shrinks by itself, after replies." && element("x-use").textContent === "Change size" && hotPosts().length === posts,
+    "dragging the slider changes the experts, the reads and the edge, with no request: " + [note(), edge(), element("x-plan").textContent].join(" | "));
   slide(45);
-  check(inside() === 6 && element("x-cap").value === "30" && element("x-size").value === "30GB" && /No room for more on This Mac: it keeps 20 GB free\.$/.test(element("x-size-edge").textContent),
-    "the slider stops at the drive's room and says why");
-  element("x-unit").listeners.click({ target: { closest: () => ({ dataset: { unit: "pct" } }) } });
-  check(element("x-cap").max === "100" && element("x-cap").value === "60" && element("x-unit-pct").attrs["aria-pressed"] === "true" && /^A copy of 30 GB \(60\.0% of the experts\) would cover/.test(element("x-size-note").textContent),
-    "the unit switches to a share of the experts' bytes");
-  slide(37);
-  check(element("x-size").value === "18.5GB" && run("capValue(capBytes(37, 'pct', 5e10), 'pct', 5e10)") === 37 && run("capBytes(capValue(18e9, 'gb', 5e10), 'gb', 5e10)") === 18e9
-    && run("copySize(capBytes(capValue(27.3e9, 'pct', 68e9), 'pct', 68e9))") === "27.3GB", "percent and GB convert both ways");
+  check(element("x-cap").value === "30" && element("x-size").textContent === "30 GB" && /This Mac has no room for more: Origami leaves some free\.$/.test(edge()), "the slider stops at the drive's room and says why");
   await element("x-use").listeners.click(); await settle();
-  check(JSON.stringify(hotPosts().pop()) === '{"size":"18.5GB"}', "Use this saves the size chosen in percent as bytes (GB), as hot_copy takes it");
-  run("xUnit = 'gb'");
-  card(deepseek(at({ tokens: 300 }))); click("change");
-  check(element("x-size-edge").textContent === "Still learning: 300 tokens counted." && !element("x-graph").hidden, "too few tokens counted: still learning");
-  click("change");
-  card(deepseek(at({ counted_uses: 0, bars: [] }))); click("change");
-  check(element("x-graph").hidden && element("x-unit").hidden && element("x-size-edge").textContent === "Still learning: no replies counted yet." && element("x-cap").max === "30",
-    "with no uses counted there is no graph; the slider still sets a size in GB");
-  run("xUnit = 'pct'"); slide(12);
-  check(element("x-size").value === "12GB" && element("x-cap").value === "12", "with no uses counted the slider reads GB even after a switch to percent");
-  run("xUnit = 'gb'; xSize = null");
-  click("change");
+  check(JSON.stringify(hotPosts().pop()) === '{"size":"30GB"}', "Change size sends the size alone");
+  card(deepseek(at())); await openHot(); slide(12); element("x-auto").listeners.click();
+  check(element("x-auto").attrs["aria-pressed"] === "true" && run("xDirty()") === false, "Automatic goes back to the automatic size");
+  slide(0);
+  check(/^No hot copy: everything memory does not hold is read from the model's own drive\.$/.test(note()) && /Origami stops reading the copy\. Its files stay until you clear them\./.test(element("x-plan").textContent), "at the left end there is no copy, and its files stay");
+  await element("x-use").listeners.click(); await settle();
+  check(JSON.stringify(hotPosts().pop()) === '{"size":"off"}', "which is saved as off");
+  card(deepseek(at({ tokens: 300 }))); await openHot();
+  check(/Still learning: 300 tokens counted\.$/.test(note()) && !/last one in/.test(edge()), "too few tokens counted: still learning");
+  card(deepseek(at({ counted_uses: 0, bars: [] }))); await openHot();
+  check(element("land").hidden && /^Nothing counted yet\./.test(note()) && element("x-cap").max === "30", "with no uses counted there is no slope; the slider still sets a size");
+  const old = pop({}); old.bars = old.bars.map((b) => b.slice(0, 5)); delete old.counted_misses;
+  card(deepseek(at({}, { popularity: old }))); await openHot();
+  check(/It would hold 88% of what is used\./.test(element("x-hundred").innerHTML), "without counted misses it says the share of what is used");
+  // A model that is not loaded: its own use is read, the same slider works, and the change waits for its next load.
+  card(deepseek(at())); const kept = run("JSON.stringify(models)");
+  run('models = [{ id: "qwen3.8-flash-next-4bit", origami: { model: "qwen3.8-flash-next-4bit", setting: "qwen" } }]');
+  routes["v1/hot-copy/usage"] = { ...at(), model: "qwen3.8-flash-next-4bit", loaded: false, cap: 2e10 }; routes["v1/hot-copy"] = { saved: ["hot_copy"], restart: false, model: "qwen3.8-flash-next-4bit", applies: "next_load" };
+  await openHot("qwen3.8-flash-next-4bit");
+  check(sent.some((r) => r.path === "v1/hot-copy/usage?model=qwen3.8-flash-next-4bit") && note() === "<b>40 experts</b> of the 100 used so far." && element("x-now").hidden, "a model that is not loaded shows what it used, without the loaded model's readings");
+  slide(12);
+  check(/^When Qwen3\.8 Flash Next next loads, it shrinks by itself, after replies\.$/.test(element("x-plan").textContent), "its change waits for its next load: " + element("x-plan").textContent);
+  await element("x-use").listeners.click(); await settle();
+  check(JSON.stringify(hotPosts().pop()) === '{"size":"12GB","model":"qwen3.8-flash-next-4bit"}' && /^Saved\. It applies when Qwen3\.8 Flash Next next loads\.$/.test(element("experts-note").textContent),
+    "the size is saved for that model: " + JSON.stringify(hotPosts().at(-1)) + " " + element("experts-note").textContent);
+  routes["v1/hot-copy/usage"] = [{ error: { message: "This model has no hot copy." } }, 404]; await openHot("qwen3.8-flash-next-4bit");
+  check(element("experts-note").textContent === "This model has no hot copy.", "a model whose use cannot be read says why");
+  run("closeCopy(); models = " + kept);
 }
-// More drives: a copy place on Fast after This Mac's (its ranks start where This Mac's 20 GB end), T7 offered unused,
-// another drive offered with its reason. Ticking T7 adds a place with the automatic size, its graph after both; saving
-// posts every place and offers the reload; unticking a place asks whether to delete its files (default keep).
+// More drives: a copy place on Fast after This Mac's (its ranks start where This Mac's 20 GB end), T7 offered unused, the
+// model's own drive offered with its reason. Ticking T7 adds a place with the automatic size; saving posts every place;
+// unticking a place asks whether to delete its files (default keep).
 {
   const uses = [1000, 800, 600, 400, 200, 100, 50, 20, 10, 0], bars = uses.map((u, i) => [10, 5e9, u, Math.round(u / 10) + 5, Math.max(0, Math.round(u / 10) - 5)]);
   const pop = (extra) => ({ bars, counted_uses: 3180, experts: 100, bytes: 5e10, tokens: 5000, held_experts: 40, held_bytes: 2e10, ...extra });
@@ -451,63 +474,53 @@ click("change");
   const unused = [{ drive: "T7", path: "/Volumes/T7", folder: "/Volumes/T7/Origami/hot-copy", free_bytes: 2e11, speed_bytes_per_second: null, why_not: null },
     { drive: "ExternalSSD", path: "/Volumes/ExternalSSD", folder: "/Volumes/ExternalSSD/Origami/hot-copy", free_bytes: 359e9, speed_bytes_per_second: 2.1e9, why_not: "the model's own drive" }];
   const places = (rows) => { const s = deepseek(first); s.experts_from.sources = s.experts_from.sources.concat(rows); s.experts_from.unused_drives = unused; return s; };
-  const box = () => element("x-places").innerHTML, posts = () => hotPosts();
-  card(places([fast])); click("change");
+  const box = () => element("x-places").innerHTML;
+  routes["v1/hot-copy"] = { hot_copy: {} };
+  card(places([fast])); await openHot();
   check(!element("x-places-row").hidden && /data-place="0" checked aria-label="Keep a copy on Fast"/.test(box()) && /data-place="1" aria-label="Keep a copy on T7"/.test(box())
-    && /data-place="2" disabled aria-describedby="x-pl-2-why"/.test(box()) && /ExternalSSD: the model&#39;s own drive/.test(box())
-    && element("x-pl-0-facts").textContent === "2.9 GB/s · 60.0 GB free · Ready · 20 experts" && element("x-pl-1-facts").textContent === "speed not measured · 200.0 GB free · not used",
-    "two places render: each drive with its speed, free space and state; a drive that cannot hold one says why");
-  check(/class="x-on" style="left:0\.00%;width:40\.00%"><span>on This Mac/.test(element("x-pl-0-plot").innerHTML) && (element("x-pl-0-plot").innerHTML.match(/class="in"/g) || []).length === 2
-    && /class="x-now" style="left:60\.00%"/.test(element("x-pl-0-plot").innerHTML) && element("x-pl-0-cap").value === "30" && element("x-pl-0-cap").max === "50"
-    && /^10 GB on Fast adds \d+% of expert uses after the faster drives\. 3 experts here are also on a faster drive \(spare room\)\.$/.test(element("x-pl-0-note").textContent),
-    "a place's graph starts after the faster place's cap, with its duplicates said");
+    && /data-place="2" disabled aria-describedby="x-pl-2-why"/.test(box()) && /The model&#39;s own drive\./.test(box())
+    && element("x-pl-0-facts").textContent === "reads 2.9 GB a second, 60.0 GB free, ready, 20 experts" && element("x-pl-1-facts").textContent === "speed not measured yet, 200.0 GB free, not used",
+    "each further drive with its speed, free space and state; a drive that cannot hold one says why");
+  check(element("x-pl-0-cap").value === "10" && element("x-pl-0-cap").max === "50" && /^10 GB on Fast adds 9% of what is used, after the faster drives\. 3 experts here are also on a faster drive\.$/.test(element("x-pl-0-note").textContent),
+    "a place's size counts after the faster drive's, with its duplicates said: " + element("x-pl-0-note").textContent);
   check(element("x-places-save").disabled && element("x-places-why").textContent === "Tick a drive or move a size to save.", "nothing to save says so");
   element("x-places").listeners.change({ target: { dataset: { place: "1" }, checked: true } });
-  check(/class="x-on" style="left:0\.00%;width:40\.00%"/.test(element("x-pl-1-plot").innerHTML) && /class="x-on" style="left:40\.00%;width:20\.00%"><span>on Fast/.test(element("x-pl-1-plot").innerHTML)
-    && /^Automatic: 20 GB on T7 adds/.test(element("x-pl-1-note").textContent) && !element("x-places-save").disabled,
-    "ticking an unused drive adds a place with the automatic size, its graph after both faster drives (three places)");
-  // The slider spans the ranks: at 35 GB it gives Fast the 15 GB after This Mac's 20.
-  element("x-places").listeners.input({ target: { dataset: { pcap: "0", start: "20000000000" }, value: "35" } });
+  check(/^Automatic: 20 GB on T7 adds 3% of what is used, after the faster drives\.$/.test(element("x-pl-1-note").textContent) && !element("x-places-save").disabled,
+    "ticking an unused drive adds a place with the automatic size, after both faster drives: " + element("x-pl-1-note").textContent);
+  element("x-places").listeners.input({ target: { dataset: { pcap: "0" }, value: "15" } });
   routes["v1/hot-copy"] = { hot_copy: {}, hot_copies: [], restart: true };
-  // The status after the save: Fast at 15 GB, T7 a place of its own.
   const t7 = hotRow({ drive: "T7", path: "/Volumes/T7/Origami/hot-copy/family-k/hot", place: 2, rank: 2, place_folder: "/Volumes/T7/Origami/hot-copy", state: "learning", cap: "auto",
     free_bytes: 2e11, reserve_bytes: 2e10, choices: [{ drive: "T7", path: "/Volumes/T7", free_bytes: 2e11, room_bytes: 1.8e11, status: "goes here" }] });
   const after = places([{ ...fast, cap: 1.5e10 }, t7]), statusBefore = routes["v1/status"];
   after.experts_from.unused_drives = unused.slice(1); routes["v1/status"] = after;
   await element("x-places-save").listeners.click(); await settle();
   routes["v1/status"] = statusBefore;
-  check(JSON.stringify(posts().pop()) === '{"places":[{"folder":"/Volumes/Fast/Origami/hot-copy","size":"15GB"},{"drive":"/Volumes/T7","size":"auto"}]}'
+  check(JSON.stringify(hotPosts().pop()) === '{"places":[{"folder":"/Volumes/Fast/Origami/hot-copy","size":"15GB"},{"drive":"/Volumes/T7","size":"auto"}]}'
     && element("experts-note").textContent === "Saved. Reload to apply: a new or removed drive is used once the model reloads.", "saving posts every place with its size and offers the reload");
-  check(/data-place="0" checked aria-label="Keep a copy on Fast"/.test(box()) && /data-place="1" checked aria-label="Keep a copy on T7"/.test(box()) && element("x-pl-0-cap").value === "35"
+  check(/data-place="0" checked aria-label="Keep a copy on Fast"/.test(box()) && /data-place="1" checked aria-label="Keep a copy on T7"/.test(box()) && element("x-pl-0-cap").value === "15"
     && element("x-places-save").disabled && element("x-places-why").textContent === "Tick a drive or move a size to save.",
     "after a save the drives are the refreshed status's: the saved size and the new drive stay, with nothing left to save");
-  card(places([fast])); if (run("xOpen")) click("change"); click("change");
+  card(places([fast])); await openHot();
   const asked = confirmed.length;
   confirmAnswer = false;
   element("x-places").listeners.change({ target: { dataset: { place: "0" }, checked: false } });
   await element("x-places-save").listeners.click(); await settle();
-  check(confirmed.length === asked + 1 && /^Also delete the hot copy's files on Fast\? Cancel keeps them\.$/.test(confirmed.at(-1)) && JSON.stringify(posts().pop()) === '{"places":[],"delete_removed":false}',
+  check(confirmed.length === asked + 1 && /^Also delete the hot copy's files on Fast\? Cancel keeps them\.$/.test(confirmed.at(-1)) && JSON.stringify(hotPosts().pop()) === '{"places":[],"delete_removed":false}',
     "removing a drive asks about its files, keeping them by default");
-  click("change");
-  check(run("copyEdge({ tokens: 5000, bars: [[1, 1, 1, 50, 50], [1, 1, 1, 50, 50]] }, 1)") === "The last expert in is used once per 100 tokens; the next one left out, about as often.",
-    "two edge figures that round alike are said once");
 }
-// Qwen MLX: its hot copy row has the family engines' shape (built while serving); Build now asks the running model. A
-// further copy on another drive is a setup job; Qwen GGUF: no hot copy row, the lede says so.
-const qwen = (hot, copyTo = []) => ({ status: "ready", model: { name: "qwen3.8-flash-next-4bit" }, settings: {}, experts_from: { released: "4-bit",
-  split: { reads: 100, memory: 0.6, hot_copy: 0, model_drive: 0.4 }, copy_to: copyTo, sources: [
-  { role: "all", drive: "internal drive", path: "/Users/me/q", bytes: 2e11, state: "reading", read_share: 0.4, detail: null }, hot] } });
-c = card(qwen(hotRow({ path: "/Users/me/o/store/q-0123456789ab/hot", state: "learning", has_counts: true, can_build: true, detail: "Uses up to 40 GB of 129.7 GB free. Replies are unchanged." })));
-check(/hot copy.*up to 40 GB.*Uses up to 40 GB of 129\.7 GB free\. Replies are unchanged\./.test(c.table) && /data-xact="build">Build now/.test(c.acts),
-  "Qwen's hot copy row is the family engines' row");
-routes["v1/hot-copy"] = { hot_copy: {} }; await click("build"); await settle();
-check(JSON.stringify(hotPosts().pop()) === '{"build":true}' && element("experts-note").textContent === "Building the hot copy now.", "Qwen's Build now asks the running model");
-c = card(qwen(hotRow({ state: "ready", bytes: 18e9, records: 4400, has_counts: true, can_build: true }), [{ drive: "Fast", path: "/Volumes/Fast", free_bytes: 5e11, status: "has room", bytes: 2e11 }]));
-routes["v1/hot-copy"] = [{ saved: ["stores"], job: "hot-copy" }, 202]; confirmAnswer = true; await click("copy:/Volumes/Fast"); await settle(); confirmAnswer = false;
-check(JSON.stringify(hotPosts().pop()) === '{"copy":"/Volumes/Fast"}'
-  && element("experts-note").textContent === "Saved. Copying the experts; if that changes the copies, the model reloads after the current reply.",
-  "a further Qwen copy runs setup and says up front when the model reloads");
-// Its end: no "Apply and reload" (nothing to apply; the model reloads by itself), the front's outcome line, and the note announcing it goes.
+// A copy job's end: no "Apply and reload" (nothing to apply; the model reloads by itself), the front's outcome line, and
+// the note announcing it goes.
+const qwenRows = { status: "ready", model: { name: "qwen3.8-flash-next-4bit" }, settings: {}, requests: { recent: [] }, experts_from: { released: "4-bit",
+  split: { reads: 100, memory: 0.6, hot_copy: 0.1, model_drive: 0.3 }, copy_to: [{ drive: "Fast", path: "/Volumes/Fast", free_bytes: 5e11, status: "has room", bytes: 1e11 }], sources: [
+  { role: "all", drive: "internal drive", path: "/Users/me/q", bytes: 2e11, state: "not_read", read_share: 0, detail: "The 4-bit copy on G is read instead." },
+  { role: "pack", bits: 4, drive: "G", path: "/Volumes/G/Origami/store/q-1", bytes: 1e11, state: "reading", read_share: 0.3 },
+  hotRow({ path: "/Users/me/o/store/q-1", bytes: 18e9, state: "not_built", can_build: true, read_share: 0.1 })] } };
+c = card(qwenRows);
+check(/All experts, 4-bit<\/b>, on G\. Reading\./.test(c.table) && /The model<\/b>, on This Mac\. Not read\./.test(c.table) && /data-xact="build">Build now/.test(c.acts) && /data-xact="copy:\/Volumes\/Fast">Copy to Fast/.test(c.acts),
+  "Qwen: each place it reads from, Build now, and a further copy on a drive with room");
+routes["v1/hot-copy"] = [{ saved: ["stores"], job: "hot-copy" }, 202]; confirmAnswer = true; confirmed = []; await click("copy:/Volumes/Fast"); await settle();
+check(JSON.stringify(hotPosts().pop()) === '{"copy":"/Volumes/Fast"}' && element("experts-note").textContent === "Saved. Copying the experts; if that changes the copies, the model reloads after the current reply."
+  && /another copy of the 4-bit experts to Fast \(up to 100 GB, about 17 min\), so replies read from both drives, then reloads/.test(confirmed[0]), "Copy to says what it writes and how long, then sends the drive");
 const hotJob = (state) => ({ job: { kind: "hot-copy", title: "Copying the experts", state, stage: "copy", seconds: 40, started: 7000, percent: state === "done" ? 1 : 0.5, lines: [],
   ...(state === "done" ? { ended: 7040, message: "18.0 GB copied; the model reloads after the current reply to use it." } : {}) } });
 routes["v1/jobs"] = hotJob("running"); await run("refresh()"); await settle();
@@ -516,27 +529,14 @@ routes["v1/jobs"] = hotJob("done"); await run("refresh()"); await settle();
 check(element("job-stage").textContent === "18.0 GB copied; the model reloads after the current reply to use it." && element("experts-note").textContent === "",
   "a finished copy job says what it copied and that the model reloads, not Apply, and the card's note goes");
 routes["v1/jobs"] = { job: null }; await run("refresh()"); await settle();
+// Without a pack: the button names the 4-bit copy, and a declined confirm sends nothing.
+c = card({ ...qwenRows, experts_from: { ...qwenRows.experts_from, sources: qwenRows.experts_from.sources.filter((r) => r.role !== "pack") } });
+confirmAnswer = false; confirmed = []; postsBefore = hotPosts().length; await click("copy:/Volumes/Fast"); await settle();
+check(/>Copy all experts, 4-bit, to Fast</.test(c.acts) && /all experts, 4-bit, to Fast \(100 GB, about 17 min\), then reloads/.test(confirmed[0]) && hotPosts().length === postsBefore,
+  "Copy all experts names the 4-bit copy; declined, nothing starts");
 c = card({ status: "ready", model: { name: "q-gguf" }, settings: {}, experts_from: { released: "Q4_K", no_hot_copy: "This model reads all its experts from one file; it has no hot copy yet.",
   split: { reads: 0 }, sources: [{ role: "all", drive: "internal drive", path: "/Users/me/g", bytes: 2e10, state: "reading", read_share: null, detail: null }] } });
-check(!/hot copy</.test(c.table) && /no hot copy yet/.test(c.lede) && c.acts === "", "Qwen GGUF has no hot copy row and says why");
-// One row per drive: the one in use shows the folder the copy is in and is marked; choosing it again sends nothing.
-const roomChoices = [{ drive: "internal drive", path: "/Users/me/o", free_bytes: 82e9, status: "goes here", folder: "/Users/me/o/store/family-k/hot", sizes: ["auto", 2e10, 4e10, "off"] },
-  { drive: "ExternalSSD", path: "/Volumes/ExternalSSD", free_bytes: 359e9, status: "holds all experts" }];
-run("xOpen = false"); routes["v1/hot-copy"] = { hot_copy: {} };
-card(deepseek(hotRow({ state: "learning", choices: roomChoices }))); click("change");
-const drivesHtml = element("x-drives").innerHTML;
-check((drivesHtml.match(/<label/g) || []).length === 2 && !/Automatic/.test(drivesHtml) && /This Mac<span class="sub">\/<wbr>Users\/<wbr>me\/<wbr>o\/<wbr>store\/<wbr>family-k\/<wbr>hot/.test(drivesHtml)
-  && /in use<\/span><\/label>/.test(drivesHtml), "Change… has one row per drive; the one in use shows the copy's own folder and says so");
-let postsBefore = hotPosts().length; await element("x-use").listeners.click(); await settle();
-check(hotPosts().length === postsBefore && /^Nothing changed: the hot copy stays where it is\.$/.test(element("experts-note").textContent), "choosing the drive the copy is on changes nothing");
-// The header's chip says the hot copy's state and links to the card.
-card(deepseek(hotRow({ state: "building", has_counts: true, progress: { done_bytes: 16e9, total_bytes: 4e10, seconds_left: 20 } })));
-check(!element("x-chip").hidden && element("x-chip-text").innerHTML === '<span class="x-hot">building </span>40%' && element("x-chip").dataset.state === "busy" && "data-hot" in element("top").attrs, "the header's chip shows the build's progress");
-card({ ...deepseek(hotRow({})), experts_from: { ...deepseek(hotRow({})).experts_from, sources: [gguf] } });
-check(element("x-chip").hidden && !("data-hot" in element("top").attrs), "no hot copy row, no chip");
-// Build now before the first reply says why beside it, not in a tooltip.
-c = card(deepseek(hotRow({ state: "learning" })));
-check(/data-xact="build" data-why="Available after the first reply" data-blocked aria-describedby="x-why">Build now<\/button><span class="x-why" id="x-why">after the first reply<\/span>/.test(c.acts) && !/title=/.test(c.acts), "Build now's reason shows beside it");
+check(!/Hot copy/.test(c.table) && /no hot copy yet/.test(c.unused) && c.acts === "", "Qwen GGUF has no hot copy row and says why");
 // Is it faster: the median of replies with and without the hot copy, only with three or more on each side.
 const replies = (list) => list.map(([tps, hot], i) => ({ time: "2026-10-31T10:0" + i + ":00Z", decode_tps: tps, completion_tokens: 200, hot_copy: hot }));
 const withReplies = (list) => ({ ...deepseek(hotRow({ state: "ready", bytes: 4e10, records: 5212 })), requests: { recent: replies(list) } });
@@ -552,31 +552,11 @@ check(/Not used by DeepSeek-V4\.1-Flash: expert_bits 3 \(settings file\) .*Exper
 await element("x-unused").listeners.click({ target: { closest: () => ({ dataset: { xact: "clear" }, toggleAttribute: noop }) } }); await settle();
 const cleared = JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body);
 check(cleared.expert_bits === "" && cleared.stores === "" && element("x-unused").innerHTML === "" && /^Cleared/.test(element("experts-note").textContent), "Clear removes them, and the line goes");
-// Qwen: the hot copy shows where it will go and can be put on any drive; a pack moves to a drive (a job); a further copy goes on a drive with room.
-const qwenRows = { status: "ready", model: { name: "qwen3.8-flash-next-4bit" }, settings: {}, requests: { recent: [] }, experts_from: { released: "4-bit",
-  split: { reads: 100, memory: 0.6, hot_copy: 0.1, model_drive: 0.3 }, copy_to: [{ drive: "Fast", path: "/Volumes/Fast", free_bytes: 5e11, status: "has room", bytes: 1e11 }], sources: [
-  { role: "all", drive: "internal drive", path: "/Users/me/q", bytes: 2e11, state: "not_read", read_share: 0, detail: "The 4-bit copy on G is read instead." },
-  { role: "pack", bits: 4, drive: "G", path: "/Volumes/G/Origami/store/q-1", bytes: 1e11, state: "reading", read_share: 0.3,
-    moves: [{ drive: "G", path: "/Volumes/G", free_bytes: 3e11, status: "goes here", folder: "/Volumes/G/Origami/store/q-1" }, { drive: "Fast", path: "/Volumes/Fast", free_bytes: 5e11, status: "has room" }] },
-  { role: "hot", drive: "internal drive", path: "/Users/me/o/store/q-1", bytes: 18e9, state: "not_built", can_build: true, read_share: 0.1, meaning: "Hot copy: one read each.",
-    choices: [{ drive: "internal drive", path: "/Users/me/o", free_bytes: 8e10, status: "goes here", folder: "/Users/me/o/store/q-1", sizes: ["auto", "off"] }, { drive: "G", path: "/Volumes/G", free_bytes: 3e11, status: "has room", sizes: ["auto", "off"] }] }] } };
-c = card(qwenRows);
-check(/This Mac<span class="sub wide">\/<wbr>Users\/<wbr>me\/<wbr>o\/<wbr>store\/<wbr>q-1<\/span>.*hot copy/.test(c.table) && /all experts, as released/.test(c.table) && /all experts, 4-bit.*Reading.*30%/.test(c.table)
-  && /Change…/.test(c.acts) && !/data-xact="move:/.test(c.acts) && /data-xact="copy:\/Volumes\/Fast">Copy to Fast/.test(c.acts)
-  && /Hot copy: one read each\./.test(c.lede) && /data-l="reads"/.test(c.table), "Qwen: the copy's place before it is built, Change…, file moves in the library, and a further copy");
-routes["v1/hot-copy"] = [{ saved: ["stores"], job: "hot-copy" }, 202]; confirmAnswer = true; confirmed = []; await click("copy:/Volumes/Fast"); await settle();
-check(JSON.stringify(hotPosts().pop()) === '{"copy":"/Volumes/Fast"}' && /^Saved\. Copying the experts/.test(element("experts-note").textContent)
-  && /another copy of the 4-bit experts to Fast \(up to 100 GB, about 17 min\), so replies read from both drives, then reloads/.test(confirmed[0]), "Copy to says what it writes and how long, then sends the drive");
-// Without a pack: the button names the 4-bit copy, and a declined confirm sends nothing.
-c = card({ ...qwenRows, experts_from: { ...qwenRows.experts_from, sources: qwenRows.experts_from.sources.filter((r) => r.role !== "pack") } });
-confirmAnswer = false; confirmed = []; postsBefore = hotPosts().length; await click("copy:/Volumes/Fast"); await settle();
-check(/>Copy all experts, 4-bit, to Fast</.test(c.acts) && /all experts, 4-bit, to Fast \(100 GB, about 17 min\), then reloads/.test(confirmed[0]) && hotPosts().length === postsBefore,
-  "Copy all experts names the 4-bit copy; declined, nothing starts");
 // A family's saved memory limit shows as saved.
 routes["v1/plan"] = { settings: { context: 131072, quality: "exact", memory_limit: 25.77e9 }, quality: { allowed: true, levels: [{ name: "exact" }, { name: "dynamic" }, { name: "fast" }] }, context: { limit: 131072 },
   experts: { cache_experts: 900, total: 10000 }, memory: { cap_bytes: 25.77e9, most_bytes: 27e9, ram_bytes: 34359738368, split: [] }, drives: [] };
 await run("loadSetup(status)"); await settle();
-check(/^25\.8 GB of 32 GB$/.test(element("o-memory").textContent) && !("memory_limit" in run("changes()")), "saved memory reads in the decimal GB the setting takes and is not resent");
+check(element("o-memory").textContent === "up to 25.8 GB" && !("memory_limit" in run("changes()")), "saved memory reads in the decimal GB the setting takes and is not resent");
 // A server that needs its key: the page asks for it (no command to run on an iPad), keeps it in this browser and sends it.
 const ready = routes["v1/status"];
 routes["v1/status"] = [{ error: { message: "This server needs its API key" } }, 401]; await run("refresh()"); await settle();
@@ -619,36 +599,54 @@ check(element("acc-qr").hidden && element("acc-key-show").hidden && /shows on th
 run('location.hostname = "192.168.1.24"'); routes["v1/lan"] = lanState({ listen: "lan", listening: "lan", urls: [...lanState().urls, "http://100.64.0.10:11439/dashboard"] });
 await run("loadAccess()"); await settle();
 check(!element("acc-key-show").hidden && element("acc-keytext").textContent === "0123456789abcdef0123" && element("acc-open-head").textContent === "This device"
-  && /Add to Home Screen/.test(element("acc-open-hint").textContent) && /loses its connection/.test(element("acc-local-hint").textContent) && element("acc-qr").hidden
+  && /Add to Home Screen/.test(element("acc-open-hint").textContent) && element("acc-qr").hidden
   && /100\.64\.0\.10:11439\/dashboard \(Tailscale or another VPN\)$/.test(element("acc-more").textContent) && !/192\.168\.1\.124:11439\/dashboard \(/.test(element("acc-more").textContent),
   "another device sees its own key to copy, its own title and Tailscale's address named");
+element("acc-lan").checked = false; element("acc-local").checked = true; element("acc-listen").listeners.change(); await settle();
+check(/This device then loses its connection\./.test(element("acc-local-hint").textContent), "choosing this Mac only on another device says that device loses its connection");
+element("acc-lan").checked = true; element("acc-local").checked = false; element("acc-listen").listeners.change(); await settle();
 run('location.hostname = "127.0.0.1"');
-// A request macOS kept interrupting on the GPU says so in the recent requests.
-run('recentTable([{ time: "2026-10-31T10:00:00Z", prompt_tokens: 23273, finish: "gpu_interrupted", mode: "exact" }])');
-check(/<span class="tag">interrupted by macOS \(GPU busy\)<\/span>/.test(element("recent").innerHTML)
-  && /<span class="sub ending"><span class="tag">interrupted by macOS \(GPU busy\)<\/span><\/span>/.test(element("recent").innerHTML), "a GPU interruption shows as interrupted by macOS in the recent requests, also under its prompt on narrow screens");
-run('recentTable([{ time: "2026-10-31T10:00:00Z", prompt_tokens: 23273, finish: "stop", mode: "exact", gpu_retries: 1 }])');
-check(/retried after macOS needed the GPU/.test(element("recent").innerHTML), "a request run again after an interruption says so");
+// The day's replies: how many, whose, and the last one in words; one far slower than usual says why, an ordinary one only
+// how it compares; a request macOS kept interrupting on the GPU says so.
+{
+  const reply = (at, extra) => ({ time: new Date(Date.now() - at * 60e3).toISOString(), model: "glm-5.3-flash", level: "close", effort: "medium", prompt: 8000, cached: 6000, written: 400, tps: 4.6, read_s: 20, write_s: 87, seconds: 107, finish: "stop", ...extra });
+  const today = { day: "2026-10-31", today: true, usual: [{ model: "glm-5.3-flash", level: "close", tps: 4.5, replies: 30 }] }, shown = () => element("one").innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  routes["v1/replies"] = { ...today, replies: [reply(90), reply(50, { written: 12, tps: null }), reply(3)] };
+  await run("loadReplies(null)"); await settle();
+  check(!element("day").hidden && element("day-title").textContent === "3 replies today" && element("day-next").hidden && !element("day-back").hidden
+    && /400 tokens at 4\.6 a second ?, usual for GLM\. The prompt was 8,000 tokens, 75% remembered\. ?GLM 5\.3 Flash, Close, medium thinking/.test(shown()) && /Reading 20 s, Writing 87 s/.test(element("one").innerHTML),
+    "the day's replies and the last one in words: " + shown());
+  run("pickReply(1)");
+  check(/12 tokens ?\. Too short to time\./.test(shown()), "a reply too short to time says so");
+  run("dayMove(-1)"); await settle();
+  check(sent.some((r) => r.path === "v1/replies?day=2026-10-30"), "the day before is asked for");
+  routes["v1/replies"] = { day: "2026-10-30", today: false, replies: [reply(1500, { finish: "gpu_interrupted" })], usual: [] };
+  await run('loadReplies("2026-10-30")'); await settle();
+  check(element("day-title").textContent === "1 reply on 30 October" && !element("day-next").hidden && /It was interrupted by macOS \(GPU busy\)\./.test(shown()), "another day has its date, and an interruption is named: " + shown());
+  routes["v1/replies"] = { ...today, replies: [] }; await run("loadReplies(null)"); await settle();
+  check(element("day").hidden && !element("recent").hidden && /No replies yet/.test(element("recent").innerHTML) && /data-copy-text="origami"/.test(element("recent").innerHTML), "before the first reply: the two things an app needs");
+  delete routes["v1/replies"]; run("dayAsked = null");
+}
 // Sampling: the model's recommendation per mode, Custom dials for every mode, the override; Apply saves and reloads.
 const mode = (t, p, pp) => ({ temperature: t, top_p: p, top_k: 20, min_p: 0, presence_penalty: pp });
 const rec = { thinking: mode(0.6, 0.95, 0), non_thinking: mode(0.7, 0.8, 1.5), tools: mode(0.2, 0.9, 0), source: "generation_config.json" };
 run(`showSampling(${JSON.stringify({ defaults: { sampling: rec, sampling_recommended: rec, sampling_override: false }, settings: { sampling: { value: "recommended", source: "default" } } })})`);
 check(/<td>Creativity<\/td><td class="r">0\.6<\/td><td class="r">0\.7<\/td><td class="r">0\.2<\/td>/.test(element("sm-table").innerHTML)
   && /<td>Repetition brake<\/td><td class="r">Off<\/td><td class="r">1\.5<\/td><td class="r">Off<\/td>/.test(element("sm-table").innerHTML) && /^What its generation_config\.json names/.test(element("sm-source").textContent)
-  && element("sm-recommended").checked && element("sm-dials").disabled && element("sm-apply").disabled && element("sm-reset").disabled, "the recommendation shows per mode, its dials still, nothing to apply");
+  && element("sm-recommended").checked && element("sm-dials").disabled && element("sm-reset").disabled && run("JSON.stringify(samplingChanges())") === "{}", "the recommendation shows per mode, its dials still, nothing to apply");
 check(element("o-sm-temperature").textContent === "0.7" && element("o-sm-presence_penalty").textContent === "1.5" && element("o-sm-min_p").textContent === "None", "the dials show its values in plain words");
 element("sm-custom").checked = true; element("sm-choice").listeners.change();
 element("sm-temperature").value = "1.2"; element("sm-temperature").listeners.input();
-check(!element("sm-dials").disabled && !element("sm-apply").disabled && !element("sm-reset").disabled
+check(!element("sm-dials").disabled && !element("apply").disabled && !element("savebar").hidden && !element("sm-reset").disabled
   && run("JSON.stringify(samplingChanges())") === '{"sampling":"custom","temperature":"1.2","top_p":"0.8","top_k":"20","min_p":"0","presence_penalty":"1.5"}', "Custom saves every value, for every mode");
 check(!element("m-sm-temperature").hidden && /the model's 0\.7/.test(element("m-sm-temperature").textContent) && /the model's 1\.5/.test(element("m-sm-presence_penalty").textContent), "Custom marks the model's own value under each slider");
 element("sm-override").checked = true; element("sm-override").listeners.change();
 check(run("samplingChanges().sampling_override") === "true", "the switch is saved with them");
 routes["v1/config"] = { saved: ["sampling"] }; routes["v1/reload"] = {};
-await element("sm-apply").listeners.click(); await settle();
+await element("apply").listeners.click(); await settle();
 const smBody = JSON.parse(sent.filter((r) => r.path === "v1/config").pop().body);
 check(smBody.temperature === "1.2" && smBody.sampling_override === "true" && sent[sent.length - 1].path !== "v1/config" && sent.some((r) => r.path === "v1/reload")
-  && /Reloading/.test(element("sm-note").textContent) && run("reloadBy") === "sm-apply", "Apply saves, reloads and says so; its button turns while the model reloads");
+  && run("reloadBy") === "apply", "Save and reload sends the word choice with the rest and reloads");
 run("reloading = false; liveState = 'ready'");
 // The saved custom set comes back: the dials show it, Reset goes back to the recommendation and clears the values.
 const custom = { thinking: mode(1.2, 0.8, 1.5), non_thinking: mode(1.2, 0.8, 1.5), tools: mode(1.2, 0.8, 1.5), source: "custom" };
@@ -659,43 +657,41 @@ check(element("sm-recommended").checked && element("o-sm-temperature").textConte
   && run("JSON.stringify(samplingChanges())") === '{"sampling":"recommended","temperature":"","top_p":"","top_k":"","min_p":"","presence_penalty":""}', "Reset goes back to the recommendation and clears the custom values");
 // Given at launch (a flag or ORIGAMI_*): the group stays put and says why.
 run(`showSampling(${JSON.stringify({ defaults: { sampling: rec, sampling_recommended: rec, sampling_override: false }, settings: { temperature: { value: "0.3", source: "flag" } } })})`);
-check(element("sm-group").disabled && element("sm-apply").disabled && /command that started Origami/.test(element("sm-note").textContent), "a sampling flag holds the group");
+check(element("sm-group").disabled && /command that started Origami/.test(element("sm-note").textContent), "a sampling flag holds the group");
 // Stop and unload: the front says stopping, then stopped (503, with what came back); the setup greys out, the strip shows
 // the freed memory, and Start (the header's or the notice's) loads the model again. A busy model asks first.
 const stoppedBody = (status, freed) => [{ status, version: "2.3.3-dev", model: "glm-5.3-flash", ram_bytes: 34359738368, freed_bytes: freed, note: null, wait_seconds: 30,
-  error: { code: "stopped", message: "Origami is stopped; press Start on its dashboard (this server's address in a browser) or run origami start on its Mac", type: "server_unavailable" } }, 503];
+  error: { code: "stopped", message: "Origami is stopped; press Load now on its dashboard (this server's address in a browser) or run origami start on its Mac", type: "server_unavailable" } }, 503];
 routes["v1/jobs"] = { job: null };
 routes["v1/status"] = { status: "ready", version: "2.3.3-dev", model: { name: "GLM-5.3-Flash", fingerprint: "glm2" }, requests: { recent: [], current: { phase: "decode", output_pieces: 40 } },
   settings: { context: { value: "32k", source: "config" }, quality: { value: "exact", source: "config" } }, quality_levels: ["exact", "dynamic", "fast"], mac: { gpu: "Apple M2 Pro", memory_bytes: 34359738368 } };
 await run("refresh()"); await settle();
-check(!element("power").hidden && !element("power").disabled && element("power").attrs["aria-label"] === "Stop and unload" && /^Stop<span class="power-more"> and unload/.test(element("power").innerHTML),
-  "the front's page offers Stop and unload in the header");
+check(!element("power").hidden && !element("power").disabled && element("power").textContent === "Stop and unload", "during a reply Now offers Stop and unload");
 confirmed = []; confirmAnswer = false; await element("power").listeners.click(); await settle();
 check(confirmed.length === 1 && /gets up to 30 s to finish/.test(confirmed[0]) && !sent.some((r) => r.path === "v1/stop"), "a reply being written asks first; declined, nothing stops");
 routes["v1/stop"] = [stoppedBody("stopping", null)[0], 202];
 const readyBusy = routes["v1/status"]; routes["v1/status"] = stoppedBody("stopping", null);
 run(`live(${JSON.stringify(readyBusy)})`);
 confirmAnswer = true; await element("power").listeners.click(); await settle();
-check(sent.some((r) => r.path === "v1/stop" && r.method === "POST") && element("chip-text").textContent === "Stopping" && element("power").attrs["aria-busy"] === "true"
+check(sent.some((r) => r.path === "v1/stop" && r.method === "POST") && element("chip-text").textContent === "Unloading" && element("power").attrs["aria-busy"] === "true"
   && element("power").disabled && element("dials").disabled && element("model").disabled, "stopping: the button turns, the chip says Unloading, the setup waits");
 routes["v1/status"] = stoppedBody("stopped", 23500000000); await run("refresh()"); await settle();
-check(element("chip-text").textContent === "Stopped" && /about 23\.5 GB back to macOS/.test(element("live-text").textContent) && element("power").innerHTML === "Start"
-  && element("power").attrs["aria-label"] === "Start" && element("power").attrs["aria-busy"] === "false" && !element("power").disabled, "stopped: the chip, what came back, and Start");
+check(element("chip-text").textContent === "Resting" && element("stage-h").textContent === "Resting" && /about 24 GB of memory is back with this Mac/.test(element("stage-pre").textContent) && element("power").textContent === "Load now"
+  && element("power").attrs["aria-busy"] === "false" && !element("power").disabled && element("num").hidden && element("figs").hidden, "stopped: what came back, no old figures, and Load now: " + element("stage-pre").textContent);
 check(element("notice").hidden && element("apply").disabled && element("measure").disabled, "stopped is indicated in the header without a redundant notice; inference actions wait");
-check(!element("mem").hidden && /Origami holds none/.test(element("mem-label").textContent) && /Freed by the stop <b>23\.5 GB/.test(element("keys").innerHTML), "the memory strip shows the freed memory");
 routes["v1/start"] = [{ status: "loading", model: "glm-5.3-flash" }, 202];
 await element("notice-retry").listeners.click(); await settle();
 check(sent.some((r) => r.path === "v1/start" && r.method === "POST") && run("reloading && reloadBy") === "power" && element("power").attrs["aria-busy"] === "true", "the notice's Start starts it; the header's button turns");
 routes["v1/status"] = [{ status: "loading", version: "2.3.3-dev", model: "glm-5.3-flash" }, 503]; await run("refresh()"); await settle();
-check(element("chip-text").textContent === "Loading" && element("power").innerHTML === "Start" && element("power").disabled, "loading again: Loading, the Start button turning");
+check(element("chip-text").textContent === "Loading" && element("power").textContent === "Load now" && element("power").disabled, "loading again: Loading, its button turning");
 // A one-model server (no jobs: not Origami's front) has no Stop.
 routes["v1/jobs"] = [{ error: { message: "not here" } }, 404]; routes["v1/status"] = { status: "ready", version: "2.3.3-dev", model: { name: "GLM-5.3-Flash", fingerprint: "glm3" }, requests: { recent: [] } };
 run("reloading = false"); await run("refresh()"); await settle();
 check(element("power").hidden, "a one-model server's page shows no Stop");
 // The tuning panel follows the running model's `tuning` (its key); Run tuning starts the memory search after asking.
 const tuneLine = (tuning) => { run(`showSelfTune(${JSON.stringify({ tuning })})`); return element("st-line").textContent; };
-check(tuneLine(undefined) === "" && element("selftune").hidden, "an older server (no tuning) shows no tuner");
-check(tuneLine({ key: "tune-key" }) === "" && !element("selftune").hidden && element("st-go").textContent === "Run tuning"
+tuneLine(undefined); check(element("st-go").hidden && element("st-options").hidden, "an older server (no tuning) shows no tuner");
+check(tuneLine({ key: "tune-key" }) === "Times it here and suggests settings" && !element("st-go").hidden && /id="st-go">Run tuning</.test(readFileSync(process.argv[2], "utf8"))
   && !/st-check|st-undo/.test(readFileSync(process.argv[2], "utf8")), "a running model: Run tuning only, no Re-check or Undo");
 routes["v1/jobs"] = { job: { kind: "tune", title: "Finding the fastest memory limit", state: "running", stage: "Loading at 21.0GB", lines: [], seconds: 5, started: 5000, percent: 0.1 } };
 run("initial = current(); modelChoice = modelInitial; smSaved = null; reloading = false");
@@ -750,27 +746,12 @@ run("dashboard = { last_tuning: { key: 'tune-key', outcome: 'incomplete', reason
 check(tuneLine({ key: "tune-key" }) === "Incomplete · settings unchanged"
   && element("st-note").textContent === "Two measurements per mode are needed.", "the tuning panel keeps the incomplete outcome and reason");
 run("dashboard = savedTuneDashboard; revision = savedTuneRevision;");
-const learned = (m) => { run(`showLearned(${JSON.stringify({ memory_learned: m })})`); return element("ml-text").textContent; };
-check(learned({ bytes: null, days: 0, trims: 0 }) === "" || element("ml").hidden, "nothing recorded yet: no line");
-learned({ bytes: null, days: 0.125, trims: 2 });
-check(element("ml").hidden, "unused learned memory does not crowd the dashboard");
-// Setup's Memory limit line says who decided the limit as Health > Memory does.
-const memStates = JSON.parse(readFileSync(new URL("Fixtures/status/memory-states.json", import.meta.url), "utf8")), keptDashboard = run("JSON.stringify(dashboard)");
-const setupLine = (name) => {
-  const st = memStates.find((x) => x.state.startsWith(name));
-  run("dashboard = { ...(dashboard || {}), saved_settings: " + JSON.stringify(st.saved_settings) + " }; showLearned(" + JSON.stringify(st.status) + ")");
-  return element("ml").hidden ? null : element("ml-text").textContent;
-};
-check(setupLine("automatic, started small") === "Memory limit: Origami chose this limit from this Mac's memory size, because its measurement from 16 Nov no longer counts (macOS took memory back on 3 days since then).", "Setup: automatic, a stale measurement");
-check(setupLine("the measured limit") === "Memory limit: Automatic uses the 22.6 GB Origami measured on 22 Nov. It is the most memory this Mac kept for Origami without macOS taking any back.", "Setup: the measured limit says what measured means");
-check(setupLine("your limit, which this Mac does not keep") === "Memory limit: You set this limit yourself.", "Setup: your own limit");
-run("dashboard = " + keptDashboard);
 // The page itself: Storage and folders is one closed section; the drive buttons the card replaced are gone.
 const html = readFileSync(process.argv[2], "utf8");
 // A quality comparison's time limit starts at 8 min (the memory search sets its own); the memory search is the first choice.
 check(/<select id="st-budget"><option value="" selected>8 min<\/option>/.test(html) && /<select id="st-mode"><option value="memory">/.test(html),
   "the tuning time limit starts at 8 min; the memory search comes first");
-check(/<div id="view-library" hidden>/.test(html) && !/Use as store|Hot copy here|Rebuild elsewhere|<h2>Drives<\/h2>/.test(html), "Storage has its own view; obsolete drive action buttons are absent");
+check(/id="view-library" hidden>/.test(html) && !/Use as store|Hot copy here|Rebuild elsewhere|<h2>Drives<\/h2>/.test(html), "Storage has its own view; obsolete drive action buttons are absent");
 
 // Shared snapshot: draft preservation, revision conflicts and action eligibility.
 run('initial = current(); modelChoice = modelInitial; smSaved = null; conflict = false; reloading = false; applying = null; job = null; front = true; liveState = "ready"');
@@ -899,13 +880,12 @@ check(JSON.parse(sent.filter(r => r.path === "v1/memory/wired").at(-1).body).mem
   "Save and reload sends Automatic through the unified endpoint before reloading");
 run('memoryRange(224 * GB, 200 * GB)');
 check(run("memoryStops.at(-1)") === 224, "wired bounds follow a different Mac rather than a hardcoded 32 GB machine");
-check(/\.shell \{ display: grid; grid-template-columns: 296px minmax\(0, 1fr\);/.test(html) && /<aside class="rail" id="top"[^>]*>[\s\S]*?<canvas class="art" id="art">/.test(html)
-  && /\.shell \{ grid-template-columns: minmax\(0, 1fr\);/.test(html), "the ASCII crane stands in the rail on every view, and the rail becomes a band on narrow screens");
+check(/<canvas id="crane" role="img"/.test(html) && /@media \(max-width: 700px\)/.test(html) && /prefers-reduced-motion/.test(html), "the crane stands on Now, the page has a phone layout, and motion can be turned off");
 
 // An upstream error normalized by the front must not fall through to Ready or stale generation progress.
 run('reloading = false; applying = null; job = null; offline = false; render({ status: "unavailable", upstream_http_status: 503, failure: "Reconnecting…", requests: { current: { phase: "decode", completion_tokens: 10 } } })');
 check(element("chip-text").textContent === "Not responding" && element("chip").dataset.state === "unavailable"
-  && run("liveState") === "unavailable" && element("progress").hidden && element("basis").textContent === "Model not responding",
+  && run("liveState") === "unavailable" && element("num").hidden && element("figs").hidden && element("stage-h").textContent === "Waiting for an answer" && element("basis").textContent === "The model is not answering.",
   "unavailable upstream status preserves the unavailable state instead of Ready or stale Working");
 run('live({ status: "ready", requests: { recent: [] } })');
 check(element("chip-text").textContent === "Ready" && run("liveState") === "ready", "a later healthy status recovers the unavailable live strip");
@@ -914,87 +894,69 @@ check(element("chip-text").textContent === "Ready" && run("liveState") === "read
 const pageIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
 const missingIds = [...new Set([...script.matchAll(/\$\("([a-z0-9_-]+)"\)/g)].map((m) => m[1]))].filter((id) => !pageIds.has(id));
 check(missingIds.length === 0, "every element the script names exists in the page" + (missingIds.length ? ": missing " + missingIds.join(", ") : ""));
-check(["run", "setup", "library", "settings", "advanced"].every((v) => new RegExp('data-view="' + v + '"').test(html) && new RegExp('<div id="view-' + v + '"').test(html)), "Now, Setup, Models, Connect and Advanced each have a tab and a view");
+check(["run", "library", "saved", "settings"].every((v) => new RegExp('data-view="' + v + '"').test(html) && new RegExp('id="view-' + v + '"').test(html)) && (html.match(/<button type="button" data-view="/g) || []).length === 4, "Now, Models, Saved and Settings each have a tab and a view");
 
-// Now: where a request's time went, the health lines and what they offer.
+// Now: the figures of the reply at hand. The big one is the speed (a share while the prompt is read), then how much of the
+// prompt was remembered, how fast the rest was read and how full the context is; the last reply's stay for an hour with
+// their age, and nothing of another model or of a stopped one is ever shown.
 run('reloading = false; applying = null; conflict = false; job = null; offline = false');
 const timed = { time: new Date().toISOString(), seconds: 40, prompt_tokens: 1000, cached_tokens: 250, completion_tokens: 200, decode_tps: 10, ttft_s: 12, finish: "stop",
   stage_seconds: { prompt_encoding: 1, restore_and_setup: 1, prefill_and_capture: 10, generation: 20, finalization: 2 } };
-check(run("timeParts(" + JSON.stringify(timed) + ").map((p) => p[2]).join()") === "6,2,10,20,2" && run("timeParts({ seconds: 3 })") === null,
-  "a request's time splits into waiting, setting up, reading the prompt, writing and saving; one without stage times has no bar");
 const nowStatus = { status: "ready", model: { name: "q2", experts: "low-bit experts from x.gguf (Q2_0): replies differ from the exact model" }, context: 131072, mac: { memory_bytes: 32 * 2 ** 30 },
   settings: { quality: { value: "exact" } }, requests: { recent: [timed] },
   memory: { cap_bytes: 30e9, budget_bytes: 24e9, footprint_bytes: 16e9, budget_mode: "explicit", temporarily_reduced: true },
   memory_learned: { limit_advice: { suggested_bytes: 25.5e9, text: "Fastest that this Mac kept: 25.5GB — 10.1 tok/s; your current limit 30.0GB — cut 2 times; set it with `origami config set memory_limit 25.5GB`" } },
   experts_from: { split: { reads: 100, memory: 0.5, hot_copy: 0.3, model_drive: 0.2 }, sources: [
-    { role: "all", state: "reading", drive: "SSD", detail: "SSD read 38% of the time far below its own speed. Stop Origami, then run `origami refresh`.", slow_reads: { high: true, share: 0.38, hour_share: 0.42, busy_seconds: 900 } },
-    { role: "hot", state: "building", drive: "internal drive", bytes: 1e10, budget_bytes: 4e10, progress: { done_bytes: 1e10, total_bytes: 4e10, seconds_left: 300 } }] } };
-run("access = null; showNow(" + JSON.stringify(nowStatus) + ")");
-const health = element("health").innerHTML;
-// Health > Memory in plain words: each state in Tests/Fixtures/status/memory-states.json (built from a 3.1.5 server's
-// own fields and the shapes the code emits) shows its title, its sentences and its buttons exactly; a `last_cut.at` of
-// "-22m" is that long before now.
+    { role: "all", state: "reading", drive: "SSD", detail: null }, { role: "hot", state: "ready", drive: "internal drive", bytes: 1e10, budget_bytes: 4e10 }] } };
 {
-  const states = JSON.parse(readFileSync(new URL("Fixtures/status/memory-states.json", import.meta.url), "utf8"));
-  const kept = run("JSON.stringify(dashboard)");
-  const strip = (x) => x.replace(/<[^>]+>/g, "").replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+  const now = (requests, extra) => { run("pace = []; live(" + JSON.stringify({ ...nowStatus, ...extra, requests }) + ")"); return { big: element("num").hidden ? "" : element("nv").innerHTML.replace(/<[^>]+>/g, ""), unit: element("nu").textContent, head: element("stage-h").textContent, figs: element("figs").hidden ? "" : element("figs").innerHTML.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ") }; };
+  const reading = { phase: "prefill", prompt_tokens: 14000, completed_prompt_tokens: 7000, reused_tokens: 4200, elapsed_s: 28 }, writing = { phase: "decode", prompt_tokens: 14000, completed_prompt_tokens: 14000, reused_tokens: 9800, completion_tokens: 300, decode_tps: 4.4, elapsed_s: 160, ttft_s: 92 };
+  let n = now({ recent: [], current: reading });
+  check(n.big === "50%" && n.unit === "of the prompt read, about 70 s to go" && n.head === "Reading your prompt" && /Prompt reused 30%/.test(n.figs) && /Prompt reading speed 100 tokens a second/.test(n.figs) && element("chip-text").textContent === "Reading, 50%",
+    "while a prompt is read: its share, how long to go, what was remembered and how fast it reads: " + JSON.stringify(n));
+  n = now({ recent: [timed], current: writing });
+  check(n.big === "4.4" && n.unit === "tokens a second in this reply so far" && n.head === "Writing a reply" && /This reply , 2 min 40 s so far/.test(n.figs) && /Prompt reused 70% 9,800 of 14,000/.test(n.figs) && /Prompt reading speed 46/.test(n.figs) && /Tokens in context 14,300 11% of/.test(n.figs),
+    "while it writes: this reply's figures, not the last one's: " + JSON.stringify(n));
+  run("live(" + JSON.stringify({ ...nowStatus, requests: { recent: [timed], current: { ...writing, completion_tokens: 350, elapsed_s: 170 } } }) + ")");
+  check(element("nv").innerHTML.replace(/<[^>]+>/g, "") === "5.0" && element("nu").textContent === "tokens a second, right now" && element("chip-text").textContent === "Writing, 5.0 tokens a second", "the speed right now, from this page's own readings");
+  check(now({ recent: [], current: writing }, { usual: { tps: 4.5, replies: 30 } }) && element("stage-post").textContent === ", at its usual speed on this Mac.", "beside the usual speed on this Mac");
+  const ago = (minutes) => ({ recent: [{ ...timed, prompt_tokens: 5000, time: new Date(Date.now() - minutes * 60e3).toISOString() }] });
+  n = now(ago(4));
+  check(n.big === "10.0" && n.unit === "tokens a second in the last reply, 4 min ago" && n.head === "Ready" && /Last reply , finished 4 min ago/.test(n.figs) && element("num").className === "num past", "idle: the last reply's speed with its age");
+  check(now(ago(59)).big === "10.0" && now(ago(61)).big === "" && now(ago(61)).figs === "" && now(ago(61)).head === "Ready", "after an hour only Ready");
+  check(/Prompt reading speed 63 tokens a second/.test(now({ recent: [timed] }).figs) && /First word after 12 s Only 100 new tokens, too few to time/.test(now({ recent: [{ ...timed, cached_tokens: 900 }] }).figs),
+    "a prompt with under 500 new tokens has no reading speed: its wait is the start of a reply");
+  run("reloading = true"); check(now({ recent: [timed] }).big === "" && now({ recent: [timed] }).figs === "", "nothing of the old model while another one loads"); run("reloading = false");
+  run('live({ status: "stopped" }); showHealth({ status: "stopped" }); showWhy({ status: "stopped" })');
+  check(element("num").hidden && element("figs").hidden && element("health").innerHTML === "" && element("why").hidden, "stopped, Now keeps none of the last model's numbers");
+  run('live({ status: "loading", model: "first", loading: { seconds: 42, line: "reading the dense weights" } })');
+  check(/^42 s · reading the dense weights$/.test(element("live-text").textContent) && /^Folding /.test(element("stage-h").textContent), "loading shows its seconds and the model's last line");
+  // Unfolded: where this reply reads the model from, and what sets the speed, as facts.
+  run("live(" + JSON.stringify({ ...nowStatus, requests: { recent: [], current: { ...writing, phase_counters: { decode_expert_lookups: 10000, decode_expert_hits: 8000, decode_expert_copy_bytes: 3e9, decode_expert_model_bytes: 1e9 } } }, speed_notes: [{ id: "x", text: "The drive reads slowly", fix: "Run `origami refresh`" }] }) + "); bird.open = true; showWhy(live.s)");
+  check(/Where this reply reads the model from/.test(element("why").innerHTML) && /Memory 80%, Hot copy 15%, Drive 5%/.test(element("why").innerHTML) && /The drive reads slowly\. Run <code>origami refresh<\/code>/.test(element("why").innerHTML),
+    "unfolded, it says where the reply reads the model from and what sets the speed");
+  run("bird.open = false; showWhy(live.s)");
+}
+// Memory in plain words (Settings): each state in Tests/Fixtures/status/memory-states.json (built from a 3.1.5 server's
+// own fields and the shapes the code emits) shows its title, its sentences and its buttons exactly, unfolded only where
+// something can be done; a `last_cut.at` of "-22m" is that long before now.
+// "Find the best amount" is always there, so it is left out.
+const memoryLine = (status) => {
+  run("showHealth(" + JSON.stringify(status) + ")");
+  const plain = (x) => x.replace(/<[^>]+>/g, "").replace(/&#39;/g, "'").replace(/&amp;/g, "&"), h = element("health").innerHTML, m = /^<p>([\s\S]*?)<\/p><details([^>]*)>[\s\S]*?<\/summary><p>([\s\S]*?)<\/p><\/details>/.exec(h) || [];
+  return { mark: /open/.test(m[2] || "") ? "warn" : "ok", title: plain(m[1] || ""), text: plain(m[3] || ""), buttons: [...h.matchAll(/>([^<>]+)<\/button>/g)].map((x) => x[1].replace("…", "")).filter((x) => x !== "Find the best amount") };
+};
+{
+  const states = JSON.parse(readFileSync(new URL("Fixtures/status/memory-states.json", import.meta.url), "utf8")), kept = run("JSON.stringify(dashboard)");
   for (const st of states) {
-    const status = { ...JSON.parse(JSON.stringify(nowStatus)), memory: JSON.parse(JSON.stringify(st.status.memory)), memory_learned: st.status.memory_learned };
-    const cut = status.memory.last_cut;
+    const status = { ...JSON.parse(JSON.stringify(nowStatus)), memory: JSON.parse(JSON.stringify(st.status.memory)), memory_learned: st.status.memory_learned }, cut = status.memory.last_cut;
     if (cut && /^-\d+m$/.test(cut.at)) cut.at = new Date(Date.now() - parseInt(cut.at.slice(1), 10) * 60e3 - 20e3).toISOString();
-    run("dashboard = { ...(dashboard || {}), saved_settings: " + JSON.stringify(st.saved_settings) + " }; job = " + JSON.stringify(st.job) + "; showNow(" + JSON.stringify(status) + ")");
-    const h = (element("health").innerHTML + element("flow-mem").innerHTML), row = /data-m="(\w+)"[^>]*><\/i><span class="label">Memory<\/span><div>([\s\S]*?)<\/div><div class="hact">([\s\S]*?)<\/div><\/div>/.exec(h);
-    const [title, sub] = row ? row[2].split('<span class="sub">') : ["", ""];
-    const got = row ? { mark: row[1], title: strip(title), text: strip(sub || ""), buttons: [...row[3].matchAll(/>([^<>]+)<\/button>/g)].map((x) => x[1]) } : null;
-    check(!!st.words && JSON.stringify(got) === JSON.stringify(st.words), "Health > Memory, " + st.state + (st.words && JSON.stringify(got) === JSON.stringify(st.words) ? "" : ": " + JSON.stringify(got)));
+    run("dashboard = { ...(dashboard || {}), saved_settings: " + JSON.stringify(st.saved_settings) + " }; job = " + JSON.stringify(st.job));
+    const got = memoryLine(status), want = { ...st.words, buttons: st.words.buttons.filter((b) => !["Change the limit…", "Find the best amount"].includes(b)) }, same = JSON.stringify(got) === JSON.stringify(want);
+    check(same, "memory, " + st.state + (same ? "" : ": " + JSON.stringify(got)));
   }
   run("dashboard = " + kept + "; job = null");
-  const legend = element("flow-mem").innerHTML;
-  check(/Origami uses/.test(legend) && /free/.test(legend) && /other apps and macOS/.test(legend) && !/left to macOS/.test(legend) && !/room in its limit/.test(legend), "the memory bar's legend says what Origami uses, what is free and what other apps and macOS hold");
-  // Row C7's first reading (production 3.1.8.1, 2026-11-26): the budget below the cap after a cut, and what the Mac had free.
-  const c7 = { ...JSON.parse(JSON.stringify(nowStatus)), memory: { cap_bytes: 24.05e9, budget_bytes: 20.21e9, reserved_bytes: 19.14e9, footprint_bytes: 17.76e9, available_bytes: 5.77e9,
-    budget_mode: "explicit", temporarily_reduced: true, last_cut: { reason: "memory is short (3.8 GB free)", at: new Date(Date.now() - 3 * 3600e3).toISOString() } } };
-  run("showNow(" + JSON.stringify(c7) + ")");
-  const mem = element("flow-mem").innerHTML.replace(/<[^>]+>/g, "");
-  check(/Origami uses 17\.8 GB/.test(mem) && /free 5\.8 GB/.test(mem) && /other apps and macOS 10\.8 GB/.test(mem) && /May still grow by 2\.5 GB within its budget of 20\.2 GB/.test(mem)
-    && /3\.8 GB of its 24\.1 GB limit held back: macOS took memory back 3 h ago because free memory had run low/.test(mem) && !/may still grow by 6/.test(mem),
-    "the memory flow splits the old 'may still grow by' into growth within the budget, what is held back and why, and what the Mac has free" + (/held back/.test(mem) ? "" : ": " + mem));
-  delete c7.memory.last_cut;
-  run("showNow(" + JSON.stringify(c7) + ")");
-  check(/held back: little memory was free/.test(element("flow-mem").innerHTML), "held back without a cut says so");
 }
-run("showNow(" + JSON.stringify(nowStatus) + ")");
-run('live({ status: "loading", model: "first", loading: { seconds: 42, line: "reading the dense weights" } })');
-check(/Loading the model · 42 s · reading the dense weights/.test(element("live-text").textContent), "loading shows its seconds and the model's last line in the header");
-check(/<b>42%<\/b> of its reading far below its own speed/.test(health) && /data-copy-text="origami refresh --model glm-5.3-flash"/.test(health) && /run `origami refresh`/.test(health), "a slow drive says so, with the cure");
-check(/Hot copy<\/span><div><b>Building<\/b>/.test(health) && /width:25\.0%/.test(health) && /about 5 min left/.test(health), "a hot copy being built shows its progress");
-// A healthy drive counted toward its next refresh: the amount read and the sentence; near the last slowdown's amount, a
-// warning with the command. A hot copy's drive slowing down says to rebuild it.
-const counted = JSON.parse(JSON.stringify(nowStatus)), drive = counted.experts_from.sources[0], copyRow = counted.experts_from.sources[1];
-Object.assign(drive, { detail: null, slow_reads: { high: false, share: 0.01, busy_seconds: 900 }, since_rewrite: { bytes: 4.2e12, due: false, high: false, text: "4.2 TB read since 2026-11-15; slow 1% of the reading time." } });
-Object.assign(copyRow, { state: "ready", progress: null, since_rewrite: { bytes: 9e12, due: false, high: true, text: "9.0 TB read since 2026-11-10; slow 30% of the reading time. The drive reads these files slowly now: stop the server and run `origami refresh --copy`." } });
-run("showNow(" + JSON.stringify(counted) + ")");
-let counting = element("health").innerHTML;
-check(/data-m="ok"[^>]*><\/i><span class="label">Drive<\/span><div><b>[^<]*<\/b> · reads at its own speed · 4\.2 TB read/.test(counting) && /slow 1% of the reading time/.test(counting)
-  && !/data-copy-text="origami refresh/.test(counting), "a healthy drive shows what was read since its files were rewritten, quietly");
-check(/data-m="warn"[^>]*><\/i><span class="label">Hot copy/.test(counting) && /origami refresh --copy/.test(counting), "a hot copy read slowly says to refresh it");
-drive.since_rewrite = { bytes: 5.1e12, due: true, high: false, text: "5.1 TB read since 2026-11-15; slow 1% of the reading time. Last time the slowdown began after about 6.0 TB. A slowdown is likely soon: stop the server and run `origami refresh`." };
-run("showNow(" + JSON.stringify(counted) + ")");
-counting = element("health").innerHTML;
-check(/data-m="warn"[^>]*><\/i><span class="label">Drive/.test(counting) && /likely soon/.test(counting) && /data-copy-text="origami refresh --model glm-5.3-flash"/.test(counting), "near the last slowdown's amount, the Drive line warns ahead with the command for the served model");
-drive.since_rewrite = { ...drive.since_rewrite, high: true, incurable: true };
-run("showNow(" + JSON.stringify(counted) + ")");
-check(!/data-copy-text="origami refresh/.test(element("health").innerHTML), "where rewriting did not help, the Drive line offers no command for it");
-run("showNow(" + JSON.stringify(nowStatus) + ")");
-check(/data-b="differs"[^>]*><b>Low-bit experts<\/b> · replies differ from exact/.test(element("badges").innerHTML) && !/Exact/.test(element("badges").innerHTML),
-  "a low-bit variant says its replies differ from exact, beside the model's name");
-check(/First word<\/dt><dd>12\.0/.test(element("figures").innerHTML) && /Prompt reused<\/dt><dd>25/.test(element("figures").innerHTML) && /reading the prompt 10\.0 s/.test(element("flow-time").innerHTML)
-  && /from the hot copy 30%/.test(element("flow-reads").innerHTML) && /Origami uses <b>16\.0 GB<\/b>/.test(element("flow-mem").innerHTML) && !/Memory<\/span>/.test(element("health").innerHTML), "Now shows the first word, the reuse, and where time, reads and memory went");
-const readings = (rows) => { run("showNow(" + JSON.stringify({ ...nowStatus, requests: { ...nowStatus.requests, recent: rows.map(([prompt_tokens, cached_tokens, prefill_tps]) => ({ ...nowStatus.requests.recent[0], prompt_tokens, cached_tokens, prefill_tps })) } }) + ")"); return element("figures").innerHTML; };
-check(!/Prompt reading/.test(readings([[25, 0, 12], [9000, 8900, 40]])) && /Prompt reading<\/dt><dd>150</.test(readings([[5000, 0, 150], [25, 0, 12], [26, 0, 13], [24, 0, 11], [25, 0, 12], [22, 0, 12]])),
-  "the reading speed counts only prompts with 500 new tokens or more: a short one's wait is the start of the reply");
-run('showNow({ status: "stopped" })');
-check(element("health").innerHTML === "" && element("health-block").hidden && element("figures").innerHTML === "" && element("badges").innerHTML === "", "stopped, Now keeps none of the last model's numbers");
 // The measured limit is saved as its advice names it, after a confirm, then the model reloads.
 confirmed = []; confirmAnswer = false; await run('useLimit("25.5GB", $("health-note"))'); await settle();
 const limitPosts = () => sent.filter((r) => r.path === "v1/memory/wired" && /25\.5GB/.test(r.body || "")).length;
@@ -1026,9 +988,11 @@ run('reloading = false; applying = null; conflict = false');
 run('models = ' + JSON.stringify([{ id: "q4", origami: { model: "q4", setting: "q4", running: true, family: "qwen3.8-flash-next", bytes: 1e11, availability: "available", drive: "SSD" } },
   { id: "q2", origami: { model: "q2", setting: "q2", variant_of: "q4", family: "qwen3.8-flash-next", bytes: 3e10, availability: "available", drive: "SSD" } }])
   + '; modelInitial = "q4"; noModel = false; liveState = "ready"; live.chip = STATE.ready; found = { models: [{ name: "glm", path: "/m/glm.gguf", bytes: 4e11, drive: "SSD", state: "available", verdict: "runs" }] }; modelList()');
-const modelRows = element("model-list").innerHTML;
-check(/q4<\/strong><span class="sub">Ready · /.test(modelRows) && /q2<\/strong><span class="badge" data-b="differs">low-bit experts · replies differ from exact/.test(modelRows) && /its experts on q4/.test(modelRows) && /data-mload="q2"/.test(modelRows)
-  && !/data-mload="q4"/.test(modelRows) && /Found on this Mac[\s\S]*data-madd="\/m\/glm\.gguf"/.test(modelRows), "Models lists each model, names the loaded one's state as the header does, marks a low-bit variant, and offers Load and Add");
+let modelRows = openLibrary(null).rows;
+check(/\(q4\)<small>Loaded<\/small>/.test(modelRows) && /\(q2\)<small>Ready to load, replies differ from exact<\/small>/.test(modelRows) && /1 model not added<small>Found on SSD/.test(modelRows), "Models lists each model, the loaded one first, and marks a low-bit variant");
+check(/Its experts are smaller ones on Qwen3\.8 Flash Next \(q4\): its replies differ from the exact model's\./.test(openLibrary("m:q2").rows) && /data-mload="q2"/.test(openLibrary("m:q2").rows) && !/data-mload/.test(openLibrary("m:q4").rows)
+  && /data-madd="\/m\/glm\.gguf"/.test(openLibrary("add").rows), "a row opens to what it is, with Load, and a model found with Add");
+openLibrary(null);
 element("add-base").value = "q4"; const checksBefore = sent.filter((r) => r.path.startsWith("v1/models/check")).length;
 await run('checkSource("/m/experts.gguf")'); await settle();
 check(!element("add-base-row").hidden && !element("add-go").hidden && /replies differ from exact; q4 itself stays exact/.test(element("add-info").textContent)
@@ -1075,21 +1039,21 @@ routes["v1/models/check"] = keptCheck;
 
 // The save bar shows only while there is something to save, reload or review.
 run('smSaved = null; initial = current(); modelChoice = modelInitial; conflict = false; reloading = false; dashboard = { ...(dashboard || {}), reload_required: false }; gate()');
-check(element("savebar").hidden && element("setup-dot").textContent === "", "with nothing to save the save bar is out of the way");
+check(element("savebar").hidden && element("setup-dot").hidden, "with nothing to save the save bar is out of the way");
 run('modelChoice = "q2"; gate()');
 check(element("savebar").hidden && !element("use-model").hidden, "a model chosen and nothing else has one button, Load model");
 run('modelChoice = modelInitial; globalThis.keptContext = $("context").value; $("context").value = keptContext === "0" ? "1" : "0"; dialMoved("context")');
-check(!element("savebar").hidden && element("setup-dot").textContent === "●" && /Unsaved changes/.test(element("save-state").textContent), "an unsaved dial brings it back and marks Setup");
+check(!element("savebar").hidden && !element("setup-dot").hidden && /1 change not saved yet/.test(element("save-state").textContent), "an unsaved dial brings it back and marks Settings");
 run('$("context").value = keptContext; gate()');
 
 // The model's drive went away: the notice says so; its button reloads (for a different file found at the path).
 run('notice({ status: "degraded", degraded: "The model\'s drive is not answering: reconnect it; reading resumes by itself, with no reload" })');
 check(run("noticeKind") === "degraded" && !element("notice").hidden && element("notice-title").textContent === "The model's drive is not answering"
-  && element("notice-retry").textContent === "Reload" && !element("notice-retry").hidden, "a drive that is gone says so in the notice, with Reload");
+  && element("notice-retry").textContent === "Load again" && !element("notice-retry").hidden && run("live(live.s), stageWords().h") === "The model's drive is not answering", "a drive that is gone is the headline, with Load again");
 // A first run: what Origami found or your own file, as the one next action.
 run('models = []; found = { models: [{ name: "qwen", path: "/m/qwen", bytes: 1e11, drive: "SSD", verdict: "runs" }] }; notice({ status: "failed", failure: "No model found", download: "o/Qwen" })');
-check(run("noticeKind") === "missing" && element("notice").hidden && !element("first").hidden && element("picker").hidden
-  && /data-madd="\/m\/qwen"[^>]*>Add qwen · 100 GB/.test(element("first").innerHTML) && /Choose a file or folder…/.test(element("first").innerHTML),
+check(run("noticeKind") === "missing" && element("notice").hidden && !element("first").hidden && run("stage(), true") && element("picker").hidden
+  && /data-madd="\/m\/qwen"[^>]*>Add qwen, 100 GB/.test(element("first").innerHTML) && /Choose a file or folder…/.test(element("first").innerHTML),
   "a first run offers what Origami found and your own file");
 // The setup steps, as `origami setup` asks them (`GET v1/setup`): each step's choices with the default chosen, the
 // custom build, starting at login left to Terminal; Set up sends the choices as one setup job.
@@ -1114,8 +1078,6 @@ check(/data-first="wizard"[^>]*>Set up this Mac…/.test(element("first").innerH
   check(body.kind === "setup" && JSON.stringify(body.answers) === '{"qwen":"qwen-mlx-4bit","glm":"skip"}', "Set up sends each step's choice as one setup job");
   routes["v1/jobs"] = jobs; element("wizard").hidden = true;
 }
-run('notice({ status: "stopped", freed_bytes: 16e9 })');
-check(/data-first="start"/.test(element("first").innerHTML) && /16\.0 GB of memory is back/.test(element("first").innerHTML), "stopped, the next action is Start");
 
 // What a live server showed. Before any model is added the list holds the built-in default as "missing" with no setting:
 // the first run still offers Add, not a Load that cannot work.
@@ -1123,10 +1085,12 @@ routes["v1/models"] = { data: [{ id: "qwen3.8-flash-next", origami: { model: "qw
 await run("loadModels()"); await settle();
 check(run("models.length") === 0, "the not-found default is not listed as an added model");
 run('found = { models: [] }; reloading = false; notice({ status: "failed", failure: "No model found", download: "o/Qwen" })');
-check(/No model yet\. Set up this Mac, or choose your own\./.test(element("first").innerHTML) && !/data-mload/.test(element("first").innerHTML) && element("picker").hidden, "a first run with nothing found offers the setup and your own file");
+run('live({ status: "failed", failure: "No model found" })');
+check(element("chip-text").textContent === "No model" && element("chip").dataset.state !== "warn", "a first run is no warning");
+check(/No model yet\. Set up this Mac, or choose your own\./.test(element("first").innerHTML) && !/data-mload/.test(element("first").innerHTML), "a first run with nothing found offers the setup and your own file");
 // A model added but not loaded: Load, and no empty Model menu beside it.
 run('models = [{ id: "q4", origami: { model: "q4", setting: "q4" } }]; notice({ status: "failed", failure: "No model found" }); gate()');
-check(/data-mload="q4"[^>]*>Load q4/.test(element("first").innerHTML) && element("picker").hidden && element("use-model").hidden, "a model added but not loaded has one Load button");
+check(/data-mload="q4"[^>]*>Load q4/.test(element("first").innerHTML) && element("use-model").hidden, "a model added but not loaded has one Load button");
 // The model an add job added is chosen once a list holds it, also when the first read was dropped for its old revision.
 routes["v1/models"] = { data: [{ id: "q4", origami: { model: "q4", setting: "q4", default: true } }, { id: "new", origami: { model: "new", setting: "new" } }] };
 run('noticeKind = null; addedNow = "new"'); await run("loadModels()"); await settle();
@@ -1143,15 +1107,15 @@ const searching = JSON.parse(JSON.stringify(nowStatus));
 searching.memory.budget_mode = "explicit";
 run('dashboard = { ...(dashboard || {}), reload_required: true }; initial = current(); modelChoice = modelInitial');
 run('showJob(' + JSON.stringify({ kind: "tune", title: "Finding the fastest memory limit", state: "running", stage: "Loading at 21.0GB", lines: [], seconds: 5, started: 77 }) + ')');
-run("showNow(" + JSON.stringify(searching) + "); gate()");
-check(element("savebar").hidden && /A memory search is running/.test((element("health").innerHTML + element("flow-mem").innerHTML))
+run("gate()");
+check(element("savebar").hidden && /A memory search is running/.test(memoryLine(searching).text)
   && /Loading at 21\.0 GB/.test(element("job-stage").textContent), "a memory search shows its limit as under test, in the page's GB, and no reload bar");
 run('showJob(null); gate()');
 check(!element("savebar").hidden && !element("reload-saved").hidden && element("save").hidden && element("apply").hidden, "a saved draft shows Reload alone");
 run('dashboard = { ...dashboard, reload_required: false }; gate()');
 // Settings Origami has no plan for cannot be saved.
 run('globalThis.keptMemory = $("memory").value; autoMemory = false; planRefused = true; $("context").value = $("context").value === "0" ? "1" : "0"; gate(); showEffects()');
-check(element("apply").disabled && element("save").disabled && element("effects").hidden, "settings that cannot run are not saved, and promise no speed");
+check(element("apply").disabled && element("save").disabled && element("overall").textContent === "", "settings that cannot run are not saved, and promise no speed");
 run('planRefused = false; $("context").value = $("context").value === "0" ? "1" : "0"; gate()');
 
 // A model that is no longer where it was added from: the notice names it and leads to Models, where Locate… is.
@@ -1159,8 +1123,7 @@ run('models = [{ id: "q4", origami: { model: "q4", setting: "q4", availability: 
 check(element("notice-title").textContent === "q4 is not where it was" && /Locate…/.test(element("notice-text").textContent) && element("notice-setup").textContent === "Open Models" && !element("notice-setup").hidden,
   "a model that moved away says so and leads to Models");
 run('models = [{ id: "q4", origami: { model: "q4", setting: "q4", availability: "available" } }]; notice({ status: "failed", failure: "q4 did not start: No config.json in /x; is this a model folder?" })');
-check(element("notice-title").textContent === "q4 is found again" && /new location is recorded\. Try again/.test(element("notice-text").textContent) && !/config\.json/.test(element("notice-text").textContent)
-  && element("notice-retry").textContent === "Try again", "after Locate… the notice drops the old place's failure and says Try again loads it");
+check(element("notice-title").textContent === "q4 is found again" && /new location is recorded\. Try again/.test(element("notice-text").textContent) && !/config\.json/.test(element("notice-text").textContent), "after Locate… the notice drops the old place's failure and says Try again loads it");
 run('notice({ status: "failed", failure: "q4 did not start: out of memory" })');
 check(element("notice-title").textContent === "The model did not start", "a new failure after that is shown as it is");
 
@@ -1191,8 +1154,8 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   memoryWorld.revision = "s2"; memoryWorld.saved = null; await poll();
   check(run("autoMemory") && !run("dirty()"), "a limit removed elsewhere shows as Automatic");
   // Saved versus running: one line that says what differs, with both ways out.
-  check(!element("pending").hidden && element("pending-text").textContent === "Reload needed: saved settings differ from the running model. Memory: saved automatic, running 24.0 GB."
-    && !element("pending-reload").hidden && !element("pending-reload").disabled && !element("pending-discard").hidden, "saved versus running is said in one line, with Reload to apply and Discard the saved change");
+  check(!element("savebar").hidden && element("pending-text").textContent === "Reload needed: saved settings differ from the running model. Memory: saved automatic, running 24.0 GB."
+    && !element("reload-saved").hidden && !element("reload-saved").disabled && !element("pending-discard").hidden, "saved versus running is said in one line, with Reload to apply and Discard the saved change");
   // No silently disabled action: tuning says why it waits and offers the reload.
   check(element("st-go").disabled && element("st-why").textContent === "Reload to apply saved settings first." && !element("st-reload").hidden && !element("st-reload").disabled
     && element("st-go").title === "Reload to apply saved settings first", "tuning blocked by a pending reload says so next to it, with the Reload button");
@@ -1206,10 +1169,10 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   await fire("pending-discard"); await settle();
   check(JSON.stringify(writes) === JSON.stringify([["v1/memory/wired", '{"memory_limit":"24.0 GB"}']]), "Discard the saved change saves the running value again");
   writes.length = 0;
-  await fire("pending-reload"); await settle();
+  await fire("reload-saved"); await settle();
   check(JSON.stringify(writes) === '[["v1/reload","{}"]]', "Reload to apply sends no settings");
   memoryWorld.running = null; memoryWorld.pid = 2; await poll(); run("reloading = false; gate()"); await poll();
-  check(element("pending").hidden && !element("st-go").disabled && element("st-why").textContent === "", "after the reload nothing differs and tuning is free");
+  check(element("savebar").hidden && !element("st-go").disabled && element("st-why").textContent === "", "after the reload nothing differs and tuning is free");
   writes.length = 0;
   run('$("reasoning").value = "1"; dialMoved("reasoning")');
   await fire("save"); await settle();
@@ -1281,68 +1244,80 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   check(said('job = null; reloading = false; dashboard.reload_required = true; live.s = { status: "ready", requests: { recent: [] } }') === "Reload needed"
     && said('job = { state: "running", kind: "move", title: "Moving a model" }') === "Job running"
     && said('job = null; dashboard.reload_required = false; reloading = true; reloadBy = "apply"; live.s = { status: "ready", requests: { recent: [] } }') === "Loading"
-    && said('reloading = false; live.s = { status: "stopping" }') === "Stopping" && said('live.s = { status: "stopped" }') === "Stopped"
-    && said('live.s = { status: "failed", failure: "out of memory" }') === "Failed" && said('live.s = { status: "ready", requests: { recent: [] } }') === "Ready"
+    && said('reloading = false; live.s = { status: "stopping" }') === "Unloading" && said('live.s = { status: "stopped" }') === "Resting"
+    && said('live.s = { status: "failed", failure: "out of memory" }') === "Did not start" && said('live.s = { status: "ready", requests: { recent: [] } }') === "Ready"
     && said('live.s = { status: "degraded", degraded: "gone" }') === "Drive gone",
-    "the header names each state as the views do: Ready, Loading, Stopping, Stopped, Failed, Reload needed, Job running, Drive gone");
+    "the header names each state as the views do: Ready, Loading, Unloading, Resting, Did not start, Reload needed, Job running, Drive gone");
 }
 
-// Why the last request was slow: each verdict rule on its synthetic request (the fixture `SlowReason` in the engine is
-// checked against too), and the breakdown under the last request's bar.
+// Why a reply was slow: each verdict rule on its synthetic request (the fixture `SlowReason` in the engine is checked
+// against too), and its words under a reply far slower than usual, never under an ordinary one.
 {
   const cases = JSON.parse(readFileSync(new URL("Fixtures/status/slow-reasons.json", import.meta.url), "utf8"));
   for (const c of cases) {
     const got = run("slowReason(" + JSON.stringify(c.request) + ", " + JSON.stringify(c.status) + ")");
     check(got === c.verdict, "slow reason, " + c.rule + (got === c.verdict ? "" : ": " + got));
   }
-  const html = run("whyHtml(" + JSON.stringify(cases[0].request) + ", {})");
-  check(/First word 31\.0 s<\/b> · 6,100 prompt tokens read, 2,000 reused from a saved copy \(8,100 could have been reused\)/.test(html)
-    && /Writing 10\.0 s/.test(html) && /data-slow="">Slower than usual: 6,100 tokens of the prompt had to be read again because there was too little free disk space/.test(html), "the breakdown names the prompt read, the restore's reason and the verdict");
-  const calm = run("whyHtml(" + JSON.stringify(cases[cases.length - 1].request) + ", {})");
-  check(/GPU 8\.0 s · waiting on the model&#39;s drive 1\.0 s/.test(calm) && /\(1,950 could have been reused, but its saved copy had been replaced by newer conversations\)/.test(calm) && /<p class="verdict">Nothing unusual<\/p>/.test(calm), "an ordinary request: GPU, waits, and nothing unusual" + (/Nothing unusual/.test(calm) ? "" : ": " + calm));
+  const time = new Date().toISOString(), slow = { ...cases[0].request, time: new Date(new Date(time) - 1000 * cases[0].request.seconds).toISOString() }, row = (tps) => ({ time, model: "m", level: "exact", prompt: 8100, cached: 2000, written: slow.completion_tokens, tps, read_s: 31, write_s: 10, seconds: 41, finish: "stop" });
+  const one = (tps) => { run("status = " + JSON.stringify({ status: "ready", requests: { recent: [slow] } }) + "; day = " + JSON.stringify({ today: true, replies: [row(tps)], usual: [{ model: "m", level: "exact", tps: 10 }] }) + "; dayPick = 0; showOne()"); return element("one").innerHTML; };
+  check(/far slower than usual/.test(one(4)) && /6,100 tokens of the prompt had to be read again because there was too little free disk space/.test(one(4)), "a reply far slower than usual says why: " + one(4).slice(0, 300));
+  check(!/had to be read again/.test(one(9)) && /usual for m/.test(one(9)), "an ordinary one gives no reason");
 }
 
-// Slowed by: the notice at the top of Now shows the status's list (each fixture case's `slowed_by`, the lists the engine's
-// `SlowedBy` gives for `origami status`), one line per condition, what then the fix, also while a prompt is read; an
-// empty list hides it.
+// The model's own thinking level: an app may choose, or this one always counts; saved as `reasoning_override`.
+{
+  const at = (own) => run("setReasoning(" + JSON.stringify({ settings: { reasoning_effort: { value: "high" }, ...(own ? { reasoning_override: { value: own } } : {}) } }) + "); drawThinking(); current().override"), kept = run("JSON.stringify(initial)");
+  check(at("false") === false && !element("d-override").hidden && element("h-override").textContent === "The app's level wins. High is for apps that do not choose.", "thinking says the app's level wins: " + element("h-override").textContent);
+  run("rebase()"); element("override").value = "1"; run('touched.add("override"); drawThinking()');
+  check(element("h-override").textContent === "Every reply uses High, whatever the app sends." && JSON.stringify(run("changes()")) === '{"reasoning_override":"true"}', "Always use mine is saved as reasoning_override: " + JSON.stringify(run("changes()")));
+  check(at("true") === true && at() === false && element("d-override").hidden, "a server without it shows no such choice");
+  run("touched.clear(); initial = " + kept);
+}
+
+// A drive that is due for a refresh says so where the model is read from, with the command; what was read so far is folded
+// with the files. A reply macOS interrupted and Origami ran again says so.
+{
+  const kept = run("JSON.stringify([models, storageMap, status])"), line = (row) => run("sourceLine(" + JSON.stringify({ role: "model", drive: "Fast", state: "reading", ...row }) + ")");
+  const due = { due: true, high: false, text: "5.1 TB read since 2026-11-15. A slowdown is likely soon: stop the server and run `origami refresh`." };
+  check(/likely soon: stop the server and run <code>origami refresh<\/code>/.test(line({ since_rewrite: due })), "a drive due for a refresh says so with its command");
+  check(/<small>It reads slowly\.<\/small>/.test(line({ since_rewrite: due, detail: "It reads slowly." })), "one that is slow already says that, once");
+  check(!/<small>/.test(line({ since_rewrite: { ...due, due: false } })), "a healthy one says nothing");
+  run('models = [{ id: "glm-5.3-flash", origami: { model: "glm-5.3-flash", setting: "glm-5.3-flash", running: true } }]; noModel = false; liveState = "ready"; status = ' + JSON.stringify({ status: "ready", settings: {}, experts_from: { sources: [{ role: "model", drive: "Fast", since_rewrite: { text: "4.2 TB read since 2026-11-15" } }] } })
+    + '; storageMap = ' + JSON.stringify({ drives: [{ name: "Fast", path: "/Volumes/Fast", total_bytes: 1e12, free_bytes: 3e11, items: [{ path: "/f/glm", name: "glm", role: "model", model: "glm-5.3-flash", bytes: 1e11, actions: [] }] }] }));
+  const row = openLibrary("m:glm-5.3-flash").rows;
+  check(row.indexOf("4.2 TB read") > row.indexOf("Where the files are") && row.indexOf("Where the files are") > 0, "what was read since they were written stands with the files");
+  const time = new Date().toISOString();
+  run("status = " + JSON.stringify({ status: "ready", requests: { recent: [{ time: new Date(Date.now() - 12e3).toISOString(), seconds: 12, completion_tokens: 80, gpu_retries: 1 }] } }) + "; day = " + JSON.stringify({ today: true, usual: [], replies: [{ time, model: "m", level: "exact", prompt: 900, cached: 0, written: 80, tps: 9, read_s: 3, write_s: 9, finish: "stop" }] }) + "; dayPick = 0; showOne()");
+  check(/It was started again after macOS needed the GPU\./.test(element("one").innerHTML), "a reply run again after an interruption says so");
+  run("openRow = null; [models, storageMap, status] = " + kept);
+}
+
+// Warnings only for what is extraordinary: the status's `slowed_by` (each fixture case's list), one line per condition
+// with its fix, also while a prompt is read; nothing at all when the list is empty, and `speed_notes` never warn.
 {
   const cases = JSON.parse(readFileSync(new URL("Fixtures/status/slowed-by.json", import.meta.url), "utf8"));
-  const order = cases.find((c) => /^the order/.test(c.rule)).slowed_by;
-  const reading = { status: "ready", queue: { busy: true, queued: 0 }, requests: { recent: [], current: { phase: "prefill", prompt_tokens: 50392, completed_prompt_tokens: 12000, reused_tokens: 0 } } };
-  run("live(" + JSON.stringify({ ...reading, slowed_by: order }) + ")");
-  const html = element("slowed-list").innerHTML, items = html.split("<li>").slice(1);
-  check(!element("slowed").hidden && /^Reading a 50,392-token prompt/.test(element("live-text").textContent) && items.length === order.length && order.length >= 3
-    && items.every((line, i) => line.startsWith("<b>" + run("esc(" + JSON.stringify(order[i].text) + ")") + ".</b> ")),
-    "while a 50,392-token prompt is read, the notice lists each condition in the status's order, what first" + (items.length ? "" : ": " + html));
-  check(cases.every((c) => { run("live(" + JSON.stringify({ ...reading, slowed_by: c.slowed_by }) + ")"); return !element("slowed").hidden && (c.slowed_by.length ? element("slowed-list").innerHTML.split("<li>").length - 1 === c.slowed_by.length && element("slowed").dataset.calm === "" : /Nothing is slowing Origami down right now/.test(element("slowed-list").innerHTML) && element("slowed").dataset.calm === "1"); }),
-    "every fixture case shows one line per condition, and the quiet line when its list is empty");
-  const drive = cases.find((c) => /drive reads slowly/.test(c.rule)).slowed_by;
-  run("live(" + JSON.stringify({ status: "ready", requests: { recent: [] }, slowed_by: drive }) + ")");
-  check(/run <code>origami refresh<\/code>: it rewrites/.test(element("slowed-list").innerHTML) && !element("slowed").hidden, "a fix's command shows as code, also when idle");
-  run('live({ status: "ready", requests: { recent: [] }, slowed_by: [] })');
-  check(!element("slowed").hidden && element("slowed").dataset.calm === "1" && /Nothing is slowing Origami down right now/.test(element("slowed-list").innerHTML), "nothing slowing a loaded model: the quiet line, not an empty page");
+  const reading = { status: "ready", queue: { busy: true, queued: 0 }, requests: { recent: [], current: { phase: "prefill", prompt_tokens: 50392, completed_prompt_tokens: 12000, reused_tokens: 0, elapsed_s: 9 } } };
+  const lines = () => element("slowed-list").hidden ? 0 : element("slowed-list").innerHTML.split("<li>").length - 1;
+  check(cases.every((c) => { run("live(" + JSON.stringify({ ...reading, slowed_by: c.slowed_by }) + ")"); return lines() === c.slowed_by.length && (element("chip").dataset.state === "warn") === c.slowed_by.length > 0; }),
+    "every fixture case shows one line per condition, and nothing when its list is empty");
+  const fault = [{ id: "far_slower", text: "The last 2 replies ran at 1.1 and 0.9 tokens a second, against the usual 4.5", fix: "Run `origami refresh`", since: null }];
+  run("noticeKind = null; noticeMain = false; live(" + JSON.stringify({ ...reading, slowed_by: fault, usual: { tps: 4.5, replies: 30 } }) + ")");
+  check(element("chip-text").textContent === "Much slower than usual" && element("stage-h").textContent === "Much slower than usual" && /against the usual 4\.5\.<\/b> Run <code>origami refresh<\/code>/.test(element("slowed-list").innerHTML), "far slower than usual is said once, in words, with its fix");
+  run("live(" + JSON.stringify({ ...reading, slowed_by: [], speed_notes: fault }) + ")");
+  check(lines() === 0 && element("chip").dataset.state !== "warn" && element("stage-h").textContent === "Reading your prompt", "a calm note is no warning");
   run('live({ status: "stopped", slowed_by: [] })');
-  check(element("slowed").hidden, "no model loaded: no notice");
-  // The quiet line does not contradict a last reply that waited on a drive: it says the delay was that reply's own.
-  const waited = JSON.parse(readFileSync(new URL("Fixtures/status/slow-reasons.json", import.meta.url), "utf8")).find((c) => /^GLM or DeepSeek waiting on the model/.test(c.rule)).request;
-  run("live(" + JSON.stringify({ status: "ready", requests: { recent: [waited] }, slowed_by: [] }) + ")");
-  check(/Nothing is slowing Origami down right now\. The last reply was slower for a reason of its own/.test(element("slowed-list").innerHTML), "the quiet line owns up to a slow last reply");
-  // The headline speed: the last replies' tokens over their writing time (two short slow replies do not halve it), the
-  // reply being written while there is one, and warm-up named beside it.
+  check(element("slowed-list").hidden, "no model loaded: no notice");
+  // Tune for this Mac says the last replies' speed: their tokens over their writing time (two short slow ones do not halve it).
   const reply = (tokens, tps) => ({ decode_tps: tps, completion_tokens: tokens, mode: "exact" });
-  const speedOf = (extra) => { run("base = null; status = " + JSON.stringify({ status: "ready", settings: { quality: { value: "exact" } }, slowed_by: [], ...extra, requests: { recent: [reply(120, 5), reply(150, 6), reply(1500, 11)], ...(extra.requests || {}) } }) + "; showSpeed()"); return element("speed").textContent + " | " + element("basis").textContent; };
-  const idle = speedOf({}), warm = speedOf({ slowed_by: [{ id: "warming_up", text: "", fix: "" }] }), busy = speedOf({ requests: { current: { phase: "decode", completion_tokens: 182, decode_tps: 10.3 } } });
-  check(idle === "9.5 | Average of the last 3 replies" && warm === "9.5 | Average of the last 3 replies · warming up, so slower than usual at first"
-    && busy === "10.3 | Right now · the last 3 replies averaged 9.5", "the headline speed weighs replies by their tokens, follows the reply being written and names warm-up: " + [idle, warm, busy].join(" / "));
-  // Health > Memory says first whether the limit is what slows replies: not while warming up, yes when replies wait
-  // on drives at full memory (the server's finding and its fix), else that it is enough.
-  const calm = { ...JSON.parse(JSON.stringify(nowStatus)), memory: { cap_bytes: 22.6e9, budget_bytes: 22.6e9, footprint_bytes: 18.3e9, budget_mode: "explicit" }, memory_learned: {} };
-  const memoryLine = (slowed) => { run("showNow(" + JSON.stringify({ ...calm, slowed_by: slowed }) + ")"); return (element("health").innerHTML + element("flow-mem").innerHTML); };
-  const full = cases.find((c) => /more of the model than fits/.test(c.rule)).slowed_by.find((c) => c.id === "memory_full");
-  check(/warming up, so the limit is not what slows it now/.test(memoryLine([{ id: "warming_up", text: "", fix: "" }]))
-    && /The limit is holding Origami back: the last replies spent about \d+% of their writing time[^<]*\. Nothing to change: /.test(memoryLine([full]))
-    && /The limit is enough right now: replies hardly wait for the drive\./.test(memoryLine([])), "Health > Memory says whether the limit holds Origami back");
-  run("showNow(" + JSON.stringify(nowStatus) + ")");
+  run("base = null; status = " + JSON.stringify({ status: "ready", settings: { quality: { value: "exact" } }, requests: { recent: [reply(120, 5), reply(150, 6), reply(1500, 11)] } }) + "; showSpeed()");
+  check(element("basis").textContent === "The last 3 replies averaged 9.5 tokens a second.", "the last replies' speed weighs them by their tokens");
+  // Memory says first whether the limit is what slows replies: not while warming up, yes when replies wait on drives at
+  // full memory (the server's finding and its fix), else that it is enough.
+  const calm = { ...JSON.parse(JSON.stringify(nowStatus)), memory: { cap_bytes: 22.6e9, budget_bytes: 22.6e9, footprint_bytes: 18.3e9, budget_mode: "explicit" }, memory_learned: {}, slowed_by: [] };
+  const full = { id: "memory_full", text: "The last replies spent about 40% of their writing time reading the model", fix: "Nothing to change: this Mac's memory is full" };
+  check(/warming up, so the limit is not what slows it now/.test(memoryLine({ ...calm, speed_notes: [{ id: "warming_up", text: "", fix: "" }] }).text)
+    && /^The limit is holding Origami back: the last replies spent about 40% of their writing time[^.]*\. Nothing to change: /.test(memoryLine({ ...calm, speed_notes: [full] }).text)
+    && /^The limit is enough right now: replies hardly wait for the drive\./.test(memoryLine(calm).text), "memory says whether the limit holds Origami back");
   // A page left open across an upgrade reloads once, and not over unsaved settings.
   run('versionSeen("9.9.8"); versionSeen("9.9.8")');
   const before = context.location.reloads;
@@ -1350,29 +1325,29 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   check(context.location.reloads - before === 1, "the page reloads once when the server's version changes: " + (context.location.reloads - before));
 }
 
-// The copy control lists every model's copies on a shared drive, each with its own keep box, and the swap backlog and the
-// disk budget are shown.
+// How a copy of a model that is not loaded shares its drive with the loaded one's, its own keep box, and what each drive
+// keeps free.
 {
   const budget = [{ volume: "/Volumes/Fast", free_bytes: 300e9, reserve_bytes: 10e9, given_back_bytes: 2e9, give_backs: 1, saves_skipped: 2, holders: [
     { name: "hot copy", model: "glm-5.3-flash", loaded: true, bytes: 60e9, took: [{ from: "deepseek-v4.1-flash", bytes: 5e9, at: "2026-11-17T10:00:00Z" }] },
-    { name: "hot copy", model: "deepseek-v4.1-flash", loaded: false, bytes: 40e9, cap: "auto", floor_bytes: 22e9, keep_when_idle: false,
+    { name: "hot copy", model: "deepseek-v4.1-flash", loaded: false, bytes: 40e9, cap: 40e9, floor_bytes: 22e9, keep_when_idle: false,
       gave: [{ to: "glm-5.3-flash", bytes: 5e9, records: 300, at: "2026-11-17T10:00:00Z" }] },
-    { name: "hot copy", model: "qwen3.8-flash-next-4bit", loaded: false, bytes: 30e9, cap: 30e9, floor_bytes: 15e9, keep_when_idle: true, gave: [] }] },
-    { volume: "/", free_bytes: 50e9, reserve_bytes: 10e9, holders: [{ name: "prompt cache", bytes: 3e9 }] }];
-  const shared = run("sharedCopies(" + JSON.stringify({ disk_budget: budget, settings: { hot_copy_keep: { value: "false" } } }) + ")");
-  const boxes = [...shared.matchAll(/data-keep-model="([^"]+)"( checked)?/g)].map((m) => m[1] + (m[2] ? "+" : "-"));
-  check(boxes.join() === "deepseek-v4.1-flash-,qwen3.8-flash-next-4bit+" && /glm-5\.3-flash<span class="sub">loaded/.test(shared), "a keep box per idle model on the shared drive, each as saved (the loaded one's is the box above): " + boxes.join());
-  check(/Copies on Fast/.test(shared) && /keeps 22 GB when another model grows · gave 5\.0 GB/.test(shared) && /took 5\.0 GB/.test(shared) && /keeps 30 GB when another model grows/.test(shared)
-    && !/prompt cache/.test(shared), "each row says its size, what an idle copy keeps, and what it gave or took; a drive without copies is left out");
+    { name: "hot copy", model: "qwen3.8-flash-next-4bit", loaded: false, bytes: 30e9, cap: 30e9, floor_bytes: 15e9, keep_when_idle: true, gave: [] }] }];
+  const kept = run("JSON.stringify([models, storageMap])"), ids = ["glm-5.3-flash", "deepseek-v4.1-flash", "qwen3.8-flash-next-4bit"];
+  run("models = " + JSON.stringify(ids.map((id, i) => ({ id, origami: { model: id, setting: id, running: !i } }))) + "; storageMap = " + JSON.stringify({ drives: [{ name: "Fast", path: "/Volumes/Fast", total_bytes: 1e12, free_bytes: 300e9,
+    items: ids.map((id, i) => ({ path: "/f/" + id, name: "hot", role: "hot copy", model: id, bytes: [60e9, 40e9, 30e9][i], actions: i ? ["remove"] : [] })) }] }) + '; liveState = "ready"; noModel = false; status = ' + JSON.stringify({ status: "ready", model: { name: "glm-5.3-flash" }, disk_budget: budget, settings: { hot_copy_keep: { value: "false" } } }));
+  check(/It gave 5\.0 GB to the loaded model&#39;s copy|It gave 5\.0 GB to the loaded model's copy/.test(openLibrary("m:deepseek-v4.1-flash").rows) && /it may give room down to 22 GB\./.test(openLibrary("m:deepseek-v4.1-flash").rows)
+    && /It keeps its size while another model is loaded\./.test(openLibrary("m:qwen3.8-flash-next-4bit").rows), "a copy at rest says what it gave and what it keeps");
+  routes["v1/hot-copy/usage"] = hotRow({ state: "ready", bytes: 40e9, records: 900, cap: 40e9, loaded: false });
+  await openHot("deepseek-v4.1-flash");
+  check(!element("x-keep-row").hidden && !element("x-keep").checked, "with a size of its own it has a box to keep it");
   sent.length = 0; routes["v1/hot-copy"] = { hot_copy: null, hot_copies: [], restart: false };
-  element("x-shared").listeners.change({ target: { dataset: { keepModel: "deepseek-v4.1-flash" }, checked: true } });
-  await settle();
+  element("x-keep").listeners.change({ target: { checked: true } }); await settle();
   const post = sent.find((r) => r.path === "v1/hot-copy");
-  check(post && JSON.stringify(JSON.parse(post.body)) === '{"keep_when_idle":true,"model":"deepseek-v4.1-flash"}', "ticking an idle model's box saves keep_when_idle for that model");
-  const row = run("sourceRow(" + JSON.stringify({ role: "hot", state: "ready", drive: "Fast", records: 900, bytes: 40e9, backlog_records: 120, backlog_bytes: 1.9e9, backlog_uses: 3400 }) + ", {})");
-  check(/120 swaps wait for the hourly allowance \(1\.9 GB, 3,400 uses\)/.test(row), "the hot copy row shows its swap backlog");
-  const kept = run("diskBudget(" + JSON.stringify({ disk_budget: budget }) + ")");
-  check(/Fast: keeps 10 GB free · copies gave back 2\.0 GB for saves · 2 saves skipped for space/.test(kept), "the disk budget per drive where storage is shown: " + kept);
+  check(post && JSON.stringify(JSON.parse(post.body)) === '{"keep_when_idle":true,"model":"deepseek-v4.1-flash"}', "ticking it saves keep_when_idle for that model");
+  const says = run("diskBudget(" + JSON.stringify({ disk_budget: budget }) + ")");
+  check(says === "Origami leaves 10 GB free on Fast; hot copies gave back 2.0 GB for remembered prompts; 2 prompts were not saved for lack of room.", "what each drive keeps free is said under the sheets: " + says);
+  run("closeCopy(); [models, storageMap] = " + kept);
 }
 
 // Presets: a row each with its settings in words; Use posts it with the page's revision; saving one waits for a draft
@@ -1381,8 +1356,9 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   const presets = [{ name: "Long chats", values: { model: "glm-5.3-flash", context: "128k", quality: "dynamic", reasoning_effort: "high", memory_limit: "25.500000000GB", sampling: "recommended" } }];
   run(`dashboard = { ...dashboard, presets: ${JSON.stringify(presets)} }; revision = "r-presets"; offline = false; applying = null; reloading = false; job = null; jobPost = null; conflict = false; liveState = "ready"; showPresets()`);
   const html = element("presets").innerHTML;
-  check(/<strong>Long chats<\/strong><span class="sub">glm-5\.3-flash · 128k context · dynamic · high thinking · 25\.5 GB memory<\/span>/.test(html)
-    && /data-preset="use" data-name="Long chats"/.test(html) && /data-preset="delete"/.test(html) && element("presets-count").textContent === "1", "a preset row names its model and settings in words: " + html);
+  check(/<h3>Long chats<\/h3><p>GLM 5\.3 Flash<\/p>/.test(html) && /128K context/.test(html) && /<span>Dynamic<\/span>/.test(html) && /High thinking<br>unless the app asks/.test(html) && /At most 25\.5 GB of memory/.test(html)
+    && /data-preset="use" data-name="Long chats"/.test(html) && /data-preset="delete"/.test(html), "a preset names its model and settings in words: " + html);
+  check(/No thinking<br>whatever the app asks/.test(run("presetHtml(" + JSON.stringify({ name: "x", values: { reasoning_effort: "none", reasoning_override: "true" } }) + ")")), "and whether an app may ask for its own thinking level");
   sent.length = 0; routes["v1/presets/Long%20chats"] = { saved: ["context"], presets };
   await element("presets").listeners.click({ target: { closest: () => ({ dataset: { preset: "use", name: "Long chats" }, disabled: false }) } }); await settle();
   const use = sent.find((r) => r.path === "v1/presets/Long%20chats");
@@ -1409,7 +1385,7 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   check(element("update-link").href === "https://github.com/janji/origami/releases/tag/v3.2.10", "the release's own page is kept");
 }
 
-// 3.3.2: the page's own question dialog, the word a button shows at work, the speed's digits and the drawn bars.
+// 3.3.2: the page's own question dialog, the word a button shows at work, the big figure's digits and the folded strips.
 {
   confirmed = []; confirmAnswer = false;
   const no = await run('ask("Set the memory limit to 25.5 GB and reload the model? Requests wait while it reloads.", "Set and reload")');
@@ -1422,16 +1398,12 @@ check(element("notice-title").textContent === "The model did not start", "a new 
   check(await run('ask("A new name for Long chats?", "Rename", { value: "Long chats" })') === "Short chats", "a question with a field answers with what was typed");
   element("ask").showModal = function () { this.open = true; confirmed.push(this.dataset.asked); element(confirmAnswer ? "ask-yes" : "ask-no").click(); };
   check(run('busyWord("Delete…") + busyWord("Stop and unload") + busyWord("Save & reload") + busyWord("")') === "Deleting…Stopping…Saving…Working…", "a button at work names what it is doing");
-  run('hold($("measure"), true, true)');
-  check(element("measure").dataset.busy === "Measuring…" && element("measure").attrs["aria-busy"] === "true", "the working button carries its word for the page to show");
-  run('setSpeed("12.6")');
-  const digits = element("speed-px");
-  check(element("speed").textContent === "12.6" && digits.attrs.viewBox === "0 0 19 7" && (digits.innerHTML.match(/<rect/g) || []).length === 40, "a speed is drawn in pixel digits: 12.6 is 19 by 7 with 40 lit");
-  run('setSpeed("Stopped")');
-  check(element("speed").textContent === "Stopped" && digits.attrs.viewBox === "0 0 19 7", "an answer that is no number stays text");
-  const bar = run('abar([["#", "a", 3, "writing", "3.0 s"], ["/", "b", 1, "reading the prompt", "1.0 s"], [".", "d", 0, "waiting", "0.0 s"]], "Last request")');
-  check(/aria-label="Last request: writing 3\.0 s, reading the prompt 1\.0 s"/.test(bar) && /data-k="a" style="flex-grow:750"/.test(bar) && /data-k="b" style="flex-grow:250"/.test(bar) && !/data-k="d"/.test(bar)
-    && /<i data-k="b"><\/i>reading the prompt <b>1\.0 s<\/b>/.test(bar), "a bar's parts are as wide as their amounts, an empty part is left out, and the bar says itself in words");
+  element("measure").textContent = "Time a short reply"; run('hold($("measure"), true, true)');
+  check(element("measure").dataset.busy === "Timing…" && element("measure").attrs["aria-busy"] === "true", "the working button carries its word for the page to show");
+  run('digits.shown = ""; digits("12.6")');
+  check(element("nv").innerHTML === '<i class="">1</i><i class="">2</i><i class="">.</i><i class="">6</i>' && run('digits("12.9"), $("nv").innerHTML') === '<i class="">1</i><i class="">2</i><i class="">.</i><i class="f">9</i>', "only a digit that changes folds over");
+  const bar = run('strip([["Writing 3.0 s", 3, "#fff"], ["Reading 1.0 s", 1, "#aaa"], ["Waiting", 0, "#000"]], "Time")');
+  check(/aria-label="Time: Writing 3\.0 s, Reading 1\.0 s"/.test(bar) && /flex:3 1 0/.test(bar) && /flex:1 1 0/.test(bar) && !/Waiting/.test(bar), "a strip's parts are as wide as their amounts, an empty part is left out, and the strip says itself in words");
 }
 
 // 3.5.3: an idle page asks every 5 s, a working one every 2 s; the storage scan runs for Library alone, and again only

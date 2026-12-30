@@ -17,15 +17,16 @@ The server's log goes to the terminal or launcher that runs `origami serve`; the
 
 ## Why is it slow?
 
-Look at the top of the dashboard's Now tab: while something slows Origami down, a **Slowed by** notice says what, one
-line each, the costliest first, and what to do (or that it recovers by itself, and when). `origami status` prints the
-same as "Slowed by" lines, and apps read it as `slowed_by` in `/v1/status` and `/health`. It covers memory below its
-target (with the apps that hold the most), a drive that reads slowly or is gone or not allowed, the hot copy (building,
-no room, failed), heat and Low Power Mode, conversation saves paused, a prompt read again, a job or waiting requests,
-and, last, settings this Mac measured could be better. Memory under what Origami may use means
-other apps hold the rest: Origami takes it about 10 seconds after it is free, and quitting the apps the notice names makes
-room. Under the last request's bar, a line ("Slower than usual: …") says the same
-for that request alone.
+Origami warns only when something is wrong: a drive that is gone or not allowed, a hot copy that failed, or two replies
+in a row written at under half this model's usual speed. `origami status` prints a warning as a "Slowed by" line with what
+to do, and apps read it as `slowed_by` in `/v1/status` and `/health`.
+
+What explains an ordinary slower or faster reply is in `speed_notes`, beside it (`origami status --json` has it too):
+memory below its target (with the apps that hold the most), a drive that reads slowly, the hot copy (building, no
+room), heat and Low Power Mode, conversation saves paused, a prompt read again, a job or waiting requests, and, last,
+settings this Mac measured could be better. Memory under what Origami may use means other apps hold the rest: Origami
+takes it about 10 seconds after it is free, and quitting the apps the note names makes room. On the dashboard's Now page
+these are under **Unfold**, and a reply far slower than usual says why when you choose it among the day's.
 
 ## Common problems
 
@@ -75,7 +76,7 @@ for that request alone.
 
 Origami reads the same parts of the model files very often. Some SSDs (seen on a DRAM-less NVMe drive) then read those
 parts at a fraction of their speed, for seconds at a time, while other files on the same drive read at full speed.
-The dashboard says so on the drive's Health line (with the command to copy), `/v1/status` in that row's `slow_reads`, and `origami doctor`
+The dashboard says so in the model's row under Models (with the command), `/v1/status` in that row's `slow_reads`, and `origami doctor`
 with a `fix` line, once more than 20% of the drive's reading time (over at least a minute of reading) went below a
 third of the speed the same drive reached shortly before.
 

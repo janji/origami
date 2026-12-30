@@ -376,6 +376,11 @@ check 1 'top_k "2.5" is not a whole number' "$bin" config set top_k 2.5
 check 1 "sampling is recommended (the model's own) or custom" "$bin" config set sampling maybe
 check 0 "sampling_override = true" "$bin" config set sampling_override true
 check 1 "sampling_override is true or false" "$bin" config set sampling_override maybe
+check 0 "false" "$bin" config get reasoning_override
+check 0 "reasoning_override = true" "$bin" config set reasoning_override true
+check 0 "false" env ORIGAMI_REASONING_OVERRIDE=false "$bin" config get reasoning_override
+check 1 "reasoning_override is true or false" "$bin" config set reasoning_override maybe
+"$bin" config unset reasoning_override > /dev/null
 check 0 "exact" env ORIGAMI_QUALITY=exact "$bin" config get quality  # a file knob does not override a stronger level
 check 1 "is not 1 to 10" "$bin" config set experts_per_token 11
 check 1 "late_miss" "$bin" config set late_miss later
@@ -634,6 +639,8 @@ PY
     check 0 "custom" env ORIGAMI_MODEL=fam "$bin" config get sampling
     check 0 "true" env ORIGAMI_MODEL=fam "$bin" config get sampling_override
     check 0 "0.4" env ORIGAMI_MODEL=fam "$bin" config get temperature
+    check 0 '"saved":["model","reasoning_override"]' curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d '{"model":"fam","reasoning_override":"true"}'
+    check 0 "true" env ORIGAMI_MODEL=fam "$bin" config get reasoning_override
     check 0 '"saved":["model","temperature"]' curl -s -m 10 -X POST 127.0.0.1:$port_a/v1/config -H "Content-Type: application/json" -d '{"model":"fam","temperature":""}'
     check 0 "(the model's)" env ORIGAMI_MODEL=fam "$bin" config get temperature
     "$bin" config unset model > /dev/null; rm -f "$tmp/data/models.json"
@@ -1255,7 +1262,7 @@ for _ in $(seq 40); do curl -s -m 2 127.0.0.1:$port_f/health 2>/dev/null | grep 
 check 0 "Stopped: qwen3.8-flash-next is unloaded" env ORIGAMI_CONFIG="$stopcfg" "$bin" stop --port $port_f
 check 0 '"stopped" : true' cat "$stopcfg"
 check 0 "Stopped: " env ORIGAMI_CONFIG="$stopcfg" "$bin" stop --port $port_f  # again: already stopped
-stopped='{"error":{"code":"stopped","message":"Origami is stopped; press Start on its dashboard (this server'\''s address in a browser) or run origami start on its Mac","type":"server_unavailable"}} 503'
+stopped='{"error":{"code":"stopped","message":"Origami is stopped; press Load now on its dashboard (this server'\''s address in a browser) or run origami start on its Mac","type":"server_unavailable"}} 503'
 check 0 "$stopped" curl -s -m 5 -w ' %{http_code}' -X POST 127.0.0.1:$port_f/v1/chat/completions -H "Content-Type: application/json" -d '{"messages":[{"role":"user","content":"hi"}]}'
 check 0 "$stopped" curl -s -m 5 -w ' %{http_code}' -X POST 127.0.0.1:$port_f/api/chat -H "Content-Type: application/json" -d '{"model":"origami","messages":[]}'
 check 0 "$stopped" curl -s -m 5 -w ' %{http_code}' 127.0.0.1:$port_f/v1/prompts

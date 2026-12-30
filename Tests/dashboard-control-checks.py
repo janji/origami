@@ -195,16 +195,16 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
               and kept['quality'] == 'exact' and kept['sampling'] == 'recommended' and kept['temperature'] == '' and state()['presets'] == made['presets'],
               'a preset keeps the saved model and Setup settings under its trimmed name')
         check(kept.get('status_messages') == 'true' and 'port' not in kept and 'api_key' not in kept,
-              "a preset keeps the Advanced view's settings, not the server's")
+              "a preset keeps the fine tuning's settings, not the server's")
         code, _ = call('v1/presets', {'name': 'Long chats'}, state()['revision'])
         check(code == 409 and len(state()['presets']) == 1, 'a second preset of the same name is refused')
-        call('v1/config', {'context': '16k', 'reasoning_effort': 'high'})
+        call('v1/config', {'context': '16k', 'reasoning_effort': 'high', 'reasoning_override': 'true'})
         code, _ = call('v1/presets/Long%20chats', {}, revision)
-        check(code == 409 and state()['saved_settings']['context']['value'] == '16k', 'a use based on older settings is refused')
+        check(code == 409 and state()['saved_settings']['reasoning_override']['value'] == 'true' and state()['saved_settings']['context']['value'] == '16k', 'a use based on older settings is refused')
         call('v1/config', {'model': 'second'})
         code, used = call('v1/presets/Long%20chats', {}, state()['revision'])
         saved = state()['saved_settings']
-        check(code == 200 and saved['model']['value'] == 'first' and saved['context']['value'] == '64k' and saved['reasoning_effort']['value'] == kept['reasoning_effort']
+        check(code == 200 and saved['model']['value'] == 'first' and saved['context']['value'] == '64k' and saved['reasoning_effort']['value'] == kept['reasoning_effort'] and saved['reasoning_override']['value'] == kept['reasoning_override'] == 'false'
               and state()['configured_model'] == 'first', 'using a preset saves its model and settings back')
         call('v1/config', {'context': '16k'})
         code, updated = call('v1/presets', {'name': 'Long chats', 'replace': True}, state()['revision'])
@@ -314,6 +314,42 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         code, saved = call('v1/hot-copy', {'places': []}, state()['revision'])
         check(code == 200 and state()['saved_settings']['hot_copy_more']['value'] == '(none)', 'removing every further place')
         configured('first')
+        # A model that is not loaded: its hot copy row from its counts and headers, and a size, drive or folder saved for it.
+        counts = data / 'family' / keys[1]; counts.mkdir(parents=True, exist_ok=True)
+        (counts / 'uses.json').write_text(json.dumps({'4': 60, '5': 30, '9': 10})); (counts / 'misses.json').write_text(json.dumps({'4': 40, '9': 400, '6': 3}))
+        code, usage = call('v1/hot-copy/usage?model=second')
+        graph = usage.get('popularity', {})
+        check(code == 200 and usage['model'] == 'second' and usage['loaded'] is False and usage['records'] == 0 and usage['bytes'] == 0
+              and [(bar[0], bar[2], bar[5]) for bar in graph['bars']] == [(1, 10, 10), (1, 60, 10), (1, 0, 0), (1, 30, 0)]
+              and (graph['counted_uses'], graph['counted_misses'], graph['tokens']) == (100, 20, 50)
+              and 'coverage' in usage and usage['choices'] and usage['drive'] and usage['can_build'] is False,
+              "a model not loaded shows its counts and what memory missed of them: " + repr(usage))
+        models[1].rename(models[1].with_suffix('.away'))
+        code, gone = call('v1/hot-copy/usage?model=second'); models[1].with_suffix('.away').rename(models[1])
+        check(code == 200 and gone['popularity'] == graph and gone['model_files'] == 'missing', 'and still does while its files cannot be read: ' + repr(gone))
+        check(call('v1/hot-copy/usage?model=nothing')[0] == 404 and call('v1/hot-copy/usage', {})[0] == 405, 'a model that is not listed has no usage')
+        def entry_of(name): return next(m for m in json.loads(registry.read_text())['models'] if m['name'] == name)
+        mine = state()['saved_settings']['hot_copy']['value']
+        code, saved = call('v1/hot-copy', {'model': 'second', 'size': '30GB'}, state()['revision'])
+        check(code == 200 and saved == {'saved': ['hot_copy'], 'restart': False, 'model': 'second', 'applies': 'next_load'} and entry_of('second')['hot_copy'] == '30GB'
+              and state()['saved_settings']['hot_copy']['value'] == mine and call('v1/hot-copy/usage?model=second')[1]['cap'] == 30000000000,
+              "another model's size is saved for its next load, the configured one's stays: " + repr(saved))
+        code, saved = call('v1/hot-copy', {'model': 'second', 'folder': str(data / 'copies')})
+        check(code == 409 and "model's own drive" in saved['error']['message'], "a folder on that model's own drive is refused")
+        configured('away'); configured_dir = state()['saved_settings']['hot_copy_dir']['value']
+        code, saved = call('v1/hot-copy', {'folder': str(data / 'copies'), 'size': '40GB'})
+        check(code == 200 and saved['saved'] == ['hot_copy', 'hot_copy_dir'] and state()['saved_settings']['hot_copy_dir']['value'] == str(data / 'copies'), 'a folder of your own is saved as the first place: ' + repr(saved))
+        code, saved = call('v1/hot-copy', {'model': 'away', 'drive': 'auto'})
+        check(code == 200 and entry_of('away')['hot_copy_dir'] is None, 'and set back to automatic')
+        for folder in ('copies', '/Volumes/origami-check-absent/copies', '/System/copies', str(registry)):
+            code, saved = call('v1/hot-copy', {'model': 'away', 'folder': folder})
+            check(code == 400 and 'connected drive' in saved['error']['message'], 'a folder that cannot take a copy is refused: ' + folder)
+        code, usage = call('v1/hot-copy/usage?model=away')
+        check(code == 200 and usage['state'] == 'not_known' and usage['model_files'] == 'not_connected' and usage['choices'] and 'popularity' not in usage,
+              "a model whose drive is away and that was never read says so: " + repr(usage))
+        check(call('v1/hot-copy', {'model': 'second', 'build': True})[0] == 409 and call('v1/hot-copy', {'model': 'nothing', 'size': 'off'})[0] == 404,
+              'a copy is built only once its model is loaded')
+        configured('first'); shutil.rmtree(counts)
         # The size slider sends a size in GB to a tenth (a share of the experts is converted on the page): saved as bytes.
         sizes = {}
         for size in ('18.5GB', 'auto', '40GB', 'off'):
@@ -322,7 +358,7 @@ with tempfile.TemporaryDirectory(prefix='origami-control-') as temporary:
         check(sizes == {'18.5GB': '18.5 GB', 'auto': '(automatic)', '40GB': '40.0 GB', 'off': 'off'},
               'hot_copy keeps its meaning: a size in decimal GB, automatic or off: ' + repr(sizes))
         script = re.search(r'<script>\n([\s\S]*?)</script>', urllib.request.urlopen(base + 'dashboard').read().decode()).group(1)
-        check(all(field in script for field in ('popularity', 'room_bytes', 'counted_uses', 'held_bytes', 'tokens')), 'the page reads the hot copy row\'s popularity and each drive\'s room')
+        check(all(field in script for field in ('popularity', 'room_bytes', 'counted_uses', 'counted_misses', 'tokens')), 'the page reads the hot copy row\'s popularity and each drive\'s room')
         target = data / 'relocated-models'; target.mkdir()
         weights = models[0].read_bytes()
         job({'kind': 'move', 'path': str(models[0]), 'to': str(target)})
@@ -1072,8 +1108,8 @@ with tempfile.TemporaryDirectory(prefix='origami-drive-') as temporary:
             detach()
 
 # Slowed by: a stub model whose status says (in a server's own fields) memory started small, its drive reads slowly and the hot copy is being built;
-# the front turns that into `slowed_by` (with this Mac's largest apps), in /v1/status, /health and the dashboard, and
-# `origami status` prints each with its fix, the costliest first.
+# the front turns that into `speed_notes` (with this Mac's largest apps), in /v1/status, /health and the dashboard; none is a
+# fault, so `slowed_by` stays empty and `origami status` prints no "Slowed by" line.
 SLOW = WORKER.replace("{'status': 'ready', 'queue': {'busy': False, 'queued': 0}}", """{'status': 'ready', 'queue': {'busy': False, 'queued': 0},
     'memory': {'available_bytes': 10121428992, 'budget_bytes': 14679362304, 'budget_mode': 'automatic', 'cap_bytes': 24051816858, 'floor_bytes': 4294967296,
         'footprint_bytes': 11620984456, 'last_cut': None, 'recovery_target_bytes': 24051816858, 'reserved_bytes': 12565218464, 'start_bytes': 17589764720,
@@ -1109,25 +1145,115 @@ with tempfile.TemporaryDirectory(prefix='origami-slowed-') as temporary:
             if get('v1/status').get('status') == 'ready': break
             time.sleep(.05)
         status = get('v1/status')
-        ids = [item['id'] for item in status.get('slowed_by', []) if item['id'] not in ('mac_hot', 'low_power')]
-        check(ids == ['memory_low', 'model_drive_slow', 'hot_copy_building'] and all(item.get('since') for item in status['slowed_by']),
-              'the status lists memory, the slow drive and the hot copy, costliest first, each with since: ' + repr(status.get('slowed_by')))
-        memory = status['slowed_by'][0]
+        ids = [item['id'] for item in status.get('speed_notes', []) if item['id'] not in ('mac_hot', 'low_power')]
+        check(ids == ['memory_low', 'model_drive_slow', 'hot_copy_building'] and all(item.get('since') for item in status['speed_notes']),
+              'the notes list memory, the slow drive and the hot copy, costliest first, each with since: ' + repr(status.get('speed_notes')))
+        check(status['slowed_by'] == [] and status['usual'] is None, 'none of them is a warning, and no usual speed is known yet')
+        memory = status['speed_notes'][0]
         check(memory['text'] == "Memory: Origami holds itself to 14.7 GB of the 24.1 GB it may use: it started small because little memory was free"
               and memory['fix'].startswith('Other apps hold ') and 'about 10 s after it is free' in memory['fix'] and len(status.get('memory_holders') or []) >= 1
               and isinstance(status.get('mac_now', {}).get('low_power'), bool),
               'memory that started small says it grows as memory frees and names the apps that hold the most; the status keeps memory_holders and mac_now: ' + repr(memory))
-        check([item['id'] for item in get('health').get('slowed_by', [])] == [item['id'] for item in status['slowed_by']]
-              and [item['id'] for item in get('v1/dashboard').get('slowed_by', [])] == [item['id'] for item in status['slowed_by']],
-              '/health and the dashboard carry the same list')
+        check(all([item['id'] for item in get(path).get('speed_notes', [])] == [item['id'] for item in status['speed_notes']] and get(path)['slowed_by'] == []
+                  for path in ('health', 'v1/dashboard')), '/health and the dashboard carry the same lists')
         cli = subprocess.run([binary, 'status', '--config', str(config)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60).stdout
         lines = cli.splitlines()
-        slowed = [i for i, line in enumerate(lines) if line.startswith('Slowed by ')]
-        check(len(slowed) >= 3 and lines[slowed[0]].startswith('Slowed by Memory: Origami holds itself to 14.7 GB of the 24.1 GB') and lines[slowed[0] + 1].startswith('          Other apps hold ')
-              and any(lines[i].startswith("Slowed by The model's drive reads slowly: 31%") and 'run `origami refresh`' in lines[i + 1] and '(at least 25 min for 54.8 GB, ' in lines[i + 1] for i in slowed)
-              and any(lines[i].startswith('Slowed by The hot copy is still being built (12.0 GB of 40.0 GB)') and 'in about 10 min' in lines[i + 1] for i in slowed)
-              and slowed[0] < min(i for i, line in enumerate(lines) if line.startswith('Live')),
-              'origami status prints each condition and its fix, before the live lines: ' + repr([lines[i] for i in slowed]))
+        check(not any(line.startswith('Slowed by ') for line in lines) and any(line.startswith('Live') for line in lines), 'origami status prints no warning for them: ' + cli)
+    except Exception:
+        log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
+    finally:
+        process.terminate()
+        try: process.wait(timeout=8)
+        except subprocess.TimeoutExpired: process.kill(); process.wait()
+        log.close()
+# The replies of a day and the usual speed: a stub per model whose finished requests come from a file. The front keeps them in
+# `replies.jsonl` across a switch, a stop and its own restart, each once; two replies in a row under half the usual speed
+# are the one warning (`far_slower`), and the next at the usual speed ends it.
+REPLIES = WORKER.replace("import http.server, json, sys", "import http.server, json, pathlib, sys", 1).replace("{'status': 'ready', 'queue': {'busy': False, 'queued': 0}}",
+    "{'status': 'ready', 'queue': {'busy': False, 'queued': 0}, 'requests': {'completed': 1, 'recent': json.loads(pathlib.Path(__file__).with_name(model + '.json').read_text())}}", 1
+    ).replace("port = int(", "model = sys.argv[sys.argv.index('--model') + 1] if '--model' in sys.argv else 'first'\nport = int(", 1).replace("    def do_GET(self):", """    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'{}')
+    def do_GET(self):""", 1)
+with tempfile.TemporaryDirectory(prefix='origami-replies-') as temporary:
+    root = pathlib.Path(temporary).resolve(); data = root / 'data'; entries = []
+    for name in ('first', 'second'):
+        model = data / 'models' / (name + '.gguf'); lowbit_gguf(model, 8, 4)
+        entries.append({'name': name, 'path': str(model), 'family': 'glm'}); (root / (name + '.json')).write_text('[]')
+    (data / 'models.json').write_text(json.dumps({'models': entries}))
+    worker = root / 'worker.py'; worker.write_text(REPLIES); worker.chmod(0o755)
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+    config = root / 'config.json'
+    config.write_text(json.dumps({'data_dir': str(data), 'model': 'first', 'context': '32k', 'models_dirs': '[]', 'port': port, 'list_models': True})); config.chmod(0o600)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORIGAMI_')} | NO_UPDATES
+    env['ORIGAMI_TEST_WORKER'] = str(worker)
+    log = open(root / 'server.log', 'w+'); base = f'http://127.0.0.1:{port}/'; made = 0
+    def start(): return subprocess.Popen([binary, 'serve', '--config', str(config)], env=env, stdout=log, stderr=log)
+    def call(path, body=None):
+        request = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response: return response.status, json.load(response)
+        except urllib.error.HTTPError as error: return error.code, json.load(error)
+        except (OSError, urllib.error.URLError): return 0, {}
+    def reply(name, tps, ago=0, **more):
+        """One more finished request of the stub model `name`, which took 10 s to read and wrote 100 tokens, finished `ago` seconds ago."""
+        global made; made += 1
+        listed = json.loads((root / (name + '.json')).read_text()); seconds = 10 + 100 / tps
+        listed.append({'request_id': 'r%d' % made, 'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - ago - seconds)), 'seconds': seconds, 'mode': 'close',
+            'reasoning_effort': 'medium', 'finish': 'stop', 'outcome': 'completed', 'prompt_tokens': 1000, 'cached_tokens': 900, 'completion_tokens': 100, 'ttft_s': 10, 'decode_tps': tps} | more)
+        written = root / (name + '.new'); written.write_text(json.dumps(listed[-50:])); written.rename(root / (name + '.json'))
+    def status(): return call('v1/status')[1]
+    def ready():
+        until = time.time() + 30
+        while time.time() < until and status().get('status') != 'ready': time.sleep(.05)
+    def speeds(**query): return [row['tps'] for row in call('v1/replies' + ''.join('?%s=%s' % pair for pair in query.items()))[1]['replies']]
+    today, yesterday = (time.strftime('%Y-%m-%d', time.localtime(time.time() - ago)) for ago in (0, 86400))
+    process = start()
+    try:
+        ready()
+        code, empty = call('v1/replies')
+        check(code == 200 and empty == {'day': today, 'today': True, 'replies': [], 'usual': []}, 'no replies yet: ' + repr(empty))
+        reply('first', 4.0, ago=86400)
+        check(call('v1/replies')[1]['day'] == yesterday and call('v1/replies')[1]['today'] is False, 'without a day, the last one that has replies')
+        for _ in range(4): reply('first', 4.0); reply('first', 5.0)
+        reply('first', 9.0, tune=True); reply('first', 9.0, completion_tokens=0); reply('first', 9.0, ago=20 * 86400)
+        check(speeds() == [4.0, 5.0] * 4 and speeds() == [4.0, 5.0] * 4 and speeds(day=yesterday) == [4.0], 'each reply once; no measurement, empty or two weeks old one')
+        check(status()['usual'] is None, 'nine replies are too few for a usual speed')
+        reply('first', 5.0)
+        check(status()['usual'] == {'tps': 4.5, 'replies': 10, 'model': 'first', 'level': 'close'} == call('v1/replies')[1]['usual'][0], 'the usual speed of the model at its level: ' + repr(status()['usual']))
+        row = call('v1/replies')[1]['replies'][-1]
+        check({k: v for k, v in row.items() if k != 'time'} == {'model': 'first', 'level': 'close', 'effort': 'medium', 'finish': 'stop', 'prompt': 1000, 'cached': 900, 'written': 100, 'tps': 5.0,
+              'read_s': 10.0, 'write_s': 20.0, 'seconds': 30.0} and row['time'].endswith('Z'), 'a row says what it took and nothing of what was said: ' + repr(row))
+        time.sleep(1.1)
+        reply('first', 1.0); check(status()['slowed_by'] == [], 'one slow reply is no warning')
+        reply('first', 1.5); slow = status()
+        check([item['id'] for item in slow['slowed_by']] == ['far_slower'] and slow['slowed_by'][0]['text'].startswith('The last 2 replies were written at 1.0 and 1.5 tokens a second, under half the usual 4.5')
+              and slow['slowed_by'][0]['fix'] and slow['slowed_by'][0]['since'] and call('health')[1]['slowed_by'] == slow['slowed_by'], 'two in a row are: ' + repr(slow['slowed_by']))
+        cli = subprocess.run([binary, 'status', '--config', str(config)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60).stdout.splitlines()
+        at = [i for i, line in enumerate(cli) if line.startswith('Slowed by ')]
+        check(len(at) == 1 and cli[at[0]].startswith('Slowed by The last 2 replies were written at 1.0 and 1.5') and cli[at[0] + 1].startswith('          ')
+              and at[0] < min(i for i, line in enumerate(cli) if line.startswith('Live')), 'origami status prints it with its fix, before the live lines: ' + repr(cli))
+        reply('first', 2.3); check(status()['slowed_by'] == [], 'a reply at half the usual speed ends it')
+        code, saved = call('v1/hot-copy', {'model': 'second', 'size': '30GB'})
+        check(code == 200 and saved.get('applies') == 'next_load' and json.loads((data / 'models.json').read_text())['models'][1]['hot_copy'] == '30GB', "with a model loaded, another's size is saved for its next load: " + repr(saved))
+        check(call('v1/hot-copy', {'model': 'first', 'size': '30GB'}) == (200, {}), "the loaded model's own goes to it")
+        reply('first', 6.0)  # finished just before the switch, seen by no status read
+        reply('second', 7.0)
+        call('v1/chat/completions', {'model': 'second', 'messages': []})
+        check(speeds()[-2:] == [6.0, 7.0] and call('v1/replies')[1]['replies'][-1]['model'] == 'second', 'a switch loses none: ' + repr(speeds()))
+        reply('second', 8.0); subprocess.run([binary, 'stop', '--config', str(config)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        until = time.time() + 10
+        while time.time() < until and status().get('status') != 'stopped': time.sleep(.05)
+        whole = speeds(); check(whole[-2:] == [7.0, 8.0] and len(whole) == 15, 'a stop neither, and the stopped server lists them: ' + repr(whole))
+        process.terminate(); process.wait(timeout=8)
+        file = data / 'replies.jsonl'
+        check(len(file.read_text().splitlines()) == 16 and file.stat().st_mode & 0o777 == 0o600, 'the file has each once, for this user only')
+        with open(file, 'a') as torn: torn.write('{"id":"torn')
+        process = start(); until = time.time() + 10
+        while time.time() < until and not call('v1/replies')[0]: time.sleep(.05)
+        check(speeds() == whole and speeds(day=yesterday) == [4.0], 'a restart keeps them, also after a line a power cut tore: ' + repr(speeds()))
+        check(call('v1/replies?day=yesterday')[0] == 400 and call('v1/replies', {})[0] == 405, 'a day that is none is refused')
     except Exception:
         log.flush(); print((root / 'server.log').read_text(), file=sys.stderr); raise
     finally:

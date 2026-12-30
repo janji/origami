@@ -17,8 +17,9 @@ One request runs at a time; the others wait in a queue.
 | `POST /api/chat`, `POST /api/generate` | Ollama (`/api/generate` without `raw` or `suffix`) |
 | `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama model list and details |
 | `GET /v1/models`, `GET /v1/models/<id>` | the model list (`?all` lists every model) |
-| `GET /health` | `loading` (with `loading.seconds` and the model's last log line, `loading.line`), `ready`, `degraded` (the model's drive went away: `degraded` says what to do; it clears by itself when the drive is back) or `failed`, the queue and the server defaults; `stopping` or `stopped` (with a 503) after `origami stop`; `pending` while a reload waits for the current reply; `slowed_by` as in `/v1/status` |
-| `GET /v1/status` | `report_age_seconds` when the model gave no report within 3 s and this is its last one (at most 15 s old); memory (`temporarily_reduced` while the budget is at least 1 GB and 15% below `recovery_target_bytes`, which it climbs to: in automatic mode what free memory allows now, under a `memory_limit` that limit; `last_cut`: the last cut's reason and time), the running request, recent requests, saved prompts, drives and the last 50 log lines (`events`), and `slowed_by`, as JSON |
+| `GET /health` | `loading` (with `loading.seconds` and the model's last log line, `loading.line`), `ready`, `degraded` (the model's drive went away: `degraded` says what to do; it clears by itself when the drive is back) or `failed`, the queue and the server defaults; `stopping` or `stopped` (with a 503) after `origami stop`; `pending` while a reload waits for the current reply; `slowed_by` and `speed_notes` as in `/v1/status` |
+| `GET /v1/status` | `report_age_seconds` when the model gave no report within 3 s and this is its last one (at most 15 s old); memory (`temporarily_reduced` while the budget is at least 1 GB and 15% below `recovery_target_bytes`, which it climbs to: in automatic mode what free memory allows now, under a `memory_limit` that limit; `last_cut`: the last cut's reason and time), the running request, recent requests, saved prompts, drives and the last 50 log lines (`events`), and `slowed_by`, `speed_notes` and `usual`, as JSON |
+| `GET /v1/replies?day=YYYY-MM-DD` | the replies of a day, also while no model is loaded ([below](#the-replies-of-a-day)) |
 | `GET /v1/plan?context=&memory_limit=&expert_memory=&hot_copy=&context_dir=&quality=` | a preview of the memory plan for those settings |
 | `POST /v1/config` | saves settings for the next start (used by the dashboard) |
 | `POST /v1/stop`, `POST /v1/start` | the same as `origami stop` and `origami start` |
@@ -27,13 +28,24 @@ One request runs at a time; the others wait in a queue.
 | `GET /v1/models/found`, `GET /v1/models/check?source=` | models found on this Mac, and whether a source would run |
 | `GET /dashboard` (and `GET /` from a browser) | the dashboard (see [dashboard.md](dashboard.md)) |
 
-`slowed_by` in `/health` and `/v1/status` lists what slows Origami down now, the costliest first and advice last, as
-the dashboard's Now tab and `origami status` show it: `[{"id", "text", "fix", "since"}]`, empty when nothing does.
+`slowed_by` in `/health` and `/v1/status` is a warning, empty nearly always: `[{"id", "text", "fix", "since"}]`.
 `text` says what, `fix` what to do (or that it recovers by itself, and when), `since` (ISO 8601) when it began or was
-first seen. The ids: `drive_gone`, `job`, `memory_low`, `memory_limit_not_kept`, `warming_up`, `memory_full`, `model_drive_slow`, `model_drive_due`,
-`drive_not_allowed`, `copy_drive_gone`, `hot_copy_building`, `hot_copy_no_room`, `hot_copy_failed`, `hot_copy_short`,
-`hot_copy_drive_slow`, `mac_hot`, `low_power`, `saves_paused`, `prompt_read_again`, `queue`, `memory_limit_low`
-(`not_tuned` until 3.2); more may come, so show `text` and `fix` rather than matching ids. `/v1/status` also carries what the list reads from this Mac: `mac_now` (`thermal_state`, 0 to 3 as macOS reports it, and `low_power`) and, while the memory budget is 1 GB or more under what Origami may use (`memory.target_bytes`), `memory_holders` (the three largest other apps, `[{"name", "bytes"}]`).
+first seen. It holds the faults someone must act on (`drive_gone`, `drive_not_allowed`, `copy_drive_gone`,
+`hot_copy_failed`) and `far_slower`: the last two replies were both written at under half the usual speed of this model
+at this quality level. The first reply back at half the usual speed or more ends it, as does loading the model again.
+`origami status` prints the same list.
+
+`usual` in `/v1/status` is that usual speed, `{"tps", "replies", "model", "level"}`: the median of up to the last 200
+replies that wrote at least 50 tokens or for at least 20 seconds; null before there are 10, and while no model is loaded.
+
+`speed_notes`, in the same shape, explains the speed: what holds Origami back now, the costliest first and advice last,
+most of it a Mac's normal state. The ids: `drive_gone`, `job`, `memory_low`, `memory_limit_not_kept`, `warming_up`,
+`memory_full`, `model_drive_slow`, `model_drive_due`, `drive_not_allowed`, `copy_drive_gone`, `hot_copy_building`,
+`hot_copy_no_room`, `hot_copy_failed`, `hot_copy_short`, `hot_copy_drive_slow`, `mac_hot`, `low_power`, `saves_paused`,
+`prompt_read_again`, `queue`, `memory_limit_low`; more may come, so show `text` and `fix` rather than matching ids. (Until
+3.7.3 this was `slowed_by`.) `/v1/status` also carries what the notes read from this Mac: `mac_now` (`thermal_state`, 0 to
+3 as macOS reports it, and `low_power`) and, while the memory budget is 1 GB or more under what Origami may use
+(`memory.target_bytes`), `memory_holders` (the three largest other apps, `[{"name", "bytes"}]`).
 `memory.owners` names what holds Origami's reserved memory: bytes per owner (the expert cache, key/value storage,
 saved-prompt snapshots, HTTP buffers and so on, by the engine's own names), summing to `memory.reserved_bytes`;
 `memory.owners_without_buffer` is the part of them reserved ahead with no buffer yet. What is reserved but not yet in
@@ -57,6 +69,37 @@ list of `{"bytes", "share"}`, the share of counted expert uses a copy of that si
 size the drives offer), `size_limit` (what set an automatic size: `free_space`, `flat`, `whole_set` or `no_counts`;
 null for a size set by you) and `size_note` (the same in words). `/v1/plan?hot_copy=` gives the share for the size asked
 (`hot_copy.coverage`), null before replies are counted.
+
+`popularity`, once replies are counted, is the graph of those counts in at most 240 bars, the experts a copy takes first
+in front. Each bar is `[experts, bytes, uses, its first expert's uses, its last's, misses]`; `counted_uses` and
+`counted_misses` are the totals. Uses count each time a token written needed an expert; misses are how many of those
+memory did not have, so the hot copy or the model's drive was read. Origami counts misses while it reads prompts too, in
+the same number at a quarter of the weight, so they are the most it can have been: a little is prompt reading. Of 100
+uses, with a copy that holds the first bars up to its size, `H` being their misses: memory serves
+`100 * (counted_uses - counted_misses) / counted_uses`, the copy `100 * H / counted_uses` and the model's drive the rest.
+It holds for the memory Origami had when they were counted. `experts_from.split` is what the running model really read.
+
+`GET /v1/hot-copy/usage?model=<name>` gives that row for any listed model, with `model` and `loaded`. For one that is not
+loaded it comes from the files on disk: `model_files` says whether the model's own can be read now (`available`,
+`not_connected`, `missing`, `slow`, `no_permission`), and `popularity` is there without them too once Origami has read
+them. `POST /v1/hot-copy` with `"model"` and `size`, `drive` or `folder` (a full path) saves them for that model and, when
+it is not loaded, answers `"applies": "next_load"`.
+
+### The replies of a day
+
+`GET /v1/replies` lists today's replies, or the last day's that has any; `?day=2026-12-30` a day of this Mac's time.
+
+```json
+{"day": "2026-12-30", "today": true,
+ "replies": [{"time": "2026-12-30T10:41:07Z", "model": "my-model", "level": "close", "effort": "medium", "finish": "stop",
+              "prompt": 14333, "cached": 10088, "written": 5810, "tps": 4.4, "read_s": 50.3, "write_s": 1321.0, "seconds": 1371.4}],
+ "usual": [{"model": "my-model", "level": "close", "tps": 4.5, "replies": 31}]}
+```
+
+Oldest first. `time` is when it finished, `prompt`, `cached` (reused from a saved prompt) and `written` are tokens, and
+`tps` is the writing speed, null for a reply that was cancelled; `finish` is how it ended (`stop`, `length`, `tool_calls`, `cancelled`, or an error's
+code). The last 14 days are kept, at most 3,000 replies, across models and
+restarts, in `<data_dir>/replies.jsonl`: these numbers only, never a prompt or a reply.
 
 Each `/v1/models` entry (and `/api/tags`, `/api/show`) carries what apps look for: `reasoning_efforts`,
 OpenRouter's `supported_parameters`, `context_length`, and Ollama's `capabilities` (`thinking`, `tools`, and `vision`
@@ -257,7 +300,7 @@ does (saved, so it stays unloaded across a restart); together with `start_on_req
 
 ## Apps and harnesses
 
-The dashboard's **Connect an app** (in the Connect tab) shows the base URL, the model id and a ready-made Pi block with this server's
+The dashboard's **Connect an app** (in Settings) shows the base URL, the model id and a ready-made Pi block with this server's
 values, with copy buttons.
 
 **Open WebUI.** Add an OpenAI connection with URL `http://127.0.0.1:11439/v1` and any key.
@@ -423,7 +466,7 @@ connections whose request has not fully arrived yet, and all other devices toget
 
 ## Other devices on your network
 
-To let an iPad, a phone or another computer in: `origami config set listen lan`, or **Who can reach Origami** in the dashboard's Connect tab. It
+To let an iPad, a phone or another computer in: `origami config set listen lan`, or **Who can use it?** in the dashboard's Settings. It
 takes effect when Origami restarts (`origami serve` binds its port once; the dashboard restarts a launchd service for
 you). The front then listens on every interface; the model's own server stays on 127.0.0.1.
 

@@ -17,9 +17,9 @@ at the moment it is needed. You get models built for servers, private and free, 
 - **Works with the apps you use.** Claude Code, Codex, Open WebUI and anything made for OpenAI, Anthropic or Ollama.
 - **The model's own answers.** By default Origami takes no shortcuts with the model you chose.
 
-![Origami's dashboard while Qwen3.8-Flash-Next writes: 11.5 tokens a second, first word after 1.4 seconds, 167 tokens a second read](docs/images/dashboard-now.png)
+![Origami's dashboard while Qwen3.8-Flash-Next writes: a paper crane drawn in characters over the figure 12.4, tokens a second, right now, at its usual speed on this Mac](docs/images/dashboard-now.png)
 
-*A real session: Qwen3.8-Flash-Next (110 GB) on an M2 Pro Mac mini with 32 GB, Origami 3.7.*
+*A real session: Qwen3.8-Flash-Next (110 GB) on an M2 Pro Mac mini with 32 GB, Origami 3.7.3.5.*
 
 ## Get started
 
@@ -91,12 +91,15 @@ Turn it on with `origami config set quality dynamic`. `close`, from 3.7.3, sits 
 
 ## What you get
 
-- **A dashboard that explains itself.** It shows the speed, says why a reply was slow, and what to do about it.
+- **A dashboard you read at a glance.** The speed right now, every reply of the day as a point of light, and each drive as a sheet of
+  paper cut to true size, so you see what takes the room. It warns you only when something is really out of the ordinary.
 - **A good neighbour.** Origami gives memory back when other apps need it. `origami stop` frees all of it.
 - **Everything agents need.** Tool calls, images, JSON output and thinking controls work in all three APIs.
 - **Even shorter waits on long texts, if you want.** A small second model picks the parts that matter for your question:
   34 s to the first word instead of 91 on a 16,000-token text. The main model does not see the rest.
   [How to turn it on](docs/integration.md#shorter-long-texts).
+
+![The same page further down: 99% of the prompt reused, first word after 1 second, 4,467 tokens in context, and 25 replies of the day as dots, higher and brighter the faster they were written](docs/images/dashboard-day.png)
 
 ## Will it run on my Mac?
 

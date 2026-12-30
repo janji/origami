@@ -2120,7 +2120,8 @@ so the port answers within a second of start and requests sent meanwhile wait (`
 | `GET /v1/status` | memory, the running request, the last 50 requests (each with `hot_copy`: whether the hot copy served reads; the front keeps those of model processes that stopped, so they outlive an idle unload, a switch or Stop), saved prompts, drives, the context plan, the last 50 log lines, and `experts_from`: each place the experts are read from with its share of reads, the drives the hot copy may go to (`choices`) and settings that do nothing for this model (`unused_settings`) |
 | `GET /v1/plan?context=&memory_limit=&expert_memory=&hot_copy=&context_dir=&quality=` | the memory plan another setting would give, without applying it |
 | `POST /v1/config` | saves those six settings for the next start (the dashboard's Apply); a family `hot_copy_dir` on the model's drive is refused; a retired `expert_bits` is refused unless empty (the Clear that removes it) |
-| `POST /v1/hot-copy` | the Experts card: `{"build": true}` (top up or build now), `{"drive": "<drive path>"\|"auto"}` (saved as `hot_copy_dir`: none on the data folder's drive, `/Volumes/<drive>/Origami/hot-copy` elsewhere), `{"size": "40GB"\|"auto"\|"off"}` (`hot_copy`); applied while the model serves and answered with its `hot_copy` row |
+| `POST /v1/hot-copy` | the Experts card: `{"build": true}` (top up or build now), `{"drive": "<drive path>"\|"auto"}` (saved as `hot_copy_dir`: none on the data folder's drive, `/Volumes/<drive>/Origami/hot-copy` elsewhere), `{"size": "40GB"\|"auto"\|"off"}` (`hot_copy`); applied while the model serves and answered with its `hot_copy` row; `{"folder": "<full path>"}` names the folder itself; with `"model"` of one not loaded, saved in its entry for its next load (`HotCopyUsage.swift` answers `GET /v1/hot-copy/usage?model=` for it from disk) |
+| `GET /v1/replies?day=` | the replies of a day from the front's record (`Replies`), also while no model runs (front only) |
 | `GET`, `PATCH`, `DELETE /v1/prompts/<id>`, `POST /v1/prompts` | one saved prompt's text; rename and keep; delete; save a system prompt's text (the running model only) |
 | `GET`, `POST`, `DELETE /v1/jobs` | the dashboard's job: adding a model (with `"base"`: a GGUF of low-bit experts as a variant of that exact model, as `model add --base`), or moving or removing a storage item , or removing unusable saved prompts (`prune`); its progress; cancel (front only) |
 | `GET /v1/storage` | the storage map: each drive with its size, free space and Origami's bytes by role, and its items (path, role, model, size, in use, unused, actions) (front only) |
@@ -2200,7 +2201,7 @@ for reading and answered 503; otherwise it gets the 503 itself.
   declared and thinking is off (thinking takes its own set with tools too: until 3.3.3 it got 0.2, and its think
   blocks looped); top_p 0.8 / 0.95 / 0.9 in the same order; top_k 20; min_p 0; presence_penalty 1.5 for plain chat, else 0.
   A GGUF's set applies to every mode. `sampling custom` sets the saved values in every mode over that;
-  `sampling_override` ignores the request's values. The settings live in the model's models.json entry when the model
+  `sampling_override` ignores the request's values (as `reasoning_override` does its thinking fields). The settings live in the model's models.json entry when the model
   is a named one (`Settings.modelKeys`), else in config.json. A byte-identical reply needs an
   explicit `temperature: 0` (and the same presence penalty, which acts before the greedy pick). `top_p: 0` keeps only
   the most likely token, so it is run as greedy (temperature 0, top_p 1).
@@ -2432,8 +2433,10 @@ expert selection and arithmetic are unchanged in exact mode. No performance gain
   config.json                    settings (unless --config / ORIGAMI_CONFIG)
   models.json                    named models: {name, path, added, manifest}
   fast-mode.json                 `origami quality <level>` (or `fast on|off`) per system-prompt key
+  replies.jsonl                  the finished replies of the last 14 days, numbers only (`Replies`, written by the front)
   drive-speeds.json              this Mac's drive read speeds at 1, 4 and 8 readers, keyed by volume UUID, with when
-  family/<key>/                  this model's expert use and miss counts (they rank the hot copy), and its default hot copy
+  family/<key>/                  this model's expert use and miss counts (they rank the hot copy), its record sizes (`records.json`,
+                                 for `/v1/hot-copy/usage` while its drive is away), and its default hot copy
   tuning.json                    `origami tune`'s results: "memory@<model>@<context>" (and its partial and automatic entries)
   tuning-history.jsonl           one line per tuning run, for `origami report`
   refresh.json                   only while `origami refresh` is unfinished: its journal

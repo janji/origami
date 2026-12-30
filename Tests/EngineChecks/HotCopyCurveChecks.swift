@@ -37,6 +37,12 @@ func hotCopyCurve() throws {
     try require(
         bars.map { $0[2] } == [0, 20, 10, 10, 5, 1] && bars.map { $0[1] } == [32768, 32768, 16384, 16384, 16384, 32768]
             && graph["counted_uses"] as? Int == 46 && graph["bytes"] as? UInt64 == 147_456, "popularity bars \(bars)")
+    // Misses in the uses' unit, a quarter of the counter and at most the uses: 5 (24 / 4 of 20), 0 (80 / 4, capped at 10),
+    // 6 (4 / 4 of 1); key 7's came from prompts only.
+    let missed = HotCopyCurve(uses: uses, misses: [0: 80, 5: 24, 6: 4, 7: 3], source: source).popularity()
+    try require(
+        (missed["bars"] as? [[Int]] ?? []).map { [$0[2], $0[5]] } == [[10, 10], [20, 6], [1, 1], [0, 0], [10, 0], [5, 0]]
+            && missed["counted_misses"] as? Int == 17 && bars.allSatisfy { $0.count == 6 && $0[5] == 0 }, "missed uses \(missed)")
     try require(HotCopyCurve(uses: [:], misses: [3: 1], source: source).coverage(1 << 30) == 0, "no uses counted")
 
     var rng = SystemRandomNumberGenerator()

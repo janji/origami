@@ -44,7 +44,7 @@ enum HotCopy {
             let identity = LocalModelIdentity.familyRepresentation(source: key)
             let volume = Stores.volume(settings.hotCopyDir ?? settings.dataDir)
             let modelVolume = Stores.volume(model)
-            if volume.disk == modelVolume.disk {
+            if modelVolume.mounted, volume.disk == modelVolume.disk {
                 return .none(state: "not_possible", detail: "No copy is kept on the model's own drive.")
             }
             let held = heldHere(folder)
@@ -299,8 +299,8 @@ enum HotCopy {
         return out
     }
 
-    /// Saves a change from the card: `drive` (a drive's path, or `auto`) as `hot_copy_dir`, `size` (`40GB`, `auto`,
-    /// `off`) as `hot_copy`. The model's own drive is refused. The keys saved.
+    /// Saves a change from the card: `drive` (a drive's path, or `auto`) or `folder` (a full path on a connected drive) as
+    /// `hot_copy_dir`, `size` (`40GB`, `auto`, `off`) as `hot_copy`. The model's own drive is refused. The keys saved.
     static func save(_ body: [String: Any], settings: Settings, model: URL?) throws -> [String] {
         var changes: [String: Any?] = [:]
         func connected(_ key: String, in object: [String: Any]? = nil) throws -> URL? {
@@ -313,7 +313,23 @@ enum HotCopy {
             }
             return URL(fileURLWithPath: drive, isDirectory: true)
         }
-        if body["drive"] as? String == "auto" {
+        if let text = body["folder"] as? String {
+            let url = URL(fileURLWithPath: text, isDirectory: true).standardizedFileURL
+            // The folder may not exist yet: what does exist above it must be a folder Origami can write.
+            var above = url
+            var isFolder: ObjCBool = false
+            while !FileManager.default.fileExists(atPath: above.path, isDirectory: &isFolder), above.path != "/" {
+                above = above.deletingLastPathComponent()
+            }
+            guard text.hasPrefix("/"), !text.contains("\0"), Stores.volume(url).mounted, isFolder.boolValue,
+                FileManager.default.isWritableFile(atPath: above.path)
+            else {
+                throw ServingFailure(
+                    "folder must be the full path of a folder on a connected drive that can be written, such as /Volumes/Fast/Copies")
+            }
+            if let model, Stores.volume(model).disk == Stores.volume(url).disk { throw ServingFailure(onModelDrive, status: 409) }
+            changes.updateValue(url.path, forKey: "hot_copy_dir")
+        } else if body["drive"] as? String == "auto" {
             changes.updateValue(nil, forKey: "hot_copy_dir")
         } else if let url = try connected("drive") {
             if let model, Stores.volume(model).disk == Stores.volume(url).disk {

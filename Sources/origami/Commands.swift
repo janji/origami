@@ -28,7 +28,8 @@ enum Commands {
             "request_log": value(settings.requestLog?.path), "listen_lan": settings.listenLAN, "lan_open": settings.lanOpen,
             "prompt_cache_entries": settings.promptCacheEntries,
             "sampling_custom": settings.samplingCustom, "sampling_values": settings.samplingValues,
-            "sampling_override": settings.samplingOverride, "state_precision": settings.display("state_precision"),
+            "sampling_override": settings.samplingOverride, "reasoning_override": settings.reasoningOverride,
+            "state_precision": settings.display("state_precision"),
         ]
         var tags = try ObservationProvenance.tags(settings: values, environment: ProcessInfo.processInfo.environment)
         tags.merge([
@@ -86,7 +87,7 @@ enum Commands {
 
     // MARK: serve
 
-    /// The server's own settings the Advanced view also sets (never through a preset).
+    /// The server's own settings the page's fine tuning also sets (never through a preset).
     static let advancedServer = ["port", "trusted_proxy", "api_key"]
 
     /// The dashboard's Apply (`POST v1/config`): each value checked as `origami config set` checks it, all or nothing,
@@ -99,7 +100,7 @@ enum Commands {
                 [
                     "model", "context", "expert_bits", "memory_limit", "expert_memory", "hot_copy", "context_dir", "quality",
                     "reasoning_effort",
-                    "hot_copy_dir", "models_dirs", "listen", "lan_key", "sampling", "sampling_override",
+                    "hot_copy_dir", "models_dirs", "listen", "lan_key", "sampling", "sampling_override", "reasoning_override",
                     "prompt_cache_entries",
                 ] + SamplingDefaults.keys + Presets.advanced + advancedServer
             var stored: [String: Any?] = [:]
@@ -107,7 +108,7 @@ enum Commands {
                 guard allowed.contains(key) else { throw ServingFailure("\(key) is not set from the dashboard") }
                 // An empty model is the automatic choice, an empty sampling value the model's own: the setting is removed. A
                 // retired `expert_bits` is only ever removed (the Clear of a setting the model does not use).
-                // The Advanced view's empty field puts the default back.
+                // An empty field of the page's fine tuning puts the default back.
                 if (["model", "expert_bits"] + SamplingDefaults.keys + Presets.advanced + advancedServer).contains(key) && text.isEmpty {
                     stored.updateValue(nil, forKey: key)
                     continue
@@ -415,6 +416,7 @@ enum Commands {
         // built before the server listens: a finished copy is attached now, and `HotCopyKeeper` builds or grows one in the
         // background after replies, attaching it between them.
         let key = FamilySupport.key(gguf)
+        HotCopy.Records(gguf, geometry: geometry, url: url).note(settings, key: key)
         let family = settings.dataDir.appendingPathComponent("family/\(key)", isDirectory: true)
         let usesFile = family.appendingPathComponent("uses.json")
         if let line = ExpertVariant.seedCounts(settings.model, settings: settings) { event(line) }
@@ -675,6 +677,7 @@ enum Commands {
         }
         if let effort = settings.reasoningEffort { http.defaults.reasoningEffort = effort }
         http.defaults.maxThinkingTokens = settings.maxThinkingTokens
+        http.defaults.reasoningOverride = settings.reasoningOverride
         http.defaults.commands = settings.commands
         http.defaults.statusMessages = settings.statusMessages
         // Forgiving: a stored level this model does not offer serves as its nearest offered one.
@@ -955,12 +958,14 @@ enum Commands {
         let now = liveLines(live)
         lines += now.map { "Live      " + $0 }
         if !now.isEmpty { report["live"] = now }
-        // What slows it down now (`SlowedBy`, as the dashboard's Now tab shows it), each with its fix on the next line.
+        // What slows it down more than usual (`SlowedBy`), each with its fix on the next line; the notes that only explain its
+        // speed are in the JSON.
         let slowed = live["slowed_by"] as? [[String: Any]] ?? []
         for item in slowed {
             lines += ["Slowed by " + (item["text"] as? String ?? ""), "          " + (item["fix"] as? String ?? "")]
         }
         if live["slowed_by"] != nil { report["slowed_by"] = slowed }
+        if let notes = live["speed_notes"] { report["speed_notes"] = notes }
         if let advice = (learned["limit_advice"] as? [String: Any])?["text"] as? String { lines.append("Memory    " + advice) }
         if let host {
             lines.append("Mac       \(host.gpuName), \(ram(host.physicalMemory)) memory")
@@ -2061,7 +2066,7 @@ enum Commands {
         ]
         targets += ((try? manager.contentsOfDirectory(at: settings.dataDir, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent.hasPrefix("routing-") && $0.pathExtension == "json" }
-        targets += ["former-folders.json", "moving.json"].map { settings.dataDir.appendingPathComponent($0) }
+        targets += ["former-folders.json", "moving.json", "replies.jsonl"].map { settings.dataDir.appendingPathComponent($0) }
         targets.append(ExpertVariant.folder(settings))  // links and manifests only (`model add --base`)
         // Origami's own data folder: everything in it but the downloaded models; and the logs, which no setting moves, so
         // with another data folder they may be another server's.

@@ -5,7 +5,8 @@ production's own records on 3.7.x, a read of the engine's token and prompt paths
 inference papers of 2025 and 2026. Items are sorted by what they can win, largest first.
 
 **State.** 3.7.0 (one engine for every model) shipped on 2026-12-27, 3.7.0.2 on 2026-12-28. 3.7.1 shipped on 2026-12-29
-(section 2, with what it measured); what it left open is at the top of section 3.
+(section 2, with what it measured); what it left open is at the top of section 3. 3.7.3.5 (2026-12-30) is the new dashboard and nothing
+in the engine's arithmetic: it closes no item here.
 
 **Earlier queues and their records.** The plan of 3.4 to 3.7.0.2 (W1–W21, NC0–NC6, the small reader, N1–N4 as first
 written, the memory study, the per-build token tables): `git show v3.7.0.2:ROADMAP.md`. The 3.3.9 roadmap (S1, R2, C5,

@@ -35,7 +35,7 @@ how two llama-swap entries keep separate settings. A flag or variable that sets 
 control disabled.
 
 Some settings are kept per model when the model has a name (`origami model add … --name`): `context`, `quality`,
-`reasoning_effort`, `memory_limit`, `hot_copy`, `hot_copy_dir`, `hot_copy_more`, `hot_copy_keep`, the five quality knobs and the sampling settings. A named
+`reasoning_effort`, `memory_limit`, `hot_copy`, `hot_copy_dir`, `hot_copy_more`, `hot_copy_keep`, the five quality knobs, the sampling settings and `reasoning_override`. A named
 model's own value beats the settings file; a flag or variable beats both.
 
 `origami <command> --help` shows a command's options without running it. Exit status: 0 success, 1 failure,
@@ -70,7 +70,7 @@ unless `--yes` is given.
 | `expert_memory` | what `memory_limit` leaves | memory for cached experts, such as `12GB`; less leaves more to other apps and makes replies slower |
 | `context_on_disk` | `auto` | for every model: context in files on the context drive (`true`), in memory (`false`), or on disk only when it does not fit in memory beside the model (`auto`). Files do not save memory while replies are made: their size comes out of the experts' share ([below](#context-what-stays-in-memory)) |
 | `state_precision` | `f32` | Mistral 5 Nano and Flash: `f16` keeps the context's attention keys, values and indexer keys in half (llama.cpp's default cache type): half the memory a token (about 10 KB instead of 20 KB on Nano), so more is left for cached experts at long contexts, saved prompts about half the size, and the attention's key reads halved. Replies differ slightly from `f32`'s (the model's own). Kept per model; saves of the two never mix |
-| `prompt_cache_entries` | 3 | saved prompts and conversations kept on disk above an 8K context, 3 to 8 (8K always keeps 8); the dashboard sets it under Models › Drives and files › Folders Origami uses, applied at the next reload |
+| `prompt_cache_entries` | 3 | saved prompts and conversations kept on disk above an 8K context, 3 to 8 (8K always keeps 8); the dashboard sets it under Settings › Fine tuning › Folders, applied at the next reload |
 | `gpu_keepalive` | `auto` (on) | A tiny spin command keeps the GPU clocked up while a reply is made, also while GLM and DeepSeek wait for expert reads (auto leaves it off for those two in Low Power Mode). Replies are the same either way; if replies are unusually slow on your Mac, try `false` (another engine's keep-alive made decode about 19 times slower on a MacBook Air M5 and a Mac Studio M1 Max) |
 
 ### Replies
@@ -82,6 +82,7 @@ unless `--yes` is given.
 | `allow_fast` | `true` | allow levels other than exact |
 | `reasoning_effort` | `none` | thinking for requests that ask for none |
 | `max_thinking_tokens` | none | close the think block after this many tokens when a request sets no budget |
+| `reasoning_override` | `false` | use `reasoning_effort` and `max_thinking_tokens` even when an app asks for its own thinking |
 | `sampling` | `recommended` | `recommended` (the model's own values) or `custom` (the five values below on top of them); kept per model |
 | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty` | the model's | custom sampling values |
 | `sampling_override` | `false` | use these values even when an app sends its own |
@@ -177,7 +178,7 @@ within the machine's and the GPU's ceilings. Origami starts there and uses what 
   and the dashboard: the most this Mac kept, and the exact `origami config set memory_limit` to use it (or `unset` to let
   Origami choose). Origami never changes the setting itself.
 - The maximum is derived from this Mac's RAM, leaving at least 3 GiB or one eighth for macOS.
-- The dashboard's **Memory limit** dial (Setup) saves the target and, when needed, raises macOS's GPU memory ceiling through
+- The dashboard's memory setting saves the target and, when needed, raises macOS's GPU memory ceiling through
   an administrator prompt. That ceiling resets on reboot; the saved limit stays and the dashboard can restore it.
   `origami config` changes never ask for administrator access.
 - A loaded model needs a reload to use a changed limit.
@@ -314,8 +315,8 @@ full size at once), no clones (each save writes a whole image instead of the cha
 file (the hot copy gives no room back for saves there). Files with extended attributes get `._` companions. Origami
 works on it; APFS is faster for saves. Mac OS Extended (HFS+) is not checked yet.
 
-The dashboard's **Models** tab shows every file Origami knows about and can move or delete them safely;
-see [dashboard.md](dashboard.md#models-drives-and-files). `origami uninstall` deletes Origami's hot copies, caches and settings,
+The dashboard's **Models** page shows every file Origami knows about and can move or delete them safely;
+see [dashboard.md](dashboard.md#models). `origami uninstall` deletes Origami's hot copies, caches and settings,
 never the model. The logs in `~/Library/Logs/Origami` go too, unless `data_dir` is set to another folder.
 
 ## Which settings change replies
@@ -334,6 +335,6 @@ In exact mode at temperature 0 a reply is deterministic. **BITWISE** means byte-
 | `prompt_reader` with a request's `origami_shorten` | the model reads a shorter text: replies differ, and what was left out is not known to it. A request without the field is unchanged |
 | Prompt cache reuse (a saved prompt, a chat's next turn) | **NUMERIC**: the restored part was computed in other steps than a cold run, which can round differently. Replies agree until a near tie (in a test, 1 of 6 next turns was identical to a cold run and the first token matched in all 6) |
 | Tuned `family_prefill_slices`, mixed-format pool sizing | **BITWISE** in exact mode: the same arithmetic in the same order |
-| `reasoning_effort`, `max_thinking_tokens`, a request's thinking fields | change what is asked, so replies differ by design |
+| `reasoning_effort`, `max_thinking_tokens`, `reasoning_override`, a request's thinking fields | change what is asked, so replies differ by design |
 | `sampling`, `temperature`, `top_p`, `top_k`, `min_p` | **BITWISE** at a request's temperature 0 (greedy), unless `sampling_override` replaces it |
 | `presence_penalty`, `sampling_override` | change the reply at temperature 0 too: the penalty applies before the greedy pick, and the override replaces the request's values |

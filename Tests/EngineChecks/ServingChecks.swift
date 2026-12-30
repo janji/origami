@@ -987,6 +987,41 @@ func servingThinkingBudgetAndAnswerRoom() throws {
         "Small cap closed thinking early: \(smallOutput)")
 }
 
+/// `reasoning_override`: the server's effort and budget stand whatever a request sends in any of the three API dialects,
+/// also when its fields disagree; off, the request's own win. A tuning run keeps its own.
+func servingReasoningOverride() throws {
+    let bodies: [(WireFormat, [String: Any])] = [
+        (.openAI, ["reasoning_effort": "high", "max_thinking_tokens": 64]), (.openAI, ["reasoning": ["enabled": false]]),
+        (.openAI, ["chat_template_kwargs": ["enable_thinking": false]]), (.openAI, ["include_reasoning": true, "thinking_budget": 9]),
+        (.openAI, [:]), (.anthropic, ["thinking": ["type": "enabled", "budget_tokens": 1024], "max_tokens": 4096]),
+        (.anthropic, ["thinking": ["type": "disabled"], "max_tokens": 4096]), (.ollama, ["think": true]), (.ollama, ["think": "high"]),
+        (.ollama, ["think": false]),
+    ]
+    func parsed(_ defaults: ServingDefaults) throws -> [String] {
+        try bodies.map { format, fields in
+            let body = ["model": "m", "messages": [["role": "user", "content": "Hi"]]].merging(fields) { $1 }
+            let chat = try WireTranslation.chatBody(JSONSerialization.data(withJSONObject: body), format: format, vision: false)
+            let request = try ServingRequest.parse(chat, contextTier: 8192, defaults: defaults)
+            return "\(request.reasoningEffort) \(request.thinkingBudget ?? 0)"
+        }
+    }
+    var defaults = ServingDefaults()
+    (defaults.reasoningEffort, defaults.maxThinkingTokens) = ("low", 500)
+    let followed = try parsed(defaults)
+    try servingAssert(
+        followed == ["high 64", "none 500", "none 500", "low 9", "low 500", "low 1024", "none 500", "low 500", "high 500", "none 500"],
+        "an app's own thinking is not followed: \(followed)")
+    defaults.reasoningOverride = true
+    let forced = try parsed(defaults)
+    try servingAssert(forced == Array(repeating: "low 500", count: bodies.count), "reasoning_override did not win: \(forced)")
+    let conflicting = try ServingRequest.parse(
+        servingBody(["reasoning_effort": "none", "think": true]), contextTier: 8192, defaults: defaults)
+    let tune = try ServingRequest.parse(
+        servingBody(["reasoning_effort": "none", "origami_tune": [String: Any]()]), contextTier: 8192, defaults: defaults)
+    try servingAssert(
+        conflicting.reasoningEffort == "low" && tune.reasoningEffort == "none", "a disagreeing request, or a tuning run's own effort")
+}
+
 /// /v1/status: engine state, queue, the report the CLI supplies, and finished requests in the ring buffer.
 func servingStatusReport() throws {
     let ledger = try MemoryLedger(ceiling: 1_000_000_000, transientMargin: 1_000_000)

@@ -1262,6 +1262,8 @@ public struct ServingDefaults: Sendable {
     /// Thinking budget of a request that sends none; nil adds no explicit cap. Every model still closes the think
     /// block where only the answer room is left (`ThinkCloser`).
     public var maxThinkingTokens: Int?
+    /// `reasoning_override`: `reasoningEffort` and `maxThinkingTokens` even over a request's own thinking fields.
+    public var reasoningOverride = false
     /// `origami <verb>` messages are commands (`commands` setting).
     public var commands = true
     /// Streamed replies carry "Origami ·" status lines as reasoning while they wait or read the prompt.
@@ -1607,11 +1609,13 @@ public struct ServingRequest: Sendable {
             }
         }
         // Thinking control under every name harnesses send; two of them that disagree are a 400.
-        // A field the request sends wins; the server default fills a request that sends none.
+        // A field the request sends wins; the server default fills a request that sends none. With `reasoning_override` the
+        // server's stand for every request, whatever it sends (as `sampling_override` does; a tuning run keeps its own).
+        let ownThinking = !defaults.reasoningOverride || body["origami_tune"] != nil
         var level: (field: String, value: String)?
         var toggle: (field: String, value: Bool)?
         func setLevel(_ field: String, _ raw: Any?) throws {
-            guard let raw else { return }
+            guard ownThinking, let raw else { return }
             guard let value = raw as? String, ServingDefaults.efforts.contains(value) else {
                 throw ServingFailure("Unsupported \(field); use one of \(ServingDefaults.efforts.joined(separator: ", "))")
             }
@@ -1619,7 +1623,7 @@ public struct ServingRequest: Sendable {
             level = (field, value)
         }
         func setToggle(_ field: String, _ value: Bool?) throws {
-            guard let value else { return }
+            guard ownThinking, let value else { return }
             if let toggle, toggle.value != value { throw ServingFailure("\(field) conflicts with \(toggle.field)") }
             toggle = (field, value)
         }
@@ -1631,7 +1635,7 @@ public struct ServingRequest: Sendable {
         // The thinking budget, under the names harnesses send it.
         var thinkingBudget: (field: String, value: Int)?
         func setBudget(_ field: String, _ raw: Any?) throws {
-            guard let raw else { return }
+            guard ownThinking, let raw else { return }
             guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), let value = Int(exactly: number), value >= 1
             else {
                 throw ServingFailure("Invalid \(field)")
@@ -1666,7 +1670,7 @@ public struct ServingRequest: Sendable {
             try setToggle("chat_template_kwargs.enable_thinking", kwargs["enable_thinking"].map { try boolean($0, default: true) })
             try setLevel("chat_template_kwargs.reasoning_effort", kwargs["reasoning_effort"])
         }
-        if includeReasoning == true, level == nil, toggle == nil { toggle = ("include_reasoning", true) }
+        if includeReasoning == true, ownThinking, level == nil, toggle == nil { toggle = ("include_reasoning", true) }
         func thinks(_ effort: String) -> Bool { !["none", "minimal"].contains(effort) }
         if let level, let toggle, thinks(level.value) != toggle.value {
             throw ServingFailure("\(toggle.field) conflicts with \(level.field)")
