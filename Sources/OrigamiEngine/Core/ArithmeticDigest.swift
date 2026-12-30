@@ -7,7 +7,7 @@ public struct ArithmeticDigest: Sendable, Equatable {
     public let name: String
     public let value: String
     public static let family = ArithmeticDigest(
-        name: "family", value: "b8574c2036411a53010d1d85a3f3fd320a14d33e5ec722bc01bdb9067e7a1cad")
+        name: "family", value: "97f431f4a698b3931477d346af2aec95246544db6abcc56954a9bd9b36fd5e24")
     public static let all = [family]
     package static let included = [
         "Sources/CExactIO/",

@@ -43,6 +43,8 @@ package final class GGMLMatrixKernels {
         let options = MTLCompileOptions()
         options.languageVersion = .version3_1  // bfloat
         options.mathMode = .safe
+        // Apple 7 and 8 give a kernel with many live registers fewer threads (FOR_ROWS); later GPUs allocate as they run.
+        if !device.supportsFamily(.apple9) { options.preprocessorMacros = ["ORIGAMI_FIXED_REGISTERS": 1 as NSNumber] }
         library = try device.makeLibrary(source: Self.header + Self.tables() + Self.source, options: options)
     }
 
@@ -579,6 +581,21 @@ package final class GGMLMatrixKernels {
 
         #define MIN(x, y) ((x) < (y) ? (x) : (y))
         #define FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
+        // Origami: a loop over input rows, kept a loop where unrolling it costs more in registers than it saves.
+        #ifdef ORIGAMI_FIXED_REGISTERS
+        #define FOR_ROWS(x) _Pragma("clang loop unroll(disable)") for (x)
+        #else
+        #define FOR_ROWS(x) FOR_UNROLL(x)
+        #endif
+        // Origami: a one-row kernel's loop over its simdgroup's output rows, never past the matrix's last row. With a
+        // count fixed when the kernel is compiled, Apple 7 and 8 keep the rows' sums in registers; `split` kernels (their
+        // rows come from the thread's index) keep the bound in the loop.
+        #ifdef ORIGAMI_FIXED_REGISTERS
+        #define FOR_OUTPUT_ROWS(row, from, to, split) \
+            FOR_UNROLL (short row = from; row < to && (!(split) || first_row + row < args.ne01); ++row) if (first_row + row < args.ne01)
+        #else
+        #define FOR_OUTPUT_ROWS(row, from, to, split) for (short row = from; row < to && first_row + row < args.ne01; ++row)
+        #endif
         #define N_SIMDWIDTH 32
         typedef matrix<bfloat, 4, 4> bfloat4x4;
         typedef matrix<bfloat, 2, 4> bfloat2x4;
@@ -2064,7 +2081,7 @@ package final class GGMLMatrixKernels {
                 device const uint16_t * qs = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
                 device const half     * dh = &x[ib].d;
 
-                for (short row = 0; row < nr0 && first_row + row < args.ne01; row++) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, 0, nr0, false) {  // Origami: stops at the last row
                     float4 acc1 = {0.f, 0.f, 0.f, 0.f};
                     float4 acc2 = {0.f, 0.f, 0.f, 0.f};
                     for (int i = 0; i < 8; i += 2) {
@@ -2203,7 +2220,7 @@ package final class GGMLMatrixKernels {
                 device const uint16_t * a = (device const uint16_t *)(x[i].scales);
                 device const half * dh = &x[i].d;
 
-                for (short row = 0; row < nr0 && first_row + row < args.ne01; ++row) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, 0, nr0, false) {  // Origami: stops at the last row
                     const float d_all = (float)dh[0];
 
                     scales16[0] = a[4];
@@ -2710,7 +2727,7 @@ package final class GGMLMatrixKernels {
                 device const uint16_t * q2 = xr->qs + 4 * ib;
                 device const half * dh = &xr->d;
 
-                for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, row0, row1, FC_mul_mv_split) {  // Origami: stops at the last row
                     const float db = dh[0];
                     device const uint8_t * aux8 = (device const uint8_t *)q2;
                     const uint32_t aux32 = q2[2] | (q2[3] << 16);
@@ -3121,7 +3138,7 @@ package final class GGMLMatrixKernels {
                 device const uint8_t * signs = xr->signs + 4 * ib;
                 device const half * dh = &xr->d;
 
-                for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, row0, row1, FC_mul_mv_split) {  // Origami: stops at the last row
                     const float db = dh[0];
                     const float d = db * (1 + 2*((sc[0] >> 4*(ib%2)) & 0xf));
 
@@ -3250,7 +3267,7 @@ package final class GGMLMatrixKernels {
                 device const uint8_t * signs = qs + QK_K/8;
                 device const half * dh = &xr->d;
 
-                for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, row0, row1, FC_mul_mv_split) {  // Origami: stops at the last row
                     const float db = dh[0];
                     const float d1 = db * (0.5f + (sc[0] & 0xf));
                     const float d2 = db * (0.5f + (sc[0] >>  4));
@@ -3377,7 +3394,7 @@ package final class GGMLMatrixKernels {
                 device const uint16_t * qh = xr->qh + ib;
                 device const half     * dh = &xr->d;
 
-                for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, row0, row1, FC_mul_mv_split) {  // Origami: stops at the last row
                     constant uint8_t * grid1 = (constant uint8_t *)(iq1s_grid_gpu + (qs[0] | ((qh[0] << 8) & 0x700)));
                     constant uint8_t * grid2 = (constant uint8_t *)(iq1s_grid_gpu + (qs[1] | ((qh[0] << 5) & 0x700)));
                     constant uint8_t * grid3 = (constant uint8_t *)(iq1s_grid_gpu + (qs[2] | ((qh[0] << 2) & 0x700)));
@@ -3504,7 +3521,7 @@ package final class GGMLMatrixKernels {
                 device const uint8_t  * qh = xr->qh + 2 * ib;
                 device const uint16_t * sc = (device const uint16_t *)xr->scales;
 
-                for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {  // Origami: stops at the last row
+                FOR_OUTPUT_ROWS(row, row0, row1, FC_mul_mv_split) {  // Origami: stops at the last row
                     scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
 
                     constant uint8_t * grid1 = (constant uint8_t *)(iq1s_grid_gpu + (qs[0] | ((qh[0] << 8) & 0x700)));
@@ -3738,8 +3755,13 @@ package final class GGMLMatrixKernels {
                 yl[2] = y4[1];
                 yl[3] = y4[5];
 
+                #ifdef ORIGAMI_FIXED_REGISTERS
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {  // Origami: a row past the last is the last again, summed and never written
+                    device const block_iq4_xs & xb = x[MIN((int)row, args.ne01 - 1 - first_row)*ns01 + ibl];
+                #else
                 for (short row = 0; row < NR0 && first_row + row < args.ne01; ++row) {  // Origami: stops at the last row
                     device const block_iq4_xs & xb = x[row*ns01 + ibl];
+                #endif
                     device const uint32_t * q4 = (device const uint32_t *)(xb.qs + 16*ib + 8*il);
 
                     float4 acc1 = {0.f}, acc2 = {0.f};
@@ -4853,7 +4875,7 @@ package final class GGMLMatrixKernels {
                     d[row] = xb.d;
                 }
 
-                FOR_UNROLL (short r = 0; r < R; ++r) {
+                FOR_ROWS (short r = 0; r < R; ++r) {
                     device const float4 * y4 = (device const float4 *) ((device const char *) yb + r*args.nb11);
                     const float4 y0 = y4[0], y1 = y4[4], y2 = y4[1], y3 = y4[5];
 

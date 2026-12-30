@@ -10,9 +10,6 @@ public struct TuneOverrides: Sendable, Equatable {
     public var familyPrefetch: Bool?
     public var familyPrefetchDepth: Int?
     public var familySpin: Bool?
-    /// GLM and DeepSeek: a prompt call shorter than `readAheadRows` reads the next layer's picked experts ahead (3.3.5;
-    /// test windows compare it off, then this key goes).
-    public var familyShortReadAhead: Bool?
     /// Prompt grouping within already reserved memory; family slices keep their existing size.
     public var familyPrefillSlices: Int?
     /// The `prefer` level's margin (`QualityDial.preferMargin`) for this reply, sent with an exact request.
@@ -20,7 +17,7 @@ public struct TuneOverrides: Sendable, Equatable {
     /// Local diagnostic only: target verifier cost without loading a drafter.
     public init(
         gpuKeepAlive: Bool? = nil, familyPrefetch: Bool? = nil, familyPrefetchDepth: Int? = nil, familySpin: Bool? = nil,
-        familyPrefillSlices: Int? = nil, familyShortReadAhead: Bool? = nil,
+        familyPrefillSlices: Int? = nil,
         preferMargin: Double? = nil
     ) {
         self.gpuKeepAlive = gpuKeepAlive
@@ -28,18 +25,17 @@ public struct TuneOverrides: Sendable, Equatable {
         self.familyPrefetchDepth = familyPrefetchDepth
         self.familySpin = familySpin
         self.familyPrefillSlices = familyPrefillSlices
-        self.familyShortReadAhead = familyShortReadAhead
         self.preferMargin = preferMargin
     }
     public static let keys = [
         "gpu_keepalive", "family_prefetch", "family_prefetch_depth", "family_spin",
         "family_prefill_slices",
-        "family_short_read_ahead", "prefer_margin",
+        "prefer_margin",
     ]
     /// Removed switches: accepted with any value and ignored, so a request that still names one keeps working.
     public static let retiredKeys = [
         "family_arriving_first", "family_engram_overlap", "expert_admission", "qwen_arriving_first",
-        "delayed_experts", "family_early_delayed_reads", "qwen_prefill_scope",
+        "delayed_experts", "family_early_delayed_reads", "qwen_prefill_scope", "family_short_read_ahead",
     ]
     /// Whether a request body sets `origami_tune` (the front refuses it from other devices). Parsed as the server will parse
     /// it: a JSON escape spells the key without its bytes (`origami\u005ftune`).
@@ -64,7 +60,6 @@ public struct TuneOverrides: Sendable, Equatable {
         gpuKeepAlive = try flag("gpu_keepalive")
         familyPrefetch = try flag("family_prefetch")
         familySpin = try flag("family_spin")
-        familyShortReadAhead = try flag("family_short_read_ahead")
         if let value = object["family_prefetch_depth"] {
             if value as? String == "all" {
                 familyPrefetchDepth = -1
@@ -103,7 +98,6 @@ public struct TuneOverrides: Sendable, Equatable {
         if let familyPrefetch { object["family_prefetch"] = familyPrefetch }
         if let familyPrefetchDepth { object["family_prefetch_depth"] = familyPrefetchDepth < 0 ? "all" as Any : familyPrefetchDepth }
         if let familySpin { object["family_spin"] = familySpin }
-        if let familyShortReadAhead { object["family_short_read_ahead"] = familyShortReadAhead }
         if let familyPrefillSlices { object["family_prefill_slices"] = familyPrefillSlices }
         if let preferMargin { object["prefer_margin"] = preferMargin }
         return object

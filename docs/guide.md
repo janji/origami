@@ -118,7 +118,7 @@ origami dashboard    # open the dashboard
    recommended for this Mac. Only builds Origami has scored are listed. **Another build** takes a Hugging Face repo, or a file or
    folder on this Mac (a repo that holds several builds lists them to pick from): Origami reads its headers first and says whether it runs as published, converts once, converts
    with a loss (asked before it converts) or is refused, and it stays marked "not vetted". Qwen's recommended build is
-   the default; GLM and DeepSeek are only downloaded if you pick one.
+   the default; GLM, DeepSeek and Mistral 5 Nano are only downloaded if you pick one.
 3. **Where the models go**: a listed build already on a drive (where an earlier setup put it, or found in the usual
    download places) is used from there, not downloaded again; for the rest, the fastest drive with room for the downloads (the room is checked before they start;
    they resume if stopped).

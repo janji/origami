@@ -149,23 +149,20 @@ extension FamilyRunner {
     package func tune(_ overrides: TuneOverrides?) throws -> (() throws -> Void)? {
         guard let overrides,
             overrides.familyPrefetch != nil || overrides.familyPrefetchDepth != nil || overrides.familySpin != nil
-                || overrides.familyPrefillSlices != nil || overrides.familyShortReadAhead != nil
+                || overrides.familyPrefillSlices != nil
         else { return nil }
         let saved = (
             guessesNext, experts.guessDepth, FamilyExperts.spins, prefillSlices
         )
-        let savedShortReadAhead = readsShortPromptsAhead
         if let value = overrides.familyPrefetch { guessesNext = value }
         if let depth = overrides.familyPrefetchDepth { experts.guessDepth = depth < 0 ? nil : depth }
         if let value = overrides.familySpin { FamilyExperts.spins = value }
-        if let value = overrides.familyShortReadAhead { readsShortPromptsAhead = value }
         if let value = overrides.familyPrefillSlices { prefillSlices = value }
         return { [self] in
             guessesNext = saved.0
             experts.guessDepth = saved.1
             FamilyExperts.spins = saved.2
             prefillSlices = saved.3
-            readsShortPromptsAhead = savedShortReadAhead
         }
     }
 }

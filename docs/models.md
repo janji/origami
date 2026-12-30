@@ -65,11 +65,12 @@ against the SHA-256 recorded when it was first downloaded; the others are checke
 
 | Model | Build | Download | Score (Origami version) | Recommended |
 |---|---|---|---|---|
-| Qwen | GSQ-RCO IQ3_S (ISTA-DASLab), all 512 experts, with its vision projector, native, pinned | 84.5 GB | B2: 11 of 12 (3.7.0, exact, high effort), with a larger n-gram table than this download's; not scored yet with its own | yes, from 32 GB |
+| Qwen | GSQ-RCO IQ3_S (ISTA-DASLab), all 512 experts, with its vision projector, native, pinned | 84.5 GB | B2: 11 of 12 (3.7.0, exact, high effort), with a larger n-gram table than this download's; with its own only the levels that take shortcuts were scored ([Quality dial](#quality-dial)) | yes, from 32 GB |
 | GLM | UD-IQ3_XXS (Unsloth), native, pinned | 120.4 GB | B2: 12 of 12 (3.1.8.3, exact, high effort) | yes, from 32 GB; offered, not downloaded by default |
 | | UD-Q4_K_XL (Unsloth), native | 199.7 GB | 10 of 14 checkable tasks (3.1 development build, exact) | |
 | DeepSeek | GSQ-RCO IQ2_XXS (ISTA-DASLab), the 1017 release, native, pinned | 248.8 GB | B2: 10 of 12 (3.1.8.3, at the dynamic level) | yes, from 32 GB; offered, not downloaded by default |
 | | GSQ-RCO IQ2_XXS with a Q3_K Engram (AtomicChat), the 1214 release, with its vision projector, native, pinned | 223.9 GB | B2: 12 of 12 (3.3.8, exact) | yes, from 32 GB (DeepSeek's newer release; reads images); offered, not downloaded by default |
+| Mistral 5 Nano | GSQ-RCO IQ3_S (ISTA-DASLab), with its vision projector, native, pinned | 43.3 GB | B2: 11 of 12 (3.7.1, exact, high effort) | yes, from 32 GB; offered, not downloaded by default |
 
 B2 is the 12-task set of `Tools/bench/quality_tasks.py`; the 14 checkable tasks are the earlier set of 2026-11-14.
 None of these builds was scored beside a higher-precision build of the same model (ROADMAP D1), so the
@@ -137,8 +138,8 @@ hf download ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF --include "*
 origami model add /Volumes/MySSD/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --name nano
 ```
 
-43.3 GB with its vision projector; it has no n-gram table. LM Studio's MXFP4_MOE build (55 GB) runs too. `origami setup` does not
-offer NemoChonk yet.
+43.3 GB with its vision projector; it has no n-gram table. LM Studio's MXFP4_MOE build (55 GB) runs too, added the same way. `origami setup`
+offers the IQ3_S build.
 
 ## GLM-5.3-Flash and DeepSeek-V4.1-Flash
 
@@ -334,7 +335,10 @@ DeepSeek takes bigger shortcuts at the same names, because the ones above saved 
 skips everywhere.
 
 Qwen's figures here were measured on the MLX 4-bit build that Origami ran until 3.6, not yet on a GGUF of 3.7.0. An earlier run of eight benchmark replies at 8K, without a pack, measured `fast` at 1.7× exact's decode speed
-(94.8% of exact's next tokens) and `fastest` at 2.1× (90.0%, 3 of 4 answers right).
+(94.8% of exact's next tokens) and `fastest` at 2.1× (90.0%, 3 of 4 answers right). On the GGUF (3.7.1 and 3.7.2, B2's 12 tasks at
+high effort, one run each, on a drive that stalled at times): `dynamic` solved 9 at 8.8 tokens a second, `fast` 10 at 11.7. Four of
+their five misses called another tool instead of answering from the output they had, as exact's one miss did; the fifth, on `dynamic`,
+was wrong code. Exact writes 8.9 to 10.0 tokens a second on this Mac (other prompts), so `dynamic` showed no gain on Qwen.
 
 A level a model does not offer is never refused: a request, setting or chat command naming `fastest` on GLM or
 DeepSeek runs their `fast`. Usage, `X-Origami-Mode`, `/v1/status` and the request record always name the level on

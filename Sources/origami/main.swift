@@ -1,7 +1,7 @@
 import Foundation
 import OrigamiEngine
 
-let version = "3.7.1"
+let version = "3.7.2"
 
 /// Options that set a setting; every command that reads settings accepts them. Help lists them in this order: the
 /// ones people change most first, the quality knobs last.
@@ -167,7 +167,7 @@ let commands: [String: CommandSpec] = [
     "setup": .init(
         usage: "setup [--yes] [--answer <step>=<choice>]... [--json] [options]",
         summary:
-            "Set up this Mac, one step at a time: it looks at the memory and drives, offers the vetted builds of each model\n(Qwen is downloaded by default; GLM and DeepSeek are offered) or your own, where each kind of file goes, context,\nmemory and quality, starting at login, and a first test request. Return takes each default, --yes takes them all,\n--answer gives one (steps: \(Wizard.order.joined(separator: ", "))), --json shows the steps and changes nothing.\nRun again, it keeps what is set up. With --model, or in a script without --yes or --answer, it sets up that one\nmodel: checks it, measures its drives and makes it the default",
+            "Set up this Mac, one step at a time: it looks at the memory and drives, offers the vetted builds of each model\n(Qwen is downloaded by default; GLM, DeepSeek and Mistral 5 Nano are offered) or your own, where each kind of file goes, context,\nmemory and quality, starting at login, and a first test request. Return takes each default, --yes takes them all,\n--answer gives one (steps: \(Wizard.order.joined(separator: ", "))), --json shows the steps and changes nothing.\nRun again, it keeps what is set up. With --model, or in a script without --yes or --answer, it sets up that one\nmodel: checks it, measures its drives and makes it the default",
         options: ["yes", "answer", "json", "lossy"]),
     "serve": .init(
         usage: "serve [options]",

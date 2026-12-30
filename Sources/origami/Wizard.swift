@@ -360,7 +360,7 @@ enum Wizard {
                     id: "custom", label: "Another build: a Hugging Face repo, or a file or folder on this Mac",
                     detail: "checked from its headers before anything is downloaded; not vetted"))
             step.choices.append(Choice(id: "skip", label: context.present[id] == nil ? "Not now" : "Skip"))
-            // Qwen is what Origami is made for; GLM and DeepSeek are offered, not downloaded unless chosen.
+            // Qwen is what Origami is made for; the others are offered, not downloaded unless chosen.
             if context.present[id] == nil, id == "qwen", let recommended { step.default = recommended.id }
             // A listed build already on a drive is used rather than downloaded again.
             if context.present[id] == nil, !(id == "qwen" && recommended.map { context.found[$0.id] != nil } == true),

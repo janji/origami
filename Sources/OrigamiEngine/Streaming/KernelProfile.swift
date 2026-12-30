@@ -2,11 +2,11 @@ import Foundation
 import Metal
 import ObjectiveC
 
-/// `ORIGAMI_KERNEL_PROFILE=1` (debug, temporary): GPU time per kernel, per compute encoder, from counter samples at the
+/// For checks and benches (`start`): GPU time per kernel, per compute encoder, from counter samples at the
 /// encoder's start and end (stage boundaries, which every Apple GPU takes; dispatch boundaries are not), and GPU time
 /// per command-buffer label. Started before the engine makes its pipelines, it swaps Metal's compute-encoder, pipeline
 /// and dispatch methods for ones that attach the samples and note each encoder's kernels (by function name); nothing
-/// else changes, so commands, their order and every bit they compute are the same, and with the switch unset nothing is
+/// else changes, so commands, their order and every bit they compute are the same, and without a start nothing is
 /// swapped at all. An encoder holding several kernels is reported under their names joined by "+" (four at most, then
 /// "more"), unless its encoding
 /// code calls `split` between them. Bytes are what the encoding code notes (`note`): the weights and recurrent state a
@@ -16,11 +16,6 @@ import ObjectiveC
 package final class KernelProfile: @unchecked Sendable {
     nonisolated(unsafe) package private(set) static var shared: KernelProfile?
 
-    /// Starts the profile when `ORIGAMI_KERNEL_PROFILE` is 1 (once); says on standard error when this GPU cannot.
-    package static func startFromEnvironment() {
-        guard shared == nil, ProcessInfo.processInfo.environment["ORIGAMI_KERNEL_PROFILE"] == "1" else { return }
-        do { try start() } catch { FileHandle.standardError.write(Data("origami: no kernel profile: \(error)\n".utf8)) }
-    }
     /// Starts (or restarts, with empty totals) the profile. Pipelines made before the first start are "unnamed".
     @discardableResult package static func start() throws -> KernelProfile {
         guard let device = MTLCreateSystemDefaultDevice() else { throw EngineError("No Metal device") }

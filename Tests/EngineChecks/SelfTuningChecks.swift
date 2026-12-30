@@ -29,14 +29,13 @@ func selfTuningStaleness() throws {
     let all = try TuneOverrides(json: [
         "gpu_keepalive": false, "family_prefetch": true, "family_prefetch_depth": "all", "family_spin": false,
         "family_prefill_slices": 2, "family_arriving_first": true, "family_engram_overlap": true,
-        "qwen_arriving_first": true, "expert_admission": "margin", "family_short_read_ahead": false,
+        "qwen_arriving_first": true, "expert_admission": "margin",
     ])
     try require(
         all
             == TuneOverrides(
                 gpuKeepAlive: false, familyPrefetch: true, familyPrefetchDepth: -1, familySpin: false,
-                familyPrefillSlices: 2,
-                familyShortReadAhead: false), "parsed")
+                familyPrefillSlices: 2), "parsed")
     try require(
         (try? TuneOverrides(json: ["io_queue_depth": 8])) == nil && (try? TuneOverrides(json: ["family_prefetch_depth": 65])) == nil
             && (try? TuneOverrides(json: ["gpu_keepalive": 1])) == nil

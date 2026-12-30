@@ -43,7 +43,7 @@ package class FamilyRunner: @unchecked Sendable {
     func guessRows(_ rows: Int) -> Int { rows == 1 ? (guessesNext ? 1 : 0) : min(rows, readAheadRows - 1) }
     /// Whether a call of `rows` reads the next layer's experts ahead from that router's picks. Reads only.
     func guessesAhead(_ rows: Int) -> Bool { readsShortPromptsAhead && rows > 1 && rows < readAheadRows && !generationBlock }
-    /// Off: short prompt calls read nothing ahead, as before 3.3.5 (checks and `origami_tune`'s `family_short_read_ahead`).
+    /// Off: short prompt calls read nothing ahead (checks).
     package var readsShortPromptsAhead = true
     /// A long prompt call also reads ahead the first wave of a MoE layer no MoE layer comes right before: the call's first
     /// (from the call's start) and, in NemoChonk, each after layers without experts (from the MoE layer before them), so

@@ -14,12 +14,12 @@
 /// `qwen-iq3s` was scored with a larger n-gram table (Q8_0) than its download has, and its line says so (owner,
 /// 2026-12-27); ROADMAP 3.7.1 scores the download itself.
 ///
-/// `nemochonk-nano-iq3s` has no score yet, so setup has no NemoChonk step (`Wizard.families`); its score adds both. The
-/// docs that then change: the table in docs/models.md, README's "Pick a model" and `origami setup`'s help (main.swift).
+/// A build without a score is not offered, nor is a family without a scored build (`Wizard.families`). Docs that change with a new build:
+/// the table in docs/models.md, README's "Pick a model" and `origami setup`'s help (main.swift).
 enum VettedBuilds {
     static let json = #"""
         {
-          "updated": "2026-12-26",
+          "updated": "2026-12-30",
           "models": {
             "qwen": {
               "name": "Qwen3.8-Flash-Next",
@@ -112,7 +112,7 @@ enum VettedBuilds {
                     "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf": "73afb1538d1e1d8a46d317aab9096f86b02ca5f00cb0146cf77f840000cd74cf"
                   },
                   "class": "native", "exact": true, "bytes": 43340600864, "min_memory_gb": 32,
-                  "scores": []
+                  "scores": [{"tasks": "B2's 12 tasks", "passed": 11, "total": 12, "origami": "3.7.1", "settings": "exact, high effort"}]
                 }
               ]
             }

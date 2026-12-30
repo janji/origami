@@ -4,10 +4,22 @@ Origami's releases, newest first. Each entry says whether replies at temperature
 
 Earlier releases (1.0.0 to 2.4.3) are in [docs/changelog-2.x.md](docs/changelog-2.x.md).
 
-## 3.7.2 (not released yet)
+## 3.7.2 (2026-12-30)
+
+Replies at temperature 0 are the same as 3.7.1's.
 
 - A model folder whose `config.json` holds deeply nested lists where the model's type belongs no longer takes hundreds of MB to refuse.
   Found by the fuzzer; every release since 2.x had it.
+- A long reply inside a tool call the model never closes no longer slows down with its length: the parser searched all of the held text
+  again at every token (21 s of processor time for an 85 KB reply). Found by the fuzzer.
+- Checking drafted tokens on Mistral 5 Nano takes about 1% less GPU time on M1 and M2 Macs (the IQ4_XS kernel for several rows; the same
+  bits). The arithmetic digest changed: saved prompts are kept if the new build reproduces their canary.
+- **Mistral 5 Nano writes 2 to 5% faster on M1 and M2 Macs**: 22.8 to 23.5 tokens a second instead of 22.0 to 22.4 in short exact turns on
+  one M2 Pro with 32 GB, with 4% less GPU time. Qwen's GPU time falls by 1%, which its speed does not show; DeepSeek's does not change.
+  The one-row kernels of IQ4_XS, IQ3_S, IQ2_S, IQ2_XXS, IQ1_S, IQ1_M, Q3_K and Q2_K weights loop over a fixed number of output rows, so
+  their sums stay in registers (the same bits).
+- `origami setup` offers Mistral 5 Nano (43 GB), which solved 11 of the 12 checkable tasks; it is downloaded only when chosen.
+- Removed: `origami_tune`'s `family_short_read_ahead` (accepted and ignored; reading ahead for short prompts is faster and stays on).
 
 ## 3.7.1 (2026-12-29)
 

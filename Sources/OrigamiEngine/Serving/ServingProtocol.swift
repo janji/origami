@@ -418,6 +418,9 @@ public final class ToolCallSplitter {
 
     private var buf = ""
     private var state: State = .text
+    /// The tags `buf` was searched for without a match: until one arrives, a push only adds to `buf`. Searching all of
+    /// it at every token took 21 s for an 85 KB reply whose call never closed (http fuzzer).
+    private var awaited: [String] = []
     private var currentID = ""
     private var currentName = ""
     private var currentArgs: [String: JSONValue] = [:]
@@ -451,7 +454,14 @@ public final class ToolCallSplitter {
     }
 
     public func push(_ s: String) -> [ToolStreamEvent] {
+        let searched = buf.utf8.count
         buf += s
+        if !awaited.isEmpty {
+            // A tag can begin in the text already searched and end in the new.
+            let arrived = awaited.contains { buf.utf8.dropFirst(max(0, searched + 1 - $0.utf8.count)).firstRange(of: $0.utf8) != nil }
+            guard arrived else { return [] }
+            awaited = []
+        }
         var out: [ToolStreamEvent] = []
         loop: while true {
             switch state {
@@ -489,7 +499,10 @@ public final class ToolCallSplitter {
                 // function and its parameters as if nothing had been called.
                 if grammar.jsonArguments {
                     // NemoChonk: the name runs to [ARGS], and the arguments object follows.
-                    guard let end = buf.range(of: grammar.callNameEnd) else { break loop }
+                    guard let end = buf.range(of: grammar.callNameEnd) else {
+                        awaited = [grammar.callNameEnd]
+                        break loop
+                    }
                     rawCall += String(buf[..<end.upperBound])
                     let name = String(buf[..<end.lowerBound])
                     buf = String(buf[end.upperBound...])
@@ -504,7 +517,10 @@ public final class ToolCallSplitter {
                     // GLM: the name runs from <tool_call> to the first <arg_key> or </tool_call>, neither consumed here.
                     let pOpen = buf.range(of: grammar.paramOpen)
                     let cTag = buf.range(of: grammar.close)
-                    guard let end = [pOpen, cTag].compactMap({ $0 }).min(by: { $0.lowerBound < $1.lowerBound }) else { break loop }
+                    guard let end = [pOpen, cTag].compactMap({ $0 }).min(by: { $0.lowerBound < $1.lowerBound }) else {
+                        awaited = [grammar.paramOpen, grammar.close]
+                        break loop
+                    }
                     let name = buf[..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
                     rawCall += String(buf[..<end.lowerBound])
                     buf = String(buf[end.lowerBound...])
@@ -532,8 +548,14 @@ public final class ToolCallSplitter {
                     state = .text
                     continue loop
                 }
-                guard let r = fOpen else { break loop }
-                guard let gt = buf.range(of: grammar.callNameEnd, range: r.upperBound..<buf.endIndex) else { break loop }
+                guard let r = fOpen else {
+                    awaited = [callOpen, grammar.close]
+                    break loop
+                }
+                guard let gt = buf.range(of: grammar.callNameEnd, range: r.upperBound..<buf.endIndex) else {
+                    awaited = [grammar.callNameEnd]
+                    break loop
+                }
                 rawCall += String(buf[..<gt.upperBound])
                 let name = String(buf[r.upperBound..<gt.lowerBound])
                 buf = String(buf[gt.upperBound...])
@@ -547,9 +569,15 @@ public final class ToolCallSplitter {
                 // Whichever terminator comes first decides.
                 let first = [pOpen, fClose, cTag].compactMap { $0 }
                     .min { $0.lowerBound < $1.lowerBound }
-                guard let hit = first else { break loop }
+                guard let hit = first else {
+                    awaited = [grammar.paramOpen, grammar.close] + (grammar.callClose.map { [$0] } ?? [])
+                    break loop
+                }
                 if hit == pOpen {
-                    guard let gt = buf.range(of: grammar.paramNameEnd, range: hit.upperBound..<buf.endIndex) else { break loop }
+                    guard let gt = buf.range(of: grammar.paramNameEnd, range: hit.upperBound..<buf.endIndex) else {
+                        awaited = [grammar.paramNameEnd]
+                        break loop
+                    }
                     guard let header = grammar.parameter(buf[hit.upperBound..<gt.lowerBound]), currentArgs[header.name] == nil else {
                         // The rest is read as text again, so a later call in the same reply is still a call.
                         out.append(.malformed(rawCall))
@@ -673,7 +701,10 @@ public final class ToolCallSplitter {
                 continue loop
 
             case .closing:
-                guard let r = buf.range(of: grammar.close) else { break loop }
+                guard let r = buf.range(of: grammar.close) else {
+                    awaited = [grammar.close]
+                    break loop
+                }
                 rawCall += String(buf[..<r.upperBound])
                 buf = String(buf[r.upperBound...])
                 out.append(contentsOf: finishCall())
@@ -709,6 +740,7 @@ public final class ToolCallSplitter {
             out.append(.malformed(rawCall + buf))
         }
         buf = ""
+        awaited = []
         rawCall = ""
         state = .text
         return out

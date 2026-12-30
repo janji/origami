@@ -75,7 +75,7 @@ check 0 "tune                  Find this Mac's fastest memory limit" "$bin" --he
 # setup is the first-time wizard: its steps take answers (`Tests/setup-wizard-checks.py` walks them on synthetic Macs);
 # a bad answer is a usage error, and without a terminal, --yes or --answer it is the classic setup of one model.
 check 0 "--answer <step>=<choice>" "$bin" setup --help
-check 0 "steps: mac, qwen, glm, deepseek, drive, hot_copy, prompts, request_log, context, memory, quality, updates, service, test" "$bin" setup --help
+check 0 "steps: mac, qwen, glm, deepseek, nemochonk, drive, hot_copy, prompts, request_log, context, memory, quality, updates, service, test" "$bin" setup --help
 check 2 "--answer takes step=choice" "$bin" setup --answer nothing=1
 check 0 '"id" : "glm-ud-iq3xxs"' env ORIGAMI_TEST_HOST='{"memory_gb": 32, "drives": [{"id": "internal", "path": "/", "free_gb": 500}]}' "$bin" setup --json
 check 0 "--memory                    what tune does without --tradeoffs" "$bin" tune --help

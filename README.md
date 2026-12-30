@@ -66,12 +66,11 @@ devices on your network and more: [Connecting apps](docs/integration.md).
 | Model | Choose it for | Download |
 |---|---|---|
 | **Qwen3.8-Flash-Next** | Everyday chat, coding and images. **Start here.** | 85 GB |
-| **Mistral 5 Nano** (NemoChonk 95B) | The fastest, and the smallest download. Text and images. [Add it with two commands](docs/models.md#mistral-5-nano-nemochonk-95b). | 43 GB |
+| **Mistral 5 Nano** (NemoChonk 95B) | The fastest, and the smallest download. Text and images. | 43 GB |
 | **DeepSeek-V4.1-Flash** | The biggest that setup offers, for when the answer matters more than the wait. Text and images. | 224 GB |
 | **GLM-5.3-Flash** | A second opinion on hard questions, at its own pace. Text only. | 120 GB |
 
-`origami setup` offers Qwen, GLM and DeepSeek. Mistral 5 Nano, the much larger Mistral 5 Flash (422B) and other builds
-are added by hand: [Models](docs/models.md).
+`origami setup` offers these four. The much larger Mistral 5 Flash (422B) and other builds are added by hand: [Models](docs/models.md).
 
 ## Made for the Mac you have
 

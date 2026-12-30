@@ -1949,7 +1949,7 @@ func servingRequestRecords() throws {
         "Full request texts: \(units), said \(dropped)")
 }
 
-/// `ORIGAMI_KERNEL_PROFILE` through the serving record path (the worker's `LocalHTTPServer` → `HTTPRequestMetrics` →
+/// `KernelProfile` through the serving record path (the worker's `LocalHTTPServer` → `HTTPRequestMetrics` →
 /// `RequestRecorder`, as `origami serve` wires it): a backend that runs a prompt read's real GGUF expert layers under the
 /// profile (concurrent wave encoders of many tiles, several row counts) and a reply's queued expert groups, reports the
 /// phase counters as the Qwen backend does (statistics and progress, `KernelProfile.phase` beside 178 ordinary
@@ -2557,6 +2557,25 @@ func servingToolCallTextWithoutDeclaredTools() throws {
     try servingAssert(
         events == [.text("a"), .text("<tool_call>{\"name\":\"weather\"}</tool_call>"), .text("b"), .text("c")],
         "Non-function block: \(events)")
+    // A call that closes late or never, a character at a time: nothing is lost, and the text held so far is not searched
+    // again at every push.
+    let open = "<tool_call>\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n"
+    let damaged = "a" + open + String(repeating: open + "</tjol_call>", count: 1_500)
+    for (text, calls) in [(damaged, 0), (damaged + "</tool_call>b", 1)] {
+        let slow = ToolCallSplitter(tools: [ToolSchema(name: "weather", params: ["city": .string])])
+        let began = ContinuousClock.now
+        var kinds = (calls: 0, text: "")
+        for event in text.flatMap({ slow.push(String($0)) }) + slow.flush() {
+            switch event {
+            case .toolCall: kinds.calls += 1
+            case .text(let value), .malformed(let value): kinds.text += value
+            default: break
+            }
+        }
+        try servingAssert(
+            kinds.calls == calls && kinds.text == (calls == 0 ? damaged : "ab") && ContinuousClock.now - began < .seconds(5),
+            "Unclosed call: \(kinds.calls) calls, \(kinds.text.utf8.count) of \(text.utf8.count) bytes, \(ContinuousClock.now - began)")
+    }
     let declared = ServingStream(request: try servingRequest(["tools": servingTestTools()]))
     let undeclared = call.replacingOccurrences(of: "weather", with: "lookup")
     var reply = ""

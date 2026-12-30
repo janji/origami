@@ -100,7 +100,7 @@ func preferMarginRequestField() throws {
     try require(refusal([:], ["origami_mode": "prefer"]) != nil, "the level is taken by name")
     for (key, value) in [
         ("gpu_keepalive", true), ("family_prefetch", false), ("family_prefetch_depth", 2), ("family_spin", true),
-        ("family_short_read_ahead", false), ("family_prefill_slices", 2),
+        ("family_prefill_slices", 2),
     ] as [(String, Any)] {
         try require(refusal(["prefer_margin": 1, key: value])?.contains("exact") == true, "accepted beside \(key)")
     }

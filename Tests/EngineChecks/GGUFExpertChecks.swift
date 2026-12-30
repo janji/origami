@@ -7,7 +7,7 @@ private func ggufRequire(_ value: @autoclosure () throws -> Bool, _ message: @au
     guard try value() else { throw EngineError(message()) }
 }
 
-/// `ORIGAMI_KERNEL_PROFILE` in a request record: a long prompt runs hundreds of kernel shapes, and a record past
+/// `KernelProfile` in a request record: a long prompt runs hundreds of kernel shapes, and a record past
 /// `HTTPRequestMetrics`' 128 KB is dropped whole (the profile once lost a live request's record that way). Each phase
 /// reports its 40 costliest kernels and the rest as `other` (`KernelProfile.phase`), so a record with a real profiled
 /// kernel, 600 more kernels in each of two phases and the 178 ordinary counters reaches `RequestRecorder`'s file with its

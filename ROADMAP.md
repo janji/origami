@@ -196,7 +196,7 @@ conversation of 16 turns with thinking read only each turn's own tokens again (N
 - **P4 · Saved prompts survive an upgrade.** The digest changes with any edit to its 40 files; 3.7.0.2 changed a
   counter and refused ten saved prompts. When the digest differs, check the folder's canary instead of refusing: a
   build that reproduces it keeps the saves (`PromptCanary`). 3–5 h. Moving the save and reuse logic out of
-  `FamilyBackend.swift` into a file the digest leaves out waits for 3.7.2.
+  `FamilyBackend.swift` into a file the digest leaves out waits for a later release.
 - **P5 · Small ones.** `tool_choice: none` keeps the tools in the prompt, as `named` does
   (`ServingProtocol.swift:1799`), 1.5 h. Anthropic and Ollama tool arguments keep the client's key order
   (`ServingWires.swift:53`), 3–4 h. The context size leaves the saved prompts' key if no saved byte depends on it
@@ -255,13 +255,25 @@ conversation of 16 turns with thinking read only each turn's own tokens again (N
 
 ### E · Experiments that are not exact (opt-in, rule 2)
 
-- **E1 · A level that prefers experts in memory.** Before the top-k, lower the router's score of an expert that is
-  not in memory by a fixed margin, so near-ties go to what is there (Prefetch-Steered Routing, arXiv 2610.34721;
-  CECAR, 2611.20119; on GLM-5.3-Flash hits rose from 56% to 69% at a KL of 0.043). It replaces skipping, which stops
-  at 89–94% agreement. Measure agreement and speed on DeepSeek with `shadow_test.py` at three margins; offer it by
-  name only if B2 holds. 4–6 h and 40 minutes of DeepSeek.
-- **E2 · Qwen's `dynamic` and `fast`** are wired on the family engine but not measured: B2 for each (12 minutes),
-  unattended, after the deployment. `fastest` now drops every routed expert not in memory: decide whether Qwen shows it.
+- **E1 · A level that prefers experts in memory.** Before the top-k, the router's score of an expert that is not in memory
+  is lowered by a fixed margin, so near-ties go to what is there (Prefetch-Steered Routing, arXiv 2610.34721; CECAR,
+  2611.20119). Built in 3.7.1 as `origami_tune.prefer_margin`, no level yet. Measured on DeepSeek on 2026-12-30, on 1,760 tokens of exact
+  replies, on a drive that stalled in many of them:
+
+  | | Same token as exact | GB read a token | tok/s |
+  |---|---|---|---|
+  | exact | 100% | 0.60 | 2.8 |
+  | margin 0.03 | 98.6% | 0.51 | 3.1 |
+  | margin 0.1 | 98.0% | 0.39 | 4.1 |
+  | `dynamic` (28 December) | 93.8% | 0.21 | 6.0 |
+  | `fast` (28 December) | 88.8–90.6% | 0.07–0.08 | 7.7 |
+  | margin 1 | 90.5% | 0.06 | 7.2 |
+  | margin 2 | 82.3% | 0.02 | 9.3 |
+
+  Margins of 1 and more are no better than `fast`. **Next:** B2 at 0.1; then a name for it, if B2 holds, or the switch goes. Margins
+  between 0.1 and 1 are not measured.
+- **E2 · Qwen's levels, scored** (one run of B2 each): `dynamic` 9 of 12 at 8.8 tok/s, `fast` 10 at 11.7. `dynamic` showed no gain
+  over exact. Decide whether Qwen should offer it, and `fastest`, which now drops every routed expert not in memory.
 
 ### U · Comfort
 
@@ -273,8 +285,7 @@ conversation of 16 turns with thinking read only each turn's own tokens again (N
   memory's return; `status` and `doctor` say the same as the page. 5–6 h.
 - **U2 (N4) · How often a saved prompt was restored:** a count beside `last_used` (`PromptCache.swift:18`, `:480`),
   kept across restarts. 2 h.
-- **U3 · Setup.** Offer Mistral 5 Nano (ISTA's IQ3_S, 43 GB) once B2 has run on it; put Qwen's score with its own
-  n-gram table into `VettedBuilds.swift` once that table (about 30 GB) is downloaded and scored. 3 h and two runs.
+- **U3 · Setup.** Mistral 5 Nano is offered since 3.7.2. Left: Qwen's exact score with its own n-gram table, for `VettedBuilds.swift`.
 - **U4 · Locate…** exists; two gaps: a model given by path is refused (`Storage.swift:1141`) and a variant keeps
   the old path (`:1157`). 1.5 h.
 - **U5 · Load time by phase** in the log (0.5 h), then the tokenizer built beside the weight load (1–2 h).
@@ -290,18 +301,19 @@ conversation of 16 turns with thinking read only each turn's own tokens again (N
 - **T3 ·** The window's runner: 3.7.0.2 against 3.7.1 on each model, one table of GPU ms, read wait, first word
   and tokens equal. 2–3 h, in the kit.
 
-## 3. After 3.7.1, largest first
+## 3. After 3.7.2, largest first
 
-- **Guesses in a verify block (L).** 3.7.1 keeps 30 of 32 drafts on copied code, and gains nothing: a block of three rows takes
-  117–165 ms on the real Nano, about three plain steps, against 2.06 with every expert in memory. `runVerifyExperts` guesses no
-  experts, so the GPU idles through every read of its rows. Give it the guesses a plain step has, then measure 3 and 4 rows.
+- **A cheaper verify block (L).** Drafting keeps 30 of 32 drafts on copied code, and gains nothing: a block of three rows takes
+  117–165 ms on the real Nano, about three plain steps, against 2.06 with every expert in memory. Tried for 3.7.2 and left out: guessing
+  the next layer's experts for the block's rows, as a plain step does. The bits were the same and a block took 122–159 ms against
+  125–168, but prose was written 1–2% slower in both rounds (35 → 45 MB read a token). Still open: run the block's resident
+  experts while the others are read.
 - **A cancelled read keeps only finished calls (P3),** of up to 32K rows: a 20K prompt cancelled half-way starts over. Smaller calls
   read the experts again.
 - **A fixed `memory_limit` climbs back slowly.** After another app took 6 GB and gave it back, automatic memory was above its old
   level within a minute; a limit of 19 GB stayed at 10.3 GB for the 77 s watched after (it needs 40 s quiet and the floor and 2 GB free).
-- **Small leftovers of 3.7.1:** delete `family_short_read_ahead` (measured on DeepSeek: on, the first word of a short turn takes
-  2.7–2.8 s, off 3.3–3.7); tokens a grammar forces fed as one block (L5); JSON schema value limits are accepted and not
-  enforced; the DFlash2 drafter code no server path uses; `KernelProfile.startFromEnvironment`, which nothing calls.
+- **Small leftovers of 3.7.1:** tokens a grammar forces fed as one block (L5); JSON schema value limits are accepted and not
+  enforced; the DFlash2 drafter code no server path uses.
 - **Drafting for Qwen** (the recurrent state's `verify`), once L has paid on Nano.
 - **Eviction by expected reuse.** Replay a route trace offline against the present policy and against the best
   possible one (reported elsewhere: 36.5% of hits with LRU, 41.4% with a reuse rule, 59.6% at best; arXiv
